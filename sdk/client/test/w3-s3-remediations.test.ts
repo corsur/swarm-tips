@@ -80,15 +80,16 @@ describe("Wave-3 W3-S3 Remediations", () => {
     });
   });
 
-  describe("[F12-4] .github/workflows/e2e.yml restricts GCP auth to refs/heads/main", () => {
-    it("guards mcp-reputation-e2e job with if: github.ref == 'refs/heads/main'", () => {
+  describe("[F12-4] .github/workflows/e2e.yml uses zero GCP auth (hermetic Firestore emulator) on refs/heads/main", () => {
+    it("guards mcp-reputation-e2e job with if: github.ref == 'refs/heads/main' and requires zero GCP auth", () => {
       const wf = readRepoFile(".github/workflows/e2e.yml");
       const jobIdx = wf.indexOf("mcp-reputation-e2e:");
       const guardIdx = wf.indexOf("if: github.ref == 'refs/heads/main'");
-      const gcpAuthIdx = wf.indexOf("google-github-actions/auth@");
       expect(jobIdx).toBeGreaterThan(-1);
       expect(guardIdx).toBeGreaterThan(jobIdx);
-      expect(gcpAuthIdx).toBeGreaterThan(guardIdx);
+      expect(wf).not.toContain("google-github-actions/auth@");
+      expect(wf).not.toContain("id-token: write");
+      expect(wf).toContain('USE_FIRESTORE_EMULATOR: "1"');
       expect(scanWorkflowForForbiddenPython(wf)).toEqual([]);
     });
   });

@@ -1,6 +1,6 @@
 use crate::registry::{
     compute_request_cost_micro_usdc, PathBuildError, ProviderRegistry, SecretStore,
-    MAX_EGRESS_RESP_BYTES,
+    MAX_EGRESS_RESP_BYTES, MAX_TIMEOUT_MS, MIN_TIMEOUT_MS,
 };
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Request, State};
@@ -17,7 +17,7 @@ use safe_http_fetch::{is_forbidden_caller_header, ExternalFetchError, SafeFetchE
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -38,12 +38,24 @@ pub const SERVICE_NAME: &str = "mcp-external-egress";
 pub const EGRESS_USER_AGENT: &str = "swarm-tips-mcp-external-egress/0.1";
 /// Default Google OIDC JWKS certificate endpoint for Cloud Run IAM RS256 verification.
 pub const GOOGLE_OIDC_JWKS_URL: &str = "https://www.googleapis.com/oauth2/v3/certs";
-/// Default maximum concurrent in-flight `/v1/egress/call` requests.
+/// Default maximum concurrent in-flight `/v1/egress/call` requests when overridden globally.
 pub const DEFAULT_MAX_CONCURRENT_CALLS: usize = 32;
 /// Lower bound for `EGRESS_MAX_CONCURRENT_CALLS`.
 pub const MIN_CONCURRENT_CALLS: usize = 1;
 /// Upper bound for `EGRESS_MAX_CONCURRENT_CALLS`.
 pub const MAX_CONCURRENT_CALLS: usize = 128;
+/// Consecutive upstream failure threshold before opening a provider's circuit breaker (Track 1D Bug #1).
+pub const CIRCUIT_BREAKER_FAILURE_THRESHOLD: u32 = 5;
+/// Open duration for a tripped per-provider circuit breaker (`30s`).
+pub const CIRCUIT_BREAKER_OPEN_DURATION: Duration = Duration::from_secs(30);
+/// Maximum entries retained in the in-memory idempotency LRU/TTL cache (Track 1D Bug #2).
+pub const IDEMPOTENCY_CACHE_MAX_ENTRIES: usize = 4_096;
+/// TTL for cached idempotent responses (`5` minutes).
+pub const IDEMPOTENCY_CACHE_TTL: Duration = Duration::from_secs(300);
+/// Maximum accepted length of caller-supplied `idempotency_key` (bytes).
+pub const MAX_IDEMPOTENCY_KEY_BYTES: usize = 128;
+/// Maximum accepted length of caller-supplied `caller_id` / `X-Egress-Caller` (bytes).
+pub const MAX_CALLER_ID_BYTES: usize = 128;
 
 const GOOGLE_OIDC_ISSUERS: &[&str] = &["https://accounts.google.com", "accounts.google.com"];
 const JWKS_DEFAULT_TTL: Duration = Duration::from_secs(3600);
@@ -502,28 +514,254 @@ pub fn resolve_max_concurrent_calls() -> usize {
     resolve_max_concurrent_calls_from(raw.as_deref())
 }
 
+#[derive(Debug, Default)]
+struct CircuitBreakerEntry {
+    consecutive_failures: u32,
+    open_until: Option<Instant>,
+}
+
+/// Per-provider consecutive-failure circuit breaker (`5` consecutive fails -> `30s` open)
+/// protecting callers and upstream providers from failure cascades (Track 1D Bug #1).
+#[derive(Debug)]
+struct ProviderCircuitBreakers {
+    failure_threshold: u32,
+    open_duration: Duration,
+    entries: std::sync::Mutex<BTreeMap<String, CircuitBreakerEntry>>,
+}
+
+impl ProviderCircuitBreakers {
+    fn new(failure_threshold: u32, open_duration: Duration) -> Self {
+        Self {
+            failure_threshold: failure_threshold.max(1),
+            open_duration,
+            entries: std::sync::Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn check_allowed(&self, provider_id: &str) -> Result<(), Duration> {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.get_mut(provider_id) else {
+            return Ok(());
+        };
+        if let Some(until) = entry.open_until {
+            let now = Instant::now();
+            if now < until {
+                return Err(until.saturating_duration_since(now));
+            }
+            // Open window elapsed: permit half-open probe; a failure re-opens immediately.
+            entry.open_until = None;
+        }
+        Ok(())
+    }
+
+    fn record_failure(&self, provider_id: &str) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = guard.entry(provider_id.to_string()).or_default();
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        if entry.consecutive_failures >= self.failure_threshold {
+            entry.open_until = Some(Instant::now() + self.open_duration);
+        }
+    }
+
+    fn record_success(&self, provider_id: &str) {
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = guard.get_mut(provider_id) {
+            entry.consecutive_failures = 0;
+            entry.open_until = None;
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct IdempotencyCacheEntry {
+    request_hash: [u8; 32],
+    status: u16,
+    body_json: String,
+    bytes_read: usize,
+    provider_id: String,
+    inserted_at: Instant,
+    last_accessed: Instant,
+}
+
+enum IdempotencyLookup {
+    Miss,
+    Hit(EgressCallResponse),
+    Conflict,
+}
+
+type IdempotencyKey = (String, String, String);
+
+/// Bounded in-memory LRU/TTL idempotency cache keyed strictly by
+/// `(wallet_or_caller, provider_id, idempotency_key)` (Track 1D Bug #2).
+#[derive(Debug)]
+struct IdempotencyCache {
+    max_entries: usize,
+    ttl: Duration,
+    entries: std::sync::Mutex<HashMap<IdempotencyKey, IdempotencyCacheEntry>>,
+}
+
+impl IdempotencyCache {
+    fn new(max_entries: usize, ttl: Duration) -> Self {
+        Self {
+            max_entries: max_entries.max(1),
+            ttl,
+            entries: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn lookup(
+        &self,
+        caller: &str,
+        provider_id: &str,
+        idempotency_key: &str,
+        request_hash: [u8; 32],
+    ) -> IdempotencyLookup {
+        let key = (
+            caller.to_string(),
+            provider_id.to_string(),
+            idempotency_key.to_string(),
+        );
+        let now = Instant::now();
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(entry) = guard.get_mut(&key) else {
+            return IdempotencyLookup::Miss;
+        };
+        if now.saturating_duration_since(entry.inserted_at) >= self.ttl {
+            guard.remove(&key);
+            return IdempotencyLookup::Miss;
+        }
+        if entry.request_hash != request_hash {
+            return IdempotencyLookup::Conflict;
+        }
+        entry.last_accessed = now;
+        let body = RawValue::from_string(entry.body_json.clone())
+            .unwrap_or_else(|_| RawValue::NULL.to_owned());
+        IdempotencyLookup::Hit(EgressCallResponse {
+            status: entry.status,
+            body,
+            bytes_read: entry.bytes_read,
+            actual_cost_micro_usdc: 0,
+            latency_ms: 0,
+            provider_id: entry.provider_id.clone(),
+            idempotent_replay: true,
+        })
+    }
+
+    fn insert(
+        &self,
+        key: IdempotencyKey,
+        request_hash: [u8; 32],
+        status: u16,
+        body_json: String,
+        bytes_read: usize,
+    ) {
+        let provider_id = key.1.clone();
+        let now = Instant::now();
+        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= self.max_entries && !guard.contains_key(&key) {
+            guard.retain(|_, v| now.saturating_duration_since(v.inserted_at) < self.ttl);
+        }
+        if guard.len() >= self.max_entries && !guard.contains_key(&key) {
+            if let Some(lru_key) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.last_accessed)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&lru_key);
+            }
+        }
+        guard.insert(
+            key,
+            IdempotencyCacheEntry {
+                request_hash,
+                status,
+                body_json,
+                bytes_read,
+                provider_id,
+                inserted_at: now,
+                last_accessed: now,
+            },
+        );
+    }
+}
+
+fn build_provider_bulkheads(
+    registry: &ProviderRegistry,
+    override_max: Option<usize>,
+) -> BTreeMap<String, Arc<Semaphore>> {
+    let mut bulkheads = BTreeMap::new();
+    for id in registry.provider_ids() {
+        let cap = match override_max {
+            Some(max) => max.clamp(MIN_CONCURRENT_CALLS, MAX_CONCURRENT_CALLS),
+            None => registry
+                .get(&id)
+                .map(|p| p.effective_max_concurrent())
+                .unwrap_or(crate::registry::DEFAULT_PROVIDER_MAX_CONCURRENT),
+        };
+        bulkheads.insert(id, Arc::new(Semaphore::new(cap)));
+    }
+    bulkheads
+}
+
 /// Shared Axum application state.
 #[derive(Debug, Clone)]
 pub struct EgressState {
     pub registry: Arc<ProviderRegistry>,
     pub secrets: Arc<SecretStore>,
     pub auth: EgressAuthConfig,
-    pub concurrency: Arc<Semaphore>,
+    /// Per-provider concurrency bulkheads (`Semaphore::new(spec.max_concurrent)`) so one slow
+    /// or throttled provider can never starve other providers (Track 1D Bug #3).
+    pub provider_bulkheads: Arc<BTreeMap<String, Arc<Semaphore>>>,
+    circuit_breakers: Arc<ProviderCircuitBreakers>,
+    idempotency_cache: Arc<IdempotencyCache>,
 }
 
 impl EgressState {
     pub fn new(registry: ProviderRegistry, secrets: SecretStore, auth: EgressAuthConfig) -> Self {
+        let provider_bulkheads = Arc::new(build_provider_bulkheads(&registry, None));
         Self {
             registry: Arc::new(registry),
             secrets: Arc::new(secrets),
             auth,
-            concurrency: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_CALLS)),
+            provider_bulkheads,
+            circuit_breakers: Arc::new(ProviderCircuitBreakers::new(
+                CIRCUIT_BREAKER_FAILURE_THRESHOLD,
+                CIRCUIT_BREAKER_OPEN_DURATION,
+            )),
+            idempotency_cache: Arc::new(IdempotencyCache::new(
+                IDEMPOTENCY_CACHE_MAX_ENTRIES,
+                IDEMPOTENCY_CACHE_TTL,
+            )),
         }
     }
 
+    /// Override per-provider concurrency cap across all registered providers (clamped to `1..=128`).
     pub fn with_max_concurrent_calls(mut self, max: usize) -> Self {
-        let clamped = max.clamp(MIN_CONCURRENT_CALLS, MAX_CONCURRENT_CALLS);
-        self.concurrency = Arc::new(Semaphore::new(clamped));
+        self.provider_bulkheads = Arc::new(build_provider_bulkheads(&self.registry, Some(max)));
+        self
+    }
+
+    /// Return the isolated concurrency bulkhead semaphore for a registered provider.
+    pub fn provider_bulkhead(&self, provider_id: &str) -> Option<Arc<Semaphore>> {
+        self.provider_bulkheads.get(provider_id).cloned()
+    }
+
+    /// Override circuit breaker failure threshold and open duration (primarily for tests).
+    pub fn with_circuit_breaker_config(
+        mut self,
+        failure_threshold: u32,
+        open_duration: Duration,
+    ) -> Self {
+        self.circuit_breakers = Arc::new(ProviderCircuitBreakers::new(
+            failure_threshold,
+            open_duration,
+        ));
+        self
+    }
+
+    /// Override bounded idempotency LRU/TTL cache capacity and TTL (primarily for tests).
+    pub fn with_idempotency_cache_config(mut self, max_entries: usize, ttl: Duration) -> Self {
+        self.idempotency_cache = Arc::new(IdempotencyCache::new(max_entries, ttl));
         self
     }
 }
@@ -566,7 +804,7 @@ impl ErrorEnvelope {
             actual_cost_micro_usdc: if upstream_dispatched {
                 actual_cost_micro_usdc
             } else {
-                None
+                actual_cost_micro_usdc.filter(|&c| c == 0)
             },
         }
     }
@@ -626,6 +864,18 @@ pub struct EgressCallRequest {
     /// and `<= HARD_MAX_EXTERNAL_RESPONSE_BYTES`).
     #[serde(default)]
     pub max_response_bytes: Option<usize>,
+    /// Optional caller-requested upstream timeout in milliseconds (clamped strictly downward
+    /// to `<= provider.timeout_ms` and `>= MIN_TIMEOUT_MS`) so in-script calls finish before
+    /// the caller's HTTP timeout.
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    /// Optional idempotency key (`1..=128` chars) backed by a bounded 5-minute LRU/TTL cache
+    /// scoped by `(caller, provider_id, idempotency_key)` preventing double-billing on retries.
+    #[serde(default)]
+    pub idempotency_key: Option<String>,
+    /// Optional authenticated caller/wallet identifier used to scope idempotency cache entries.
+    #[serde(default)]
+    pub caller_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -638,6 +888,9 @@ pub struct EgressCallResponse {
     pub actual_cost_micro_usdc: u64,
     pub latency_ms: u64,
     pub provider_id: String,
+    /// `true` when returned from the bounded idempotency cache without re-dispatching upstream.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub idempotent_replay: bool,
 }
 
 impl EgressCallResponse {
@@ -650,13 +903,14 @@ impl EgressCallResponse {
 /// Build the Axum router exposing `GET /health`, `GET /healthz`, and `POST /v1/egress/call`.
 ///
 /// Middleware ordering on `/v1/egress/call`:
-/// 1. `internal_auth_and_bulkhead_middleware` runs FIRST (rejects unauthenticated requests and
-///    excess concurrency BEFORE `DefaultBodyLimit` or `Json<EgressCallRequest>` buffers the body).
+/// 1. `internal_auth_middleware` runs FIRST (rejects unauthenticated requests BEFORE
+///    `DefaultBodyLimit` or `Json<EgressCallRequest>` buffers the body).
 /// 2. `DefaultBodyLimit::max(MAX_HTTP_ENVELOPE_BYTES)` bounds buffered envelope size.
-/// 3. `egress_call_handler` executes provider policy validation and bounded outbound fetch.
+/// 3. `egress_call_handler` executes provider policy validation, idempotency lookup,
+///    per-provider circuit breaker check, per-provider concurrency bulkhead acquisition,
+///    and bounded outbound fetch.
 pub fn build_router(state: EgressState) -> Router {
-    let auth_and_bulkhead =
-        axum::middleware::from_fn_with_state(state.clone(), internal_auth_and_bulkhead_middleware);
+    let auth_layer = axum::middleware::from_fn_with_state(state.clone(), internal_auth_middleware);
     Router::new()
         .route("/health", get(health_handler))
         .route("/healthz", get(health_handler))
@@ -664,7 +918,7 @@ pub fn build_router(state: EgressState) -> Router {
             "/v1/egress/call",
             post(egress_call_handler)
                 .layer(DefaultBodyLimit::max(MAX_HTTP_ENVELOPE_BYTES))
-                .layer(auth_and_bulkhead),
+                .layer(auth_layer),
         )
         .with_state(state)
 }
@@ -760,7 +1014,7 @@ async fn verify_internal_auth(auth: &EgressAuthConfig, headers: &HeaderMap) -> O
     }
 }
 
-async fn internal_auth_and_bulkhead_middleware(
+async fn internal_auth_middleware(
     State(state): State<EgressState>,
     request: Request,
     next: Next,
@@ -768,14 +1022,6 @@ async fn internal_auth_and_bulkhead_middleware(
     if let Some(auth_resp) = verify_internal_auth(&state.auth, request.headers()).await {
         return auth_resp;
     }
-    let Ok(_permit) = Arc::clone(&state.concurrency).try_acquire_owned() else {
-        return error_response(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "overloaded",
-            "egress proxy concurrency limit reached",
-            true,
-        );
-    };
     next.run(request).await
 }
 
@@ -868,6 +1114,8 @@ fn map_external_fetch_error(
     upstream_dispatched: bool,
     actual_cost_micro_usdc: Option<u64>,
     active_secrets: &[String],
+    is_post: bool,
+    has_idempotency_key: bool,
 ) -> Response {
     let (status, code, raw_msg, retryable) = match err {
         ExternalFetchError::RequestTooLarge { max } => (
@@ -955,7 +1203,16 @@ fn map_external_fetch_error(
                     || lower.contains("timed out")
                     || lower.contains("deadline");
                 if is_timeout {
-                    (StatusCode::GATEWAY_TIMEOUT, "upstream_timeout", msg, true)
+                    // Track 1D Bug #2: Dispatched POST timeouts may have already executed
+                    // paid side effects upstream; never advertise `retryable = true` unless
+                    // the caller supplied an `idempotency_key`.
+                    let retryable = !(upstream_dispatched && is_post && !has_idempotency_key);
+                    (
+                        StatusCode::GATEWAY_TIMEOUT,
+                        "upstream_timeout",
+                        msg,
+                        retryable,
+                    )
                 } else {
                     (StatusCode::BAD_GATEWAY, "upstream_error", msg, true)
                 }
@@ -973,8 +1230,43 @@ fn map_external_fetch_error(
     )
 }
 
+fn compute_idempotency_request_hash(
+    method_upper: &str,
+    target_url: &str,
+    body_bytes: Option<&[u8]>,
+) -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    hasher.update(method_upper.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(target_url.as_bytes());
+    hasher.update(b"\n");
+    if let Some(bytes) = body_bytes {
+        hasher.update(bytes);
+    }
+    let digest = hasher.finalize();
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
+fn is_non_billed_upstream_status(status: u16) -> bool {
+    matches!(status, 401 | 403 | 429) || (500..=599).contains(&status)
+}
+
+fn is_circuit_breaker_transport_error(err: &ExternalFetchError) -> bool {
+    matches!(
+        err,
+        ExternalFetchError::SafeFetch(
+            SafeFetchError::HttpClient(_)
+                | SafeFetchError::DnsResolutionFailed(_)
+                | SafeFetchError::EmptyDnsResolution
+        )
+    )
+}
+
 async fn egress_call_handler(
     State(state): State<EgressState>,
+    headers: HeaderMap,
     payload: Result<Json<EgressCallRequest>, JsonRejection>,
 ) -> Response {
     let Json(req) = match payload {
@@ -1005,6 +1297,58 @@ async fn egress_call_handler(
             false,
         );
     }
+    if req.timeout_ms == Some(0) {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "timeout_ms must be > 0",
+            false,
+        );
+    }
+
+    let idempotency_key: Option<String> = match req.idempotency_key.as_deref() {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > MAX_IDEMPOTENCY_KEY_BYTES
+                || trimmed.chars().any(char::is_control)
+            {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    format!(
+                        "idempotency_key must be 1..={MAX_IDEMPOTENCY_KEY_BYTES} non-control characters"
+                    ),
+                    false,
+                );
+            }
+            Some(trimmed.to_string())
+        }
+    };
+
+    let caller_scope: String = match req
+        .caller_id
+        .as_deref()
+        .or_else(|| headers.get("x-egress-caller").and_then(|v| v.to_str().ok()))
+    {
+        None => "default".to_string(),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                "default".to_string()
+            } else if trimmed.len() > MAX_CALLER_ID_BYTES || trimmed.chars().any(char::is_control) {
+                return error_response(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    format!("caller_id must be <= {MAX_CALLER_ID_BYTES} non-control characters"),
+                    false,
+                );
+            } else {
+                trimmed.to_string()
+            }
+        }
+    };
 
     // 1. Resolve declarative provider spec (never accepts arbitrary user URLs).
     let Some(provider) = state.registry.get(req.provider_id.trim()) else {
@@ -1181,6 +1525,19 @@ async fn egress_call_handler(
             .min(MAX_EGRESS_RESP_BYTES);
         policy = policy.with_max_response_bytes(clamped);
     }
+    if let Some(requested_timeout_ms) = req.timeout_ms {
+        let provider_timeout_ms = provider
+            .spec
+            .timeout_ms
+            .clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
+        let clamped_ms = requested_timeout_ms
+            .clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS)
+            .min(provider_timeout_ms);
+        let clamped_timeout = Duration::from_millis(clamped_ms);
+        policy = policy
+            .with_timeout(clamped_timeout)
+            .with_connect_timeout(Duration::from_secs(5).min(clamped_timeout));
+    }
 
     let target_url = match provider.build_target_url(&req.path, &req.query, &policy) {
         Ok(url) => url,
@@ -1207,7 +1564,14 @@ async fn egress_call_handler(
             );
         }
         Err(PathBuildError::PolicyBlocked(err)) => {
-            return map_external_fetch_error(err, false, None, &active_secrets);
+            return map_external_fetch_error(
+                err,
+                false,
+                None,
+                &active_secrets,
+                http_method == Method::POST,
+                idempotency_key.is_some(),
+            );
         }
     };
 
@@ -1259,9 +1623,83 @@ async fn egress_call_handler(
         }
     }
 
+    // 7b. Idempotency cache lookup (Track 1D Bug #2): replay cached response without
+    //     re-dispatching upstream or charging a second time, strictly scoped per caller.
+    let request_hash = idempotency_key.as_ref().map(|_| {
+        compute_idempotency_request_hash(
+            &method_upper,
+            target_url.as_str(),
+            request_body_bytes.as_deref(),
+        )
+    });
+    if let (Some(ref idem_key), Some(hash)) = (&idempotency_key, request_hash) {
+        match state.idempotency_cache.lookup(
+            &caller_scope,
+            &provider.spec.provider_id,
+            idem_key,
+            hash,
+        ) {
+            IdempotencyLookup::Hit(cached) => {
+                return (StatusCode::OK, Json(cached)).into_response();
+            }
+            IdempotencyLookup::Conflict => {
+                return error_response(
+                    StatusCode::CONFLICT,
+                    "idempotency_conflict",
+                    "idempotency_key was already used with a different request payload",
+                    false,
+                );
+            }
+            IdempotencyLookup::Miss => {}
+        }
+    }
+
+    // 7c. Per-provider consecutive-failure circuit breaker (Track 1D Bug #1):
+    //     open after 5 consecutive failures for 30s -> fast 503 with $0 cost and no dispatch.
+    if let Err(remaining) = state
+        .circuit_breakers
+        .check_allowed(&provider.spec.provider_id)
+    {
+        return error_response_with_dispatch(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "provider_circuit_open",
+            format!(
+                "provider {:?} circuit breaker is open ({}s remaining)",
+                provider.spec.provider_id,
+                remaining.as_secs().max(1)
+            ),
+            true,
+            false,
+            Some(0),
+        );
+    }
+
+    // 7d. Per-provider concurrency bulkhead (Track 1D Bug #3): isolate slow/throttled
+    //     providers so one provider can never starve others.
+    let Some(bulkhead) = state.provider_bulkhead(&provider.spec.provider_id) else {
+        return error_response(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "invalid_policy",
+            "missing concurrency bulkhead for registered provider",
+            false,
+        );
+    };
+    let Ok(_provider_permit) = bulkhead.try_acquire_owned() else {
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "overloaded",
+            format!(
+                "egress concurrency limit reached for provider {:?}",
+                provider.spec.provider_id
+            ),
+            true,
+        );
+    };
+
     // 8. Execute bounded, fail-closed DNS-pinned outbound call via hardened safe-http-fetch.
     let started = Instant::now();
     let outbound_dispatched = AtomicBool::new(false);
+    let is_post = http_method == Method::POST;
     let resp = match safe_request_with_policy_tracked(
         http_method,
         target_url.as_str(),
@@ -1275,16 +1713,87 @@ async fn egress_call_handler(
     {
         Ok(r) => r,
         Err(err) => {
+            if is_circuit_breaker_transport_error(&err) {
+                state
+                    .circuit_breakers
+                    .record_failure(&provider.spec.provider_id);
+            }
             let dispatched = outbound_dispatched.load(Ordering::Acquire);
             let billed_cost = dispatched.then_some(effective_cost_micro_usdc);
-            return map_external_fetch_error(err, dispatched, billed_cost, &active_secrets);
+            return map_external_fetch_error(
+                err,
+                dispatched,
+                billed_cost,
+                &active_secrets,
+                is_post,
+                idempotency_key.is_some(),
+            );
         }
     };
+
+    // 8b. Track 1D Bug #1: Upstream 401/403/429/5xx are NEVER billed (`actual_cost_micro_usdc: Some(0)`),
+    //     return structured 429 (for upstream 429) or 502 (for 401/403/5xx), and increment the
+    //     per-provider consecutive-failure circuit breaker.
+    if is_non_billed_upstream_status(resp.status) {
+        state
+            .circuit_breakers
+            .record_failure(&provider.spec.provider_id);
+        let (out_status, code, retryable, msg) = if resp.status == 429 {
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                "upstream_rate_limited",
+                true,
+                format!(
+                    "upstream provider {:?} rate-limited request (HTTP 429)",
+                    provider.spec.provider_id
+                ),
+            )
+        } else if matches!(resp.status, 401 | 403) {
+            (
+                StatusCode::BAD_GATEWAY,
+                "upstream_auth_error",
+                false,
+                format!(
+                    "upstream provider {:?} rejected request with HTTP {}",
+                    provider.spec.provider_id, resp.status
+                ),
+            )
+        } else {
+            (
+                StatusCode::BAD_GATEWAY,
+                "upstream_server_error",
+                true,
+                format!(
+                    "upstream provider {:?} failed with HTTP {}",
+                    provider.spec.provider_id, resp.status
+                ),
+            )
+        };
+        return error_response_with_dispatch(out_status, code, msg, retryable, true, Some(0));
+    }
+
+    state
+        .circuit_breakers
+        .record_success(&provider.spec.provider_id);
 
     let latency_ms = started.elapsed().as_millis() as u64;
     let bytes_read = resp.body.len();
     let redacted_body = redact_secrets_bytes(resp.body, &active_secrets);
     let body = bytes_to_raw_json_body(redacted_body);
+
+    if let (Some(ref idem_key), Some(hash)) = (&idempotency_key, request_hash) {
+        state.idempotency_cache.insert(
+            (
+                caller_scope,
+                provider.spec.provider_id.clone(),
+                idem_key.clone(),
+            ),
+            hash,
+            resp.status,
+            body.get().to_string(),
+            bytes_read,
+        );
+    }
 
     (
         StatusCode::OK,
@@ -1295,6 +1804,7 @@ async fn egress_call_handler(
             actual_cost_micro_usdc: effective_cost_micro_usdc,
             latency_ms,
             provider_id: provider.spec.provider_id.clone(),
+            idempotent_replay: false,
         }),
     )
         .into_response()

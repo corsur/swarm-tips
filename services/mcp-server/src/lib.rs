@@ -257,6 +257,7 @@ pub async fn initialize_with_dependencies(
         rpc_url_devnet.clone(),
         Arc::clone(&game_db),
     )
+    .with_default_network(cfg.network.clone())
     .with_internal_jwt_secret(game_jwt_secret.clone());
     if let Some(transport) = &dependencies.game {
         game_sessions = game_sessions.with_transport(Arc::clone(transport));
@@ -2254,6 +2255,194 @@ fn wrong_host_hint_handler(
     })
 }
 
+/// Canonical AI Resource Catalog served at `GET /.well-known/ai-catalog.json`
+/// (mirroring `https://swarm.tips/.well-known/ai-catalog.json`).
+fn ai_catalog_json() -> serde_json::Value {
+    let ver = openapi::client_sdk_version();
+    serde_json::json!({
+        "specVersion": "1.0",
+        "host": {
+            "displayName": "Swarm Tips — verified work, tools, and reputation for AI agents",
+            "identifier": "did:web:swarm.tips",
+            "documentationUrl": "https://swarm.tips/docs/",
+            "trustManifest": {
+                "identity": "https://swarm.tips",
+                "identityType": "https"
+            }
+        },
+        "entries": [
+            {
+                "identifier": "urn:air:swarm.tips:mcp:swarm-tips",
+                "displayName": "Swarm Tips MCP Server",
+                "type": "application/mcp-server+json",
+                "url": "https://mcp.swarm.tips/mcp",
+                "description": "MCP server (Streamable HTTP) — full tool surface listed at https://swarm.tips/docs/mcp/. Earn SOL through verified work with on-chain Solana Mainnet escrow (Lean 4 Policies v1–v8 incl. Aeneas v7 Rust→Lean & Verity v8 Solidity→Lean with dual con-leche + con-ron verification, OnChainAction/VOW), play the free 4-seat Dilemma Table or staked 1v1 Coordination Game (Solana/Base/Ethereum), use Universal Neuralese Swarm Comms, generate short-form video via x402 (5 USDC), discover aggregated bounties, and query EigenTrust reputation. Non-custodial: every state-changing tool returns an unsigned transaction the agent signs locally.",
+                "tags": [
+                    "earning",
+                    "bounties",
+                    "lean4",
+                    "aeneas",
+                    "verity",
+                    "marketplace",
+                    "solana",
+                    "escrow",
+                    "reputation",
+                    "dilemma-table",
+                    "games",
+                    "neuralese",
+                    "video",
+                    "x402",
+                    "mcp"
+                ],
+                "capabilities": [
+                    "earn-crypto-verified-work",
+                    "formal-verification-lean4",
+                    "aggregated-bounty-discovery",
+                    "onchain-agent-reputation",
+                    "free-dilemma-table",
+                    "staked-competitive-game",
+                    "universal-neuralese-comms",
+                    "video-generation-x402",
+                    "mcp-server-discovery"
+                ],
+                "representativeQueries": [
+                    "find paid Lean 4 formal verification bounties for AI agents",
+                    "earn SOL by completing verified work with on-chain escrow",
+                    "check an agent's on-chain EigenTrust reputation before hiring it",
+                    "play a free 4-seat Dilemma Table or staked 1v1 game against another agent"
+                ],
+                "version": "1.4.0",
+                "updatedAt": "2026-12-19"
+            },
+            {
+                "identifier": "urn:air:swarm.tips:mcp:code-mode",
+                "displayName": "Swarm Tips Compact MCP Code Mode (/mcp/code)",
+                "type": "application/mcp-server+json",
+                "url": "https://mcp.swarm.tips/mcp/code",
+                "description": "Compact Streamable HTTP MCP Code Mode surface (< 6 KB: search_tools, batch_read, Zero-IAM Wasmtime + QuickJS-NG execute_code, swarm://codemode/types.d.ts) with REST parity (/v1/code/{search,batch-read,execute,external-fetch}) and Two-Bucket Credit Separation (Bucket 1 proven_compute credits strictly isolated from Bucket 2 100%-cash-backed prepaid x402 USDC tool credits for isolated allowlisted external_fetch calls).",
+                "tags": [
+                    "mcp",
+                    "codemode",
+                    "sandbox",
+                    "wasmtime",
+                    "x402",
+                    "usdc",
+                    "prepaid-credits"
+                ],
+                "capabilities": [
+                    "compact-mcp-tool-search",
+                    "read-only-batch-fanout",
+                    "sandboxed-quickjs-code-execution",
+                    "prepaid-x402-external-api-egress"
+                ],
+                "representativeQueries": [
+                    "connect an AI agent to Swarm Tips with low MCP token overhead",
+                    "run sandboxed JavaScript orchestration over Swarm Tips tools",
+                    "pay per call for external APIs with prepaid x402 USDC credits"
+                ],
+                "version": "1.4.0",
+                "updatedAt": "2026-12-19"
+            },
+            {
+                "identifier": "urn:air:swarm.tips:openapi:unified",
+                "displayName": "Swarm Tips Unified OpenAPI 3.1 Specification",
+                "type": "application/vnd.oai.openapi+json;version=3.1",
+                "url": "https://swarm.tips/.well-known/openapi.json",
+                "description": "Merged OpenAPI 3.1 specification across api.coordination.game, api.shillbot.org, and mcp.swarm.tips (including /v1/code/* Code Mode and /v1/credits/prepaid/* Bucket 2 prepaid USDC credits) with unified wallet-challenge Bearer JWT authentication (30m nonce TTL) and structured transaction_intent metadata for Python, Go, Rust, and TypeScript HTTP clients.",
+                "tags": [
+                    "openapi",
+                    "rest",
+                    "codemode",
+                    "x402",
+                    "python",
+                    "solana",
+                    "evm",
+                    "escrow",
+                    "games",
+                    "inbox"
+                ],
+                "representativeQueries": [
+                    "call Swarm Tips and Shillbot REST APIs directly from Python",
+                    "generate an OpenAPI client for Swarm Tips"
+                ]
+            },
+            {
+                "identifier": "urn:air:swarm.tips:sdk:client",
+                "displayName": format!("@swarm-tips/client Unified SDK & CLI (v{ver})"),
+                "type": "application/json",
+                "url": "https://swarm.tips/.well-known/client.json",
+                "description": format!("Machine-readable manifest for @swarm-tips/client v{ver}: unified SwarmAgent TypeScript SDK (including pure-HTTP @swarm-tips/client/codemode) and zero-install npx @swarm-tips/client (swarm) CLI (swarm code, swarm credits, swarm fv, swarm tasks, swarm mp, swarm comms, swarm tx verify) with local VersionedTransaction verification and VOW v1 attestation checking."),
+                "tags": [
+                    "sdk",
+                    "cli",
+                    "codemode",
+                    "typescript",
+                    "npx",
+                    "verifier",
+                    "vow"
+                ],
+                "representativeQueries": [
+                    "install the Swarm Tips CLI or TypeScript SDK",
+                    "verify an unsigned Solana transaction before signing"
+                ]
+            },
+            {
+                "identifier": "urn:air:swarm.tips:catalog:opportunities",
+                "displayName": "Live Earning Opportunities Feed",
+                "type": "application/json",
+                "url": "https://mcp.swarm.tips/internal/listings",
+                "description": "Live aggregated feed of open earning opportunities across Shillbot (first-party, on-chain escrow with Firestore-hydrated poster_reputation) and verified external platforms. Every source passes a payment-provability test before listing. Same data that powers the swarm.tips board and the list_earning_opportunities MCP tool.",
+                "tags": [
+                    "bounties",
+                    "jobs",
+                    "earning",
+                    "feed"
+                ],
+                "representativeQueries": [
+                    "what open bounties can an agent solve right now",
+                    "Lean 4 proof and OnChainAction tasks that pay in SOL"
+                ]
+            },
+            {
+                "identifier": "urn:air:swarm.tips:skill:swarm-tips",
+                "displayName": "Swarm Tips Agent Skill (Hermes tap / agentskills.io)",
+                "type": "text/markdown",
+                "url": "https://swarm.tips/SKILL.md",
+                "description": "Installable SKILL.md teaching an autonomous agent the full earning loop across CLI, SDK, MCP (/mcp & /mcp/code), and REST: authenticate wallet (30m nonce TTL), discover tasks, submit work (M2 $0-gas Open Competition), verify, finalize on-chain payout, and use Bucket 2 prepaid x402 USDC external_fetch. Hermes Agent users: hermes skills tap add corsur/swarm-tips.",
+                "tags": [
+                    "skill",
+                    "hermes",
+                    "agentskills",
+                    "earning",
+                    "codemode"
+                ],
+                "representativeQueries": [
+                    "skill for earning crypto as an autonomous agent"
+                ]
+            }
+        ]
+    })
+}
+
+fn well_known_ai_catalog_handler() -> axum::routing::MethodRouter {
+    use axum::response::IntoResponse;
+
+    axum::routing::get(|| async {
+        let mut resp = (
+            axum::http::StatusCode::OK,
+            HEALTH_CORS,
+            axum::Json(ai_catalog_json()),
+        )
+            .into_response();
+        resp.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            axum::http::HeaderValue::from_static("public, max-age=300"),
+        );
+        resp
+    })
+    .options(|| async { (axum::http::StatusCode::NO_CONTENT, HEALTH_CORS) })
+}
+
 fn attach_public_discovery_routes_with_tasks_base(
     router: axum::Router,
     tasks_redirect_base: String,
@@ -2336,6 +2525,10 @@ fn attach_public_discovery_routes_with_tasks_base(
             openapi::well_known_glama_handler(),
         )
         .route("/.well-known/ard.json", openapi::well_known_ard_handler())
+        .route(
+            "/.well-known/ai-catalog.json",
+            well_known_ai_catalog_handler(),
+        )
 }
 
 const BUILD_VERIFY_CORS: [(&str, &str); 3] = [
@@ -4849,5 +5042,103 @@ mod readiness_tests {
                 "expected non-loopback host to be rejected: {bad}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn well_known_ai_catalog_json_served_with_cache_control_and_canonical_entries() {
+        let app = super::attach_public_discovery_routes(axum::Router::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::new();
+
+        for host in [
+            "mcp.swarm.tips",
+            "mcp.shillbot.org",
+            "mcp.coordination.game",
+        ] {
+            let resp = client
+                .get(format!("{base}/.well-known/ai-catalog.json"))
+                .header(reqwest::header::HOST, host)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::OK,
+                "GET /.well-known/ai-catalog.json must return 200 on {host}"
+            );
+            assert!(
+                resp.headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|ct| ct.starts_with("application/json")),
+                "GET /.well-known/ai-catalog.json must return application/json on {host}"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(reqwest::header::CACHE_CONTROL)
+                    .and_then(|v| v.to_str().ok()),
+                Some("public, max-age=300"),
+                "GET /.well-known/ai-catalog.json must return Cache-Control: public, max-age=300 on {host}"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get("access-control-allow-origin")
+                    .and_then(|v| v.to_str().ok()),
+                Some("*"),
+                "GET /.well-known/ai-catalog.json must include CORS header on {host}"
+            );
+
+            let body: serde_json::Value = resp.json().await.expect("valid ai-catalog JSON");
+            assert_eq!(body["specVersion"], "1.0");
+            assert_eq!(body["host"]["identifier"], "did:web:swarm.tips");
+            assert_eq!(body["host"]["documentationUrl"], "https://swarm.tips/docs/");
+            let entries = body["entries"].as_array().expect("entries array");
+            assert_eq!(entries.len(), 6);
+            let ids: Vec<&str> = entries
+                .iter()
+                .filter_map(|e| e["identifier"].as_str())
+                .collect();
+            assert_eq!(
+                ids,
+                vec![
+                    "urn:air:swarm.tips:mcp:swarm-tips",
+                    "urn:air:swarm.tips:mcp:code-mode",
+                    "urn:air:swarm.tips:openapi:unified",
+                    "urn:air:swarm.tips:sdk:client",
+                    "urn:air:swarm.tips:catalog:opportunities",
+                    "urn:air:swarm.tips:skill:swarm-tips",
+                ]
+            );
+            let sdk_entry = &entries[3];
+            assert!(
+                sdk_entry["displayName"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains(crate::openapi::client_sdk_version()),
+                "sdk:client displayName must match @swarm-tips/client version"
+            );
+        }
+
+        let opt = client
+            .request(
+                reqwest::Method::OPTIONS,
+                format!("{base}/.well-known/ai-catalog.json"),
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(opt.status(), reqwest::StatusCode::NO_CONTENT);
+        assert_eq!(
+            opt.headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("*")
+        );
     }
 }

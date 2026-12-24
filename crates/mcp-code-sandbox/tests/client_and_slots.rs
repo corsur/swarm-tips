@@ -247,3 +247,120 @@ async fn priority_slot_pool_protects_wallet_verified_caller_under_session_verifi
     drop((s1, s2, s3, p4));
     assert_eq!(pool.in_use(), 0);
 }
+
+#[tokio::test]
+async fn p1_01_ed25519_signed_ws_run_succeeds_alongside_oidc_bearer_and_rejects_wrong_key() {
+    use ed25519_dalek::SigningKey;
+    use mcp_code_sandbox::auth::{HEADER_SANDBOX_SIGNATURE, HEADER_SANDBOX_TIMESTAMP};
+
+    let caller_sk = SigningKey::from_bytes(&[0x55u8; 32]);
+    let caller_vk = caller_sk.verifying_key();
+    let wrong_sk = SigningKey::from_bytes(&[0xAAu8; 32]);
+
+    let engine = SandboxEngine::new().expect("engine init");
+    let state = AppState::new(engine, DEFAULT_MAX_CONCURRENT_RUNS)
+        .with_auth_policy(SandboxAuthPolicy::from_verifying_key(caller_vk));
+    type CapturedSignedHeaders = (Option<String>, Option<String>, Option<String>);
+    let seen_headers: Arc<Mutex<Vec<CapturedSignedHeaders>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = seen_headers.clone();
+
+    let app = build_router(state).layer(middleware::from_fn(
+        move |req: axum::extract::Request, next: Next| {
+            let seen_clone = seen_clone.clone();
+            async move {
+                let auth = req
+                    .headers()
+                    .get(AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                let ts = req
+                    .headers()
+                    .get(HEADER_SANDBOX_TIMESTAMP)
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                let sig = req
+                    .headers()
+                    .get(HEADER_SANDBOX_SIGNATURE)
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                seen_clone.lock().unwrap().push((auth, ts, sig));
+                next.run(req).await
+            }
+        },
+    ));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 1. Valid Ed25519 signing key + Cloud Run OIDC Bearer header succeeds end-to-end.
+    let outcome = SandboxClient::run_with_id_and_signing_key(
+        &format!("http://{addr}"),
+        Some("oidc-iam-invoker-token"),
+        Some(&caller_sk),
+        StartRequest {
+            op: Some("start".to_string()),
+            script: "return { signed: true, sum: 21 + 21 };".to_string(),
+            limits: SandboxRunLimits::default(),
+            available_tools: vec![],
+        },
+        |_, _, _| async { unreachable!() },
+    )
+    .await
+    .expect("valid Ed25519 signed WS run must succeed");
+    assert!(outcome.ok, "outcome={outcome:?}");
+    assert_eq!(outcome.value, Some(json!({ "signed": true, "sum": 42 })));
+
+    // Confirm BOTH OIDC Bearer AND X-Sandbox-Timestamp + X-Sandbox-Signature were attached.
+    {
+        let h = seen_headers.lock().unwrap();
+        assert_eq!(h.len(), 1);
+        assert_eq!(h[0].0.as_deref(), Some("Bearer oidc-iam-invoker-token"));
+        assert!(h[0].1.as_deref().is_some_and(|s| !s.is_empty()));
+        assert!(h[0].2.as_deref().is_some_and(|s| s.len() == 128));
+    }
+
+    // 2. Missing signature fails closed with HTTP 401.
+    let missing_err = SandboxClient::run_with_id_and_signing_key(
+        &format!("http://{addr}"),
+        Some("oidc-iam-invoker-token"),
+        None,
+        StartRequest {
+            op: Some("start".to_string()),
+            script: "return 1;".to_string(),
+            limits: SandboxRunLimits::default(),
+            available_tools: vec![],
+        },
+        |_, _, _| async { unreachable!() },
+    )
+    .await
+    .expect_err("unsigned request must fail with 401");
+    assert!(
+        missing_err.to_string().contains("401"),
+        "expected HTTP 401, got {missing_err}"
+    );
+
+    // 3. Wrong Ed25519 key fails closed with HTTP 401.
+    let wrong_err = SandboxClient::run_with_id_and_signing_key(
+        &format!("http://{addr}"),
+        Some("oidc-iam-invoker-token"),
+        Some(&wrong_sk),
+        StartRequest {
+            op: Some("start".to_string()),
+            script: "return 1;".to_string(),
+            limits: SandboxRunLimits::default(),
+            available_tools: vec![],
+        },
+        |_, _, _| async { unreachable!() },
+    )
+    .await
+    .expect_err("wrong Ed25519 signing key must fail with 401");
+    assert!(
+        wrong_err.to_string().contains("401"),
+        "expected HTTP 401, got {wrong_err}"
+    );
+
+    handle.abort();
+}

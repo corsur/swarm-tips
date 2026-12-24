@@ -299,6 +299,11 @@ pub struct GameSessionManager {
     /// so `after_deposit_stake` does not rely on mutating an active `GameSession`
     /// before wallet ownership is proved by the signed `deposit_stake` tx.
     pending_find_matches: RwLock<HashMap<String, u64>>,
+    /// Ephemeral `nonce -> X-Client-Region` cache populated by
+    /// `build_find_match_tx_with_region` so `after_deposit_stake` can propagate
+    /// the caller's edge region onto `POST /queue/join` even if the follow-up
+    /// `game_submit_tx` lacks the header.
+    pending_find_match_regions: RwLock<HashMap<String, String>>,
     game_api_url: String,
     request_transport: Option<Arc<dyn api_transport::RequestTransport>>,
     realtime: Arc<dyn game_api_client::ws::RealtimeConnector>,
@@ -306,6 +311,10 @@ pub struct GameSessionManager {
     solana_rpc_url: String,
     solana_rpc_url_mainnet: String,
     solana_rpc_url_devnet: String,
+    /// Server-configured default Solana network (`SOLANA_NETWORK`, e.g.
+    /// `"mainnet"` or `"devnet"`). Used by `effective_network_is_mainnet` to
+    /// ensure non-mainnet servers never persist Mainnet `WalletVerified` proofs.
+    default_network: String,
     internal_jwt_secret: Option<String>,
     db: Option<Arc<FirestoreDb>>,
 }
@@ -844,6 +853,7 @@ impl GameSessionManager {
             tx_builders: RwLock::new(HashMap::new()),
             ws_cancel_tokens: Arc::new(RwLock::new(HashMap::new())),
             pending_find_matches: RwLock::new(HashMap::new()),
+            pending_find_match_regions: RwLock::new(HashMap::new()),
             game_api_url,
             request_transport: None,
             realtime: Arc::new(game_api_client::ws::WebSocketConnector),
@@ -851,6 +861,7 @@ impl GameSessionManager {
             solana_rpc_url,
             solana_rpc_url_mainnet,
             solana_rpc_url_devnet,
+            default_network: "mainnet".to_string(),
             internal_jwt_secret: None,
             db: Some(db),
         }
@@ -864,6 +875,7 @@ impl GameSessionManager {
             tx_builders: RwLock::new(HashMap::new()),
             ws_cancel_tokens: Arc::new(RwLock::new(HashMap::new())),
             pending_find_matches: RwLock::new(HashMap::new()),
+            pending_find_match_regions: RwLock::new(HashMap::new()),
             game_api_url,
             request_transport: None,
             realtime: Arc::new(game_api_client::ws::WebSocketConnector),
@@ -871,6 +883,7 @@ impl GameSessionManager {
             solana_rpc_url: solana_rpc_url.clone(),
             solana_rpc_url_mainnet: solana_rpc_url.clone(),
             solana_rpc_url_devnet: solana_rpc_url,
+            default_network: "mainnet".to_string(),
             internal_jwt_secret: None,
             db: None,
         }
@@ -919,6 +932,18 @@ impl GameSessionManager {
         }
     }
 
+    pub fn with_default_network(mut self, network: String) -> Self {
+        let trimmed = network.trim();
+        if !trimmed.is_empty() {
+            self.default_network = trimmed.to_string();
+        }
+        self
+    }
+
+    pub fn default_network(&self) -> &str {
+        &self.default_network
+    }
+
     pub fn with_internal_jwt_secret(mut self, secret: Option<String>) -> Self {
         self.internal_jwt_secret = secret.filter(|s| !s.is_empty());
         self
@@ -952,6 +977,29 @@ impl GameSessionManager {
             Some(transport) => client.with_transport(Arc::clone(transport)),
             None => client,
         })
+    }
+
+    fn http_client(&self) -> Result<api_transport::Client> {
+        let raw = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .context("game-api http client build failed")?;
+        let client = api_transport::Client::new(raw, std::time::Duration::from_secs(10));
+        Ok(match &self.request_transport {
+            Some(transport) => client.with_transport(Arc::clone(transport)),
+            None => client,
+        })
+    }
+
+    fn game_api_url_for_network(&self, path: &str, network: Option<&str>) -> String {
+        let base = self.game_api_url.trim_end_matches('/');
+        match network {
+            Some(n) if !n.is_empty() => {
+                format!("{base}{path}?network={}", urlencoding::encode(n))
+            }
+            _ => format!("{base}{path}"),
+        }
     }
 
     /// Resolve the RPC URL for a per-call network argument. `None` and
@@ -1549,12 +1597,25 @@ impl GameSessionManager {
     /// recorded out-of-band (with on-chain `Tournament` PDA fallback across Cloud
     /// Run instances), and the active session is only replaced after the wallet
     /// owner proves ownership by signing and broadcasting `deposit_stake`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn build_find_match_tx(
         &self,
         wallet: &str,
         tournament_id: u64,
         network: Option<&str>,
         caller_verified: bool,
+    ) -> Result<game_chain::client::UnsignedTx> {
+        self.build_find_match_tx_with_region(wallet, tournament_id, network, caller_verified, None)
+            .await
+    }
+
+    pub async fn build_find_match_tx_with_region(
+        &self,
+        wallet: &str,
+        tournament_id: u64,
+        network: Option<&str>,
+        caller_verified: bool,
+        client_region: Option<&str>,
     ) -> Result<game_chain::client::UnsignedTx> {
         let pubkey = solana_sdk::pubkey::Pubkey::from_str(wallet).context("invalid wallet")?;
         let tx_builder = self.tx_builder_for_network(pubkey, network);
@@ -1584,8 +1645,29 @@ impl GameSessionManager {
         // without it the endpoint accepted ANY transaction where the wallet was
         // fee payer, and Solana signatures are public. The nonce must be
         // requested BEFORE the tx is built, because it has to be inside it.
-        let api_client = self.api_client()?.with_network(network.map(str::to_string));
-        let nonce = api_client.request_challenge(wallet).await?.nonce;
+        let clean_region = client_region.map(str::trim).filter(|s| !s.is_empty());
+        let nonce = if let Some(region) = clean_region {
+            let url = self.game_api_url_for_network("/auth/challenge", network);
+            let resp = self
+                .http_client()?
+                .post(&url)
+                .header("X-Client-Region", region)
+                .json(&serde_json::json!({ "wallet": wallet }))
+                .send()
+                .await?;
+            let status = resp.status();
+            if !status.is_success() {
+                let body = api_transport::read_bounded_text(resp, 65_536)
+                    .await
+                    .unwrap_or_default();
+                anyhow::bail!("game-api returned {status}: {body}");
+            }
+            let challenge: game_api_client::ChallengeResponse = resp.json().await?;
+            challenge.nonce
+        } else {
+            let api_client = self.api_client()?.with_network(network.map(str::to_string));
+            api_client.request_challenge(wallet).await?.nonce
+        };
         let unsigned = tx_builder
             .build_deposit_stake_with_memo(tournament_id, &nonce)
             .await?;
@@ -1598,7 +1680,14 @@ impl GameSessionManager {
             if pending.len() >= MAX_PENDING_FIND_MATCHES {
                 pending.clear();
             }
-            pending.insert(nonce, tournament_id);
+            pending.insert(nonce.clone(), tournament_id);
+        }
+        if let Some(region) = clean_region {
+            let mut regions = self.pending_find_match_regions.write().await;
+            if regions.len() >= MAX_PENDING_FIND_MATCHES {
+                regions.clear();
+            }
+            regions.insert(nonce, region.to_string());
         }
 
         // Only pin network & tournament_id directly on an existing in-memory
@@ -1622,12 +1711,25 @@ impl GameSessionManager {
     /// `network` must match the network used to build the unsigned tx:
     /// the broadcast goes to that cluster's RPC. Passing the wrong network
     /// here will make the RPC reject the tx with `BlockhashNotFound`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub async fn submit_signed_game_tx(
         &self,
         wallet: &str,
         signed_tx_b64: &str,
         action: &str,
         network: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        self.submit_signed_game_tx_with_region(wallet, signed_tx_b64, action, network, None)
+            .await
+    }
+
+    pub async fn submit_signed_game_tx_with_region(
+        &self,
+        wallet: &str,
+        signed_tx_b64: &str,
+        action: &str,
+        network: Option<&str>,
+        client_region: Option<&str>,
     ) -> Result<serde_json::Value> {
         let signed_bytes = decode_signed_tx(signed_tx_b64)?;
         let sig_str = self
@@ -1639,6 +1741,12 @@ impl GameSessionManager {
                 "deposit_stake tx carries no SPL-Memo nonce — build it via build_find_match_tx",
             )?;
             let existing_session = self.sessions.read().await.get(wallet).cloned();
+            let pending_region = self.pending_find_match_regions.write().await.remove(&nonce);
+            let effective_region = client_region
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .or(pending_region);
             let resolved_tournament_id = self
                 .resolve_deposit_stake_tournament_id_opt(
                     wallet,
@@ -1655,6 +1763,7 @@ impl GameSessionManager {
                 network,
                 &nonce,
                 resolved_tournament_id,
+                effective_region.as_deref(),
             )
             .await?;
             return Ok(serde_json::json!({
@@ -1814,6 +1923,7 @@ impl GameSessionManager {
     /// — the game-api fetches the tx by signature from the matching RPC
     /// to verify wallet ownership; mismatched network = "transaction not
     /// found".
+    #[allow(clippy::too_many_arguments)]
     async fn after_deposit_stake(
         &self,
         wallet: &str,
@@ -1822,6 +1932,7 @@ impl GameSessionManager {
         network: Option<&str>,
         nonce: &str,
         tournament_id: Option<u64>,
+        client_region: Option<&str>,
     ) -> Result<()> {
         let api_client = self.api_client()?.with_network(network.map(str::to_string));
         let auth_resp = api_client.session_auth(wallet, sig_str, nonce).await?;
@@ -1880,7 +1991,8 @@ impl GameSessionManager {
             (s.jwt.clone(), s.tournament_id)
         };
         if let Some(tid) = tournament_id {
-            self.join_queue_after_stake(wallet, &jwt, tid).await?;
+            self.join_queue_after_stake_with_region(wallet, &jwt, tid, client_region)
+                .await?;
         }
         Ok(())
     }
@@ -2174,11 +2286,25 @@ impl GameSessionManager {
     }
 
     /// Internal: join the matchmaking queue after stake deposit.
+    #[cfg(test)]
     async fn join_queue_after_stake(
         &self,
         wallet: &str,
         jwt: &str,
         tournament_id: u64,
+    ) -> Result<()> {
+        self.join_queue_after_stake_with_region(wallet, jwt, tournament_id, None)
+            .await
+    }
+
+    /// Join the matchmaking queue after stake deposit, propagating the caller's
+    /// edge `X-Client-Region` header (when present) onto `POST /queue/join`.
+    pub(crate) async fn join_queue_after_stake_with_region(
+        &self,
+        wallet: &str,
+        jwt: &str,
+        tournament_id: u64,
+        client_region: Option<&str>,
     ) -> Result<()> {
         // Read the session's pinned network so this queue join routes to
         // the same cluster the deposit_stake landed on.
@@ -2194,7 +2320,7 @@ impl GameSessionManager {
             .clone();
 
         // Clear stale queue entry from previous crash.
-        let api_client = self.api_client()?.with_network(network);
+        let api_client = self.api_client()?.with_network(network.clone());
         if let Err(e) = api_client.leave_queue(jwt, tournament_id).await {
             tracing::warn!(
                 service = "coordination-mcp-server",
@@ -2240,11 +2366,45 @@ impl GameSessionManager {
                 crate::jwt::mint_svc_token(&verified, secret)
             })
             .unwrap_or_else(|| jwt.to_string());
-        if let Err(e) = api_client.join_queue(&join_bearer, &request).await {
+        let join_result: Result<()> =
+            if let Some(region) = client_region.map(str::trim).filter(|s| !s.is_empty()) {
+                let url = self.game_api_url_for_network("/queue/join", network.as_deref());
+                let resp = self
+                    .http_client()?
+                    .post(&url)
+                    .bearer_auth(&join_bearer)
+                    .header("X-Client-Region", region)
+                    .json(&request)
+                    .send()
+                    .await
+                    .map_err(anyhow::Error::from);
+                match resp {
+                    Ok(r) if r.status().is_success() => r
+                        .json::<game_api_client::QueueJoinResponse>()
+                        .await
+                        .map(|_| ())
+                        .map_err(anyhow::Error::from),
+                    Ok(r) => {
+                        let status = r.status();
+                        let body = api_transport::read_bounded_text(r, 65_536)
+                            .await
+                            .unwrap_or_default();
+                        Err(anyhow::anyhow!("game-api returned {status}: {body}"))
+                    }
+                    Err(e) => Err(e),
+                }
+            } else {
+                api_client
+                    .join_queue(&join_bearer, &request)
+                    .await
+                    .map(|_| ())
+                    .map_err(Into::into)
+            };
+        if let Err(e) = join_result {
             let mut s = session.lock().await;
             s.state = GameSessionState::Connected;
             let _ = self.persist_session(&s).await;
-            return Err(e.into());
+            return Err(e);
         }
 
         tracing::info!(

@@ -26,8 +26,8 @@ use std::time::Duration;
 use mcp_external_egress::{
     build_router, default_provider_specs, validate_relative_path, validate_startup_config,
     EgressAuthConfig, EgressState, ErrorEnvelope, ExternalToolSpec, OidcVerifierConfig,
-    ProviderRegistry, RegistryError, SecretStore, MAX_CALLER_HEADERS, MAX_EGRESS_REQ_BYTES,
-    MAX_QUERY_PARAMS,
+    ProviderRegistry, RegistryError, SecretStore, DEFAULT_PROVIDER_MAX_CONCURRENT,
+    MAX_CALLER_HEADERS, MAX_EGRESS_REQ_BYTES, MAX_QUERY_PARAMS,
 };
 use reqwest::Method;
 use safe_http_fetch::reqwest_client::safe_request_with_policy;
@@ -67,6 +67,7 @@ fn minimal_spec(id: &str, allowed_hosts: Vec<String>, base_url: &str) -> Externa
         auth_required: false,
         auth_injection: None,
         max_redirects: 2,
+        max_concurrent: DEFAULT_PROVIDER_MAX_CONCURRENT,
     }
 }
 
@@ -1199,7 +1200,7 @@ async fn p4_audit_regression_vectors_integration_matrix() {
         .mount(&slow_upstream)
         .await;
 
-    let mut proxy_state = EgressState::new(
+    let proxy_state = EgressState::new(
         ProviderRegistry::default_registry().expect("default registry"),
         SecretStore::from_map(BTreeMap::new()),
         EgressAuthConfig::BearerOrHeaderToken("matrix-secret-token".to_string()),
@@ -1209,10 +1210,14 @@ async fn p4_audit_regression_vectors_integration_matrix() {
         .await
         .expect("bind slow-body listener");
     let proxy_addr = proxy_listener.local_addr().expect("proxy addr");
-    // Hold the single concurrency permit directly before spawning the second call to test 503 overloaded
-    // deterministically, while first testing unauthenticated slow-body pre-auth 401 on a raw TCP stream.
-    let permit_pool = proxy_state.concurrency.clone();
-    proxy_state.concurrency = permit_pool.clone();
+    // Hold the single per-provider concurrency permit for `arxiv_api` to test 503 overloaded
+    // deterministically while keeping other providers isolated (Track 1D Bug #3).
+    let arxiv_permit_pool = proxy_state
+        .provider_bulkhead("arxiv_api")
+        .expect("arxiv_api bulkhead");
+    let coingecko_permit_pool = proxy_state
+        .provider_bulkhead("coingecko_simple")
+        .expect("coingecko_simple bulkhead");
     let proxy_app = build_router(proxy_state);
     let proxy_handle = tokio::spawn(async move {
         let _ = axum::serve(proxy_listener, proxy_app).await;
@@ -1241,10 +1246,16 @@ async fn p4_audit_regression_vectors_integration_matrix() {
         "pre-auth rejection took too long: {elapsed:?}"
     );
 
-    // Saturate bulkhead (max_concurrent_calls == 1) -> authenticated request gets 503 overloaded.
-    let held_permit = permit_pool
+    // Saturate `arxiv_api` per-provider bulkhead (max_concurrent == 1) -> `arxiv_api` gets 503 overloaded
+    // while `coingecko_simple` retains its full independent permit capacity!
+    let held_permit = arxiv_permit_pool
         .try_acquire_owned()
-        .expect("acquire sole permit");
+        .expect("acquire sole arxiv_api permit");
+    assert_eq!(
+        coingecko_permit_pool.available_permits(),
+        1,
+        "saturating arxiv_api bulkhead must never reduce coingecko_simple permits"
+    );
     let overloaded = client
         .post(format!("http://{proxy_addr}/v1/egress/call"))
         .header("X-Egress-Token", "matrix-secret-token")
@@ -1345,4 +1356,26 @@ async fn p4_audit_regression_vectors_integration_matrix() {
     );
 
     proxy_handle.abort();
+}
+
+#[test]
+fn track1d_default_specs_have_per_provider_max_concurrent_default_8_and_reject_zero() {
+    for spec in default_provider_specs() {
+        assert_eq!(
+            spec.max_concurrent, DEFAULT_PROVIDER_MAX_CONCURRENT,
+            "default provider {} must default max_concurrent to 8",
+            spec.provider_id
+        );
+    }
+
+    let mut zero_conc = minimal_spec(
+        "zero_conc",
+        vec!["api.github.com".to_string()],
+        "https://api.github.com",
+    );
+    zero_conc.max_concurrent = 0;
+    assert!(matches!(
+        ProviderRegistry::from_specs(vec![zero_conc]),
+        Err(RegistryError::InvalidBounds { .. })
+    ));
 }

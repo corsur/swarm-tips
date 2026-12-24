@@ -112,12 +112,47 @@ impl MatrixHarness {
         )
     }
 
+    fn new_with_sandbox_and_ed25519_seed(
+        orchestrator_url: &str,
+        solana_rpc_url: &str,
+        sandbox_url: Option<String>,
+        loopback_oidc_token: Option<String>,
+        ed25519_seed: Option<String>,
+    ) -> Self {
+        Self::new_with_phase4_oidc_and_seed(
+            orchestrator_url,
+            solana_rpc_url,
+            sandbox_url,
+            None,
+            loopback_oidc_token,
+            ed25519_seed,
+        )
+    }
+
     fn new_with_phase4_and_oidc(
         orchestrator_url: &str,
         solana_rpc_url: &str,
         sandbox_url: Option<String>,
         egress_cfg: Option<(String, Option<String>, String)>,
         loopback_oidc_token: Option<String>,
+    ) -> Self {
+        Self::new_with_phase4_oidc_and_seed(
+            orchestrator_url,
+            solana_rpc_url,
+            sandbox_url,
+            egress_cfg,
+            loopback_oidc_token,
+            None,
+        )
+    }
+
+    fn new_with_phase4_oidc_and_seed(
+        orchestrator_url: &str,
+        solana_rpc_url: &str,
+        sandbox_url: Option<String>,
+        egress_cfg: Option<(String, Option<String>, String)>,
+        loopback_oidc_token: Option<String>,
+        ed25519_seed: Option<String>,
     ) -> Self {
         let inbox = Arc::new(Inbox::new_for_test());
         let comms = Arc::new(crate::comms::CommsService::new_for_test(
@@ -134,6 +169,9 @@ impl MatrixHarness {
         }
         if let Some(tok) = loopback_oidc_token {
             limiters = limiters.with_loopback_oidc_token(tok);
+        }
+        if let Some(seed) = ed25519_seed {
+            limiters = limiters.with_sandbox_ed25519_seed(seed);
         }
         let shared = Arc::new(SharedState {
             orchestrator: crate::proxy::OrchestratorProxy::new(
@@ -3343,4 +3381,418 @@ async fn execute_code_loopback_enforces_rs256_jwks_oidc_and_rejects_forged_token
     }
 
     sandbox_handle.abort();
+}
+
+#[tokio::test]
+async fn p1_01_execute_code_signs_ed25519_headers_offline_against_sandbox_and_rejects_wrong_seed() {
+    use ed25519_dalek::SigningKey;
+    use mcp_code_sandbox::engine::SandboxEngine;
+    use mcp_code_sandbox::server::{
+        build_router, AppState as SandboxAppState, SandboxAuthPolicy, DEFAULT_MAX_CONCURRENT_RUNS,
+    };
+
+    let seed_bytes = [0x61u8; 32];
+    let sk = SigningKey::from_bytes(&seed_bytes);
+    let vk = sk.verifying_key();
+    let seed_hex = hex::encode(seed_bytes);
+    let wrong_seed_hex = hex::encode([0x62u8; 32]);
+
+    let engine = SandboxEngine::new().expect("wasmtime engine init");
+    let sandbox_state = SandboxAppState::new(engine, DEFAULT_MAX_CONCURRENT_RUNS)
+        .with_auth_policy(SandboxAuthPolicy::from_verifying_key(vk));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ed25519 sandbox");
+    let addr = listener.local_addr().expect("sandbox addr");
+    let sandbox_url = format!("http://{addr}");
+    let sandbox_handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, build_router(sandbox_state)).await;
+    });
+
+    let wallet = "So11111111111111111111111111111111111111112";
+    let parts = parts_for_caller(Some(wallet), "198.51.102.88", "mcp.swarm.tips");
+
+    // 1. Valid Ed25519 seed (+ OIDC IAM invoker token) succeeds end-to-end with zero egress!
+    let ok_harness = MatrixHarness::new_with_sandbox_and_ed25519_seed(
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+        Some(sandbox_url.clone()),
+        Some("oidc-iam-invoker-token".to_string()),
+        Some(seed_hex),
+    );
+    let ok = execute_code_script(
+        &ok_harness.mcp_swarm,
+        CodeExecuteRequest {
+            script: "return 6 * 7;".into(),
+            ..Default::default()
+        },
+        &parts,
+    )
+    .await
+    .expect("valid Ed25519 signed execute_code must succeed");
+    assert!(ok.ok);
+    assert_eq!(ok.value, Some(serde_json::json!(42)));
+
+    // 2. Missing Ed25519 seed fails closed (HTTP 401 from sandbox -> 502).
+    let unsigned_harness = MatrixHarness::new_with_sandbox_and_ed25519_seed(
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+        Some(sandbox_url.clone()),
+        Some("oidc-iam-invoker-token".to_string()),
+        None,
+    );
+    let unsigned_err = execute_code_script(
+        &unsigned_harness.mcp_swarm,
+        CodeExecuteRequest {
+            script: "return 1;".into(),
+            ..Default::default()
+        },
+        &parts,
+    )
+    .await
+    .expect_err("unsigned execute_code must fail closed");
+    assert_eq!(unsigned_err.0, StatusCode::BAD_GATEWAY);
+
+    // 3. Wrong Ed25519 seed fails closed.
+    let wrong_harness = MatrixHarness::new_with_sandbox_and_ed25519_seed(
+        "http://127.0.0.1:9",
+        "http://127.0.0.1:9",
+        Some(sandbox_url),
+        Some("oidc-iam-invoker-token".to_string()),
+        Some(wrong_seed_hex),
+    );
+    let wrong_err = execute_code_script(
+        &wrong_harness.mcp_swarm,
+        CodeExecuteRequest {
+            script: "return 1;".into(),
+            ..Default::default()
+        },
+        &parts,
+    )
+    .await
+    .expect_err("wrong Ed25519 seed must fail closed");
+    assert_eq!(wrong_err.0, StatusCode::BAD_GATEWAY);
+
+    sandbox_handle.abort();
+}
+
+#[tokio::test]
+async fn track1d_bugs_1_2_3_zero_cost_refund_timeout_headroom_idempotency_and_bulkhead_matrix() {
+    use axum::response::IntoResponse;
+
+    let wallet = "Vote111111111111111111111111111111111111111";
+    let caip = mailbox_address(wallet).expect("valid wallet");
+    let (ledger_url, ledger, ledger_h) =
+        spawn_matrix_prepaid_ledger(vec![(caip.clone(), 100_000)], "matrix-shillbot-key", None)
+            .await;
+
+    let observed_payloads: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let payloads_clone = Arc::clone(&observed_payloads);
+    let replay_seen = Arc::new(AtomicUsize::new(0));
+    let replay_clone = Arc::clone(&replay_seen);
+
+    let mock_egress = axum::Router::new().route(
+        "/v1/egress/call",
+        axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+            let payloads = Arc::clone(&payloads_clone);
+            let replay = Arc::clone(&replay_clone);
+            async move {
+                payloads
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(body.clone());
+                match body["path"].as_str().unwrap_or_default() {
+                    // Track 1D Bug #1: upstream_dispatched=true + actual_cost_micro_usdc=0 MUST REFUND 100%!
+                    "/v1/upstream-429" => (
+                        StatusCode::TOO_MANY_REQUESTS,
+                        axum::Json(serde_json::json!({
+                            "error": "upstream_rate_limited",
+                            "message": "upstream 429",
+                            "retryable": true,
+                            "upstream_dispatched": true,
+                            "actual_cost_micro_usdc": 0
+                        })),
+                    )
+                        .into_response(),
+                    "/v1/upstream-502-zero" => (
+                        StatusCode::BAD_GATEWAY,
+                        axum::Json(serde_json::json!({
+                            "error": "upstream_server_error",
+                            "message": "upstream 500",
+                            "retryable": true,
+                            "upstream_dispatched": true,
+                            "actual_cost_micro_usdc": 0
+                        })),
+                    )
+                        .into_response(),
+                    "/v1/circuit-open" => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Json(serde_json::json!({
+                            "error": "provider_circuit_open",
+                            "message": "circuit open",
+                            "retryable": true,
+                            "upstream_dispatched": false,
+                            "actual_cost_micro_usdc": 0
+                        })),
+                    )
+                        .into_response(),
+                    // Track 1D Bug #2: POST 504 without idempotency_key returns retryable=false.
+                    "/v1/post-timeout" => (
+                        StatusCode::GATEWAY_TIMEOUT,
+                        axum::Json(serde_json::json!({
+                            "error": "upstream_timeout",
+                            "message": "timed out",
+                            "retryable": false,
+                            "upstream_dispatched": true,
+                            "actual_cost_micro_usdc": 12_000
+                        })),
+                    )
+                        .into_response(),
+                    // Track 1D Bug #2: First idempotent call bills 12_000; replay returns actual_cost=0!
+                    "/v1/idempotent" => {
+                        let n = replay.fetch_add(1, Ordering::SeqCst);
+                        let cost = if n == 0 { 12_000u64 } else { 0u64 };
+                        (
+                            StatusCode::OK,
+                            axum::Json(serde_json::json!({
+                                "status": 200,
+                                "body": { "answer": "cached-ok" },
+                                "bytes_read": 24,
+                                "actual_cost_micro_usdc": cost,
+                                "latency_ms": if n == 0 { 15 } else { 0 },
+                                "provider_id": "tavily_search",
+                                "idempotent_replay": n > 0
+                            })),
+                        )
+                            .into_response()
+                    }
+                    // Track 1D Bug #3: Per-provider bulkhead overload returns 503 with upstream_dispatched=false -> refund.
+                    "/v1/overloaded" => (
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        axum::Json(serde_json::json!({
+                            "error": "overloaded",
+                            "message": "provider concurrency limit reached",
+                            "retryable": true,
+                            "upstream_dispatched": false
+                        })),
+                    )
+                        .into_response(),
+                    _ => (
+                        StatusCode::OK,
+                        axum::Json(serde_json::json!({
+                            "status": 200,
+                            "body": { "ok": true },
+                            "bytes_read": 11,
+                            "actual_cost_micro_usdc": 1_000,
+                            "latency_ms": 5,
+                            "provider_id": "arxiv_api"
+                        })),
+                    )
+                        .into_response(),
+                }
+            }
+        }),
+    );
+    let eg_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind track1d egress mock");
+    let eg_addr = eg_listener.local_addr().expect("egress addr");
+    let eg_h = tokio::spawn(async move {
+        let _ = axum::serve(eg_listener, mock_egress).await;
+    });
+
+    let (sandbox_url, _sb_auth, sb_h) = spawn_matrix_wasm_sandbox().await;
+    let h = MatrixHarness::new_with_phase4(
+        &ledger_url,
+        "http://127.0.0.1:9",
+        Some(sandbox_url),
+        Some((
+            format!("http://{eg_addr}"),
+            Some("matrix-egress-tok".to_string()),
+            "matrix-shillbot-key".to_string(),
+        )),
+    );
+    h.seed_tier_wallet(SenderTier::WalletVerified, wallet);
+    let state = CodeHttpState {
+        shared: Arc::clone(&h.shared),
+    };
+
+    // 1. Bug #1: Upstream 429, 502 (with upstream_dispatched=true, actual_cost_micro_usdc=0)
+    //    and 503 provider_circuit_open MUST ALL REFUND 100% (0 settlements, 3 refunds)!
+    for (p, expected_status) in [
+        ("/v1/upstream-429", StatusCode::TOO_MANY_REQUESTS),
+        ("/v1/upstream-502-zero", StatusCode::BAD_GATEWAY),
+        ("/v1/circuit-open", StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let req_bytes = serde_json::to_vec(&serde_json::json!({
+            "provider_id": "tavily_search",
+            "method": "POST",
+            "path": p,
+            "body": { "query": "test" },
+            "max_cost_micro_usdc": 12_000
+        }))
+        .unwrap();
+        let resp = code_external_fetch_http(
+            State(state.clone()),
+            http_post_request(
+                "/v1/code/external-fetch",
+                "mcp.swarm.tips",
+                Some(wallet),
+                "198.51.106.1",
+                req_bytes,
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), expected_status, "path={p}");
+    }
+    {
+        let g = ledger.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(
+            g.settle_calls, 0,
+            "Bug #1: $0 upstream 429/5xx and circuit-open MUST NOT settle!"
+        );
+        assert_eq!(g.refund_calls, 3, "Bug #1: all 3 calls must refund 100%");
+        assert_eq!(g.available.get(&caip).copied(), Some(100_000));
+    }
+
+    // 2. Bug #1 (timeout headroom): In-script external_fetch MUST forward timeout_ms = 8_000
+    //    (strictly < 10_000ms script HTTP timeout and < 15_000ms Tavily spec timeout)!
+    let parts = parts_for_caller(Some(wallet), "198.51.106.2", "mcp.swarm.tips");
+    let script_resp = execute_code_script(
+        &h.mcp_swarm,
+        CodeExecuteRequest {
+            script: r#"
+                return await swarm.call("external_fetch", {
+                    provider_id: "arxiv_api",
+                    method: "GET",
+                    path: "/api/query",
+                    max_cost_micro_usdc: 2000
+                });
+            "#
+            .into(),
+            allow_mutations: false,
+            allow_external_egress: true,
+            max_external_cost_micro_usdc: Some(10_000),
+            max_tool_calls: Some(2),
+            timeout_ms: Some(10_000),
+        },
+        &parts,
+    )
+    .await
+    .expect("in-script external_fetch succeeds");
+    assert!(script_resp.ok);
+    {
+        let payloads = observed_payloads.lock().unwrap_or_else(|e| e.into_inner());
+        let last = payloads.last().expect("in-script payload captured");
+        assert_eq!(
+            last["timeout_ms"].as_u64(),
+            Some(8_000),
+            "Bug #1: in-script external_fetch must send timeout_ms = 8_000 (< 10s script timeout)"
+        );
+        assert_eq!(last["caller_id"].as_str(), Some(caip.as_str()));
+    }
+
+    // 3. Bug #2: Idempotency key + caller_id forwarded; replay settles $0 (no double-bill),
+    //    and POST 504 without idempotency_key preserves retryable=false.
+    let idem_req = serde_json::to_vec(&serde_json::json!({
+        "provider_id": "tavily_search",
+        "method": "POST",
+        "path": "/v1/idempotent",
+        "body": { "query": "no double bill" },
+        "max_cost_micro_usdc": 12_000,
+        "idempotency_key": "idem-track1d-1"
+    }))
+    .unwrap();
+    for call_idx in 0..2 {
+        let resp = code_external_fetch_http(
+            State(state.clone()),
+            http_post_request(
+                "/v1/code/external-fetch",
+                "mcp.swarm.tips",
+                Some(wallet),
+                "198.51.106.3",
+                idem_req.clone(),
+            ),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK, "call {call_idx}");
+    }
+    {
+        let payloads = observed_payloads.lock().unwrap_or_else(|e| e.into_inner());
+        let last = payloads.last().expect("idem payload");
+        assert_eq!(last["idempotency_key"].as_str(), Some("idem-track1d-1"));
+        assert_eq!(last["caller_id"].as_str(), Some(caip.as_str()));
+        let g = ledger.lock().unwrap_or_else(|e| e.into_inner());
+        // Spent: 1_000 (in-script) + 12_000 (first idem) + 0 (second idem replay) = 13_000!
+        assert_eq!(
+            g.spent.get(&caip).copied(),
+            Some(13_000),
+            "Bug #2: idempotent replay MUST NOT double-bill"
+        );
+    }
+
+    let post_timeout_req = serde_json::to_vec(&serde_json::json!({
+        "provider_id": "tavily_search",
+        "method": "POST",
+        "path": "/v1/post-timeout",
+        "body": { "query": "slow" },
+        "max_cost_micro_usdc": 12_000
+    }))
+    .unwrap();
+    let to_resp = code_external_fetch_http(
+        State(state.clone()),
+        http_post_request(
+            "/v1/code/external-fetch",
+            "mcp.swarm.tips",
+            Some(wallet),
+            "198.51.106.4",
+            post_timeout_req,
+        ),
+    )
+    .await;
+    assert_eq!(to_resp.status(), StatusCode::GATEWAY_TIMEOUT);
+    let to_err: CodeModeQuotaError = read_json_body(to_resp).await;
+    assert!(
+        !to_err.retryable,
+        "Bug #2: POST 504 without idempotency_key must surface retryable=false"
+    );
+
+    // 4. Bug #3: Per-provider bulkhead 503 overloaded refunds 100%!
+    let refunds_before = ledger
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .refund_calls;
+    let overload_req = serde_json::to_vec(&serde_json::json!({
+        "provider_id": "tavily_search",
+        "method": "POST",
+        "path": "/v1/overloaded",
+        "body": { "query": "busy" },
+        "max_cost_micro_usdc": 12_000
+    }))
+    .unwrap();
+    let ov_resp = code_external_fetch_http(
+        State(state),
+        http_post_request(
+            "/v1/code/external-fetch",
+            "mcp.swarm.tips",
+            Some(wallet),
+            "198.51.106.5",
+            overload_req,
+        ),
+    )
+    .await;
+    assert_eq!(ov_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .refund_calls,
+        refunds_before + 1,
+        "Bug #3: per-provider bulkhead 503 must refund 100%"
+    );
+
+    sb_h.abort();
+    eg_h.abort();
+    ledger_h.abort();
 }

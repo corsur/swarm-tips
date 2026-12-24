@@ -1708,6 +1708,7 @@ async fn after_deposit_stake_reauthenticates_even_when_stale_jwt_cached_regressi
             Some("devnet"),
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             Some(1001),
+            None,
         )
         .await
         .expect("after_deposit_stake must re-auth and join queue with fresh JWT");

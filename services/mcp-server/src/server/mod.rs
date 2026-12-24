@@ -15,6 +15,7 @@ mod tests;
 
 #[cfg(test)]
 pub(crate) use args::NETWORK_ARG_DOC;
+pub(crate) use auth::effective_network_is_mainnet;
 #[cfg(test)]
 pub(crate) use auth::validate_signature_encoding;
 #[cfg(test)]
@@ -379,6 +380,8 @@ impl ServerHandler for SwarmTipsMcp {
                             request.name.as_ref(),
                             "game_find_match" | "game_find_evm_match" | "xchain_find_match"
                         ) {
+                            let req_parts = context.extensions.get::<http::request::Parts>();
+                            tools_game::enforce_mcp_staked_geo(req_parts)?;
                             self.state
                                 .game_api
                                 .ensure_available()
@@ -630,6 +633,20 @@ pub(super) fn to_mcp_error(err: &McpServiceError) -> McpError {
             msg.clone(),
             Some(serde_json::json!({ "error": "busy", "retryable": true })),
         ),
+        McpServiceError::OrchestratorError(msg) | McpServiceError::GameApiError(msg) => {
+            if let Some((http_status, reason)) = crate::proxy::classify_upstream_http_error(msg) {
+                return McpError::invalid_params(
+                    err.to_string(),
+                    Some(serde_json::json!({
+                        "error": reason,
+                        "reason": reason,
+                        "http_status": http_status,
+                        "retryable": false,
+                    })),
+                );
+            }
+            McpError::internal_error(err.to_string(), None)
+        }
         other => McpError::internal_error(other.to_string(), None),
     }
 }

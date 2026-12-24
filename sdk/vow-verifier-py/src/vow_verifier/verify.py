@@ -18,7 +18,11 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 import base58
 
 from .attestation_cert import compute_attestation_cert_digest
-from .crypto import ParsedWireSolanaTx, decode_wire_solana_transaction
+from .crypto import (
+    ParsedWireInstruction,
+    ParsedWireSolanaTx,
+    decode_wire_solana_transaction,
+)
 from .decoders.extension import (
     EXTENSION_ACCOUNT_KIND,
     EXTENSION_PROTOCOL,
@@ -633,6 +637,73 @@ class _NormalizedSolanaTx:
     err: Any
     log_messages: Optional[Tuple[str, ...]]
     parsed: ParsedWireSolanaTx
+    inner_instructions_by_top_level: Optional[Dict[int, Tuple[ParsedWireInstruction, ...]]] = None
+
+
+def _parse_inner_instructions(
+    raw_inner: Any,
+    resolved_account_keys: Sequence[str],
+) -> Optional[Dict[int, Tuple[ParsedWireInstruction, ...]]]:
+    if not isinstance(raw_inner, list):
+        return None
+    by_top_level: Dict[int, List[ParsedWireInstruction]] = {}
+    key_count = len(resolved_account_keys)
+    for group in raw_inner:
+        if not isinstance(group, dict):
+            return None
+        top_idx = group.get("index")
+        if isinstance(top_idx, bool) or not isinstance(top_idx, int) or top_idx < 0:
+            return None
+        raw_ixs = group.get("instructions")
+        if not isinstance(raw_ixs, list):
+            return None
+        bucket = by_top_level.setdefault(top_idx, [])
+        for raw_ix in raw_ixs:
+            if not isinstance(raw_ix, dict):
+                return None
+            prog_idx = raw_ix.get("programIdIndex")
+            if (
+                isinstance(prog_idx, bool)
+                or not isinstance(prog_idx, int)
+                or prog_idx < 0
+                or prog_idx >= key_count
+            ):
+                return None
+            raw_accts = raw_ix.get("accounts")
+            if not isinstance(raw_accts, list):
+                return None
+            acct_idxs: List[int] = []
+            accounts: List[str] = []
+            for acct_idx in raw_accts:
+                if (
+                    isinstance(acct_idx, bool)
+                    or not isinstance(acct_idx, int)
+                    or acct_idx < 0
+                    or acct_idx >= key_count
+                ):
+                    return None
+                acct_idxs.append(acct_idx)
+                accounts.append(resolved_account_keys[acct_idx])
+            raw_data = raw_ix.get("data")
+            if isinstance(raw_data, str):
+                try:
+                    data_bytes = base58.b58decode(raw_data)
+                except Exception:
+                    return None
+            elif isinstance(raw_data, (bytes, bytearray)):
+                data_bytes = bytes(raw_data)
+            else:
+                return None
+            bucket.append(
+                ParsedWireInstruction(
+                    program_id=resolved_account_keys[prog_idx],
+                    program_id_index=prog_idx,
+                    account_key_indexes=tuple(acct_idxs),
+                    accounts=tuple(accounts),
+                    data=data_bytes,
+                )
+            )
+    return {k: tuple(v) for k, v in by_top_level.items()}
 
 
 def _normalize_fetched_transaction(raw: Any) -> Optional[_NormalizedSolanaTx]:
@@ -670,12 +741,21 @@ def _normalize_fetched_transaction(raw: Any) -> Optional[_NormalizedSolanaTx]:
     except Exception:
         return None
 
+    inner_by_top_level: Optional[Dict[int, Tuple[ParsedWireInstruction, ...]]] = None
+    raw_inner = raw_meta.get("innerInstructions")
+    if raw_inner is not None:
+        parsed_inner = _parse_inner_instructions(raw_inner, parsed.resolved_account_keys)
+        if parsed_inner is None:
+            return None
+        inner_by_top_level = parsed_inner
+
     return _NormalizedSolanaTx(
         slot=slot,
         block_time=block_time,
         err=err,
         log_messages=log_messages,
         parsed=parsed,
+        inner_instructions_by_top_level=inner_by_top_level,
     )
 
 
@@ -834,8 +914,9 @@ def _validate_verify_transaction(
 ) -> Dict[str, Any]:
     expected_kind = "verify_task_attested" if a["verification_kind"] == 1 else "verify_task"
     matched_ix = None
+    matched_ix_index = -1
     decoded_ix = None
-    for ix in tx.parsed.instructions:
+    for ix_idx, ix in enumerate(tx.parsed.instructions):
         if ix.program_id != a["program_id"]:
             continue
         dec = decode_verify_task_instruction(ix.data)
@@ -843,10 +924,11 @@ def _validate_verify_transaction(
             continue
         if len(ix.accounts) >= 3 and ix.accounts[0] == a["account"]:
             matched_ix = ix
+            matched_ix_index = ix_idx
             decoded_ix = dec
             break
 
-    if matched_ix is None or decoded_ix is None:
+    if matched_ix is None or decoded_ix is None or matched_ix_index < 0:
         return {"ok": False, "reason": "instruction_not_found"}
     if matched_ix.accounts[1] != global_state_pda:
         return {"ok": False, "reason": "instruction_not_found"}
@@ -872,9 +954,15 @@ def _validate_verify_transaction(
     if not log_res.ok:
         return {"ok": False, "reason": "logs_truncated"}
 
-    depth1 = [ev for ev in log_res.events if ev.depth == 1 and ev.program_id == a["program_id"]]
+    verify_depth1 = [
+        ev
+        for ev in log_res.events
+        if ev.depth == 1
+        and ev.program_id == a["program_id"]
+        and ev.top_level_index == matched_ix_index
+    ]
     tv_events = [
-        ev for ev in (decode_task_verified_event(e.data) for e in depth1) if ev is not None
+        ev for ev in (decode_task_verified_event(e.data) for e in verify_depth1) if ev is not None
     ]
     if not tv_events:
         return {"ok": False, "reason": "event_not_found"}
@@ -898,14 +986,52 @@ def _validate_verify_transaction(
     if tx.block_time is None or abs(wire_seconds - tx.block_time) > 1:
         return {"ok": False, "reason": "field_mismatch:verified_at"}
 
+    # M2 single-tx bundle check: require top-level submit_work / submit_work_session
+    # targeting a["account"] & global_state_pda with valid signer at sub_ix_idx < matched_ix_index,
+    # and match WorkSubmitted strictly at ev.top_level_index == sub_ix_idx.
     work_submitted_verified_agent = False
-    ws_events = [
-        ev
-        for ev in (decode_work_submitted_event(e.data) for e in depth1)
-        if ev is not None and ev.task_id == expected_task_id
-    ]
-    if ws_events:
-        ws = ws_events[0]
+    sub_ix_idx = -1
+    for i in range(matched_ix_index - 1, -1, -1):
+        ix = tx.parsed.instructions[i]
+        if ix.program_id != a["program_id"]:
+            continue
+        sub_dec = decode_submit_work_instruction(ix.data)
+        if sub_dec is None:
+            continue
+        min_accts = 5 if sub_dec.kind == "submit_work_session" else 4
+        if len(ix.accounts) < min_accts:
+            continue
+        if ix.accounts[0] != a["account"] or ix.accounts[1] != global_state_pda:
+            continue
+        signer_pos = 4 if sub_dec.kind == "submit_work_session" else 3
+        signer_idx = (
+            ix.account_key_indexes[signer_pos]
+            if len(ix.account_key_indexes) > signer_pos
+            else None
+        )
+        if signer_idx is None or signer_idx >= tx.parsed.header.num_required_signatures:
+            continue
+        sub_ix_idx = i
+        break
+
+    if sub_ix_idx >= 0:
+        submit_depth1 = [
+            ev
+            for ev in log_res.events
+            if ev.depth == 1
+            and ev.program_id == a["program_id"]
+            and ev.top_level_index == sub_ix_idx
+        ]
+        ws_events = [
+            ev
+            for ev in (decode_work_submitted_event(e.data) for e in submit_depth1)
+            if ev is not None
+        ]
+        if not ws_events:
+            return {"ok": False, "reason": "event_not_found"}
+        ws = next((ev for ev in ws_events if ev.task_id == expected_task_id), ws_events[0])
+        if ws.task_id != expected_task_id:
+            return {"ok": False, "reason": "field_mismatch:task_id"}
         if ws.agent != a["agent"]:
             return {"ok": False, "reason": "field_mismatch:agent"}
         if a.get("content_id_hash") is not None and ws.content_id_hash != a["content_id_hash"]:
@@ -929,8 +1055,9 @@ def _validate_create_transaction(
         return {"ok": False, "reason": "tx_order_invalid"}
 
     matched_ix = None
+    matched_ix_index = -1
     decoded_ix = None
-    for ix in tx.parsed.instructions:
+    for ix_idx, ix in enumerate(tx.parsed.instructions):
         if ix.program_id != a["program_id"]:
             continue
         dec = decode_create_task_instruction(ix.data)
@@ -938,9 +1065,10 @@ def _validate_create_transaction(
             continue
         if len(ix.accounts) >= 4 and ix.accounts[1] == a["account"]:
             matched_ix = ix
+            matched_ix_index = ix_idx
             decoded_ix = dec
             break
-    if matched_ix is None or decoded_ix is None:
+    if matched_ix is None or decoded_ix is None or matched_ix_index < 0:
         return {"ok": False, "reason": "instruction_not_found"}
 
     if matched_ix.accounts[0] != global_state_pda:
@@ -964,7 +1092,13 @@ def _validate_create_transaction(
     log_res = parse_program_log_events(tx.log_messages, a["program_id"])
     if not log_res.ok:
         return {"ok": False, "reason": "logs_truncated"}
-    depth1 = [ev for ev in log_res.events if ev.depth == 1 and ev.program_id == a["program_id"]]
+    depth1 = [
+        ev
+        for ev in log_res.events
+        if ev.depth == 1
+        and ev.program_id == a["program_id"]
+        and ev.top_level_index == matched_ix_index
+    ]
     created_events = [
         ev for ev in (decode_task_created_event(e.data) for e in depth1) if ev is not None
     ]
@@ -992,8 +1126,9 @@ def _validate_submit_transaction(
         return {"ok": False, "reason": "tx_order_invalid"}
 
     matched_ix = None
+    matched_ix_index = -1
     decoded_ix = None
-    for ix in tx.parsed.instructions:
+    for ix_idx, ix in enumerate(tx.parsed.instructions):
         if ix.program_id != a["program_id"]:
             continue
         dec = decode_submit_work_instruction(ix.data)
@@ -1002,9 +1137,10 @@ def _validate_submit_transaction(
         min_accts = 5 if dec.kind == "submit_work_session" else 4
         if len(ix.accounts) >= min_accts and ix.accounts[0] == a["account"]:
             matched_ix = ix
+            matched_ix_index = ix_idx
             decoded_ix = dec
             break
-    if matched_ix is None or decoded_ix is None:
+    if matched_ix is None or decoded_ix is None or matched_ix_index < 0:
         return {"ok": False, "reason": "instruction_not_found"}
     if matched_ix.accounts[1] != global_state_pda:
         return {"ok": False, "reason": "instruction_not_found"}
@@ -1022,7 +1158,13 @@ def _validate_submit_transaction(
     if not log_res.ok:
         return {"ok": False, "reason": "logs_truncated"}
     expected_task_id = int(a["task_id"])
-    depth1 = [ev for ev in log_res.events if ev.depth == 1 and ev.program_id == a["program_id"]]
+    depth1 = [
+        ev
+        for ev in log_res.events
+        if ev.depth == 1
+        and ev.program_id == a["program_id"]
+        and ev.top_level_index == matched_ix_index
+    ]
     ws_events = [
         ev for ev in (decode_work_submitted_event(e.data) for e in depth1) if ev is not None
     ]
@@ -1052,15 +1194,14 @@ def _validate_finalize_transaction(
     log_res = parse_program_log_events(tx.log_messages, a["program_id"])
     if not log_res.ok:
         return {"ok": False, "reason": "logs_truncated"}
-    depth1 = [ev for ev in log_res.events if ev.depth == 1 and ev.program_id == a["program_id"]]
     expected_task_id = int(a["task_id"])
     settlement = a["settlement"]
 
     if settlement["state"] == "finalized":
-        fin_ix = next(
+        fin_match = next(
             (
-                ix
-                for ix in tx.parsed.instructions
+                (idx, ix)
+                for idx, ix in enumerate(tx.parsed.instructions)
                 if ix.program_id == a["program_id"]
                 and ix.data == SHILLBOT_INSTRUCTION_DISCRIMINATORS["finalize_task"]
                 and len(ix.accounts) >= 5
@@ -1068,13 +1209,23 @@ def _validate_finalize_transaction(
             ),
             None,
         )
-        if fin_ix is None or fin_ix.accounts[1] != global_state_pda:
+        if fin_match is None:
+            return {"ok": False, "reason": "instruction_not_found"}
+        fin_ix_index, fin_ix = fin_match
+        if fin_ix.accounts[1] != global_state_pda:
             return {"ok": False, "reason": "instruction_not_found"}
         if fin_ix.accounts[3] != a["client"]:
             return {"ok": False, "reason": "field_mismatch:client"}
 
+        fin_depth1 = [
+            ev
+            for ev in log_res.events
+            if ev.depth == 1
+            and ev.program_id == a["program_id"]
+            and ev.top_level_index == fin_ix_index
+        ]
         fin_events = [
-            ev for ev in (decode_task_finalized_event(e.data) for e in depth1) if ev is not None
+            ev for ev in (decode_task_finalized_event(e.data) for e in fin_depth1) if ev is not None
         ]
         if not fin_events:
             return {"ok": False, "reason": "event_not_found"}
@@ -1093,10 +1244,10 @@ def _validate_finalize_transaction(
             return {"ok": False, "reason": "field_mismatch:fee_amount"}
 
     elif settlement["state"] == "resolved_agent_won":
-        rc_ix = next(
+        rc_match = next(
             (
-                ix
-                for ix in tx.parsed.instructions
+                (idx, ix)
+                for idx, ix in enumerate(tx.parsed.instructions)
                 if ix.program_id == a["program_id"]
                 and len(ix.accounts) >= 8
                 and ix.accounts[0] == a["account"]
@@ -1104,13 +1255,13 @@ def _validate_finalize_transaction(
             ),
             None,
         )
-        rcd_ix = (
+        rcd_match = (
             None
-            if rc_ix is not None
+            if rc_match is not None
             else next(
                 (
-                    ix
-                    for ix in tx.parsed.instructions
+                    (idx, ix)
+                    for idx, ix in enumerate(tx.parsed.instructions)
                     if ix.program_id == a["program_id"]
                     and ix.data == SHILLBOT_INSTRUCTION_DISCRIMINATORS["resolve_challenge_default"]
                     and len(ix.accounts) >= 7
@@ -1119,7 +1270,8 @@ def _validate_finalize_transaction(
                 None,
             )
         )
-        if rc_ix is not None:
+        if rc_match is not None:
+            rc_ix_index, rc_ix = rc_match
             challenger_won = decode_resolve_challenge_instruction(rc_ix.data)
             if challenger_won:
                 return {"ok": False, "reason": "state_invalid"}
@@ -1133,8 +1285,15 @@ def _validate_finalize_transaction(
             if not work_submitted_verified_agent:
                 return {"ok": False, "reason": "event_not_found"}
 
+            rc_depth1 = [
+                ev
+                for ev in log_res.events
+                if ev.depth == 1
+                and ev.program_id == a["program_id"]
+                and ev.top_level_index == rc_ix_index
+            ]
             rc_events = [
-                ev for ev in (decode_challenge_resolved_event(e.data) for e in depth1) if ev is not None
+                ev for ev in (decode_challenge_resolved_event(e.data) for e in rc_depth1) if ev is not None
             ]
             if not rc_events:
                 return {"ok": False, "reason": "event_not_found"}
@@ -1143,7 +1302,8 @@ def _validate_finalize_transaction(
                 return {"ok": False, "reason": "field_mismatch:task_id"}
             if rc_ev.challenger_won:
                 return {"ok": False, "reason": "state_invalid"}
-        elif rcd_ix is not None:
+        elif rcd_match is not None:
+            rcd_ix_index, rcd_ix = rcd_match
             if rcd_ix.accounts[2] != global_state_pda:
                 return {"ok": False, "reason": "instruction_not_found"}
             if rcd_ix.accounts[4] != a["client"]:
@@ -1151,9 +1311,16 @@ def _validate_finalize_transaction(
             if not work_submitted_verified_agent:
                 return {"ok": False, "reason": "event_not_found"}
 
+            rcd_depth1 = [
+                ev
+                for ev in log_res.events
+                if ev.depth == 1
+                and ev.program_id == a["program_id"]
+                and ev.top_level_index == rcd_ix_index
+            ]
             rcd_events = [
                 ev
-                for ev in (decode_challenge_default_resolved_event(e.data) for e in depth1)
+                for ev in (decode_challenge_default_resolved_event(e.data) for e in rcd_depth1)
                 if ev is not None
             ]
             if not rcd_events:
@@ -1182,40 +1349,127 @@ def _validate_finalize_transaction(
     return {"ok": True}
 
 
+def _instruction_targets_task_pda(
+    breaking_kind: str,
+    ix: ParsedWireInstruction,
+    task_account: str,
+    global_state_pda: str,
+) -> bool:
+    if breaking_kind == "create_task":
+        return len(ix.accounts) >= 4 and ix.accounts[1] == task_account
+    if breaking_kind == "finalize_task":
+        return len(ix.accounts) >= 5 and ix.accounts[0] == task_account
+    if breaking_kind == "expire_task":
+        return len(ix.accounts) >= 3 and ix.accounts[0] == task_account
+    if breaking_kind == "resolve_challenge":
+        return len(ix.accounts) >= 8 and ix.accounts[0] == task_account
+    if breaking_kind == "resolve_challenge_default":
+        return len(ix.accounts) >= 7 and ix.accounts[0] == task_account
+    if breaking_kind == "emergency_return":
+        return (
+            len(ix.accounts) >= 4
+            and ix.accounts[0] == global_state_pda
+            and task_account in ix.accounts[2:]
+        )
+    return False
+
+
 def _check_program_tx_for_lifecycle_break(
     tx: _NormalizedSolanaTx,
     a: VowV2Attestation,
     expected_task_id: int,
+    global_state_pda: str,
+    ignore_create_task: bool = False,
 ) -> Optional[str]:
-    for ix in tx.parsed.instructions:
+    breaking_top_level_indexes = set()
+
+    for ix_idx, ix in enumerate(tx.parsed.instructions):
         if ix.program_id != a["program_id"]:
             continue
         breaking = classify_lifecycle_breaking_instruction(ix.data)
-        if breaking is not None and a["account"] in ix.accounts:
-            return "pda_lifecycle_discontinuous"
+        if breaking is None:
+            continue
+        if ignore_create_task and breaking == "create_task":
+            continue
+        if _instruction_targets_task_pda(breaking, ix, a["account"], global_state_pda):
+            breaking_top_level_indexes.add(ix_idx)
+
+    if tx.inner_instructions_by_top_level is not None:
+        for top_idx, inner_ixs in tx.inner_instructions_by_top_level.items():
+            for inner_ix in inner_ixs:
+                if inner_ix.program_id != a["program_id"]:
+                    continue
+                breaking = classify_lifecycle_breaking_instruction(inner_ix.data)
+                if breaking is None:
+                    continue
+                if ignore_create_task and breaking == "create_task":
+                    continue
+                if _instruction_targets_task_pda(breaking, inner_ix, a["account"], global_state_pda):
+                    breaking_top_level_indexes.add(top_idx)
+
+    if breaking_top_level_indexes:
+        return "pda_lifecycle_discontinuous"
 
     mid_logs = parse_program_log_events(tx.log_messages, a["program_id"])
     if not mid_logs.ok:
         return "logs_truncated"
+
+    has_inner_instructions = tx.inner_instructions_by_top_level is not None
     for ev in mid_logs.events:
+        if ev.program_id != a["program_id"]:
+            continue
         d = ev.data
         c_ev = decode_task_created_event(d)
-        if c_ev is not None and c_ev.task_id == expected_task_id:
-            return "pda_lifecycle_discontinuous"
-        f_ev = decode_task_finalized_event(d)
-        if f_ev is not None and f_ev.task_id == expected_task_id:
-            return "pda_lifecycle_discontinuous"
-        rc_ev = decode_challenge_resolved_event(d)
-        if rc_ev is not None and rc_ev.task_id == expected_task_id:
-            return "pda_lifecycle_discontinuous"
-        rcd_ev = decode_challenge_default_resolved_event(d)
-        if rcd_ev is not None and rcd_ev.task_id == expected_task_id:
-            return "pda_lifecycle_discontinuous"
-        exp_ev = decode_task_expired_event(d)
-        if exp_ev is not None and exp_ev.task_id == expected_task_id:
-            return "pda_lifecycle_discontinuous"
-        em_ev = decode_emergency_return_event(d)
-        if em_ev is not None and expected_task_id in em_ev.task_ids:
+        f_ev = None if c_ev is not None else decode_task_finalized_event(d)
+        rc_ev = None if (c_ev is not None or f_ev is not None) else decode_challenge_resolved_event(d)
+        rcd_ev = (
+            None
+            if (c_ev is not None or f_ev is not None or rc_ev is not None)
+            else decode_challenge_default_resolved_event(d)
+        )
+        exp_ev = (
+            None
+            if (c_ev is not None or f_ev is not None or rc_ev is not None or rcd_ev is not None)
+            else decode_task_expired_event(d)
+        )
+        em_ev = (
+            None
+            if (
+                c_ev is not None
+                or f_ev is not None
+                or rc_ev is not None
+                or rcd_ev is not None
+                or exp_ev is not None
+            )
+            else decode_emergency_return_event(d)
+        )
+
+        is_breaking_task_created = (
+            not ignore_create_task
+            and c_ev is not None
+            and c_ev.task_id == expected_task_id
+            and c_ev.client == a["client"]
+        )
+        is_other_breaking_event = (
+            (f_ev is not None and f_ev.task_id == expected_task_id)
+            or (rc_ev is not None and rc_ev.task_id == expected_task_id)
+            or (rcd_ev is not None and rcd_ev.task_id == expected_task_id)
+            or (exp_ev is not None and exp_ev.task_id == expected_task_id)
+            or (em_ev is not None and expected_task_id in em_ev.task_ids)
+        )
+        if not is_breaking_task_created and not is_other_breaking_event:
+            continue
+
+        if ev.depth == 1:
+            if ev.top_level_index in breaking_top_level_indexes or is_breaking_task_created:
+                return "pda_lifecycle_discontinuous"
+        elif has_inner_instructions:
+            if ev.top_level_index in breaking_top_level_indexes or is_breaking_task_created:
+                return "pda_lifecycle_discontinuous"
+        else:
+            # Legacy fixture / stripped RPC without meta.innerInstructions: fail closed
+            # on non-TaskCreated breaking CPI events matching expected_task_id, and on
+            # TaskCreated matching expected_task_id && client == a["client"].
             return "pda_lifecycle_discontinuous"
     return None
 
@@ -1376,7 +1630,7 @@ def _verify_v2_finalized_tx_anchored(
 
             def _on_pre_tx(sig: str, mid_tx: _NormalizedSolanaTx) -> Dict[str, Any]:
                 nonlocal seen_explicit_submit, checked_latest_submit, work_submitted_verified_agent
-                brk = _check_program_tx_for_lifecycle_break(mid_tx, a, expected_task_id)
+                brk = _check_program_tx_for_lifecycle_break(mid_tx, a, expected_task_id, global_state_pda)
                 if brk is not None:
                     return {"action": "fail", "reason": brk}
                 if submit_sig is not None and sig == submit_sig:
@@ -1422,7 +1676,7 @@ def _verify_v2_finalized_tx_anchored(
                     create_verified = True
                     return {"action": "stop"}
 
-                brk = _check_program_tx_for_lifecycle_break(mid_tx, a, expected_task_id)
+                brk = _check_program_tx_for_lifecycle_break(mid_tx, a, expected_task_id, global_state_pda)
                 if brk is not None:
                     return {"action": "fail", "reason": brk}
 
@@ -1471,7 +1725,7 @@ def _verify_v2_finalized_tx_anchored(
 
     # 4. Paginated, program_id-filtered continuity check in (verify_tx, finalize_tx).
     def _on_post_tx(_sig: str, mid_tx: _NormalizedSolanaTx) -> Dict[str, Any]:
-        brk = _check_program_tx_for_lifecycle_break(mid_tx, a, expected_task_id)
+        brk = _check_program_tx_for_lifecycle_break(mid_tx, a, expected_task_id, global_state_pda)
         if brk is not None:
             return {"action": "fail", "reason": brk}
         return {"action": "continue"}

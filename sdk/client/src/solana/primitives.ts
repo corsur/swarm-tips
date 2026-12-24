@@ -431,10 +431,23 @@ export interface ParsedAddressTableLookup {
   readonly readonlyIndexes: number[];
 }
 
+export interface SolanaCompiledInnerInstruction {
+  readonly programIdIndex: number;
+  readonly accounts: readonly number[];
+  readonly data: string;
+  readonly stackHeight?: number | null;
+}
+
+export interface SolanaInnerInstructionsGroup {
+  readonly index: number;
+  readonly instructions: readonly SolanaCompiledInnerInstruction[];
+}
+
 export interface SolanaTransactionMeta {
   readonly err: unknown;
   readonly logMessages: string[] | null;
   readonly loadedAddresses?: SolanaLoadedAddresses;
+  readonly innerInstructions?: readonly SolanaInnerInstructionsGroup[] | null;
   readonly fee?: number;
   readonly preBalances?: number[];
   readonly postBalances?: number[];
@@ -1169,47 +1182,140 @@ export interface LightweightSolanaRpcClient {
   ): Promise<{ value: { err: unknown } }>;
 }
 
+/** Canonical public Solana Mainnet JSON-RPC endpoint. */
+export const DEFAULT_SOLANA_MAINNET_RPC = "https://api.mainnet-beta.solana.com" as const;
+
+/** Public Solana Mainnet fallback RPC used automatically when the default Mainnet RPC returns HTTP 429. */
+export const FALLBACK_SOLANA_MAINNET_RPC = "https://solana-rpc.publicnode.com" as const;
+
+const RETRYABLE_RPC_HTTP_STATUSES = new Set<number>([429, 502, 503, 504]);
+const MAX_RPC_ATTEMPTS = 4;
+const RPC_BACKOFF_BASE_MS = 200;
+const RPC_BACKOFF_MAX_MS = 4_000;
+const RPC_RETRY_AFTER_MAX_MS = 10_000;
+
+function normalizeRpcUrlKey(url: string): string {
+  return url.trim().replace(/\/+$/, "").toLowerCase();
+}
+
+function parseRetryAfterMs(headerValue: string | null | undefined, nowMs = Date.now()): number | null {
+  if (!headerValue) return null;
+  const trimmed = headerValue.trim();
+  if (!trimmed) return null;
+  if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+    const secs = Number(trimmed);
+    if (Number.isFinite(secs) && secs >= 0) {
+      return Math.min(RPC_RETRY_AFTER_MAX_MS, Math.round(secs * 1000));
+    }
+    return null;
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    const deltaMs = Math.max(0, dateMs - nowMs);
+    return Math.min(RPC_RETRY_AFTER_MAX_MS, Math.round(deltaMs));
+  }
+  return null;
+}
+
+function computeRpcRetryDelayMs(
+  attempt: number,
+  retryAfterHeader: string | null | undefined,
+  randomFn: () => number,
+): number {
+  const retryAfterMs = parseRetryAfterMs(retryAfterHeader);
+  if (retryAfterMs !== null) {
+    return retryAfterMs;
+  }
+  const expMs = Math.min(RPC_BACKOFF_MAX_MS, RPC_BACKOFF_BASE_MS * 2 ** attempt);
+  const clampedRand = Math.min(1, Math.max(0, randomFn()));
+  return Math.round(expMs * (0.5 + 0.5 * clampedRand));
+}
+
+export interface SolanaJsonRpcClientOptions {
+  fetch?: FetchLike;
+  /** Optional custom sleep function (primarily for deterministic unit testing). */
+  sleep?: (ms: number) => Promise<void>;
+  /** Optional custom PRNG returning [0, 1) (primarily for deterministic unit testing). */
+  random?: () => number;
+}
+
 /**
  * Pure-`fetch` Solana JSON-RPC client implementing the exact `Connection` subset
  * used by `SwarmAgent`, `signAndBroadcast`, `verifyVow`, `x402`, and CLI tools.
  * Avoids pulling `@solana/web3.js` (51 packages) on cold `npx` and lightweight installs.
+ *
+ * Includes bounded exponential backoff + jitter on HTTP 429/502/503/504 (honoring
+ * `Retry-After`, max 4 attempts) and automatic failover from the default public
+ * Mainnet RPC (`https://api.mainnet-beta.solana.com`) to `https://solana-rpc.publicnode.com`
+ * on HTTP 429.
  */
 export function createSolanaJsonRpcClient(
   rpcUrl: string,
-  fetchOrOpts?: FetchLike | { fetch?: FetchLike },
+  fetchOrOpts?: FetchLike | SolanaJsonRpcClientOptions,
 ): LightweightSolanaRpcClient {
   const endpoint = rpcUrl.trim();
-  const fetchImpl =
-    typeof fetchOrOpts === "function" ? fetchOrOpts : fetchOrOpts?.fetch;
+  const opts: SolanaJsonRpcClientOptions =
+    typeof fetchOrOpts === "function" ? { fetch: fetchOrOpts } : (fetchOrOpts ?? {});
+  const fetchImpl = opts.fetch;
   const resolvedFetch: FetchLike = fetchImpl
     ? (input, init) => fetchImpl(input, init)
     : (input, init) => globalThis.fetch(input, init);
+  const sleepImpl: (ms: number) => Promise<void> =
+    opts.sleep ?? ((ms) => new Promise<void>((r) => globalThis.setTimeout(r, ms)));
+  const randomImpl: () => number = opts.random ?? (() => Math.random());
+  let activeEndpoint = endpoint;
   let nextId = 1;
 
   async function rpcCall<T>(method: string, params: unknown[]): Promise<T> {
-    const res = await resolvedFetch(endpoint, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Accept: "application/json" },
-      body: JSON.stringify({ jsonrpc: "2.0", id: nextId++, method, params }),
-    });
-    if (!res.ok) {
-      const text = await res.text().catch(() => "");
-      throw new Error(`Solana RPC ${method} HTTP ${res.status}: ${text.slice(0, 300)}`);
+    const reqId = nextId++;
+    const payload = JSON.stringify({ jsonrpc: "2.0", id: reqId, method, params });
+
+    for (let attempt = 0; attempt < MAX_RPC_ATTEMPTS; attempt++) {
+      const targetEndpoint = activeEndpoint;
+      const res = await resolvedFetch(targetEndpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: payload,
+      });
+      if (!res.ok) {
+        const isRetryable = RETRYABLE_RPC_HTTP_STATUSES.has(res.status);
+        if (isRetryable && attempt + 1 < MAX_RPC_ATTEMPTS) {
+          const retryAfterHeader = res.headers?.get?.("retry-after") ?? null;
+          await res.body?.cancel?.().catch(() => undefined);
+          if (
+            res.status === 429 &&
+            normalizeRpcUrlKey(targetEndpoint) === DEFAULT_SOLANA_MAINNET_RPC
+          ) {
+            activeEndpoint = FALLBACK_SOLANA_MAINNET_RPC;
+            continue;
+          }
+          const delayMs = computeRpcRetryDelayMs(attempt, retryAfterHeader, randomImpl);
+          if (delayMs > 0) {
+            await sleepImpl(delayMs);
+          }
+          continue;
+        }
+        const text = await res.text().catch(() => "");
+        throw new Error(`Solana RPC ${method} HTTP ${res.status}: ${text.slice(0, 300)}`);
+      }
+      const body = (await res.json()) as {
+        result?: T;
+        error?: { code?: number; message?: string; data?: unknown };
+      };
+      if (body.error) {
+        throw new Error(
+          `Solana RPC ${method} error (${body.error.code ?? "unknown"}): ${body.error.message ?? JSON.stringify(body.error)}`,
+        );
+      }
+      return body.result as T;
     }
-    const body = (await res.json()) as {
-      result?: T;
-      error?: { code?: number; message?: string; data?: unknown };
-    };
-    if (body.error) {
-      throw new Error(
-        `Solana RPC ${method} error (${body.error.code ?? "unknown"}): ${body.error.message ?? JSON.stringify(body.error)}`,
-      );
-    }
-    return body.result as T;
+    throw new Error(`Solana RPC ${method} exhausted ${MAX_RPC_ATTEMPTS} attempts`);
   }
 
   return {
-    rpcEndpoint: endpoint,
+    get rpcEndpoint(): string {
+      return activeEndpoint;
+    },
     async getGenesisHash(): Promise<string> {
       return rpcCall<string>("getGenesisHash", []);
     },
@@ -1257,6 +1363,7 @@ export function createSolanaJsonRpcClient(
           err: unknown;
           logMessages?: string[] | null;
           loadedAddresses?: { writable?: string[]; readonly?: string[] };
+          innerInstructions?: readonly SolanaInnerInstructionsGroup[] | null;
           fee?: number;
           preBalances?: number[];
           postBalances?: number[];
@@ -1289,6 +1396,9 @@ export function createSolanaJsonRpcClient(
                       readonly: res.meta.loadedAddresses.readonly ?? [],
                     },
                   }
+                : {}),
+              ...(res.meta.innerInstructions !== undefined
+                ? { innerInstructions: res.meta.innerInstructions }
                 : {}),
               ...(res.meta.fee !== undefined ? { fee: res.meta.fee } : {}),
               ...(res.meta.preBalances ? { preBalances: res.meta.preBalances } : {}),

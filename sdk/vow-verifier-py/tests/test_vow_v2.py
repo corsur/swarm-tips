@@ -184,20 +184,24 @@ def _make_wire_tx_response(
     payer: str,
     instructions: Sequence[Dict[str, Any]],
     log_messages: Sequence[str],
+    inner_instructions: Any = None,
     err: Any = None,
     version: str = "legacy",
 ) -> Dict[str, Any]:
     wire = _serialize_wire_tx(payer, instructions, version=version)
+    meta: Dict[str, Any] = {
+        "err": err,
+        "logMessages": list(log_messages),
+        "loadedAddresses": {"writable": [], "readonly": []},
+    }
+    if inner_instructions is not None:
+        meta["innerInstructions"] = inner_instructions
     return {
         "slot": slot,
         "blockTime": block_time,
         "version": 0 if version == "v0" else "legacy",
         "transaction": [base64.b64encode(wire).decode("ascii"), "base64"],
-        "meta": {
-            "err": err,
-            "logMessages": list(log_messages),
-            "loadedAddresses": {"writable": [], "readonly": []},
-        },
+        "meta": meta,
     }
 
 
@@ -354,14 +358,38 @@ def _make_verify_tx(
     err: Any = None,
     log_messages: Optional[Sequence[str]] = None,
 ):
+    instructions: List[Dict[str, Any]] = []
     logs: List[str] = []
     if m2_work_submitted:
+        instructions.append(
+            {
+                "programId": SHILLBOT_PROGRAM_ID,
+                "keys": [
+                    {"pubkey": V2_TASK_PDA, "isSigner": False, "isWritable": True},
+                    {"pubkey": V2_GLOBAL_STATE_PDA, "isSigner": False, "isWritable": False},
+                    {"pubkey": V2_AGENT_STATE_PDA, "isSigner": False, "isWritable": True},
+                    {"pubkey": V2_AGENT, "isSigner": True, "isWritable": False},
+                ],
+                "data": _encode_submit_ix("submit_work"),
+            }
+        )
         logs.extend(
             _prog_frame(
                 SHILLBOT_PROGRAM_ID,
                 [_encode_work_submitted_ev(V2_TASK_ID, V2_AGENT, V2_CONTENT_ID_SHA)],
             )
         )
+    instructions.append(
+        {
+            "programId": SHILLBOT_PROGRAM_ID,
+            "keys": [
+                {"pubkey": V2_TASK_PDA, "isSigner": False, "isWritable": True},
+                {"pubkey": V2_GLOBAL_STATE_PDA, "isSigner": False, "isWritable": False},
+                {"pubkey": V2_ATTESTER, "isSigner": attester_signer, "isWritable": False},
+            ],
+            "data": _encode_verify_ix(kind, score, vhash),
+        }
+    )
     logs.extend(
         _prog_frame(
             SHILLBOT_PROGRAM_ID,
@@ -373,17 +401,7 @@ def _make_verify_tx(
         block_time=V2_VERIFIED_AT_SECS,
         payer=V2_AGENT,
         version=version,
-        instructions=[
-            {
-                "programId": SHILLBOT_PROGRAM_ID,
-                "keys": [
-                    {"pubkey": V2_TASK_PDA, "isSigner": False, "isWritable": True},
-                    {"pubkey": V2_GLOBAL_STATE_PDA, "isSigner": False, "isWritable": False},
-                    {"pubkey": V2_ATTESTER, "isSigner": attester_signer, "isWritable": False},
-                ],
-                "data": _encode_verify_ix(kind, score, vhash),
-            }
-        ],
+        instructions=instructions,
         log_messages=log_messages if log_messages is not None else logs,
         err=err,
     )
@@ -1010,3 +1028,610 @@ def test_vow_v2_cli_verifies_finalized_receipt_with_statement_and_artifact(
     assert verdict["checks"]["statement_hash_verified"] is True
     assert verdict["checks"]["artifact_hash_verified"] is True
     assert verdict["checks"]["continuity_verified"] is True
+
+
+# ---------------------------------------------------------------------------
+# 3. Security Disclosure e59af038 Regression Tests (1:1 TS <-> Python Parity)
+# ---------------------------------------------------------------------------
+
+
+def _encode_task_expired_ev(task_id: int) -> str:
+    buf = bytearray(18)
+    buf[0:8] = SHILLBOT_EVENT_DISCRIMINATORS["TaskExpired"]
+    struct.pack_into("<Q", buf, 8, task_id)
+    buf[16] = 3
+    buf[17] = 10
+    return _ev_log(bytes(buf))
+
+
+def _encode_emergency_return_ev(task_ids: Sequence[int]) -> str:
+    buf = bytearray(12 + len(task_ids) * 8)
+    buf[0:8] = SHILLBOT_EVENT_DISCRIMINATORS["EmergencyReturn"]
+    struct.pack_into("<I", buf, 8, len(task_ids))
+    for i, tid in enumerate(task_ids):
+        struct.pack_into("<Q", buf, 12 + i * 8, tid)
+    return _ev_log(bytes(buf))
+
+
+def _make_cpi_tx(
+    *,
+    slot: int,
+    payer: str,
+    wrapper_prog: str,
+    outer_keys: List[Dict[str, Any]],
+    inner_prog: str,
+    inner_account_pubkeys: Sequence[str],
+    inner_data: bytes,
+    inner_logs: Sequence[str],
+    include_inner_instructions: bool,
+) -> Dict[str, Any]:
+    keys = list(outer_keys)
+    if not any(k["pubkey"] == inner_prog for k in keys):
+        keys.append({"pubkey": inner_prog, "isSigner": False, "isWritable": False})
+    wire = _serialize_wire_tx(
+        payer,
+        [{"programId": wrapper_prog, "keys": keys, "data": b"\xde\xad"}],
+        version="legacy",
+    )
+    parsed = decode_wire_solana_transaction(wire)
+    key_index = {pk: i for i, pk in enumerate(parsed.resolved_account_keys)}
+    meta: Dict[str, Any] = {
+        "err": None,
+        "logMessages": [
+            f"Program {wrapper_prog} invoke [1]",
+            f"Program {inner_prog} invoke [2]",
+            *inner_logs,
+            f"Program {inner_prog} success",
+            f"Program {wrapper_prog} success",
+        ],
+        "loadedAddresses": {"writable": [], "readonly": []},
+    }
+    if include_inner_instructions:
+        meta["innerInstructions"] = [
+            {
+                "index": 0,
+                "instructions": [
+                    {
+                        "programIdIndex": key_index[inner_prog],
+                        "accounts": [key_index[pk] for pk in inner_account_pubkeys],
+                        "data": base58.b58encode(inner_data).decode("ascii"),
+                        "stackHeight": 2,
+                    }
+                ],
+            }
+        ]
+    return {
+        "slot": slot,
+        "blockTime": V2_VERIFIED_AT_SECS + 60,
+        "version": "legacy",
+        "transaction": [base64.b64encode(wire).decode("ascii"), "base64"],
+        "meta": meta,
+    }
+
+
+def test_e59af038_attack_1a_remaining_accounts_dos_top_level_and_cpi():
+    eve_client = _make_pubkey(0x71)
+    eve_agent = _make_pubkey(0x72)
+    eve_client_state = _make_pubkey(0x73)
+    eve_wrapper = _make_pubkey(0x75)
+    eve_pda_same_id = derive_shillbot_task_pda(V2_TASK_ID, eve_client, SHILLBOT_PROGRAM_ID)
+    eve_pda_other_id = derive_shillbot_task_pda(999_999, eve_client, SHILLBOT_PROGRAM_ID)
+
+    poison_create_other = _make_wire_tx_response(
+        slot=300_000_150,
+        block_time=V2_VERIFIED_AT_SECS + 60,
+        payer=eve_client,
+        instructions=[
+            {
+                "programId": SHILLBOT_PROGRAM_ID,
+                "keys": [
+                    {"pubkey": V2_GLOBAL_STATE_PDA, "isSigner": False, "isWritable": False},
+                    {"pubkey": eve_pda_other_id, "isSigner": False, "isWritable": True},
+                    {"pubkey": eve_client_state, "isSigner": False, "isWritable": True},
+                    {"pubkey": eve_client, "isSigner": True, "isWritable": True},
+                    {"pubkey": V2_TASK_PDA, "isSigner": False, "isWritable": False},
+                ],
+                "data": _encode_create_ix(nonce=999_999),
+            }
+        ],
+        log_messages=_prog_frame(
+            SHILLBOT_PROGRAM_ID, [_encode_task_created_ev(999_999, eve_client, 10)]
+        ),
+        inner_instructions=[],
+    )
+
+    poison_create_same_id = _make_wire_tx_response(
+        slot=300_000_160,
+        block_time=V2_VERIFIED_AT_SECS + 70,
+        payer=eve_client,
+        instructions=[
+            {
+                "programId": SHILLBOT_PROGRAM_ID,
+                "keys": [
+                    {"pubkey": V2_GLOBAL_STATE_PDA, "isSigner": False, "isWritable": False},
+                    {"pubkey": eve_pda_same_id, "isSigner": False, "isWritable": True},
+                    {"pubkey": eve_client_state, "isSigner": False, "isWritable": True},
+                    {"pubkey": eve_client, "isSigner": True, "isWritable": True},
+                    {"pubkey": V2_TASK_PDA, "isSigner": False, "isWritable": False},
+                ],
+                "data": _encode_create_ix(nonce=V2_TASK_ID),
+            }
+        ],
+        log_messages=_prog_frame(
+            SHILLBOT_PROGRAM_ID, [_encode_task_created_ev(V2_TASK_ID, eve_client, 10)]
+        ),
+        inner_instructions=[],
+    )
+
+    poison_cpi_finalize = _make_cpi_tx(
+        slot=300_000_170,
+        payer=eve_client,
+        wrapper_prog=eve_wrapper,
+        outer_keys=[
+            {"pubkey": eve_pda_same_id, "isSigner": False, "isWritable": True},
+            {"pubkey": V2_GLOBAL_STATE_PDA, "isSigner": False, "isWritable": False},
+            {"pubkey": eve_agent, "isSigner": False, "isWritable": True},
+            {"pubkey": eve_client, "isSigner": True, "isWritable": True},
+            {"pubkey": V2_TREASURY, "isSigner": False, "isWritable": True},
+            {"pubkey": V2_TASK_PDA, "isSigner": False, "isWritable": False},
+        ],
+        inner_prog=SHILLBOT_PROGRAM_ID,
+        inner_account_pubkeys=[
+            eve_pda_same_id,
+            V2_GLOBAL_STATE_PDA,
+            eve_agent,
+            eve_client,
+            V2_TREASURY,
+            V2_TASK_PDA,
+        ],
+        inner_data=SHILLBOT_INSTRUCTION_DISCRIMINATORS["finalize_task"],
+        inner_logs=[_encode_task_finalized_ev(V2_TASK_ID, eve_agent, 9_500_000, 500_000)],
+        include_inner_instructions=True,
+    )
+
+    sig1, sig2, sig3 = _make_sig(0x39), _make_sig(0x3A), _make_sig(0x3B)
+    rpc = _make_mock_rpc(
+        txs={
+            V2_VERIFY_SIG: _make_verify_tx(m2_work_submitted=True),
+            sig1: poison_create_other,
+            sig2: poison_create_same_id,
+            sig3: poison_cpi_finalize,
+            V2_FINALIZE_SIG: _make_finalize_tx(),
+        },
+        signatures=[
+            {"signature": sig3, "slot": 300_000_170, "err": None},
+            {"signature": sig2, "slot": 300_000_160, "err": None},
+            {"signature": sig1, "slot": 300_000_150, "err": None},
+        ],
+    )
+    assert verify_v2(_make_v2_att(), SHILLBOT_PROTOCOL, rpc)["valid"] is True
+
+
+def test_e59af038_attack_1b_i_bundled_finalize_and_create_top_level_index():
+    eve_client = _make_pubkey(0x71)
+    eve_agent = _make_pubkey(0x72)
+    eve_client_state = _make_pubkey(0x73)
+    eve_pda_same_id = derive_shillbot_task_pda(V2_TASK_ID, eve_client, SHILLBOT_PROGRAM_ID)
+
+    bundled_finalize = _make_wire_tx_response(
+        slot=300_000_250,
+        block_time=V2_FINALIZED_AT_SECS,
+        payer=eve_client,
+        instructions=[
+            {
+                "programId": SHILLBOT_PROGRAM_ID,
+                "keys": [
+                    {"pubkey": eve_pda_same_id, "isSigner": False, "isWritable": True},
+                    {"pubkey": V2_GLOBAL_STATE_PDA, "isSigner": False, "isWritable": False},
+                    {"pubkey": eve_agent, "isSigner": False, "isWritable": True},
+                    {"pubkey": eve_client, "isSigner": False, "isWritable": True},
+                    {"pubkey": V2_TREASURY, "isSigner": False, "isWritable": True},
+                ],
+                "data": SHILLBOT_INSTRUCTION_DISCRIMINATORS["finalize_task"],
+            },
+            {
+                "programId": SHILLBOT_PROGRAM_ID,
+                "keys": [
+                    {"pubkey": V2_TASK_PDA, "isSigner": False, "isWritable": True},
+                    {"pubkey": V2_GLOBAL_STATE_PDA, "isSigner": False, "isWritable": False},
+                    {"pubkey": V2_PAYOUT_TO, "isSigner": False, "isWritable": True},
+                    {"pubkey": V2_CLIENT, "isSigner": False, "isWritable": True},
+                    {"pubkey": V2_TREASURY, "isSigner": False, "isWritable": True},
+                ],
+                "data": SHILLBOT_INSTRUCTION_DISCRIMINATORS["finalize_task"],
+            },
+        ],
+        log_messages=[
+            *_prog_frame(
+                SHILLBOT_PROGRAM_ID,
+                [_encode_task_finalized_ev(V2_TASK_ID, eve_agent, 9_500_000, 500_000)],
+            ),
+            *_prog_frame(
+                SHILLBOT_PROGRAM_ID,
+                [_encode_task_finalized_ev(V2_TASK_ID, V2_AGENT, 9_500_000, 500_000)],
+            ),
+        ],
+    )
+
+    bundled_create = _make_wire_tx_response(
+        slot=300_000_010,
+        block_time=V2_VERIFIED_AT_SECS - 300,
+        payer=eve_client,
+        instructions=[
+            {
+                "programId": SHILLBOT_PROGRAM_ID,
+                "keys": [
+                    {"pubkey": V2_GLOBAL_STATE_PDA, "isSigner": False, "isWritable": False},
+                    {"pubkey": eve_pda_same_id, "isSigner": False, "isWritable": True},
+                    {"pubkey": eve_client_state, "isSigner": False, "isWritable": True},
+                    {"pubkey": eve_client, "isSigner": True, "isWritable": True},
+                ],
+                "data": _encode_create_ix(
+                    nonce=V2_TASK_ID, content_hash="1" * 64, platform=11, vk=1
+                ),
+            },
+            {
+                "programId": SHILLBOT_PROGRAM_ID,
+                "keys": [
+                    {"pubkey": V2_GLOBAL_STATE_PDA, "isSigner": False, "isWritable": False},
+                    {"pubkey": V2_TASK_PDA, "isSigner": False, "isWritable": True},
+                    {"pubkey": V2_CLIENT_STATE_PDA, "isSigner": False, "isWritable": True},
+                    {"pubkey": V2_CLIENT, "isSigner": True, "isWritable": True},
+                ],
+                "data": _encode_create_ix(
+                    nonce=V2_TASK_ID, content_hash=V2_STATEMENT_SHA, platform=10, vk=1
+                ),
+            },
+        ],
+        log_messages=[
+            *_prog_frame(
+                SHILLBOT_PROGRAM_ID, [_encode_task_created_ev(V2_TASK_ID, eve_client, 11)]
+            ),
+            *_prog_frame(
+                SHILLBOT_PROGRAM_ID, [_encode_task_created_ev(V2_TASK_ID, V2_CLIENT, 10)]
+            ),
+        ],
+    )
+
+    rpc = _make_mock_rpc(
+        create_tx=bundled_create,
+        txs={
+            V2_VERIFY_SIG: _make_verify_tx(m2_work_submitted=True),
+            V2_FINALIZE_SIG: bundled_finalize,
+        },
+    )
+    assert verify_v2(_make_v2_att(), SHILLBOT_PROTOCOL, rpc)["valid"] is True
+
+    forged = verify_v2(_make_v2_att(agent=eve_agent), SHILLBOT_PROTOCOL, rpc)
+    assert forged["valid"] is False and forged["failure_reason"] == "field_mismatch:agent"
+
+
+def test_e59af038_attack_1b_ii_bundled_verify_tx_agent_forgery():
+    eve_client = _make_pubkey(0x71)
+    eve_agent = _make_pubkey(0x72)
+    eve_agent_state = _make_pubkey(0x74)
+    eve_pda_same_id = derive_shillbot_task_pda(V2_TASK_ID, eve_client, SHILLBOT_PROGRAM_ID)
+    eve_content_id_sha = hashlib.sha256(b"gs://shillbot-artifacts/eve-spoof.ndjson.zst").hexdigest()
+
+    bundled_verify = _make_wire_tx_response(
+        slot=300_000_100,
+        block_time=V2_VERIFIED_AT_SECS,
+        payer=V2_ATTESTER,
+        instructions=[
+            {
+                "programId": SHILLBOT_PROGRAM_ID,
+                "keys": [
+                    {"pubkey": eve_pda_same_id, "isSigner": False, "isWritable": True},
+                    {"pubkey": V2_GLOBAL_STATE_PDA, "isSigner": False, "isWritable": False},
+                    {"pubkey": eve_agent_state, "isSigner": False, "isWritable": True},
+                    {"pubkey": eve_agent, "isSigner": True, "isWritable": False},
+                ],
+                "data": _encode_submit_ix("submit_work"),
+            },
+            {
+                "programId": SHILLBOT_PROGRAM_ID,
+                "keys": [
+                    {"pubkey": V2_TASK_PDA, "isSigner": False, "isWritable": True},
+                    {"pubkey": V2_GLOBAL_STATE_PDA, "isSigner": False, "isWritable": False},
+                    {"pubkey": V2_ATTESTER, "isSigner": True, "isWritable": False},
+                ],
+                "data": _encode_verify_ix("verify_task_attested", 1_000_000, V2_CERT_DIGEST),
+            },
+        ],
+        log_messages=[
+            *_prog_frame(
+                SHILLBOT_PROGRAM_ID,
+                [_encode_work_submitted_ev(V2_TASK_ID, eve_agent, eve_content_id_sha)],
+            ),
+            *_prog_frame(
+                SHILLBOT_PROGRAM_ID,
+                [_encode_task_verified_ev(V2_TASK_ID, 1_000_000, 9_500_000, 500_000, V2_CERT_DIGEST)],
+            ),
+        ],
+    )
+
+    resolve_tx = _make_wire_tx_response(
+        slot=300_000_250,
+        block_time=V2_FINALIZED_AT_SECS,
+        payer=V2_AUTHORITY,
+        instructions=[
+            {
+                "programId": SHILLBOT_PROGRAM_ID,
+                "keys": [
+                    {"pubkey": V2_TASK_PDA, "isSigner": False, "isWritable": True},
+                    {"pubkey": V2_CHALLENGE_PDA, "isSigner": False, "isWritable": True},
+                    {"pubkey": V2_GLOBAL_STATE_PDA, "isSigner": False, "isWritable": False},
+                    {"pubkey": V2_AUTHORITY, "isSigner": True, "isWritable": False},
+                    {"pubkey": V2_PAYOUT_TO, "isSigner": False, "isWritable": True},
+                    {"pubkey": V2_CLIENT, "isSigner": False, "isWritable": True},
+                    {"pubkey": V2_CHALLENGER, "isSigner": False, "isWritable": True},
+                    {"pubkey": V2_TREASURY, "isSigner": False, "isWritable": True},
+                ],
+                "data": SHILLBOT_INSTRUCTION_DISCRIMINATORS["resolve_challenge"] + bytes([0]),
+            }
+        ],
+        log_messages=_prog_frame(
+            SHILLBOT_PROGRAM_ID, [_encode_challenge_resolved_ev(V2_TASK_ID, False, 0)]
+        ),
+    )
+
+    rpc = _make_mock_rpc(
+        txs={
+            V2_SUBMIT_SIG: _make_submit_tx(agent=V2_AGENT),
+            V2_VERIFY_SIG: bundled_verify,
+            V2_FINALIZE_SIG: resolve_tx,
+        },
+        pre_verify_signatures=[{"signature": V2_SUBMIT_SIG, "slot": 300_000_050, "err": None}],
+    )
+
+    forged_att = _make_v2_att(
+        agent=eve_agent,
+        content_id_hash=eve_content_id_sha,
+        state="resolved_agent_won",
+        settlement={
+            "state": "resolved_agent_won",
+            "verify_tx_signature": V2_VERIFY_SIG,
+            "finalize_tx_signature": V2_FINALIZE_SIG,
+            "payment_amount": "9500000",
+            "fee_amount": "500000",
+            "finalized_at": V2_FINALIZED_AT_ISO,
+        },
+    )
+    forged = verify_v2(forged_att, SHILLBOT_PROTOCOL, rpc)
+    assert forged["valid"] is False and forged["failure_reason"] == "field_mismatch:agent"
+
+    honest_att = _make_v2_att(
+        agent=V2_AGENT,
+        content_id_hash=V2_CONTENT_ID_SHA,
+        state="resolved_agent_won",
+        settlement={
+            "state": "resolved_agent_won",
+            "verify_tx_signature": V2_VERIFY_SIG,
+            "finalize_tx_signature": V2_FINALIZE_SIG,
+            "payment_amount": "9500000",
+            "fee_amount": "500000",
+            "finalized_at": V2_FINALIZED_AT_ISO,
+        },
+    )
+    assert verify_v2(honest_att, SHILLBOT_PROTOCOL, rpc)["valid"] is True
+
+    # Valid bundled submit_work_session (5 accounts, signer at slot 4) + verify_task_attested for VICTIM_PDA passes fast-path!
+    bundled_session_verify = _make_wire_tx_response(
+        slot=300_000_100,
+        block_time=V2_VERIFIED_AT_SECS,
+        payer=V2_ATTESTER,
+        instructions=[
+            {
+                "programId": SHILLBOT_PROGRAM_ID,
+                "keys": [
+                    {"pubkey": V2_TASK_PDA, "isSigner": False, "isWritable": True},
+                    {"pubkey": V2_GLOBAL_STATE_PDA, "isSigner": False, "isWritable": False},
+                    {"pubkey": V2_AGENT_STATE_PDA, "isSigner": False, "isWritable": True},
+                    {"pubkey": _make_pubkey(0x2B), "isSigner": False, "isWritable": False},
+                    {"pubkey": V2_ATTESTER, "isSigner": True, "isWritable": False},
+                ],
+                "data": _encode_submit_ix("submit_work_session"),
+            },
+            {
+                "programId": SHILLBOT_PROGRAM_ID,
+                "keys": [
+                    {"pubkey": V2_TASK_PDA, "isSigner": False, "isWritable": True},
+                    {"pubkey": V2_GLOBAL_STATE_PDA, "isSigner": False, "isWritable": False},
+                    {"pubkey": V2_ATTESTER, "isSigner": True, "isWritable": False},
+                ],
+                "data": _encode_verify_ix("verify_task_attested", 1_000_000, V2_CERT_DIGEST),
+            },
+        ],
+        log_messages=[
+            *_prog_frame(
+                SHILLBOT_PROGRAM_ID,
+                [_encode_work_submitted_ev(V2_TASK_ID, V2_AGENT, V2_CONTENT_ID_SHA)],
+            ),
+            *_prog_frame(
+                SHILLBOT_PROGRAM_ID,
+                [_encode_task_verified_ev(V2_TASK_ID, 1_000_000, 9_500_000, 500_000, V2_CERT_DIGEST)],
+            ),
+        ],
+    )
+    rpc_session_fast_path = _make_mock_rpc(
+        txs={
+            V2_VERIFY_SIG: bundled_session_verify,
+            V2_FINALIZE_SIG: resolve_tx,
+        },
+        pre_verify_signatures=[],
+    )
+    assert verify_v2(honest_att, SHILLBOT_PROTOCOL, rpc_session_fast_path)["valid"] is True
+
+
+def test_e59af038_positive_controls_cpi_and_emergency_return_and_legacy_missing_inner():
+    eve_client = _make_pubkey(0x71)
+    eve_wrapper = _make_pubkey(0x75)
+    multisig_pda = _make_pubkey(0x76)
+    eve_pda_same_id = derive_shillbot_task_pda(V2_TASK_ID, eve_client, SHILLBOT_PROGRAM_ID)
+    att = _make_v2_att()
+
+    # 1. Genuine top-level expire_task(VICTIM_PDA)
+    expire_tx = _make_wire_tx_response(
+        slot=300_000_180,
+        block_time=V2_VERIFIED_AT_SECS + 100,
+        payer=V2_CLIENT,
+        instructions=[
+            {
+                "programId": SHILLBOT_PROGRAM_ID,
+                "keys": [
+                    {"pubkey": V2_TASK_PDA, "isSigner": False, "isWritable": True},
+                    {"pubkey": V2_GLOBAL_STATE_PDA, "isSigner": False, "isWritable": False},
+                    {"pubkey": V2_CLIENT, "isSigner": False, "isWritable": True},
+                ],
+                "data": SHILLBOT_INSTRUCTION_DISCRIMINATORS["expire_task"],
+            }
+        ],
+        log_messages=_prog_frame(SHILLBOT_PROGRAM_ID, [_encode_task_expired_ev(V2_TASK_ID)]),
+        inner_instructions=[],
+    )
+    rpc_expire = _make_mock_rpc(
+        txs={
+            V2_VERIFY_SIG: _make_verify_tx(m2_work_submitted=True),
+            V2_INTERVENING_SIG: expire_tx,
+            V2_FINALIZE_SIG: _make_finalize_tx(),
+        },
+        signatures=[{"signature": V2_INTERVENING_SIG, "slot": 300_000_180, "err": None}],
+    )
+    res_expire = verify_v2(att, SHILLBOT_PROTOCOL, rpc_expire)
+    assert res_expire["valid"] is False and res_expire["failure_reason"] == "pda_lifecycle_discontinuous"
+
+    # 2. Genuine CPI finalize_task(VICTIM_PDA) with base58 innerInstructions
+    cpi_finalize = _make_cpi_tx(
+        slot=300_000_180,
+        payer=V2_CLIENT,
+        wrapper_prog=eve_wrapper,
+        outer_keys=[
+            {"pubkey": V2_TASK_PDA, "isSigner": False, "isWritable": True},
+            {"pubkey": V2_GLOBAL_STATE_PDA, "isSigner": False, "isWritable": False},
+            {"pubkey": V2_PAYOUT_TO, "isSigner": False, "isWritable": True},
+            {"pubkey": V2_CLIENT, "isSigner": True, "isWritable": True},
+            {"pubkey": V2_TREASURY, "isSigner": False, "isWritable": True},
+        ],
+        inner_prog=SHILLBOT_PROGRAM_ID,
+        inner_account_pubkeys=[
+            V2_TASK_PDA,
+            V2_GLOBAL_STATE_PDA,
+            V2_PAYOUT_TO,
+            V2_CLIENT,
+            V2_TREASURY,
+        ],
+        inner_data=SHILLBOT_INSTRUCTION_DISCRIMINATORS["finalize_task"],
+        inner_logs=[_encode_task_finalized_ev(V2_TASK_ID, V2_AGENT, 9_500_000, 500_000)],
+        include_inner_instructions=True,
+    )
+    rpc_cpi_fin = _make_mock_rpc(
+        txs={
+            V2_VERIFY_SIG: _make_verify_tx(m2_work_submitted=True),
+            V2_INTERVENING_SIG: cpi_finalize,
+            V2_FINALIZE_SIG: _make_finalize_tx(),
+        },
+        signatures=[{"signature": V2_INTERVENING_SIG, "slot": 300_000_180, "err": None}],
+    )
+    res_cpi_fin = verify_v2(att, SHILLBOT_PROTOCOL, rpc_cpi_fin)
+    assert res_cpi_fin["valid"] is False and res_cpi_fin["failure_reason"] == "pda_lifecycle_discontinuous"
+
+    # 3. Genuine CPI emergency_return signed by a PDA multisig (not a tx signer!)
+    cpi_emergency = _make_cpi_tx(
+        slot=300_000_180,
+        payer=V2_AUTHORITY,
+        wrapper_prog=eve_wrapper,
+        outer_keys=[
+            {"pubkey": V2_GLOBAL_STATE_PDA, "isSigner": False, "isWritable": False},
+            {"pubkey": multisig_pda, "isSigner": False, "isWritable": False},
+            {"pubkey": V2_TASK_PDA, "isSigner": False, "isWritable": True},
+            {"pubkey": V2_CLIENT, "isSigner": False, "isWritable": True},
+        ],
+        inner_prog=SHILLBOT_PROGRAM_ID,
+        inner_account_pubkeys=[V2_GLOBAL_STATE_PDA, multisig_pda, V2_TASK_PDA, V2_CLIENT],
+        inner_data=SHILLBOT_INSTRUCTION_DISCRIMINATORS["emergency_return"],
+        inner_logs=[_encode_emergency_return_ev([V2_TASK_ID])],
+        include_inner_instructions=True,
+    )
+    rpc_cpi_em = _make_mock_rpc(
+        txs={
+            V2_VERIFY_SIG: _make_verify_tx(m2_work_submitted=True),
+            V2_INTERVENING_SIG: cpi_emergency,
+            V2_FINALIZE_SIG: _make_finalize_tx(),
+        },
+        signatures=[{"signature": V2_INTERVENING_SIG, "slot": 300_000_180, "err": None}],
+    )
+    res_cpi_em = verify_v2(att, SHILLBOT_PROTOCOL, rpc_cpi_em)
+    assert res_cpi_em["valid"] is False and res_cpi_em["failure_reason"] == "pda_lifecycle_discontinuous"
+
+    # 4. Legacy fixture without meta.innerInstructions fails closed on depth > 1 non-TaskCreated
+    cpi_no_inner = _make_cpi_tx(
+        slot=300_000_180,
+        payer=V2_CLIENT,
+        wrapper_prog=eve_wrapper,
+        outer_keys=[
+            {"pubkey": V2_TASK_PDA, "isSigner": False, "isWritable": True},
+            {"pubkey": V2_GLOBAL_STATE_PDA, "isSigner": False, "isWritable": False},
+        ],
+        inner_prog=SHILLBOT_PROGRAM_ID,
+        inner_account_pubkeys=[V2_TASK_PDA, V2_GLOBAL_STATE_PDA],
+        inner_data=SHILLBOT_INSTRUCTION_DISCRIMINATORS["expire_task"],
+        inner_logs=[_encode_task_expired_ev(V2_TASK_ID)],
+        include_inner_instructions=False,
+    )
+    rpc_legacy = _make_mock_rpc(
+        txs={
+            V2_VERIFY_SIG: _make_verify_tx(m2_work_submitted=True),
+            V2_INTERVENING_SIG: cpi_no_inner,
+            V2_FINALIZE_SIG: _make_finalize_tx(),
+        },
+        signatures=[{"signature": V2_INTERVENING_SIG, "slot": 300_000_180, "err": None}],
+    )
+    res_legacy = verify_v2(att, SHILLBOT_PROTOCOL, rpc_legacy)
+    assert res_legacy["valid"] is False and res_legacy["failure_reason"] == "pda_lifecycle_discontinuous"
+
+    # 5. Legacy fixture without meta.innerInstructions checks client on depth > 1 TaskCreated
+    cpi_tc_other = _make_cpi_tx(
+        slot=300_000_180,
+        payer=eve_client,
+        wrapper_prog=eve_wrapper,
+        outer_keys=[
+            {"pubkey": eve_pda_same_id, "isSigner": False, "isWritable": True},
+            {"pubkey": V2_TASK_PDA, "isSigner": False, "isWritable": False},
+        ],
+        inner_prog=SHILLBOT_PROGRAM_ID,
+        inner_account_pubkeys=[eve_pda_same_id, V2_TASK_PDA],
+        inner_data=SHILLBOT_INSTRUCTION_DISCRIMINATORS["create_task"],
+        inner_logs=[_encode_task_created_ev(V2_TASK_ID, eve_client, 10)],
+        include_inner_instructions=False,
+    )
+    rpc_tc_other = _make_mock_rpc(
+        txs={
+            V2_VERIFY_SIG: _make_verify_tx(m2_work_submitted=True),
+            V2_INTERVENING_SIG: cpi_tc_other,
+            V2_FINALIZE_SIG: _make_finalize_tx(),
+        },
+        signatures=[{"signature": V2_INTERVENING_SIG, "slot": 300_000_180, "err": None}],
+    )
+    assert verify_v2(att, SHILLBOT_PROTOCOL, rpc_tc_other)["valid"] is True
+
+    cpi_tc_same = _make_cpi_tx(
+        slot=300_000_180,
+        payer=V2_CLIENT,
+        wrapper_prog=eve_wrapper,
+        outer_keys=[{"pubkey": V2_TASK_PDA, "isSigner": False, "isWritable": True}],
+        inner_prog=SHILLBOT_PROGRAM_ID,
+        inner_account_pubkeys=[V2_TASK_PDA],
+        inner_data=SHILLBOT_INSTRUCTION_DISCRIMINATORS["create_task"],
+        inner_logs=[_encode_task_created_ev(V2_TASK_ID, V2_CLIENT, 10)],
+        include_inner_instructions=False,
+    )
+    rpc_tc_same = _make_mock_rpc(
+        txs={
+            V2_VERIFY_SIG: _make_verify_tx(m2_work_submitted=True),
+            V2_INTERVENING_SIG: cpi_tc_same,
+            V2_FINALIZE_SIG: _make_finalize_tx(),
+        },
+        signatures=[{"signature": V2_INTERVENING_SIG, "slot": 300_000_180, "err": None}],
+    )
+    res_tc_same = verify_v2(att, SHILLBOT_PROTOCOL, rpc_tc_same)
+    assert res_tc_same["valid"] is False and res_tc_same["failure_reason"] == "pda_lifecycle_discontinuous"

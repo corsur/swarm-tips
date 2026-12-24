@@ -387,6 +387,10 @@ impl SandboxOidcVerifier {
 ///   Run GFE's mandatory RS256 OIDC + authoritative `roles/run.invoker` gate at ingress,
 ///   and strictly validates JWS structure, `RS256` + `kid`, `iss`, `aud`, `email`,
 ///   `email_verified`, `exp`, `nbf`, and `iat` inside the container.
+/// - `Ed25519Sig(ed25519_dalek::VerifyingKey)` (`SANDBOX_AUTH_POLICY=ed25519_sig`) verifies
+///   offline Ed25519 request signatures (`X-Sandbox-Timestamp` + `X-Sandbox-Signature`) against
+///   `SANDBOX_CALLER_ED25519_PUBKEY` with zero internet egress and zero private secrets inside
+///   the sandbox (`P1-01`).
 /// - `Disabled` is ONLY permitted outside Cloud Run (`K_SERVICE` unset) with explicit
 ///   `SANDBOX_ALLOW_INSECURE_NO_AUTH=1` AND a loopback-only bind address (`127.0.0.1` / `::1`).
 #[derive(Clone, Debug, Default)]
@@ -402,6 +406,8 @@ pub enum SandboxAuthPolicy {
         expected_audience: String,
         allowed_caller_sa: String,
     },
+    /// Offline Ed25519 request-signature verification (zero egress, zero secrets in sandbox).
+    Ed25519Sig(ed25519_dalek::VerifyingKey),
     /// Local loopback / unit-test mode only (no Bearer validation).
     Disabled,
 }
@@ -592,8 +598,21 @@ impl SandboxAuthPolicy {
         })
     }
 
-    /// Build `SandboxAuthPolicy` from standard Cloud Run env vars (`SANDBOX_AUTH_MODE`,
-    /// `SANDBOX_OIDC_AUDIENCE`, `SANDBOX_ALLOWED_CALLER_SA`, optional `SANDBOX_OIDC_JWKS_JSON` /
+    /// Build an `Ed25519Sig` policy from a 32-byte hex or base64 public verifying key.
+    pub fn ed25519_sig(raw_pubkey: &str) -> anyhow::Result<Self> {
+        let vk =
+            crate::auth::parse_ed25519_verifying_key(raw_pubkey).map_err(anyhow::Error::msg)?;
+        Ok(Self::Ed25519Sig(vk))
+    }
+
+    /// Build an `Ed25519Sig` policy directly from a parsed verifying key.
+    pub fn from_verifying_key(verifying_key: ed25519_dalek::VerifyingKey) -> Self {
+        Self::Ed25519Sig(verifying_key)
+    }
+
+    /// Build `SandboxAuthPolicy` from standard Cloud Run env vars (`SANDBOX_AUTH_POLICY` /
+    /// `SANDBOX_AUTH_MODE`, `SANDBOX_CALLER_ED25519_PUBKEY`, `SANDBOX_OIDC_AUDIENCE`,
+    /// `SANDBOX_ALLOWED_CALLER_SA`, optional `SANDBOX_OIDC_JWKS_JSON` /
     /// `SANDBOX_OIDC_JWKS_URL`, `SANDBOX_ALLOW_INSECURE_NO_AUTH`, `K_SERVICE`).
     pub fn from_env() -> anyhow::Result<Self> {
         Ok(Self::from_env_lookup(|k| std::env::var(k).ok()))
@@ -611,7 +630,27 @@ impl SandboxAuthPolicy {
         };
 
         let running_on_cloud_run = non_empty("K_SERVICE").is_some();
-        let mode = non_empty("SANDBOX_AUTH_MODE").map(|v| v.to_ascii_lowercase());
+        let mode = non_empty("SANDBOX_AUTH_POLICY")
+            .or_else(|| non_empty("SANDBOX_AUTH_MODE"))
+            .map(|v| v.to_ascii_lowercase());
+        if mode.as_deref() == Some("ed25519_sig") {
+            let Some(raw_pubkey) = non_empty(crate::auth::ENV_SANDBOX_CALLER_ED25519_PUBKEY) else {
+                tracing::error!(
+                    "SANDBOX_AUTH_POLICY=ed25519_sig requires non-empty SANDBOX_CALLER_ED25519_PUBKEY; failing closed"
+                );
+                return Self::FailClosed;
+            };
+            return match crate::auth::parse_ed25519_verifying_key(&raw_pubkey) {
+                Ok(vk) => Self::Ed25519Sig(vk),
+                Err(err) => {
+                    tracing::error!(
+                        error = %err,
+                        "invalid SANDBOX_CALLER_ED25519_PUBKEY; failing closed"
+                    );
+                    Self::FailClosed
+                }
+            };
+        }
         if mode.as_deref() == Some("cloud_run_gfe_zero_egress") {
             if !running_on_cloud_run {
                 tracing::error!(
@@ -698,12 +737,26 @@ impl SandboxAuthPolicy {
         &self,
         headers: &axum::http::HeaderMap,
     ) -> Result<(), (StatusCode, &'static str, String)> {
+        let method = axum::http::Method::GET;
+        let uri = axum::http::Uri::from_static("/v1/run");
+        self.verify_request(&method, &uri, headers, &[]).await
+    }
+
+    /// Verify an incoming request (method, URI path+query, headers, and raw body bytes)
+    /// against the configured authentication policy.
+    pub async fn verify_request(
+        &self,
+        method: &axum::http::Method,
+        uri: &axum::http::Uri,
+        headers: &axum::http::HeaderMap,
+        body: &[u8],
+    ) -> Result<(), (StatusCode, &'static str, String)> {
         match self {
             Self::Disabled => Ok(()),
             Self::FailClosed => Err((
                 StatusCode::SERVICE_UNAVAILABLE,
                 "auth_misconfigured",
-                "SANDBOX_AUTH_MODE=cloud_run_iam or cloud_run_gfe_zero_egress (with SANDBOX_OIDC_AUDIENCE and SANDBOX_ALLOWED_CALLER_SA) is required"
+                "SANDBOX_AUTH_POLICY=ed25519_sig (with SANDBOX_CALLER_ED25519_PUBKEY) or SANDBOX_AUTH_MODE=cloud_run_iam|cloud_run_gfe_zero_egress (with SANDBOX_OIDC_AUDIENCE and SANDBOX_ALLOWED_CALLER_SA) is required"
                     .to_string(),
             )),
             Self::CloudRunIam(verifier) => {
@@ -721,6 +774,45 @@ impl SandboxAuthPolicy {
                 verify_gfe_forwarded_oidc_token(token, expected_audience, allowed_caller_sa)
                     .map_err(|reason| (StatusCode::UNAUTHORIZED, "unauthorized", reason))
             }
+            Self::Ed25519Sig(verifying_key) => {
+                if body.is_empty() {
+                    if headers.contains_key(axum::http::header::TRANSFER_ENCODING) {
+                        return Err((
+                            StatusCode::UNAUTHORIZED,
+                            "unauthorized",
+                            "unexpected Transfer-Encoding on bodyless signed sandbox request"
+                                .to_string(),
+                        ));
+                    }
+                    if let Some(cl) = headers.get(axum::http::header::CONTENT_LENGTH) {
+                        let parsed_len = cl
+                            .to_str()
+                            .ok()
+                            .and_then(|s| s.trim().parse::<u64>().ok());
+                        if parsed_len != Some(0) {
+                            return Err((
+                                StatusCode::UNAUTHORIZED,
+                                "unauthorized",
+                                "unexpected non-zero Content-Length on bodyless signed sandbox request"
+                                    .to_string(),
+                            ));
+                        }
+                    }
+                }
+                let path_and_query = uri
+                    .path_and_query()
+                    .map(|pq| pq.as_str())
+                    .unwrap_or("/");
+                crate::auth::verify_request_headers(
+                    verifying_key,
+                    method.as_str(),
+                    path_and_query,
+                    body,
+                    headers,
+                    crate::auth::current_unix_secs(),
+                )
+                .map_err(|reason| (StatusCode::UNAUTHORIZED, "unauthorized", reason))
+            }
         }
     }
 }
@@ -736,14 +828,15 @@ pub fn validate_startup_config(
 ) -> anyhow::Result<()> {
     match auth {
         SandboxAuthPolicy::FailClosed => anyhow::bail!(
-            "refusing to start: SANDBOX_AUTH_MODE=cloud_run_iam or cloud_run_gfe_zero_egress (with SANDBOX_OIDC_AUDIENCE and SANDBOX_ALLOWED_CALLER_SA) is required"
+            "refusing to start: SANDBOX_AUTH_POLICY=ed25519_sig (with SANDBOX_CALLER_ED25519_PUBKEY) or SANDBOX_AUTH_MODE=cloud_run_iam|cloud_run_gfe_zero_egress (with SANDBOX_OIDC_AUDIENCE and SANDBOX_ALLOWED_CALLER_SA) is required"
         ),
         SandboxAuthPolicy::Disabled if !bind_addr.ip().is_loopback() => anyhow::bail!(
             "refusing to start: SANDBOX_ALLOW_INSECURE_NO_AUTH=1 (Disabled auth) is only permitted on loopback bind addresses (127.0.0.1 / ::1), refusing to bind on {bind_addr}"
         ),
         SandboxAuthPolicy::Disabled
         | SandboxAuthPolicy::CloudRunIam(_)
-        | SandboxAuthPolicy::CloudRunGfeZeroEgress { .. } => Ok(()),
+        | SandboxAuthPolicy::CloudRunGfeZeroEgress { .. }
+        | SandboxAuthPolicy::Ed25519Sig(_) => Ok(()),
     }
 }
 
@@ -817,10 +910,16 @@ async fn health_handler() -> Json<HealthResponse> {
 
 async fn ws_run_handler(
     State(state): State<AppState>,
+    method: axum::http::Method,
+    uri: axum::http::Uri,
     headers: axum::http::HeaderMap,
     ws: Result<WebSocketUpgrade, axum::extract::ws::rejection::WebSocketUpgradeRejection>,
 ) -> impl IntoResponse {
-    if let Err((status, code, reason)) = state.auth_policy.verify_headers(&headers).await {
+    if let Err((status, code, reason)) = state
+        .auth_policy
+        .verify_request(&method, &uri, &headers, &[])
+        .await
+    {
         warn!(%status, code, reason = %reason, "rejected mcp-code-sandbox /v1/run caller");
         return (
             status,
@@ -1580,5 +1679,197 @@ mod auth_tests {
                 "cloud_run_gfe_zero_egress must reject `{case_name}`"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn p1_01_ed25519_sig_policy_env_resolution_and_full_verification_matrix() {
+        use base64::Engine as _;
+        use ed25519_dalek::SigningKey;
+
+        let signing_key = SigningKey::from_bytes(&[0x33u8; 32]);
+        let verifying_key = signing_key.verifying_key();
+        let pub_hex = hex::encode(verifying_key.to_bytes());
+        let pub_b64 = base64::engine::general_purpose::STANDARD.encode(verifying_key.to_bytes());
+        let wrong_key = SigningKey::from_bytes(&[0x77u8; 32]);
+
+        // 1. Fails closed if SANDBOX_CALLER_ED25519_PUBKEY is missing or malformed.
+        assert!(matches!(
+            policy_from_pairs(&[("SANDBOX_AUTH_POLICY", "ed25519_sig")]),
+            SandboxAuthPolicy::FailClosed
+        ));
+        assert!(matches!(
+            policy_from_pairs(&[
+                ("SANDBOX_AUTH_POLICY", "ed25519_sig"),
+                ("SANDBOX_CALLER_ED25519_PUBKEY", "not-valid-key"),
+            ]),
+            SandboxAuthPolicy::FailClosed
+        ));
+
+        // 2. Resolves with hex or base64 pubkey under SANDBOX_AUTH_POLICY (and SANDBOX_AUTH_MODE),
+        //    with zero K_SERVICE requirement and passes 0.0.0.0 startup validation.
+        let policy_hex = policy_from_pairs(&[
+            ("SANDBOX_AUTH_POLICY", "ed25519_sig"),
+            ("SANDBOX_CALLER_ED25519_PUBKEY", &pub_hex),
+        ]);
+        let policy_b64 = policy_from_pairs(&[
+            ("SANDBOX_AUTH_MODE", "ed25519_sig"),
+            ("SANDBOX_CALLER_ED25519_PUBKEY", &pub_b64),
+        ]);
+        assert!(matches!(policy_hex, SandboxAuthPolicy::Ed25519Sig(_)));
+        assert!(matches!(policy_b64, SandboxAuthPolicy::Ed25519Sig(_)));
+        assert!(policy_hex.is_enforced());
+        assert!(validate_startup_config(&policy_hex, "0.0.0.0:8080".parse().unwrap()).is_ok());
+
+        // 3. Direct verify_request matrix: valid body, tampered body, tampered path, expired >60s,
+        //    future >60s, wrong pubkey, missing headers.
+        let now = crate::auth::current_unix_secs();
+        let body = br#"{"op":"execute","script":"return 7;"}"#;
+        let uri: axum::http::Uri = "/v1/execute?lane=priority".parse().unwrap();
+        let mut valid_headers = HeaderMap::new();
+        crate::auth::attach_signature_headers(
+            &mut valid_headers,
+            &signing_key,
+            "POST",
+            "/v1/execute?lane=priority",
+            body,
+            now,
+        )
+        .unwrap();
+        assert!(policy_hex
+            .verify_request(&axum::http::Method::POST, &uri, &valid_headers, body)
+            .await
+            .is_ok());
+        assert!(policy_b64
+            .verify_request(&axum::http::Method::POST, &uri, &valid_headers, body)
+            .await
+            .is_ok());
+
+        // Tampered body -> 401
+        let err = policy_hex
+            .verify_request(
+                &axum::http::Method::POST,
+                &uri,
+                &valid_headers,
+                br#"{"op":"execute","script":"return 8;"}"#,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+
+        // Tampered path -> 401
+        let tampered_uri: axum::http::Uri = "/v1/execute?lane=shared".parse().unwrap();
+        let err = policy_hex
+            .verify_request(
+                &axum::http::Method::POST,
+                &tampered_uri,
+                &valid_headers,
+                body,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+
+        // Expired timestamp (>60s old) & far-future (>60s ahead) -> 401
+        for skewed_ts in [now.saturating_sub(61), now.saturating_add(61)] {
+            let mut skewed_headers = HeaderMap::new();
+            crate::auth::attach_signature_headers(
+                &mut skewed_headers,
+                &signing_key,
+                "POST",
+                "/v1/execute?lane=priority",
+                body,
+                skewed_ts,
+            )
+            .unwrap();
+            let err = policy_hex
+                .verify_request(&axum::http::Method::POST, &uri, &skewed_headers, body)
+                .await
+                .unwrap_err();
+            assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+        }
+
+        // Wrong pubkey -> 401
+        let wrong_policy = SandboxAuthPolicy::from_verifying_key(wrong_key.verifying_key());
+        let err = wrong_policy
+            .verify_request(&axum::http::Method::POST, &uri, &valid_headers, body)
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+
+        // Missing headers -> 401
+        let err = policy_hex
+            .verify_request(&axum::http::Method::POST, &uri, &HeaderMap::new(), body)
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::UNAUTHORIZED);
+
+        // 4. Live Axum HTTP /v1/run verification: missing, wrong key, expired, tampered query -> 401;
+        //    valid signed GET /v1/run passes auth (reaches WebSocket upgrade check -> 400/426, NOT 401!).
+        let engine = SandboxEngine::new().expect("engine");
+        let state = AppState::new(engine, DEFAULT_MAX_CONCURRENT_RUNS).with_auth_policy(policy_hex);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let http = reqwest::Client::new();
+
+        // Missing headers -> 401
+        let resp = http
+            .get(format!("http://{addr}/v1/run"))
+            .send()
+            .await
+            .expect("missing hdrs");
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Wrong signing key -> 401
+        let (ts_bad, sig_bad) = crate::auth::sign_request(&wrong_key, "GET", "/v1/run", &[], now);
+        let resp = http
+            .get(format!("http://{addr}/v1/run"))
+            .header("X-Sandbox-Timestamp", ts_bad)
+            .header("X-Sandbox-Signature", sig_bad)
+            .send()
+            .await
+            .expect("wrong key");
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Expired timestamp (>60s) -> 401
+        let (ts_old, sig_old) =
+            crate::auth::sign_request(&signing_key, "GET", "/v1/run", &[], now.saturating_sub(75));
+        let resp = http
+            .get(format!("http://{addr}/v1/run"))
+            .header("X-Sandbox-Timestamp", ts_old)
+            .header("X-Sandbox-Signature", sig_old)
+            .send()
+            .await
+            .expect("expired");
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Tampered path/query (signed for /v1/run, sent to /v1/run?tamper=1) -> 401
+        let (ts_ok, sig_ok) = crate::auth::sign_request(&signing_key, "GET", "/v1/run", &[], now);
+        let resp = http
+            .get(format!("http://{addr}/v1/run?tamper=1"))
+            .header("X-Sandbox-Timestamp", &ts_ok)
+            .header("X-Sandbox-Signature", &sig_ok)
+            .send()
+            .await
+            .expect("tampered query");
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Valid signature passes auth (returns WS upgrade rejection 400/426, NOT 401/503).
+        let resp = http
+            .get(format!("http://{addr}/v1/run"))
+            .header("X-Sandbox-Timestamp", &ts_ok)
+            .header("X-Sandbox-Signature", &sig_ok)
+            .send()
+            .await
+            .expect("valid sig non-ws");
+        assert_ne!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_ne!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        handle.abort();
     }
 }
