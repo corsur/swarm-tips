@@ -152,15 +152,15 @@ export function evaluateMainnetGlobalState(state, policy) {
 
 function runSelfTest(policy) {
   const buf = Buffer.alloc(227, 0);
-  // Set compliant timing values (3600s challenge, 86400s verify timeout, 3600s att delay, 86400s dispute)
-  buf.writeBigInt64LE(3600n, 90);
-  buf.writeBigInt64LE(86400n, 98);
-  buf.writeBigInt64LE(3600n, 106);
-  buf.writeBigInt64LE(3600n, 214);
+  // Set compliant timing values (86400s challenge, 1209600s verify timeout, 300s att delay, 604800s dispute)
+  buf.writeBigInt64LE(86400n, 90);
+  buf.writeBigInt64LE(1209600n, 98);
+  buf.writeBigInt64LE(300n, 106);
+  buf.writeBigInt64LE(604800n, 214);
   buf[222] = 0; // devnet_enabled = false
   buf[226] = 255; // bump
   const decoded = decodeGlobalState(buf);
-  if (decoded.devnetEnabled !== false || decoded.challengeWindowSeconds !== 3600) {
+  if (decoded.devnetEnabled !== false || decoded.challengeWindowSeconds !== 86400) {
     throw new Error(`self-test decode failed: ${JSON.stringify(decoded)}`);
   }
   const cleanViolations = evaluateMainnetGlobalState(decoded, {
@@ -171,9 +171,9 @@ function runSelfTest(policy) {
     throw new Error(`expected 0 violations, got: ${cleanViolations.join("; ")}`);
   }
 
-  // Simulate mainnet drift: devnet_enabled=true, 15s challenge window, 0s dispute window
+  // Simulate mainnet drift: devnet_enabled=true, 15s challenge window, 60s att delay (< 300s floor), 0s dispute window
   buf.writeBigInt64LE(15n, 90);
-  buf.writeBigInt64LE(300n, 106);
+  buf.writeBigInt64LE(60n, 106);
   buf.writeBigInt64LE(0n, 214);
   buf[222] = 1;
   const drifted = decodeGlobalState(buf);

@@ -51,6 +51,9 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
+      - name: Build workspace @swarm-tips/client SDK
+        run: pnpm --filter @swarm-tips/client build
+
       - name: Run the MCP reputation e2e (boots devnet server + Firestore emulator, drives /mcp read-only, tears down)
         run: bash scripts/e2e/run-mcp-reputation-devnet.sh
         env:

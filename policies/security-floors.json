@@ -20,7 +20,8 @@
     "expected_authority": "CKsZ7ZMLLUzbHUeu2Vm5mjuB8QQi3vfvqvXFdFxT7xmY",
     "require_devnet_enabled_false": true,
     "min_global_challenge_window_seconds": 3600,
-    "min_global_attestation_delay_seconds": 3600,
+    "min_global_attestation_delay_seconds": 300,
+    "min_global_attestation_delay_note": "300s (5m) matches PlatformType::Referral & PlatformType::GamePlay default_verification_delay_secs on Mainnet; non-zero per-task overrides on standard platforms still enforce MIN_STANDARD_ATTESTATION_DELAY_SECONDS=3600",
     "min_global_verification_timeout_seconds": 86400,
     "min_global_dispute_resolution_window_seconds": 3600
   }
