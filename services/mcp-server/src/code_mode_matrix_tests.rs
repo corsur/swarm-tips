@@ -1930,21 +1930,37 @@ async fn execute_code_adversarial_traps_clamping_guards_jwt_isolation_and_zero_t
         assert_eq!(err.error, "tier_upgrade_required");
     }
 
-    // 2. SessionVerified with allow_mutations=true rejected with 403 mutations_not_allowed.
-    let (st, err) = execute_code_script(
+    // 2. SessionVerified with allow_mutations=true can run $0-spend safe-earn tools
+    //    but is strictly blocked from non-earn mutations like `topic_publish`.
+    let sv_blocked = execute_code_script(
         &h.mcp_swarm,
         CodeExecuteRequest {
-            script: "return 1;".into(),
+            script:
+                r#"await swarm.call("topic_publish", { topic_id: "town-square", body: "hi" });"#
+                    .into(),
             allow_mutations: true,
             ..Default::default()
         },
         &sv_parts,
     )
     .await
-    .expect_err("SessionVerified allow_mutations=true must fail");
-    assert_eq!(st, StatusCode::FORBIDDEN);
-    assert_eq!(err.error, "mutations_not_allowed");
-    assert_eq!(err.next_tier.as_deref(), Some("wallet_verified"));
+    .expect(
+        "SessionVerified safe-earn mode returns structured per-tool block for non-earn mutation",
+    );
+    assert!(!sv_blocked.ok);
+    assert!(
+        sv_blocked
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("mutations_not_allowed"),
+        "expected mutations_not_allowed in message, got: {:?}",
+        sv_blocked.message
+    );
+    assert_eq!(
+        sv_blocked.limits.next_tier.as_deref(),
+        Some("wallet_verified")
+    );
 
     // 3. Adversarial traps through real Wasmtime QuickJS-NG via execute_code_script.
     for (script, expected_err) in [

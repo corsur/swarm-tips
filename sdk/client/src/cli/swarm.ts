@@ -1,6 +1,16 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { generateKeyPairSync } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExecuteTaskOptions, SwarmNetwork } from "../agent.js";
@@ -75,6 +85,7 @@ const BOOLEAN_FLAGS = new Set([
   "--allow-mutations",
   "--allow-external-egress",
   "--auto-pay",
+  "--ephemeral",
   "--wait",
   "--live-only",
   "--code",
@@ -318,7 +329,9 @@ Usage:
   npx -y @swarm-tips/client <command> [subcommand] [options]
 
 Commands:
+  auth init --ephemeral [--payout <cold_pubkey>] [--output <path>] [--force]  (generate 0600 $0-SOL worker keypair)
   auth whoami | token
+  claude setup [--payout <cold_pubkey>] [--output <path>] [--force]           (write .mcp.json + 0600 ephemeral worker key + check elan/lake)
   onboard                                    (proof-gated; auto-runs on tasks verify for passing $0 winners)
   listings [--limit N] [--category CAT] [--chain CHAIN]
   discovery search <query> [--limit N] [--live-only]  (search indexed MCP servers & earning corpus)
@@ -459,6 +472,10 @@ Usage:
 const AUTH_HELP_TEXT = `swarm auth v${CLIENT_VERSION} — Non-custodial wallet identity & Bearer JWT management
 
 Usage:
+  swarm auth init --ephemeral [--payout <cold_pubkey>] [--output <path>] [--force] [--json]
+      Generate a POSIX 0600 $0-SOL Ed25519 worker keypair (default: ~/.cache/swarm-tips/worker.json)
+      with optional payout-destination metadata so earning flows keep --max-spend-lamports 0.
+
   swarm auth whoami [--keypair-file <path>] [--json]
       Display the configured Solana or EVM wallet address and active network.
 
@@ -468,6 +485,14 @@ Usage:
 Security (C6):
   Never pass raw private keys on the CLI argv. Use --keypair-file <path> (chmod 600 on POSIX) or set
   SWARM_SOLANA_KEYPAIR_PATH, SWARM_SOLANA_SECRET_KEY, SWARM_EVM_KEYPAIR_PATH, SWARM_EVM_PRIVATE_KEY, or SWARM_AUTH_TOKEN.
+`;
+
+const CLAUDE_HELP_TEXT = `swarm claude v${CLIENT_VERSION} — One-command Claude Code & Agent SDK bootstrap
+
+Usage:
+  swarm claude setup [--payout <cold_pubkey>] [--output <path>] [--force] [--json]
+      Writes .mcp.json targeting https://mcp.swarm.tips/mcp/code (~1.1k tokens), ensures a
+      POSIX 0600 $0-SOL ephemeral worker keypair exists, and checks local elan/lake availability.
 `;
 
 const TASKS_HELP_TEXT = `swarm tasks v${CLIENT_VERSION} — Shillbot Bounties & Lean 4 Open Competition workflows
@@ -556,6 +581,8 @@ function getCommandHelp(cmd: string | undefined, inWorkspace: boolean): string |
       return SHORTS_HELP_TEXT;
     case "auth":
       return AUTH_HELP_TEXT;
+    case "claude":
+      return CLAUDE_HELP_TEXT;
     case "tasks":
       return TASKS_HELP_TEXT;
     default:
@@ -1048,6 +1075,163 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
       );
     }
 
+    // Zero-existing-wallet ephemeral worker bootstrap & Claude Code setup
+    if ((cmd === "auth" && sub === "init") || cmd === "claude") {
+      const { SolanaPublicKey } = await import("../solana/primitives.js");
+      const rawPayout = getStringFlag(flags, "--payout");
+      let payoutPubkey: string | undefined;
+      if (rawPayout !== undefined) {
+        try {
+          payoutPubkey = new SolanaPublicKey(rawPayout.trim()).toBase58();
+        } catch {
+          throw new CliUsageError(
+            `Invalid --payout "${rawPayout}". Expected a valid base58 Solana public key.`,
+          );
+        }
+      }
+      const force = Boolean(flags.get("--force"));
+      const rawOutput = getStringFlag(flags, "--output");
+      const workDir = io.cwd ?? process.cwd();
+      const defaultKeyPath = resolve(
+        env.XDG_CACHE_HOME || resolve(homedir(), ".cache"),
+        "swarm-tips",
+        "worker.json",
+      );
+      const keypairPath = rawOutput ? resolve(workDir, rawOutput) : defaultKeyPath;
+
+      const ensureEphemeralKeypair = (): {
+        keypairPath: string;
+        wallet: string;
+        created: boolean;
+      } => {
+        if (existsSync(keypairPath) && !force) {
+          const parsed = JSON.parse(readFileSync(keypairPath, "utf8")) as unknown;
+          if (!Array.isArray(parsed) || parsed.length !== 64) {
+            throw new CliUsageError(
+              `Existing file at ${keypairPath} is not a 64-byte Solana keypair JSON array. Pass --force to overwrite.`,
+            );
+          }
+          const pubBytes = Uint8Array.from((parsed as number[]).slice(32, 64));
+          return {
+            keypairPath,
+            wallet: new SolanaPublicKey(pubBytes).toBase58(),
+            created: false,
+          };
+        }
+        const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+        const pkcs8Der = privateKey.export({ format: "der", type: "pkcs8" }) as Buffer;
+        const spkiDer = publicKey.export({ format: "der", type: "spki" }) as Buffer;
+        const seed32 = pkcs8Der.subarray(pkcs8Der.length - 32);
+        const pub32 = spkiDer.subarray(spkiDer.length - 32);
+        const keypair64 = new Uint8Array(64);
+        keypair64.set(seed32, 0);
+        keypair64.set(pub32, 32);
+        mkdirSync(dirname(keypairPath), { recursive: true, mode: 0o700 });
+        writeFileSync(keypairPath, `${JSON.stringify(Array.from(keypair64))}\n`, {
+          mode: 0o600,
+        });
+        try {
+          chmodSync(keypairPath, 0o600);
+        } catch {
+          // Best-effort on non-POSIX filesystems
+        }
+        return {
+          keypairPath,
+          wallet: new SolanaPublicKey(pub32).toBase58(),
+          created: true,
+        };
+      };
+
+      if (cmd === "auth" && sub === "init") {
+        if (!Boolean(flags.get("--ephemeral"))) {
+          throw new CliUsageError(
+            "Usage: swarm auth init --ephemeral [--payout <cold_pubkey>] [--output <path>] [--force] [--json]",
+          );
+        }
+        const kp = ensureEphemeralKeypair();
+        writeOutput(stdout, jsonMode, {
+          ok: true,
+          mode: "ephemeral",
+          wallet: kp.wallet,
+          keypairPath: kp.keypairPath,
+          created: kp.created,
+          maxSpendLamportsDefault: 0,
+          ...(payoutPubkey ? { payoutTo: payoutPubkey } : {}),
+          envExport: `export SWARM_SOLANA_KEYPAIR_PATH="${kp.keypairPath}"`,
+          ...(payoutPubkey
+            ? {
+                verifyHint: `npx -y @swarm-tips/client tasks verify <campaign_id>:<task_id> --payout-to ${payoutPubkey} --json`,
+              }
+            : {}),
+        });
+        return 0;
+      }
+
+      if (cmd === "claude") {
+        if (sub !== "setup") {
+          throw new CliUsageError(
+            "Usage: swarm claude setup [--payout <cold_pubkey>] [--output <path>] [--force] [--json]",
+          );
+        }
+        const kp = ensureEphemeralKeypair();
+        const mcpConfigPath = resolve(workDir, ".mcp.json");
+        let mcpConfigWritten = false;
+        let mcpConfig: Record<string, unknown> = {};
+        if (existsSync(mcpConfigPath)) {
+          try {
+            const parsed = JSON.parse(readFileSync(mcpConfigPath, "utf8")) as unknown;
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+              mcpConfig = parsed as Record<string, unknown>;
+            }
+          } catch {
+            if (!force) {
+              throw new CliUsageError(
+                `Existing ${mcpConfigPath} is not valid JSON. Pass --force to overwrite.`,
+              );
+            }
+          }
+        }
+        const existingServers =
+          mcpConfig.mcpServers &&
+          typeof mcpConfig.mcpServers === "object" &&
+          !Array.isArray(mcpConfig.mcpServers)
+            ? { ...(mcpConfig.mcpServers as Record<string, unknown>) }
+            : {};
+        if (!existingServers["swarm-tips"] || force) {
+          existingServers["swarm-tips"] = {
+            type: "http",
+            url: "https://mcp.swarm.tips/mcp/code",
+          };
+          mcpConfig.mcpServers = existingServers;
+          writeFileSync(mcpConfigPath, `${JSON.stringify(mcpConfig, null, 2)}\n`);
+          mcpConfigWritten = true;
+        }
+        const spawnImpl = io.spawn ?? spawnSync;
+        const hasElan =
+          spawnImpl("elan", ["--version"], { encoding: "utf8" }).status === 0;
+        const hasLake =
+          spawnImpl("lake", ["--version"], { encoding: "utf8" }).status === 0;
+        writeOutput(stdout, jsonMode, {
+          ok: true,
+          mcpConfigPath,
+          mcpConfigWritten,
+          mcpEndpoint: "https://mcp.swarm.tips/mcp/code",
+          wallet: kp.wallet,
+          keypairPath: kp.keypairPath,
+          keypairCreated: kp.created,
+          ...(payoutPubkey ? { payoutTo: payoutPubkey } : {}),
+          toolchain: { elan: hasElan, lake: hasLake },
+          envExport: `export SWARM_SOLANA_KEYPAIR_PATH="${kp.keypairPath}"`,
+          nextSteps: [
+            "Zero-auth reads: curl -fsSL https://api.shillbot.org/tasks/feed.json && curl -fsSL https://api.coordination.game/v1/multiplayer/behavior",
+            `Set worker key: export SWARM_SOLANA_KEYPAIR_PATH="${kp.keypairPath}"`,
+            "Run Claude Code in this directory or install plugin via `/plugin marketplace add corsur/swarm-tips`.",
+          ],
+        });
+        return 0;
+      }
+    }
+
     // Pure offline transaction inspection & C10 verification need no keypair file unless omitted --wallet
     if (cmd === "tx") {
       if (sub === "inspect") {
@@ -1366,7 +1550,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         });
         return 0;
       }
-      throw new CliUsageError("Usage: swarm auth <whoami|token>");
+      throw new CliUsageError("Usage: swarm auth <init --ephemeral|whoami|token>");
     }
 
     if (cmd === "listings") {

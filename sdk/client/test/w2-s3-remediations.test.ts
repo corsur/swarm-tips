@@ -639,9 +639,14 @@ describe("Wave-2 S3 Security & Protocol Remediations", () => {
       );
       expect(clientPkg.keywords).toEqual([
         "mcp",
+        "mcp-server",
+        "claude",
+        "claude-code",
+        "anthropic",
         "ai-agents",
         "lean4",
         "formal-verification",
+        "dilemma-table",
         "solana",
         "evm",
         "x402",

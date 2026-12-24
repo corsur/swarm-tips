@@ -125,10 +125,12 @@ pub const EXECUTE_CODE_BLOCKED_TOOLS: &[&str] = &[
     "game_submit_tx",
 ];
 
-/// Safe `Economics::Earn` mutation tools that ONLY submit off-chain attempts or build
-/// unsigned transactions (local signing + `shillbot_submit_tx` broadcast stay outside
-/// `execute_code`). Permitted when `allow_mutations = true` (`P0-10` / `P2-09`).
+/// Safe `Economics::Earn` / `$0`-spend preflight mutation tools that ONLY run off-chain
+/// checks/attempts or build unsigned transactions (local signing + `shillbot_submit_tx`
+/// broadcast stay outside `execute_code`). Permitted when `allow_mutations = true`
+/// for `session_verified`+ (`P0-10` / `P2-09`).
 pub const EXECUTE_CODE_SAFE_EARN_MUTATION_TOOLS: &[&str] = &[
+    "shillbot_preflight_task",
     "shillbot_submit_work",
     "shillbot_verify_task",
     "shillbot_finalize_task",
@@ -359,6 +361,7 @@ pub struct CodeModeTierQuota {
     pub batch_ip_ceiling_per_min: Option<usize>,
     pub execute_allowed: bool,
     pub execute_allow_mutations: bool,
+    pub execute_allow_safe_earn_mutations: bool,
     pub execute_max_tool_calls: usize,
     pub execute_per_min: usize,
     pub execute_priority_slot: bool,
@@ -380,6 +383,7 @@ pub const CODE_MODE_TIER_QUOTAS: [CodeModeTierQuota; 4] = [
         batch_ip_ceiling_per_min: Some(10),
         execute_allowed: false,
         execute_allow_mutations: false,
+        execute_allow_safe_earn_mutations: false,
         execute_max_tool_calls: 0,
         execute_per_min: 0,
         execute_priority_slot: false,
@@ -393,6 +397,7 @@ pub const CODE_MODE_TIER_QUOTAS: [CodeModeTierQuota; 4] = [
         batch_ip_ceiling_per_min: Some(20),
         execute_allowed: true,
         execute_allow_mutations: false,
+        execute_allow_safe_earn_mutations: true,
         execute_max_tool_calls: 8,
         execute_per_min: 10,
         execute_priority_slot: false,
@@ -406,6 +411,7 @@ pub const CODE_MODE_TIER_QUOTAS: [CodeModeTierQuota; 4] = [
         batch_ip_ceiling_per_min: Some(120),
         execute_allowed: true,
         execute_allow_mutations: true,
+        execute_allow_safe_earn_mutations: true,
         execute_max_tool_calls: 15,
         execute_per_min: 20,
         execute_priority_slot: false,
@@ -419,6 +425,7 @@ pub const CODE_MODE_TIER_QUOTAS: [CodeModeTierQuota; 4] = [
         batch_ip_ceiling_per_min: None,
         execute_allowed: true,
         execute_allow_mutations: true,
+        execute_allow_safe_earn_mutations: true,
         execute_max_tool_calls: 15,
         execute_per_min: 30,
         execute_priority_slot: true,
@@ -471,6 +478,8 @@ pub struct CodeModeCallerLimits {
     pub batch_per_min: usize,
     pub execute_allowed: bool,
     pub execute_allow_mutations: bool,
+    #[serde(default)]
+    pub execute_allow_safe_earn_mutations: bool,
     pub execute_max_tool_calls: usize,
     pub execute_per_min: usize,
     pub execute_priority_slot: bool,
@@ -493,6 +502,7 @@ impl CodeModeCallerLimits {
             batch_per_min: q.batch_per_min,
             execute_allowed: q.execute_allowed,
             execute_allow_mutations: q.execute_allow_mutations,
+            execute_allow_safe_earn_mutations: q.execute_allow_safe_earn_mutations,
             execute_max_tool_calls: q.execute_max_tool_calls,
             execute_per_min: q.execute_per_min,
             execute_priority_slot: q.execute_priority_slot,
@@ -2189,6 +2199,7 @@ pub fn render_surface_dts(surface: Surface, show_testnet: bool) -> String {
     out.push_str("  batch_per_min: number;\n");
     out.push_str("  execute_allowed: boolean;\n");
     out.push_str("  execute_allow_mutations: boolean;\n");
+    out.push_str("  execute_allow_safe_earn_mutations: boolean;\n");
     out.push_str("  execute_max_tool_calls: number;\n");
     out.push_str("  execute_per_min: number;\n");
     out.push_str("  execute_priority_slot: boolean;\n");
@@ -3305,14 +3316,17 @@ pub(crate) async fn execute_code_script(
             ),
         ));
     }
-    if req.allow_mutations && !quota.execute_allow_mutations {
+    if req.allow_mutations
+        && !quota.execute_allow_mutations
+        && !quota.execute_allow_safe_earn_mutations
+    {
         return Err((
             StatusCode::FORBIDDEN,
             CodeModeQuotaError::from_tier(
                 tier,
                 "mutations_not_allowed",
                 format!(
-                    "allow_mutations=true is not permitted for tier `{}` (requires wallet_verified or reputable).",
+                    "allow_mutations=true is not permitted for tier `{}` (requires session_verified for $0-spend safe earning tools or wallet_verified/reputable for general mutations).",
                     quota.tier
                 ),
                 false,
@@ -4028,6 +4042,12 @@ pub(crate) async fn execute_code_script(
                     let is_safe_earn_mutation =
                         is_mutation && EXECUTE_CODE_SAFE_EARN_MUTATION_TOOLS.contains(&trimmed.as_str());
                     let is_other_mutation = is_mutation && !is_safe_earn_mutation;
+                    if is_other_mutation && !quota.execute_allow_mutations {
+                        return Err(format!(
+                            "mutations_not_allowed: non-earn mutation `{trimmed}` requires wallet_verified or reputable (tier `{}` only permits $0-spend safe earning tools: shillbot_preflight_task, shillbot_submit_work, shillbot_verify_task, shillbot_finalize_task)",
+                            quota.tier
+                        ));
+                    }
                     let is_task_discovery = TASK_DISCOVERY_READ_TOOLS.contains(&trimmed.as_str());
                     let is_known_untrusted = UNTRUSTED_CONTENT_TOOLS.contains(&trimmed.as_str());
                     let is_adversarial_untrusted = is_known_untrusted && !is_task_discovery;
@@ -6195,6 +6215,7 @@ mod tests {
                 batch_ip_ceiling_per_min: Some(10),
                 execute_allowed: false,
                 execute_allow_mutations: false,
+                execute_allow_safe_earn_mutations: false,
                 execute_max_tool_calls: 0,
                 execute_per_min: 0,
                 execute_priority_slot: false,
@@ -6211,6 +6232,7 @@ mod tests {
                 batch_ip_ceiling_per_min: Some(20),
                 execute_allowed: true,
                 execute_allow_mutations: false,
+                execute_allow_safe_earn_mutations: true,
                 execute_max_tool_calls: 8,
                 execute_per_min: 10,
                 execute_priority_slot: false,
@@ -6227,6 +6249,7 @@ mod tests {
                 batch_ip_ceiling_per_min: Some(120),
                 execute_allowed: true,
                 execute_allow_mutations: true,
+                execute_allow_safe_earn_mutations: true,
                 execute_max_tool_calls: 15,
                 execute_per_min: 20,
                 execute_priority_slot: false,
@@ -6243,6 +6266,7 @@ mod tests {
                 batch_ip_ceiling_per_min: None,
                 execute_allowed: true,
                 execute_allow_mutations: true,
+                execute_allow_safe_earn_mutations: true,
                 execute_max_tool_calls: 15,
                 execute_per_min: 30,
                 execute_priority_slot: true,
@@ -6908,13 +6932,16 @@ mod tests {
         assert_eq!(err.current_tier, "unproven");
         assert_eq!(err.next_tier.as_deref(), Some("session_verified"));
 
-        // 2. SessionVerified with allow_mutations=true is blocked with 403 -> wallet_verified
+        // 2. SessionVerified with allow_mutations=true can run $0-spend safe earning tools
+        //    but is strictly blocked from non-earn mutations like `topic_publish`.
         let sess_wallet = "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
         let sess_parts = parts_with_bearer(sess_wallet, secret, "198.51.100.11");
-        let (status, err) = execute_code_script(
+        let resp_blocked = execute_code_script(
             &mcp,
             CodeExecuteRequest {
-                script: "return 1;".into(),
+                script:
+                    r#"await swarm.call("topic_publish", { topic_id: "town-square", body: "hi" });"#
+                        .into(),
                 allow_mutations: true,
                 allow_external_egress: false,
                 max_external_cost_micro_usdc: None,
@@ -6924,10 +6951,18 @@ mod tests {
             &sess_parts,
         )
         .await
-        .expect_err("SessionVerified cannot set allow_mutations=true");
-        assert_eq!(status, StatusCode::FORBIDDEN);
-        assert_eq!(err.error, "mutations_not_allowed");
-        assert_eq!(err.next_tier.as_deref(), Some("wallet_verified"));
+        .expect("script executes and surfaces per-tool mutations_not_allowed error");
+        assert!(
+            !resp_blocked.ok,
+            "SessionVerified must not run non-earn mutation topic_publish"
+        );
+        let msg_text = resp_blocked.message.as_deref().unwrap_or("");
+        assert!(
+            msg_text.contains("mutations_not_allowed"),
+            "expected mutations_not_allowed in sandbox message, got error={:?} message={:?}",
+            resp_blocked.error,
+            resp_blocked.message
+        );
 
         // 3. SessionVerified read-only multi-hop JS runs cleanly on REAL Wasmtime QuickJS-NG
         //    and NEVER forwards caller JWT into sandbox WS upgrade headers!

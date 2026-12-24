@@ -47,7 +47,7 @@ Canonical machine-readable allowlist: [`policies/bounty-scope.json`](../policies
 
 | Component ID | Paths | Notes |
 |---|---|---|
-| `examples` | `examples/neuralese-swarm`, `examples/python-safe-recipe`, `examples/swarm-agent-starter` | Examples and ML companion demos are permanently excluded from cash SOL bug bounties (badge-only provenance weight 0.0). |
+| `examples` | `examples/claude-code-quickstart`, `examples/neuralese-swarm`, `examples/python-safe-recipe`, `examples/swarm-agent-starter` | Examples and ML companion demos are permanently excluded from cash SOL bug bounties (badge-only provenance weight 0.0). |
 | `coordination-game-evm-legacy-v3` | `evm/src/CoordinationGame.sol` | Legacy immutable v3 contract superseded by UUPS CoordinationGameV4; Base & Ethereum Mainnets cut over to CoordinationGameV4. Excluded from cash SOL bug bounties. |
 | `internal-tooling` | `crates/xtask`, `crates/swarm-testkit` | Internal CI/developer tooling and dev-only test helpers are out of scope for cash SOL bounties. |
 

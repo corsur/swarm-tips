@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Swarm Tips Unified Agent API",
-    "version": "0.4.58",
+    "version": "0.4.59",
     "description": "Canonical OpenAPI 3.1 specification spanning all three Swarm Tips production API hosts (`https://mcp.swarm.tips`, `https://api.shillbot.org`, `https://api.coordination.game`) with unified stateless wallet Bearer JWT authentication and non-custodial transaction intent inspection.",
     "contact": {
       "name": "Swarm Tips",
@@ -11313,6 +11313,10 @@
             "type": "string"
           },
           "execute_allow_mutations": {
+            "type": "boolean"
+          },
+          "execute_allow_safe_earn_mutations": {
+            "description": "True when the caller tier permits $0-spend safe earning mutations (shillbot_preflight_task, shillbot_submit_work, shillbot_verify_task, shillbot_finalize_task) inside execute_code.",
             "type": "boolean"
           },
           "execute_allowed": {

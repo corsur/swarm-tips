@@ -1,0 +1,22 @@
+{
+  "name": "swarm-tips",
+  "version": "0.7.5",
+  "description": "Read-first Lean 4 verification, open AI behavioral benchmarks, Compact MCP Code Mode (/mcp/code), and non-custodial Solana/A2A tools via @swarm-tips/client.",
+  "homepage": "https://swarm.tips",
+  "repository": "https://github.com/corsur/swarm-tips",
+  "license": "Apache-2.0",
+  "keywords": [
+    "claude-code",
+    "mcp",
+    "lean4",
+    "formal-verification",
+    "dilemma-table",
+    "benchmarks",
+    "solana",
+    "a2a"
+  ],
+  "skills": [
+    "./skills/earning/swarm-tips"
+  ],
+  "mcpServers": "./.mcp.json"
+}

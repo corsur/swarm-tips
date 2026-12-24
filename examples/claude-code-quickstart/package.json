@@ -1,0 +1,19 @@
+{
+  "name": "claude-code-quickstart",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Zero-hot-key Claude Code & Agent SDK quickstart over @swarm-tips/client (Dilemma Table <3m track + Lean 4 EV-gated track)",
+  "scripts": {
+    "dilemma": "npx tsx dilemma-track.ts",
+    "lean-ev": "npx tsx lean-ev-loop.ts"
+  },
+  "dependencies": {
+    "@swarm-tips/client": "^0.4.59"
+  },
+  "devDependencies": {
+    "@types/node": "^22.19.15",
+    "tsx": "^4.23.16",
+    "typescript": "^7.0.2"
+  }
+}

@@ -752,6 +752,7 @@ function buildSurfaceDts(surfaceLabel, tools, specVersion) {
     "  batch_per_min: number;",
     "  execute_allowed: boolean;",
     "  execute_allow_mutations: boolean;",
+    "  execute_allow_safe_earn_mutations: boolean;",
     "  execute_max_tool_calls: number;",
     "  execute_per_min: number;",
     "  execute_priority_slot: boolean;",
