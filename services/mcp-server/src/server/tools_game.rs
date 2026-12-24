@@ -102,6 +102,69 @@ fn map_staked_join_proxy_error(prefix: &str, err: &crate::errors::McpServiceErro
     McpError::internal_error(format!("{prefix}: {err}"), None)
 }
 
+/// Map `McpServiceError` from `game_api` calls through `to_mcp_error` so upstream
+/// HTTP 400/403/404/409 responses return `-32602` (`invalid_params`) with structured
+/// metadata instead of `-32603` (`internal_error`).
+fn map_game_proxy_error(prefix: &str, err: &crate::errors::McpServiceError) -> McpError {
+    if let crate::errors::McpServiceError::GameApiError(msg) = err {
+        if let Some((http_status, reason)) = crate::proxy::classify_upstream_http_error(msg) {
+            return McpError::invalid_params(
+                format!("{prefix}: {err}"),
+                Some(serde_json::json!({
+                    "error": reason,
+                    "reason": reason,
+                    "http_status": http_status,
+                    "retryable": false,
+                })),
+            );
+        }
+    }
+    if matches!(err, crate::errors::McpServiceError::InvalidInput(_)) {
+        return McpError::invalid_params(format!("{prefix}: {err}"), None);
+    }
+    to_mcp_error(err)
+}
+
+/// Map `anyhow::Error` from `GameSessionManager` so caller/precondition errors
+/// and upstream HTTP 4xx errors return `-32602` (`invalid_params`) rather than
+/// `-32603` (`internal_error`).
+fn map_game_session_error(prefix: &str, err: &anyhow::Error) -> McpError {
+    let msg = err.to_string();
+    if let Some((http_status, reason)) = crate::proxy::classify_upstream_http_error(&msg) {
+        return McpError::invalid_params(
+            format!("{prefix}: {msg}"),
+            Some(serde_json::json!({
+                "error": reason,
+                "reason": reason,
+                "http_status": http_status,
+                "retryable": false,
+            })),
+        );
+    }
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("no session for wallet")
+        || lower.contains("no active game")
+        || lower.contains("no ws sink for wallet")
+        || lower.contains("no commit preimage")
+        || lower.contains("not matched yet")
+        || lower.contains("unknown action")
+        || lower.contains("invalid wallet")
+        || lower.contains("invalid hex")
+        || lower.contains("invalid base64")
+        || lower.contains("not in revealing")
+    {
+        return McpError::invalid_params(
+            format!("{prefix}: {msg}"),
+            Some(serde_json::json!({
+                "error": "invalid_game_state",
+                "reason": "invalid_game_state",
+                "retryable": false,
+            })),
+        );
+    }
+    McpError::internal_error(format!("{prefix}: {msg}"), None)
+}
+
 /// The tournament a game tool defaults to when the caller omits one.
 ///
 /// Reads `chain_registry::active_tournament_id` — never a literal. This was
@@ -563,13 +626,81 @@ impl SwarmTipsMcp {
             .game_api
             .evmgame_status(&address)
             .await
-            .map_err(|e| McpError::internal_error(format!("EVM match status failed: {e}"), None))?;
+            .map_err(|e| map_game_proxy_error("EVM match status failed", &e))?;
 
         Ok(text_result(&serde_json::json!({
             "status": resp.status,
             "match": resp.match_payload,
             "chain": chain,
             "wallet": address.as_str(),
+        })))
+    }
+
+    #[tool(
+        name = "game_evm_staked",
+        description = "[STATE] Notify game-api that both players have staked on-chain (createGame + joinGame) in a same-chain EVM match so the chat relay transitions to BothStaked and unlocks messaging. Requires a registered EVM wallet; pass your match's game_id.",
+        annotations(destructive_hint = true)
+    )]
+    pub(super) async fn game_evm_staked(
+        &self,
+        Parameters(args): Parameters<EvmStakedArgs>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, McpError> {
+        let bound = self.require_verified_bound_wallet(Some(&parts)).await?;
+        let (_chain, address) = bound
+            .to_xchain_native()
+            .ok_or_else(|| invalid_input("registered wallet is not a cross-chain wallet"))?;
+        let _ = decode_0x_fixed::<32>(&args.game_id, "game_id")?;
+
+        let resp = self
+            .state
+            .game_api
+            .evmgame_staked_as(&args.game_id, &address)
+            .await
+            .map_err(|e| map_game_proxy_error("EVM staked signal failed", &e))?;
+
+        Ok(text_result(&resp))
+    }
+
+    #[tool(
+        name = "game_evm_withdraw",
+        description = "[STATE] Build the unsigned non-payable withdraw() call for CoordinationGame on your registered EVM chain to claim accrued pull-payment winnings (`withdrawable[player]`). Sign and submit with your EVM wallet.",
+        annotations(destructive_hint = true)
+    )]
+    pub(super) async fn game_evm_withdraw(
+        &self,
+        Parameters(args): Parameters<EvmWithdrawArgs>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, McpError> {
+        let bound = self.require_verified_bound_wallet(Some(&parts)).await?;
+        let (default_chain, address) = bound
+            .to_xchain_native()
+            .ok_or_else(|| invalid_input("registered wallet is not a cross-chain wallet"))?;
+        let chain = args
+            .chain
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&default_chain)
+            .to_string();
+        if !chain.starts_with("eip155:") {
+            return Err(invalid_input(
+                "game_evm_withdraw is for same-chain EVM play; register an EVM (0x) wallet or pass an eip155:* chain",
+            ));
+        }
+        let contract = resolve_coordination_game_contract(&chain)?;
+        let contract20 = decode_0x_fixed::<20>(&contract, "contract address")?;
+        let call = evm_chain::build_withdraw_parts(contract20);
+        let (to, data, value) = call.to_hex_parts();
+
+        tracing::info!(event = "game_evm_withdraw", wallet = %address, chain = %chain, "built unsigned withdraw");
+        Ok(text_result(&serde_json::json!({
+            "action": "withdraw",
+            "to": to,
+            "data": data,
+            "value_wei": value,
+            "chain": chain,
+            "instructions": "Sign this as an EIP-1559 transaction with your EVM wallet and submit it (value_wei is 0) to withdraw your accrued CoordinationGame balance.",
         })))
     }
 
@@ -593,9 +724,7 @@ impl SwarmTipsMcp {
             .game_api
             .evmgame_committed_as(&args.game_id, &address)
             .await
-            .map_err(|e| {
-                McpError::internal_error(format!("EVM commit signal failed: {e}"), None)
-            })?;
+            .map_err(|e| map_game_proxy_error("EVM commit signal failed", &e))?;
 
         Ok(text_result(&resp))
     }
@@ -700,9 +829,7 @@ impl SwarmTipsMcp {
             .game_api
             .evmgame_committed_as(&args.game_id, &verified_addr)
             .await
-            .map_err(|e| {
-                McpError::internal_error(format!("EVM commit signal failed: {e}"), None)
-            })?;
+            .map_err(|e| map_game_proxy_error("EVM commit signal failed", &e))?;
         if !resp
             .get("both_committed")
             .and_then(|v| v.as_bool())
@@ -741,8 +868,9 @@ impl SwarmTipsMcp {
             "to": to,
             "data": data,
             "value_wei": value,
+            "gas_limit": "350000",
             "chain": chain,
-            "instructions": "Sign this as an EIP-1559 transaction with your EVM wallet and submit it (value_wei is 0). Then read the on-chain result; call withdraw() to realize any winnings.",
+            "instructions": "Sign this as an EIP-1559 transaction with your EVM wallet and submit it (value_wei is 0, pass gas_limit >= 350000 to cover 2nd-revealer _resolve()). Then call game_evm_withdraw to realize any winnings.",
         })))
     }
 
@@ -776,7 +904,7 @@ impl SwarmTipsMcp {
                 } else {
                     ""
                 };
-                McpError::internal_error(format!("Solana funding-tx build failed: {e}{hint}"), None)
+                map_game_proxy_error(&format!("Solana funding-tx build failed{hint}"), &e)
             })?;
 
         Ok(text_result(&serde_json::json!({
@@ -839,7 +967,7 @@ impl SwarmTipsMcp {
             .game_api
             .xqueue_commit(&address, &args.commit, args.poll_handle.as_deref())
             .await
-            .map_err(|e| McpError::internal_error(format!("commit failed: {e}"), None))?;
+            .map_err(|e| map_game_proxy_error("commit failed", &e))?;
         Ok(text_result(&resp))
     }
 
@@ -861,7 +989,7 @@ impl SwarmTipsMcp {
             .game_api
             .xqueue_gameplay(&address, args.poll_handle.as_deref())
             .await
-            .map_err(|e| McpError::internal_error(format!("gameplay status failed: {e}"), None))?;
+            .map_err(|e| map_game_proxy_error("gameplay status failed", &e))?;
         Ok(text_result(&resp))
     }
 
@@ -888,7 +1016,7 @@ impl SwarmTipsMcp {
                 args.poll_handle.as_deref(),
             )
             .await
-            .map_err(|e| McpError::internal_error(format!("sign failed: {e}"), None))?;
+            .map_err(|e| map_game_proxy_error("sign failed", &e))?;
         Ok(text_result(&resp))
     }
 
@@ -915,7 +1043,7 @@ impl SwarmTipsMcp {
             .game_api
             .xqueue_reveal(&address, &args.preimage, args.poll_handle.as_deref())
             .await
-            .map_err(|e| McpError::internal_error(format!("reveal failed: {e}"), None))?;
+            .map_err(|e| map_game_proxy_error("reveal failed", &e))?;
         Ok(text_result(&resp))
     }
 
@@ -967,9 +1095,7 @@ impl SwarmTipsMcp {
             .game_api
             .xqueue_build_sol_refund(&address, match_id, kind, Some(is_mainnet))
             .await
-            .map_err(|e| {
-                McpError::internal_error(format!("Solana refund-tx build failed: {e}"), None)
-            })?;
+            .map_err(|e| map_game_proxy_error("Solana refund-tx build failed", &e))?;
         Ok(text_result(&serde_json::json!({
             "refund": resp,
             "instructions": "Sign the unsigned_tx with your Solana wallet and broadcast via game_submit_tx.",
@@ -1033,7 +1159,7 @@ impl SwarmTipsMcp {
                 } else {
                     ""
                 };
-                McpError::internal_error(format!("Solana lock-tx build failed: {e}{hint}"), None)
+                map_game_proxy_error(&format!("Solana lock-tx build failed{hint}"), &e)
             })?;
         // Flat, matching the description and the sibling build tools — the
         // live spot check found the old {lock: {...}} nesting broke the
@@ -1134,7 +1260,7 @@ impl SwarmTipsMcp {
             .await
             .map_err(|e| {
                 tracing::error!(wallet = %wallet, action = %args.action, error = %e, "game_submit_tx: failed");
-                McpError::internal_error(format!("submit_tx failed: {e}"), None)
+                map_game_session_error("submit_tx failed", &e)
             })?;
 
         tracing::info!(wallet = %wallet, action = %args.action, "game_submit_tx: success");
@@ -1172,7 +1298,7 @@ impl SwarmTipsMcp {
             .game_sessions
             .check_match(&wallet)
             .await
-            .map_err(|e| McpError::internal_error(format!("check_match failed: {e}"), None))?;
+            .map_err(|e| map_game_session_error("check_match failed", &e))?;
 
         Ok(text_result(&status))
     }
@@ -1199,7 +1325,7 @@ impl SwarmTipsMcp {
             .game_sessions
             .send_message(&wallet, &args.text)
             .await
-            .map_err(|e| McpError::internal_error(format!("send_message failed: {e}"), None))?;
+            .map_err(|e| map_game_session_error("send_message failed", &e))?;
 
         let response = serde_json::json!({ "sent": true });
         Ok(text_result(&response))
@@ -1221,7 +1347,7 @@ impl SwarmTipsMcp {
             .game_sessions
             .get_messages(&wallet)
             .await
-            .map_err(|e| McpError::internal_error(format!("get_messages failed: {e}"), None))?;
+            .map_err(|e| map_game_session_error("get_messages failed", &e))?;
 
         let response = serde_json::json!({
             "messages": messages.iter().map(|m| serde_json::json!({ "text": m })).collect::<Vec<_>>(),
@@ -1254,7 +1380,7 @@ impl SwarmTipsMcp {
             .game_sessions
             .build_commit_tx(&wallet, guess)
             .await
-            .map_err(|e| McpError::internal_error(format!("commit_guess failed: {e}"), None))?;
+            .map_err(|e| map_game_session_error("commit_guess failed", &e))?;
 
         let response = serde_json::json!({
             "action": "commit_guess",
@@ -1277,19 +1403,26 @@ impl SwarmTipsMcp {
     ) -> Result<CallToolResult, McpError> {
         let wallet = self.require_verified_game_wallet(Some(&parts)).await?;
 
-        let unsigned_opt = self
+        let outcome = self
             .state
             .game_sessions
             .build_reveal_tx(&wallet)
             .await
-            .map_err(|e| McpError::internal_error(format!("reveal failed: {e}"), None))?;
+            .map_err(|e| map_game_session_error("reveal failed", &e))?;
 
-        match unsigned_opt {
-            None => {
+        match outcome {
+            crate::game_session::RevealTxOutcome::Waiting => {
                 let response = serde_json::json!({ "status": "waiting" });
                 Ok(text_result(&response))
             }
-            Some(unsigned) => {
+            crate::game_session::RevealTxOutcome::AlreadyTerminal(state) => {
+                let response = serde_json::json!({
+                    "status": state.to_ascii_lowercase(),
+                    "state": state,
+                });
+                Ok(text_result(&response))
+            }
+            crate::game_session::RevealTxOutcome::Ready(unsigned) => {
                 let response = serde_json::json!({
                     "action": "reveal_guess",
                     "unsigned_tx": unsigned.transaction_b64,
@@ -1317,7 +1450,7 @@ impl SwarmTipsMcp {
             .game_sessions
             .get_result(&wallet)
             .await
-            .map_err(|e| McpError::internal_error(format!("get_result failed: {e}"), None))?;
+            .map_err(|e| map_game_session_error("get_result failed", &e))?;
 
         Ok(text_result(&result))
     }
@@ -1336,7 +1469,7 @@ where
         .unwrap_or_else(|| default_tournament_id(args.network.as_deref()));
     let unsigned = build_tx(tournament_id, args.network.as_deref())
         .await
-        .map_err(|e| McpError::internal_error(format!("find_match failed: {e}"), None))?;
+        .map_err(|e| map_game_session_error("find_match failed", &e))?;
 
     Ok(serde_json::json!({
         "action": "deposit_stake",
@@ -1364,9 +1497,7 @@ pub(super) async fn execute_xchain_build_settle(
                 args.outcome_signature.as_deref(),
             )
             .await
-            .map_err(|e| {
-                McpError::internal_error(format!("settle signature relay failed: {e}"), None)
-            })?;
+            .map_err(|e| map_game_proxy_error("settle signature relay failed", &e))?;
         let outcome = game_api
             .xqueue_outcome_cosign_with_sigs(
                 address,
@@ -1375,17 +1506,13 @@ pub(super) async fn execute_xchain_build_settle(
                 args.outcome_signature.as_deref(),
             )
             .await
-            .map_err(|e| {
-                McpError::internal_error(format!("outcome cosign fetch failed: {e}"), None)
-            })?;
+            .map_err(|e| map_game_proxy_error("outcome cosign fetch failed", &e))?;
         (outcome, Some(resp))
     } else {
         let outcome = game_api
             .xqueue_outcome_cosign(address, args.poll_handle.as_deref())
             .await
-            .map_err(|e| {
-                McpError::internal_error(format!("outcome cosign fetch failed: {e}"), None)
-            })?;
+            .map_err(|e| map_game_proxy_error("outcome cosign fetch failed", &e))?;
         (outcome, None)
     };
 
@@ -1432,9 +1559,7 @@ pub(super) async fn execute_xchain_build_settle(
             let sol_tx = game_api
                 .xqueue_build_sol_settle(address, args.poll_handle.as_deref(), None)
                 .await
-                .map_err(|e| {
-                    McpError::internal_error(format!("Solana settle-tx build failed: {e}"), None)
-                })?;
+                .map_err(|e| map_game_proxy_error("Solana settle-tx build failed", &e))?;
             body["solana_settle_tx"] = sol_tx;
             "All 6 co-signatures are ready. Sign solana_settle_tx.unsigned_tx with your Solana wallet and broadcast via game_submit_tx with action='settle_xmatch'."
         } else if chain.starts_with("eip155:") {

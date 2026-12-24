@@ -194,9 +194,9 @@ describe("shillbot - disputes", () => {
         assert.isTrue(
           errStr.includes("InvalidTaskState") ||
             errStr.includes("AccountNotInitialized") ||
-            errStr.includes("account does not exist") ||
-            errStr.includes("Error"),
-          `Expected error, got: ${errStr}`
+            errStr.includes("3012") ||
+            errStr.includes("account does not exist"),
+          `Expected InvalidTaskState or AccountNotInitialized, got: ${errStr}`
         );
       }
     });

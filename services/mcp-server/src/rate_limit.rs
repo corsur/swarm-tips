@@ -249,10 +249,6 @@ fn is_exempt_probe_or_preflight(method: &Method, path: &str) -> bool {
     matches!(path, "/health" | "/ready" | "/internal/scaling-metric")
 }
 
-fn is_comms_room_message_write(method: &Method, path: &str) -> bool {
-    *method == Method::POST && path.starts_with("/v1/comms/rooms/") && path.ends_with("/messages")
-}
-
 fn verified_wallet_rate_key(headers: &HeaderMap, jwt_secret: Option<&str>) -> Option<String> {
     let secret = jwt_secret?;
     let raw_auth = headers
@@ -310,12 +306,17 @@ pub async fn enforce_http_rate_limit(
     }
 
     let ip_key = caller_rate_key(req.headers());
-    let wallet_key = if is_comms_room_message_write(method, path) {
+    let is_read = uses_read_or_rpc_bucket(method, path);
+    // Key authenticated write requests by verified wallet principal (paired with
+    // the higher per-IP ceiling below) so multi-agent NAT cohorts do not starve
+    // each other on the 60/min write bucket, while unauthenticated or invalid
+    // Bearer headers remain strictly IP-keyed (`CRIT-05`).
+    let wallet_key = if !is_read {
         verified_wallet_rate_key(req.headers(), limiters.jwt_secret.as_deref())
     } else {
         None
     };
-    let limiter = if uses_read_or_rpc_bucket(method, path) {
+    let limiter = if is_read {
         &limiters.read
     } else {
         &limiters.write
@@ -328,7 +329,7 @@ pub async fn enforce_http_rate_limit(
                 method = %method,
                 path = %path,
                 retry_after_secs,
-                "HTTP comms write rejected by per-IP ceiling"
+                "HTTP authenticated write rejected by per-IP ceiling"
             );
             return too_many_requests_response(retry_after_secs);
         }

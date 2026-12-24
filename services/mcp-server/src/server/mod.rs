@@ -586,6 +586,7 @@ fn with_standard_metadata(mut tool: Tool) -> Tool {
                 | "agent_mute_thread"
                 | "delete_webhook"
                 | "register_webhook"
+                | "topic_delete"
                 | "topic_report"
         ))
     };
@@ -603,6 +604,7 @@ fn with_standard_metadata(mut tool: Tool) -> Tool {
                 | "delete_webhook"
                 | "register_wallet"
                 | "register_webhook"
+                | "topic_delete"
                 | "topic_report"
         ))
     };

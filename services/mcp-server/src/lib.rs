@@ -1089,6 +1089,10 @@ fn build_router(
                 "/internal/topics/report",
                 inbox_http::topics_report_handler(Arc::clone(&inbox_http_state)),
             )
+            .route(
+                "/internal/topics/posts/{topic_id}/{post_id}",
+                inbox_http::topics_delete_handler(Arc::clone(&inbox_http_state)),
+            )
             // W5: Google-A2A JSON-RPC facade over the inbox (message/send,
             // tasks/get, tasks/pushNotificationConfig/set). Translation only —
             // same session guard + inbox chokepoint as the twins (src/a2a.rs).

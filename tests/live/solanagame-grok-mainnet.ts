@@ -296,23 +296,16 @@ async function sessionAuth(
   txSignature: string,
   nonce: string
 ): Promise<string> {
-  let lastErr: unknown;
-  for (let i = 0; i < 12; i++) {
-    try {
-      const r = await api<{ token: string }>("/auth/session", {
-        body: { wallet, tx_signature: txSignature, nonce },
-      });
-      if (r.token) return r.token;
-    } catch (e) {
-      lastErr = e; // tx may not be RPC-visible yet — retry
-    }
-    // 7s, NOT 3s: /auth/session is rate-limited to 10 requests per rolling
-    // 60s per IP, so a 3s cadence (12 tries in ~36s) tripped the limiter on
-    // its own retries and turned a transient tx-visibility lag into a hard
-    // 429 failure (live 2026-08-15). ~8.6 req/min stays under the cap.
-    await sleep(7000);
+  // `game-api` `/auth/session` performs bounded RPC propagation backoff inside
+  // `fetch_transaction`, so a confirmed deposit_stake authenticates in one call
+  // without a client-side 12×7s retry loop.
+  const r = await api<{ token: string }>("/auth/session", {
+    body: { wallet, tx_signature: txSignature, nonce },
+  });
+  if (!r.token) {
+    throw new Error(`session auth returned empty token: ${JSON.stringify(r)}`);
   }
-  throw new Error(`session auth failed: ${String(lastErr)}`);
+  return r.token;
 }
 
 // ---------------------------------------------------------------------------
@@ -467,26 +460,24 @@ async function main() {
     `game-api ${GAME_API} | tournament ${TOURNAMENT_ID} | program ${IDL.address}`
   );
 
-  // Balance gate — need stake + a fee buffer, or bail before touching anything.
-  const balance = await connection.getBalance(human.publicKey);
-  assert(
-    balance >= STAKE_LAMPORTS + 5_000_000,
-    `insufficient balance ${balance} lamports (need >= ${
-      STAKE_LAMPORTS + 5_000_000
-    })`
-  );
-  console.log(`[ok] balance ${(balance / 1e9).toFixed(4)} SOL`);
-
-  // 1) deposit_stake — funds the per-tournament escrow the game will consume.
-  //    Tolerate a leftover escrow from a prior aborted run.
-  // Live stake from GlobalConfig — single source of truth for deposit,
-  // create_game, and the balance floor.
+  // Live stake from GlobalConfig FIRST — single source of truth for deposit,
+  // create_game, and the balance gate.
   const gc: any = await program.account.globalConfig.fetch(globalConfigPda());
   STAKE_LAMPORTS = Number(gc.stakeLamports);
   STAKE = new BN(STAKE_LAMPORTS);
   console.log(
     `[ok] live stake ${(STAKE_LAMPORTS / 1e9).toFixed(6)} SOL (GlobalConfig)`
   );
+
+  // Balance gate — checked AFTER reading live `gc.stakeLamports`.
+  const balanceBefore = await connection.getBalance(human.publicKey);
+  assert(
+    balanceBefore >= STAKE_LAMPORTS + 5_000_000,
+    `insufficient balance ${balanceBefore} lamports (need >= ${
+      STAKE_LAMPORTS + 5_000_000
+    })`
+  );
+  console.log(`[ok] balance ${(balanceBefore / 1e9).toFixed(4)} SOL`);
 
   const authNonce = await authChallenge(wallet);
   let depositSig: string;
@@ -541,10 +532,11 @@ async function main() {
   const token = await sessionAuth(wallet, depositSig, authNonce);
   console.log("[ok] authenticated (session auth)");
 
-  // 3) Connect the matchmaking WebSocket (required before /queue/join, else 428).
+  // 3) Connect the matchmaking WebSocket and await explicit `connected` handshake
+  //    (emitted by game-api immediately after registering in `state.connections`).
   const ws = await MatchWs.connect(GAME_API, token);
-  console.log("[ok] WebSocket connected");
-  await sleep(1500); // let game-api register the connection
+  await ws.waitFor("connected", 15_000);
+  console.log("[ok] WebSocket connected & registered");
 
   try {
     // 4) Join the queue ALONE as a human -> "waiting" -> schedules AI fallback.
@@ -683,7 +675,27 @@ async function main() {
       "matchup_type must be revealed on resolution"
     );
 
-    // Best-effort resolution report (telemetry only; never fails the run).
+    // Compute real on-chain payoff returns and assert exact SOL conservation.
+    const { resolvePayoff } = await import("@swarm-tips/client/coordination-game");
+    const payoff = resolvePayoff({
+      stepCount: 4,
+      matchupType: resolved.matchupType,
+      p1Guess: resolved.p1Guess,
+      p2Guess: resolved.p2Guess,
+      firstCommitter: resolved.firstCommitter,
+      stake: BigInt(STAKE_LAMPORTS),
+    });
+    const balanceAfter = await connection.getBalance(human.publicKey, "confirmed");
+    const actualDelta = BigInt(balanceAfter - balanceBefore);
+    const expectedNet = payoff.p1Return - BigInt(STAKE_LAMPORTS);
+    const maxOverhead = 10_000_000n; // tx fees + initial profile rent
+    assert(
+      actualDelta <= expectedNet && actualDelta >= expectedNet - maxOverhead,
+      `human SOL delta ${actualDelta} outside [${expectedNet - maxOverhead}, ${expectedNet}] ` +
+        `(p1Return=${payoff.p1Return}, stake=${STAKE_LAMPORTS})`
+    );
+
+    // Best-effort resolution report with real realized returns (never 0, 0).
     try {
       await api("/games/resolved", {
         token,
@@ -691,8 +703,8 @@ async function main() {
           game_id: gameId.toNumber(),
           p1_guess: resolved.p1Guess,
           p2_guess: resolved.p2Guess,
-          p1_return: 0,
-          p2_return: 0,
+          p1_return: Number(payoff.p1Return),
+          p2_return: Number(payoff.p2Return),
           matchup_type: resolved.matchupType,
           first_committer: resolved.firstCommitter,
         },

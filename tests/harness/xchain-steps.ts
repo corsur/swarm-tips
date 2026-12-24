@@ -328,6 +328,7 @@ export async function lockMatch(
     signDigest(ctx.bundle.operator, liveDigest),
   ];
 
+  const beforeLock = (await readXmatch(ctx, xmatchPda)).statusLabel;
   await rt.program.methods
     .lockXtranche(toCertArg(cert), liveSigs[2])
     .accountsPartial({
@@ -338,7 +339,8 @@ export async function lockMatch(
     })
     .rpc();
 
-  assertLegalTransition(XCHAIN_GRAPH, "Funded", "Locked");
+  const afterLock = (await readXmatch(ctx, xmatchPda)).statusLabel;
+  assertLegalTransition(XCHAIN_GRAPH, beforeLock, afterLock);
 
   return {
     cert,
@@ -388,6 +390,7 @@ export async function openXclaim(
   m: LockedMatch,
   cp: Checkpoint
 ): Promise<void> {
+  const before = (await readXmatch(ctx, m.xmatchPda)).statusLabel;
   await ctx.rt.program.methods
     .openXclaim(
       toCertArg(m.cert),
@@ -397,7 +400,8 @@ export async function openXclaim(
     )
     .accountsPartial({ xmatch: m.xmatchPda, pool: ctx.poolPda })
     .rpc();
-  assertLegalTransition(XCHAIN_GRAPH, "Locked", "Claiming");
+  const after = (await readXmatch(ctx, m.xmatchPda)).statusLabel;
+  assertLegalTransition(XCHAIN_GRAPH, before, after);
 }
 
 /** supersede_xclaim: a strictly-higher-step checkpoint overrides the claim. */
@@ -406,7 +410,7 @@ export async function supersedeXclaim(
   m: LockedMatch,
   cp: Checkpoint
 ): Promise<void> {
-  const before = (await readXmatch(ctx, m.xmatchPda)).bestStepCount;
+  const beforeState = await readXmatch(ctx, m.xmatchPda);
   await ctx.rt.program.methods
     .supersedeXclaim(
       toCertArg(m.cert),
@@ -415,11 +419,15 @@ export async function supersedeXclaim(
     )
     .accountsPartial({ xmatch: m.xmatchPda })
     .rpc();
-  assertLegalTransition(XCHAIN_GRAPH, "Claiming", "Claiming");
-  const after = (await readXmatch(ctx, m.xmatchPda)).bestStepCount;
-  if (after <= before) {
+  const afterState = await readXmatch(ctx, m.xmatchPda);
+  assertLegalTransition(
+    XCHAIN_GRAPH,
+    beforeState.statusLabel,
+    afterState.statusLabel
+  );
+  if (afterState.bestStepCount <= beforeState.bestStepCount) {
     throw new Error(
-      `supersede did not increase step count (${before} -> ${after})`
+      `supersede did not increase step count (${beforeState.bestStepCount} -> ${afterState.bestStepCount})`
     );
   }
 }
@@ -431,6 +439,7 @@ export async function settleXclaim(
   m: LockedMatch,
   opts: { cranker?: Keypair } = {}
 ): Promise<void> {
+  const before = (await readXmatch(ctx, m.xmatchPda)).statusLabel;
   const config = await ctx.rt.program.account.globalConfig.fetch(
     ctx.globalConfigPda
   );
@@ -451,7 +460,8 @@ export async function settleXclaim(
   } else {
     await b.rpc();
   }
-  assertLegalTransition(XCHAIN_GRAPH, "Claiming", "ClaimSettled");
+  const after = (await readXmatch(ctx, m.xmatchPda)).statusLabel;
+  assertLegalTransition(XCHAIN_GRAPH, before, after);
 }
 
 /** Worst-case claim-window multiplier across open + 4 supersedes + equivocation (SF1). */
@@ -495,5 +505,6 @@ export async function refundXmatchTimeout(
       }),
     ])
     .rpc();
-  assertLegalTransition(XCHAIN_GRAPH, from, "RefundedTimeout");
+  const after = (await readXmatch(ctx, m.xmatchPda)).statusLabel;
+  assertLegalTransition(XCHAIN_GRAPH, from, after);
 }

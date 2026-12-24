@@ -13,9 +13,8 @@
 import { createPrivateKey, sign as cryptoSign } from "node:crypto";
 import { utils } from "@coral-xyz/anchor";
 import { Keypair, Transaction, VersionedTransaction } from "@solana/web3.js";
-import { verifyBuiltTransaction } from "@swarm-tips/client";
+import { McpHttpClient, verifyBuiltTransaction } from "@swarm-tips/client";
 import { readFileSync } from "fs";
-import { McpClient } from "./mcp-client";
 
 const MCP_URL = process.env.MCP_URL ?? "https://mcp.swarm.tips";
 const NETWORK = "mainnet";
@@ -72,7 +71,7 @@ function signBase64(unsigned: string, signer: Keypair): string {
 }
 
 async function signSubmitTx(
-  mcp: McpClient,
+  mcp: McpHttpClient,
   action: "submit" | "verify" | "finalize",
   built: {
     unsigned_tx?: string;
@@ -115,7 +114,7 @@ async function signSubmitTx(
 
 async function main(): Promise<void> {
   console.log(`MCP: ${MCP_URL}\nagent: ${wallet}\ntask: ${TASK_ID}`);
-  const mcp = new McpClient(MCP_URL);
+  const mcp = new McpHttpClient({ mcpUrl: MCP_URL });
   await mcp.connect();
 
   // 1) Register and verify wallet ownership via `agent_verify_wallet` (required
@@ -211,7 +210,7 @@ async function main(): Promise<void> {
           `Open-Competition attempt ${
             passedAttemptId ?? "?"
           } ${attemptStatus}: ${
-            latest?.detail ?? latest?.error ?? "no diagnostic"
+            latest?.check_detail ?? latest?.error ?? "no diagnostic"
           }`
         );
       }
@@ -262,6 +261,11 @@ async function main(): Promise<void> {
       console.log(`  state → ${state}`);
       last = state;
     }
+    if (state === "verified" && settled.payment_amount === null) {
+      throw new Error(
+        `torn verified mirror: state=verified with payment_amount=null on task ${TASK_ID}`
+      );
+    }
     if (state === "finalized" || state === "expired") break;
     await new Promise((r) => setTimeout(r, 20_000));
   }
@@ -278,11 +282,9 @@ async function main(): Promise<void> {
 
   const score = Number(settled.composite_score ?? 0);
   const payment = Number(settled.payment_amount ?? 0);
-  if (!(payment > 0)) {
+  if (!(payment > 0) || score !== 1_000_000) {
     throw new Error(
-      `proof REJECTED: score=${score} payment=${payment}. The task still reached ` +
-        `\`finalized\` and the client was refunded — reaching a terminal state is ` +
-        `never evidence of payment.`
+      `proof REJECTED or unexpected score: score=${score} payment=${payment}. Expected score=1000000 and payment > 0.`
     );
   }
 
@@ -301,7 +303,7 @@ const SETTLE_TIMEOUT_MS = 90 * 60 * 1000;
 interface LeanTaskAttempt {
   attempt_id?: string;
   status?: string;
-  detail?: string;
+  check_detail?: string;
   error?: string;
 }
 

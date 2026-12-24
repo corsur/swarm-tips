@@ -68,6 +68,10 @@ export async function depositStake(
   player: Keypair
 ): Promise<void> {
   const [escrow] = escrowPda(program.programId, tournamentId, player.publicKey);
+  const [globalConfig] = PublicKey.findProgramAddressSync(
+    [Buffer.from("global_config")],
+    program.programId
+  );
   await program.methods
     .depositStake()
     .accountsPartial({
@@ -76,6 +80,9 @@ export async function depositStake(
       player: player.publicKey,
       systemProgram: SystemProgram.programId,
     })
+    .remainingAccounts([
+      { pubkey: globalConfig, isSigner: false, isWritable: false },
+    ])
     .signers([player])
     .rpc();
 }

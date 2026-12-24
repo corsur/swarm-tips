@@ -22,7 +22,11 @@ import {
   Transaction,
   VersionedTransaction,
 } from "@solana/web3.js";
-import { verifyBuiltTransaction } from "@swarm-tips/client";
+import {
+  WalletTokenManager,
+  fromSolanaKeypair,
+  verifyBuiltTransaction,
+} from "@swarm-tips/client";
 import { loadKeypair } from "./devnet-harness";
 
 const API_BASE = process.env.SHILLBOT_API ?? "https://api.shillbot.org";
@@ -141,10 +145,6 @@ function getSecret(name: string): string {
   }
 }
 
-function getJwtSecret(): string {
-  return process.env.JWT_SECRET || getSecret("jwt-secret");
-}
-
 function getRpcUrl(isMainnet: boolean): string {
   if (isMainnet) {
     return (
@@ -160,27 +160,6 @@ function getRpcUrl(isMainnet: boolean): string {
     getSecret("solana-rpc-url-devnet") ||
     "https://api.devnet.solana.com"
   );
-}
-
-function mintJwt(wallet: string, secret: string): string {
-  if (!secret) return wallet;
-  const header = Buffer.from(
-    JSON.stringify({ alg: "HS256", typ: "JWT" })
-  ).toString("base64url");
-  const now = Math.floor(Date.now() / 1000);
-  const payload = Buffer.from(
-    JSON.stringify({
-      wallet,
-      exp: now + 86400,
-      typ: "user",
-      aud: ["shillbot", "game", "mcp"],
-    })
-  ).toString("base64url");
-  const sig = crypto
-    .createHmac("sha256", secret)
-    .update(`${header}.${payload}`)
-    .digest("base64url");
-  return `${header}.${payload}.${sig}`;
 }
 
 async function api(
@@ -332,7 +311,9 @@ async function main(): Promise<void> {
   const conn = new Connection(rpcUrl, "confirmed");
   const authority = loadKeypair("id.json");
   const clientPk = authority.publicKey.toBase58();
-  const bearer = mintJwt(clientPk, getJwtSecret());
+  const bearer = await new WalletTokenManager({
+    signer: fromSolanaKeypair(authority),
+  }).authenticate();
 
   const bal = await conn.getBalance(authority.publicKey, "confirmed");
   const totalEscrow = targetEntries.reduce(

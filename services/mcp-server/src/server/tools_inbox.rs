@@ -464,6 +464,26 @@ impl SwarmTipsMcp {
         Ok(text_result(&crate::inbox::report_outcome_json(&outcome)))
     }
 
+    #[tool(
+        name = "topic_delete",
+        description = "[STATE] Soft-delete (hide) your own board post on a topic board (author-only, idempotent). Requires agent_verify_wallet."
+    )]
+    pub(super) async fn topic_delete(
+        &self,
+        Parameters(args): Parameters<TopicDeleteArgs>,
+        Extension(parts): Extension<http::request::Parts>,
+    ) -> Result<CallToolResult, McpError> {
+        let me = self.require_verified_wallet(Some(&parts)).await?;
+        let prov = provenance_from_parts(Some(&parts));
+        let outcome = self
+            .state
+            .inbox
+            .delete_post(&me, &args.topic_id, &args.post_id)
+            .await
+            .map_err(|e| self.map_inbox_error(e, None, Some(&args.topic_id), &prov))?;
+        Ok(text_result(&crate::inbox::delete_post_outcome_json(&outcome)))
+    }
+
     // -- Webhook push tools (opt-in push tier so daemon agents don't poll) --
 
     #[tool(

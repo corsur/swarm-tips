@@ -1,6 +1,6 @@
 use crate::errors::CoordinationError;
 use crate::events::StakeDeposited;
-use crate::state::{GlobalConfig, StakeEscrow, Tournament, DEFAULT_STAKE_LAMPORTS};
+use crate::state::{GlobalConfig, StakeEscrow, Tournament};
 use anchor_lang::prelude::*;
 use anchor_lang::system_program;
 
@@ -106,25 +106,15 @@ pub struct DepositStake<'info> {
     pub system_program: Program<'info, System>,
 }
 
-/// The live stake, read from an OPTIONAL trailing `global_config` account.
+/// The live stake, read from the REQUIRED trailing `global_config` account.
 ///
-/// Backward compatible ON PURPOSE. Making this a required named account was a
-/// breaking change with no safe rollout order: deploy first and existing clients
-/// break, bump clients first and they break against the old program. Every
-/// cluster would take a breakage window, permanently, by construction — and
-/// mainnet took one.
-///
-/// As a TRAILING remaining_account, an old 4-account client keeps working (it
-/// gets DEFAULT_STAKE_LAMPORTS) and a new client passes the live value. No
-/// coordinated release, no window.
-///
-/// Safe because `create_game` REQUIRES global_config and validates
-/// `escrow.amount == global_config.stake_lamports`. A deposit made at a stale
-/// default simply will not validate for a game — the player re-deposits. It
-/// fails closed; nobody plays against a mismatched stake.
+/// Kept as a trailing `remaining_accounts[0]` (preserving the 4-account named
+/// IDL signature across all live clients, which already pass `global_config`),
+/// while rejecting omission instead of silently falling back to a hardcoded
+/// `DEFAULT_STAKE_LAMPORTS` value that diverges after any stake re-peg.
 pub(crate) fn live_stake(remaining: &[AccountInfo], program_id: &Pubkey) -> Result<u64> {
     let Some(info) = remaining.first() else {
-        return Ok(DEFAULT_STAKE_LAMPORTS);
+        return Err(CoordinationError::InvalidGameState.into());
     };
     let (expected, _) = Pubkey::find_program_address(&[b"global_config"], program_id);
     require!(
@@ -137,44 +127,22 @@ pub(crate) fn live_stake(remaining: &[AccountInfo], program_id: &Pubkey) -> Resu
 
 #[cfg(test)]
 mod live_stake_tests {
-    use crate::state::DEFAULT_STAKE_LAMPORTS;
-
-    /// Mirrors live_stake's fallback branch. Pure, so the property that makes
-    /// the rollout safe is testable without an Anchor Context.
-    fn stake_for(remaining_len: usize, config_value: Option<u64>) -> u64 {
+    /// Mirrors live_stake's required-account check without needing an Anchor Context.
+    fn stake_for(remaining_len: usize, config_value: Option<u64>) -> Result<u64, &'static str> {
         if remaining_len == 0 {
-            DEFAULT_STAKE_LAMPORTS
+            Err("missing_global_config")
         } else {
-            config_value.expect("a present account must carry a value")
+            config_value.ok_or("missing_config_value")
         }
     }
 
     #[test]
-    fn an_old_client_sending_no_global_config_still_deposits() {
-        // THE POINT OF THE WHOLE DESIGN. A required account here would have made
-        // this a breaking change with no safe rollout order in either direction:
-        // deploy first and live clients break, bump clients first and they break
-        // against the old program. Every cluster takes a window. Mainnet did.
-        assert_eq!(stake_for(0, None), DEFAULT_STAKE_LAMPORTS);
+    fn omitting_global_config_is_rejected_instead_of_stale_default() {
+        assert_eq!(stake_for(0, None), Err("missing_global_config"));
     }
 
     #[test]
-    fn a_new_client_gets_the_live_configured_stake() {
-        assert_eq!(stake_for(1, Some(68_600_000)), 68_600_000);
-    }
-
-    #[test]
-    fn a_stale_default_deposit_cannot_reach_a_game() {
-        // Why the fallback is SAFE rather than merely convenient: create_game
-        // requires global_config and checks escrow.amount == stake_lamports, so
-        // a deposit made at the old default simply fails to validate and the
-        // player re-deposits. It fails CLOSED — nobody plays a mismatched stake.
-        let deposited_at_default = stake_for(0, None);
-        let live = 68_600_000u64;
-        assert_ne!(deposited_at_default, live);
-        assert!(
-            deposited_at_default != live,
-            "escrow must not validate for a game"
-        );
+    fn caller_passing_global_config_gets_live_configured_stake() {
+        assert_eq!(stake_for(1, Some(68_600_000)), Ok(68_600_000));
     }
 }

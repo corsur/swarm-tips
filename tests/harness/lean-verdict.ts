@@ -1,13 +1,12 @@
 // Verdict classification for the lean-worker live e2e.
 //
-// The orchestrator's /tasks/:id mirror updates `state` BEFORE it backfills
-// composite_score / payment_amount. On 2026-08-14 the attester ACCEPTED the
-// worker's proof (score=1000000 on-chain, "proof checked; axioms: []") while
-// the e2e's single read saw {state: "verified", score: 0, payment: 0} and
-// declared the proof rejected. A rejected proof and a lagging mirror are
-// indistinguishable on one read — only a settled read (fields populated) or a
-// bounded deadline separates them, so the poll loop must keep going on
-// "unsettled" and fail only when the deadline expires.
+// `shillbot-attester` and `shillbot-api` persist `payment_amount` and
+// `composite_score` atomically into `tasks/{id}` when transitioning to
+// `verified`. A terminal read with missing/zero payment or non-MAX_SCORE
+// composite_score is therefore a real failure/rejection, never a "lagging
+// mirror" to keep polling past.
+
+export const LEAN_MAX_SCORE = 1_000_000;
 
 export interface LeanTaskRead {
   state?: string;
@@ -15,16 +14,23 @@ export interface LeanTaskRead {
   payment_amount?: number | null;
 }
 
-export type LeanVerdict = "pending" | "unsettled" | "accepted";
+export type LeanVerdict = "pending" | "rejected" | "accepted";
 
 const TERMINAL = new Set(["verified", "finalized"]);
 
-export function leanVerdict(task: LeanTaskRead): LeanVerdict {
+export function leanVerdict(
+  task: LeanTaskRead,
+  expectedPayment?: number
+): LeanVerdict {
   if (!TERMINAL.has(String(task.state ?? ""))) return "pending";
-  // The PAYMENT is the pass condition — the cell exists to prove a
-  // constructed proof gets PAID. composite_score is diagnostic only: the
-  // mirror never backfills it for attested-path tasks (observed live
-  // 2026-08-14: state=finalized, payment=18_000_000, composite_score=null).
-  const payment = Number(task.payment_amount ?? 0);
-  return payment > 0 ? "accepted" : "unsettled";
+  if (task.payment_amount === null || task.payment_amount === undefined) {
+    return "rejected";
+  }
+  const payment = Number(task.payment_amount);
+  const score = Number(task.composite_score ?? 0);
+  if (score !== LEAN_MAX_SCORE) return "rejected";
+  if (expectedPayment !== undefined) {
+    return payment === expectedPayment ? "accepted" : "rejected";
+  }
+  return payment > 0 ? "accepted" : "rejected";
 }

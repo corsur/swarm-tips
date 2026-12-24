@@ -242,14 +242,29 @@ async function main(): Promise<void> {
     throw new Error(`FAIL: content_id not a URL: ${contentId}`);
   }
 
-  // 4) The published page must exist and carry the swarm.tips anchor.
-  const page = await fetch(contentId).then((r) => r.text());
+  // 4) The published page must return HTTP 2xx, carry the swarm.tips anchor,
+  //    and include the task nonce when present.
+  const pageRes = await fetch(contentId);
+  if (!pageRes.ok) {
+    throw new Error(
+      `FAIL: published page HTTP ${pageRes.status} (${contentId})`
+    );
+  }
+  const page = await pageRes.text();
   if (!page.includes("https://swarm.tips")) {
     throw new Error("FAIL: published page missing swarm.tips anchor");
   }
+  if (typeof task.task_nonce === "string" && task.task_nonce.length > 0) {
+    if (!page.includes(task.task_nonce)) {
+      throw new Error(
+        `FAIL: published page missing task_nonce (${task.task_nonce})`
+      );
+    }
+  }
   console.log(`published page OK: ${contentId}`);
 
-  // 5) Opportunistic: give verification a few minutes to land.
+  // 5) Verification MUST land within the budget with a positive payout and
+  //    composite_score >= quality_threshold (never PASS on timeout or score=0).
   const verifyDeadline = Date.now() + 8 * 60 * 1000;
   while (Date.now() < verifyDeadline) {
     task = await api("GET", `/tasks/${taskId}?network=devnet`, clientToken);
@@ -262,10 +277,25 @@ async function main(): Promise<void> {
     await sleep(15_000);
   }
 
+  const finalState = String(task.state ?? "?");
+  if (!["verified", "finalized"].includes(finalState)) {
+    throw new Error(
+      `FAIL: task never reached verified/finalized within 8m (state=${finalState})`
+    );
+  }
+  const payment = Number(task.payment_amount ?? 0);
+  const score = Number(task.composite_score ?? 0);
+  const threshold = Number(task.quality_threshold ?? 600_000);
+  if (!(payment > 0) || score < threshold) {
+    throw new Error(
+      `FAIL: task rejected or unpaid (state=${finalState}, score=${score}, threshold=${threshold}, payment=${payment})`
+    );
+  }
+
   console.log(
     `\nPASS — autonomous worker completed an external client's task: ` +
-      `claimed + published + submitted by ${WORKER_WALLET} with zero harness ` +
-      `action after create. Final observed state: ${task.state}.`
+      `claimed + published + submitted + verified by ${WORKER_WALLET} with zero harness ` +
+      `action after create. Final state: ${finalState}, score=${score}, payment=${payment}.`
   );
 }
 

@@ -31,6 +31,11 @@ export {
 } from "./auth/token-manager.js";
 
 export {
+  McpHttpClient,
+  type McpHttpClientOptions,
+} from "./mcp/client.js";
+
+export {
   fromEvmPrivateKey,
   fromEvmWalletClient,
   fromSolanaKeypair,

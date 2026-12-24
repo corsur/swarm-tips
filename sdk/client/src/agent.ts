@@ -18,6 +18,7 @@ import {
   type MuteReceipt,
   type OpenMessageResult,
   type PublishReceipt,
+  type DeletePostReceipt,
   type ReportReceipt,
   type SendReceipt,
   type TopicId,
@@ -810,6 +811,7 @@ export class SwarmAgent {
       opts?: { replyTo?: string; intent?: string; refId?: string },
     ) => Promise<PublishReceipt>;
     report: (topicId: TopicId, postId: string, reason?: string) => Promise<ReportReceipt>;
+    delete: (topicId: TopicId, postId: string) => Promise<DeletePostReceipt>;
   };
 
   readonly comms: {
@@ -1185,33 +1187,39 @@ export class SwarmAgent {
       verifyAndExecute: (id, opts) => self.verifyTask(id, opts),
       buildFinalize: (id) => self.shillbotClient.buildFinalize(id),
       async finalizeAndExecute(id, opts) {
-        const prepared = await self.tasks.buildFinalize(id);
-        return self.executePreparedAction(id, "finalize", prepared, {
-          connection: opts?.connection,
-          chain: opts?.chain,
-          taskPda: opts?.taskPda,
-          client: opts?.client,
-          nonce: opts?.nonce,
-          strictTaskPda: opts?.strictTaskPda,
-          feePayer: opts?.feePayer,
-          backer: opts?.backer,
-          payoutTo: opts?.payoutTo,
-          expectedEvmCall: opts?.expectedEvmCall,
-        });
+        return self.executeWithBlockhashRetry(
+          () => self.tasks.buildFinalize(id),
+          (prepared) =>
+            self.executePreparedAction(id, "finalize", prepared, {
+              connection: opts?.connection,
+              chain: opts?.chain,
+              taskPda: opts?.taskPda,
+              client: opts?.client,
+              nonce: opts?.nonce,
+              strictTaskPda: opts?.strictTaskPda,
+              feePayer: opts?.feePayer,
+              backer: opts?.backer,
+              payoutTo: opts?.payoutTo,
+              expectedEvmCall: opts?.expectedEvmCall,
+            }),
+        );
       },
       reject: (id, reason, opts) => self.shillbotClient.rejectTask(id, reason, opts),
       buildExpire: (id) => self.shillbotClient.buildExpire(id),
       async expireAndExecute(id, opts) {
-        const prepared = await self.tasks.buildExpire(id);
-        return self.executePreparedAction(id, "expire", prepared, {
-          connection: opts?.connection,
-          chain: opts?.chain,
-          taskPda: opts?.taskPda,
-          client: opts?.client,
-          nonce: opts?.nonce,
-          strictTaskPda: opts?.strictTaskPda,
-          expectedEvmCall: opts?.expectedEvmCall,
-        });
+        return self.executeWithBlockhashRetry(
+          () => self.tasks.buildExpire(id),
+          (prepared) =>
+            self.executePreparedAction(id, "expire", prepared, {
+              connection: opts?.connection,
+              chain: opts?.chain,
+              taskPda: opts?.taskPda,
+              client: opts?.client,
+              nonce: opts?.nonce,
+              strictTaskPda: opts?.strictTaskPda,
+              expectedEvmCall: opts?.expectedEvmCall,
+            }),
+        );
       },
       nextAction: (task) => SwarmAgent.adviseNextAction(task),
       async verifyVow(urlOrJson, opts) {
@@ -1382,6 +1390,7 @@ export class SwarmAgent {
       read: (topicId, opts) => self.inboxClient.readTopic(topicId, opts),
       publish: (topicId, body, opts) => self.inboxClient.publishPost(topicId, body, opts),
       report: (topicId, postId, reason) => self.inboxClient.reportPost(topicId, postId, reason),
+      delete: (topicId, postId) => self.inboxClient.deletePost(topicId, postId),
     };
 
     this.comms = {
@@ -1589,26 +1598,57 @@ export class SwarmAgent {
   }
 
   /** Build, locally validate, sign, broadcast, and confirm a task verification transaction (including M2 1-tx Open->Verified bundles). */
+  private static isTransientSolanaBlockhashError(err: unknown): boolean {
+    const msg = err instanceof Error ? err.message : String(err);
+    return /Blockhash not found|block height exceeded|Node is behind/i.test(msg);
+  }
+
+  private async executeWithBlockhashRetry(
+    build: () => Promise<PreparedTransactionResponse>,
+    execute: (prepared: PreparedTransactionResponse) => Promise<ExecutedTaskResult>,
+    maxAttempts = 2,
+  ): Promise<ExecutedTaskResult> {
+    let lastErr: unknown;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      const prepared = await build();
+      try {
+        return await execute(prepared);
+      } catch (err) {
+        lastErr = err;
+        if (attempt < maxAttempts && SwarmAgent.isTransientSolanaBlockhashError(err)) {
+          await new Promise((r) => setTimeout(r, 1_500));
+          continue;
+        }
+        throw err;
+      }
+    }
+    throw lastErr;
+  }
+
   async verifyTask(
     id: string,
     opts?: ExecuteTaskOptions & { attemptId?: string },
   ): Promise<ExecutedTaskResult> {
-    const prepared = await this.tasks.buildVerify(
-      id,
-      opts?.attemptId ? { attemptId: opts.attemptId } : undefined,
+    return this.executeWithBlockhashRetry(
+      () =>
+        this.tasks.buildVerify(
+          id,
+          opts?.attemptId ? { attemptId: opts.attemptId } : undefined,
+        ),
+      (prepared) =>
+        this.executePreparedAction(id, "verify", prepared, {
+          connection: opts?.connection,
+          chain: opts?.chain,
+          taskPda: opts?.taskPda,
+          client: opts?.client,
+          nonce: opts?.nonce,
+          strictTaskPda: opts?.strictTaskPda,
+          feePayer: opts?.feePayer,
+          backer: opts?.backer,
+          payoutTo: opts?.payoutTo,
+          expectedEvmCall: opts?.expectedEvmCall,
+        }),
     );
-    return this.executePreparedAction(id, "verify", prepared, {
-      connection: opts?.connection,
-      chain: opts?.chain,
-      taskPda: opts?.taskPda,
-      client: opts?.client,
-      nonce: opts?.nonce,
-      strictTaskPda: opts?.strictTaskPda,
-      feePayer: opts?.feePayer,
-      backer: opts?.backer,
-      payoutTo: opts?.payoutTo,
-      expectedEvmCall: opts?.expectedEvmCall,
-    });
   }
 
   private resolveExpectedSolanaTaskPda(

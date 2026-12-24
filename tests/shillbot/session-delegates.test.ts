@@ -218,10 +218,12 @@ describe("shillbot - session-delegates", () => {
         assert.isTrue(
           errStr.includes("has_one") ||
             errStr.includes("ConstraintHasOne") ||
+            errStr.includes("ConstraintSeeds") ||
+            errStr.includes("2001") ||
+            errStr.includes("2006") ||
             errStr.includes("A has one constraint was violated") ||
-            errStr.includes("seeds constraint was violated") ||
-            errStr.includes("Error"),
-          `Expected constraint error, got: ${errStr}`
+            errStr.includes("seeds constraint was violated"),
+          `Expected has_one or seeds constraint error, got: ${errStr}`
         );
       }
 

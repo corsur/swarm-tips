@@ -48,7 +48,7 @@ import { join } from "path";
 import type { ExtensionRegistry } from "../../target/types/extension_registry";
 import type { ExtensionCredit } from "../../target/types/extension_credit";
 import type { Shillbot } from "../../target/types/shillbot";
-import { waitAccountsClosed } from "./devnet-harness";
+import { waitAccountsClosed, waitUntilClusterTime } from "./devnet-harness";
 
 const DEVNET =
   process.env.DEVNET_RPC ??
@@ -89,7 +89,12 @@ function loadIdl(name: string): anchor.Idl {
 
 async function main(): Promise<void> {
   const root = loadKeypair(join(homedir(), ".config/solana/id.json"));
-  const onbAuth = Keypair.generate(); // stand-in for the root-vouched grok[0]
+  // Reuse a persistent devnet onboarding authority so we never burn a fresh
+  // 0.001 SOL root->onbAuth bond into 7-day unbond cooldown on every run.
+  const onbAuthPath =
+    process.env.DEVNET_ONBOARDING_AUTHORITY_KEYPAIR ??
+    join(homedir(), ".config/solana/shillbot-x-agent.json");
+  const onbAuth = loadKeypair(onbAuthPath);
   const agent = Keypair.generate(); // the fresh, $0 agent
   const connection = new Connection(DEVNET, "confirmed");
   const provider = new anchor.AnchorProvider(
@@ -126,17 +131,23 @@ async function main(): Promise<void> {
   console.log(`onbAuth: ${onbAuth.publicKey.toBase58()}`);
   console.log(`agent:   ${agent.publicKey.toBase58()} (brings $0)`);
 
-  // Fund only the onboarding authority (treasury stand-in). The agent stays $0.
+  // Ensure only the onboarding authority is funded (treasury stand-in). The agent stays $0.
   const rootStart = await bal(root.publicKey);
-  await provider.sendAndConfirm(
-    new Transaction().add(
-      SystemProgram.transfer({
-        fromPubkey: root.publicKey,
-        toPubkey: onbAuth.publicKey,
-        lamports: 30_000_000,
-      })
-    )
-  );
+  const onbStart = await bal(onbAuth.publicKey);
+  const minOnbLamports = 30_000_000;
+  let toppedUpOnb = 0;
+  if (onbStart < minOnbLamports) {
+    toppedUpOnb = minOnbLamports - onbStart;
+    await provider.sendAndConfirm(
+      new Transaction().add(
+        SystemProgram.transfer({
+          fromPubkey: root.publicKey,
+          toPubkey: onbAuth.publicKey,
+          lamports: toppedUpOnb,
+        })
+      )
+    );
+  }
   check(
     (await bal(agent.publicKey)) === 0,
     "agent starts with exactly 0 lamports"
@@ -160,17 +171,30 @@ async function main(): Promise<void> {
     /* already initialized */
   }
 
-  // === 1. root vouches the onboarding authority (root -> onbAuth) ===
-  console.log("\n[1] root vouches the onboarding authority");
-  await registry.methods
-    .submitExtension(TYPE_CAP, BOND)
-    .accountsPartial({
-      extension: extPda(root.publicKey, onbAuth.publicKey),
-      extender: root.publicKey,
-      recipient: onbAuth.publicKey,
-      systemProgram: SystemProgram.programId,
-    })
-    .rpc({ commitment: "confirmed" });
+  // === 1. ensure root vouches the persistent onboarding authority (root -> onbAuth) ===
+  console.log("\n[1] ensure root vouches the onboarding authority");
+  const extRootOnb = extPda(root.publicKey, onbAuth.publicKey);
+  let submittedRootExt = false;
+  if ((await connection.getAccountInfo(extRootOnb, "confirmed")) === null) {
+    await registry.methods
+      .submitExtension(TYPE_CAP, BOND)
+      .accountsPartial({
+        extension: extRootOnb,
+        extender: root.publicKey,
+        recipient: onbAuth.publicKey,
+        systemProgram: SystemProgram.programId,
+      })
+      .rpc({ commitment: "confirmed" });
+    submittedRootExt = true;
+  } else {
+    const existingRootExt = await registry.account.extension.fetch(extRootOnb);
+    if (existingRootExt.unbondRequestedAt.toNumber() > 0) {
+      throw new Error(
+        `Persistent onboarding authority extension (root->${onbAuth.publicKey.toBase58()}) is unbonding; cannot reuse`
+      );
+    }
+    console.log("  reusing active root -> onbAuth extension (0 bond burned)");
+  }
 
   // === 2. onboarding authority vouches the fresh agent (onbAuth -> agent) ===
   console.log("[2] onboarding authority vouches the fresh agent");
@@ -216,15 +240,16 @@ async function main(): Promise<void> {
   console.log(
     "\n[4] deployed mcp.swarm.tips confirms the agent now has standing"
   );
-  await new Promise((r) => setTimeout(r, 1500));
-  const rep = (await (
-    await fetch(
-      `${REPUTATION_URL}?wallet=${agent.publicKey.toBase58()}&network=devnet`
-    )
-  ).json()) as { has_standing: boolean; web_position: number | null };
+  const repRes = await fetch(
+    `${REPUTATION_URL}?wallet=${agent.publicKey.toBase58()}&network=devnet`
+  );
+  if (!repRes.ok) {
+    throw new Error(`reputation endpoint HTTP ${repRes.status}: ${await repRes.text()}`);
+  }
+  const rep = (await repRes.json()) as { has_standing: boolean; web_position: number | null };
   check(
     rep.has_standing === true,
-    `agent has web standing via the real reputation system (position ${rep.web_position})`
+    `agent has web standing immediately via single-PDA miss fallback (position ${rep.web_position})`
   );
 
   // === 5. client creates a task ===
@@ -329,7 +354,10 @@ async function main(): Promise<void> {
     if (txInfo?.meta) break;
     await new Promise((r) => setTimeout(r, 500));
   }
-  const fee = txInfo?.meta?.fee ?? 0;
+  if (txInfo?.meta?.fee === undefined || txInfo.meta.fee === null) {
+    throw new Error(`getTransaction(${sig}) returned no meta.fee after retries`);
+  }
+  const fee = txInfo.meta.fee;
 
   let task = await shillbot.account.task.fetch(taskPda);
   check(
@@ -387,10 +415,8 @@ async function main(): Promise<void> {
     "\n[8] first-party co-signed verify_task — caller (onbAuth) pays gas, authority co-signs"
   );
   const attDelay = globalAccount.attestationDelaySeconds.toNumber();
-  const nowBeforeVerify = Math.floor(Date.now() / 1000);
   const earliestVerify = task.submittedAt.toNumber() + attDelay;
-  const waitVerifySecs = Math.max(1, earliestVerify - nowBeforeVerify + 2);
-  await new Promise((r) => setTimeout(r, waitVerifySecs * 1000));
+  await waitUntilClusterTime(connection, earliestVerify);
 
   const vhash = Array.from(
     createHash("sha256").update("e2e-zero-funds-verify").digest()
@@ -403,13 +429,6 @@ async function main(): Promise<void> {
       switchboardFeed: root.publicKey,
     })
     .instruction();
-  // Mark the authority account as a required signer in the instruction so the
-  // runtime enforces the co-signature on-chain while onbAuth remains feePayer.
-  for (const k of verifyIx.keys) {
-    if (k.pubkey.equals(root.publicKey)) {
-      k.isSigner = true;
-    }
-  }
   const verifyTx = new Transaction().add(verifyIx);
   verifyTx.feePayer = onbAuth.publicKey;
   verifyTx.recentBlockhash = (
@@ -441,12 +460,10 @@ async function main(): Promise<void> {
     "\n[9] finalize_task after challenge window — routes payment into advancePda"
   );
   const challengeDeadline = task.challengeDeadline.toNumber();
-  let nowSec = Math.floor(Date.now() / 1000);
-  const waitFinalizeSecs = Math.max(1, challengeDeadline - nowSec + 2);
   console.log(
-    `  waiting ${waitFinalizeSecs}s for challenge window to close...`
+    `  waiting for Solana cluster time > challengeDeadline (${challengeDeadline})...`
   );
-  await new Promise((r) => setTimeout(r, waitFinalizeSecs * 1000));
+  await waitUntilClusterTime(connection, challengeDeadline);
 
   await shillbot.methods
     .finalizeTask()
@@ -513,7 +530,6 @@ async function main(): Promise<void> {
     .rpc({ commitment: "confirmed" });
 
   const extOnbAgent = extPda(onbAuth.publicKey, agent.publicKey);
-  const extRootOnb = extPda(root.publicKey, onbAuth.publicKey);
   await registry.methods
     .requestUnbond()
     .accountsPartial({
@@ -523,24 +539,17 @@ async function main(): Promise<void> {
     })
     .signers([onbAuth])
     .rpc({ commitment: "confirmed" });
-  await registry.methods
-    .requestUnbond()
-    .accountsPartial({
-      extension: extRootOnb,
-      extender: root.publicKey,
-      recipient: onbAuth.publicKey,
-    })
-    .rpc({ commitment: "confirmed" });
 
   let prematureWithdrawRejected = false;
   try {
     await registry.methods
       .withdrawExtension()
       .accountsPartial({
-        extension: extRootOnb,
-        extender: root.publicKey,
-        recipient: onbAuth.publicKey,
+        extension: extOnbAgent,
+        extender: onbAuth.publicKey,
+        recipient: agent.publicKey,
       })
+      .signers([onbAuth])
       .rpc({ commitment: "confirmed" });
   } catch (err) {
     prematureWithdrawRejected = String(err).includes("UnbondCooldownActive");
@@ -555,42 +564,44 @@ async function main(): Promise<void> {
     "task, advance, and agentState PDAs all closed (100% of rent & escrow recovered)"
   );
 
-  // === best-effort cleanup (drain the throwaway wallets) ===
-  console.log("\n[cleanup] sweep onbAuth + agent back to root");
-  for (const kp of [agent, onbAuth]) {
-    try {
-      const remaining = await bal(kp.publicKey);
-      const sweep = remaining - 5_000;
-      if (sweep > 0) {
-        const s = new Transaction().add(
-          SystemProgram.transfer({
-            fromPubkey: kp.publicKey,
-            toPubkey: root.publicKey,
-            lamports: sweep,
-          })
-        );
-        s.feePayer = kp.publicKey;
-        s.recentBlockhash = (
-          await connection.getLatestBlockhash("confirmed")
-        ).blockhash;
-        s.sign(kp);
-        await connection.confirmTransaction(
-          await connection.sendRawTransaction(s.serialize()),
-          "confirmed"
-        );
-      }
-    } catch {
-      /* best effort */
+  // === best-effort cleanup (drain the ephemeral $0 agent back to onbAuth) ===
+  console.log("\n[cleanup] sweep ephemeral agent leftover back to onbAuth");
+  try {
+    const remaining = await bal(agent.publicKey);
+    const sweep = remaining - 5_000;
+    if (sweep > 0) {
+      const s = new Transaction().add(
+        SystemProgram.transfer({
+          fromPubkey: agent.publicKey,
+          toPubkey: onbAuth.publicKey,
+          lamports: sweep,
+        })
+      );
+      s.feePayer = agent.publicKey;
+      s.recentBlockhash = (
+        await connection.getLatestBlockhash("confirmed")
+      ).blockhash;
+      s.sign(agent);
+      await connection.confirmTransaction(
+        await connection.sendRawTransaction(s.serialize()),
+        "confirmed"
+      );
     }
+  } catch {
+    /* best effort */
   }
-  const lockedInUnbonding = (await bal(extOnbAgent)) + (await bal(extRootOnb));
-  const rootNetExBonds =
-    rootStart - (await bal(root.publicKey)) - lockedInUnbonding;
+  const lockedInUnbonding =
+    (await bal(extOnbAgent)) + (submittedRootExt ? await bal(extRootOnb) : 0);
+  const totalNetExBonds =
+    rootStart +
+    onbStart -
+    ((await bal(root.publicKey)) + (await bal(onbAuth.publicKey))) -
+    lockedInUnbonding;
   console.log(
-    `[ledger] root net out ${rootNetExBonds} lamports ex-timelocked bonds (${lockedInUnbonding} lamports in 7d unbond cooldown) — advance principal+rent, AgentState rent, and task escrow+rent all recovered. Only gas spent.`
+    `[ledger] combined net out ${totalNetExBonds} lamports ex-timelocked bonds (${lockedInUnbonding} lamports in 7d unbond cooldown) — advance principal+rent, AgentState rent, and task escrow+rent all recovered. Only gas spent.`
   );
   check(
-    rootNetExBonds <= 500_000,
+    totalNetExBonds <= 500_000,
     "no SOL lost beyond gas and 7d-timelocked bonds"
   );
 

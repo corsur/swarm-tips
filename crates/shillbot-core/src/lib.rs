@@ -708,6 +708,10 @@ pub fn validate_platform_and_kind(
 }
 
 /// Validate per-task timing overrides and timeout ordering (`S02-F01`).
+///
+/// On devnet (`global.devnet_enabled == true`), per-task timing overrides may go
+/// down to `1s` so tests never need to mutate shared `GlobalState` timing params.
+/// On mainnet (`global.devnet_enabled == false`), full production minimums apply.
 pub fn validate_timing_overrides(
     global: CoreGlobalParams,
     platform: u8,
@@ -715,8 +719,21 @@ pub fn validate_timing_overrides(
     challenge_window_override: u32,
     verification_timeout_override: u32,
 ) -> Result<(), CoreError> {
-    let min_attestation_delay = min_attestation_delay_for_platform(platform);
-    let min_challenge_window = min_challenge_window_for_platform(platform);
+    let min_attestation_delay = if global.devnet_enabled {
+        1
+    } else {
+        min_attestation_delay_for_platform(platform)
+    };
+    let min_challenge_window = if global.devnet_enabled {
+        1
+    } else {
+        min_challenge_window_for_platform(platform)
+    };
+    let min_verification_timeout = if global.devnet_enabled {
+        1
+    } else {
+        MIN_VERIFICATION_TIMEOUT_OVERRIDE_SECONDS
+    };
 
     check_optional_override_bounds(
         attestation_delay_override,
@@ -730,13 +747,14 @@ pub fn validate_timing_overrides(
     )?;
     check_optional_override_bounds(
         verification_timeout_override,
-        MIN_VERIFICATION_TIMEOUT_OVERRIDE_SECONDS,
+        min_verification_timeout,
         MAX_VERIFICATION_TIMEOUT_OVERRIDE_SECONDS,
     )?;
 
     let effective_attestation_delay =
         effective_i64_override(attestation_delay_override, global.attestation_delay_seconds);
-    if platform == PLATFORM_ONCHAIN_ACTION
+    if !global.devnet_enabled
+        && platform == PLATFORM_ONCHAIN_ACTION
         && effective_attestation_delay < MIN_ONCHAIN_ACTION_ATTESTATION_DELAY_SECONDS as i64
     {
         return Err(CoreError::TimingOverrideOutOfBounds);

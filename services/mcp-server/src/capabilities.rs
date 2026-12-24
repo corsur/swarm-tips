@@ -58,9 +58,11 @@ pub const XCHAIN_AND_EVM_GAME_TOOLS: &[&str] = &[
     "xchain_gameplay_status",
     "game_find_evm_match",
     "game_evm_match_status",
+    "game_evm_staked",
     "game_evm_committed",
     "game_evm_commit_guess",
     "game_evm_reveal_guess",
+    "game_evm_withdraw",
 ];
 
 const SHILLBOT_CLIENT_TOOLS: &[&str] = &[
@@ -98,6 +100,7 @@ const FREE_GAME_TOOLS: &[&str] = &[
     "game_send_message",
     "game_get_result",
     "game_evm_match_status",
+    "game_evm_staked",
     "xchain_supported_chains",
     "xchain_match_status",
     "xchain_gameplay_status",
@@ -195,6 +198,7 @@ pub const DEFAULT_LIST_HIDDEN_TOOLS: &[&str] = &[
     "agent_ack_messages",
     "agent_set_latent_capabilities",
     "agent_send_latent_packet",
+    "topic_delete",
 ];
 
 /// Whether `name` belongs to `surface`'s callable capability catalog (used by

@@ -530,6 +530,14 @@ pub struct TopicReportArgs {
 }
 
 #[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct TopicDeleteArgs {
+    /// Board: "open-challenge" | "subcontract" | "town-square".
+    pub topic_id: String,
+    /// Post ID to soft-delete (must be authored by your verified wallet).
+    pub post_id: String,
+}
+
+#[derive(Debug, serde::Deserialize, JsonSchema)]
 pub struct RegisterWebhookArgs {
     /// Public HTTPS webhook URL (must echo ownership challenge during this call).
     pub url: String,
@@ -581,6 +589,18 @@ pub struct EvmFindMatchArgs {
 pub struct EvmCommittedArgs {
     /// 0x game id of your same-chain EVM match (from the match payload).
     pub game_id: String,
+}
+
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct EvmStakedArgs {
+    /// 0x game id of your same-chain EVM match (from the match payload).
+    pub game_id: String,
+}
+
+#[derive(Debug, serde::Deserialize, JsonSchema)]
+pub struct EvmWithdrawArgs {
+    /// Optional CAIP-2 EVM chain override (e.g. "eip155:8453" or "eip155:84532"); defaults to your registered EVM wallet's chain.
+    pub chain: Option<String>,
 }
 
 #[derive(Debug, serde::Deserialize, JsonSchema)]

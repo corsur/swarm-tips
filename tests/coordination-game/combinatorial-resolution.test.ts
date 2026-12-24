@@ -38,7 +38,8 @@ describe("payoff matrix — combinatorial on-chain resolution", () => {
 
   const STAKE_L = BigInt(STAKE.toString());
   const TREASURY_SPLIT_BPS = 5000;
-  const FEE_MARGIN = 10_000_000; // 0.01 SOL
+  // Tight tx-fee ceiling once newly-created PlayerProfile rent is subtracted explicitly.
+  const FEE_MARGIN = 100_000; // 0.0001 SOL (max ~20 localnet signatures)
 
   before(async () => {
     for (const player of [player1, player2]) {
@@ -160,25 +161,36 @@ describe("payoff matrix — combinatorial on-chain resolution", () => {
     const tournament = await program.account.tournament.fetch(tPda);
     const prizeDelta =
       BigInt(tournament.prizeLamports.toString()) - prizeBefore;
+    const p1ProfileInfo = await provider.connection.getAccountInfo(p1Profile);
+    const p2ProfileInfo = await provider.connection.getAccountInfo(p2Profile);
+    const p1ProfileRent = p1ProfileInfo?.lamports ?? 0;
+    const p2ProfileRent = p2ProfileInfo?.lamports ?? 0;
     return {
       resolvedGame,
       prizeDelta,
       p1Delta:
-        (await provider.connection.getBalance(player1.publicKey)) - p1Before,
+        (await provider.connection.getBalance(player1.publicKey)) -
+        p1Before +
+        p1ProfileRent,
       p2Delta:
-        (await provider.connection.getBalance(player2.publicKey)) - p2Before,
+        (await provider.connection.getBalance(player2.publicKey)) -
+        p2Before +
+        p2ProfileRent,
     };
   }
 
   function assertNetDirection(delta: number, net: bigint, label: string) {
-    if (net > 0n) {
-      assert.isAbove(delta, 0, `${label} should net gain`);
-    } else if (net < 0n) {
-      assert.isBelow(delta, 0, `${label} should net lose`);
-    } else {
-      assert.isAtMost(delta, 0, `${label} break-even (<= 0 after fees)`);
-      assert.isAtLeast(delta, -FEE_MARGIN, `${label} fees within margin`);
-    }
+    const expected = Number(net);
+    assert.isAtMost(
+      delta,
+      expected,
+      `${label} net delta (${delta}) cannot exceed oracle (${expected})`
+    );
+    assert.isAtLeast(
+      delta,
+      expected - FEE_MARGIN,
+      `${label} net delta (${delta}) must match oracle (${expected}) within tx fees (${FEE_MARGIN})`
+    );
   }
 
   const CELLS: Array<{

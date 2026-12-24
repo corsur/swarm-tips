@@ -209,10 +209,10 @@ describe("extension-registry", () => {
     const after = await bal(extender.publicKey);
     const netLoss = before - after;
     assert.isAtLeast(netLoss, 0, "extender cannot gain lamports");
-    assert.isBelow(
+    assert.isAtMost(
       netLoss,
-      1_000_000,
-      "extender net loss is only tx fees — full bond + rent returned"
+      25_000,
+      "extender net loss is only bankrun tx fees (<= 25k lamports) — full bond + rent returned"
     );
   });
 

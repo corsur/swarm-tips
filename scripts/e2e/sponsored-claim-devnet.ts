@@ -184,11 +184,19 @@ async function main(): Promise<void> {
   const agentBefore = await bal(agent.publicKey);
   const sig = await connection.sendRawTransaction(tx.serialize());
   await connection.confirmTransaction(sig, "confirmed");
-  const txInfo = await connection.getTransaction(sig, {
-    commitment: "confirmed",
-    maxSupportedTransactionVersion: 0,
-  });
-  const fee = txInfo?.meta?.fee ?? 0;
+  let txInfo = null;
+  for (let attempt = 0; attempt < 10; attempt++) {
+    txInfo = await connection.getTransaction(sig, {
+      commitment: "confirmed",
+      maxSupportedTransactionVersion: 0,
+    });
+    if (txInfo?.meta?.fee !== undefined && txInfo.meta.fee !== null) break;
+    await new Promise((r) => setTimeout(r, 500));
+  }
+  if (txInfo?.meta?.fee === undefined || txInfo.meta.fee === null) {
+    throw new Error(`getTransaction(${sig}) returned no meta.fee after retries`);
+  }
+  const fee = txInfo.meta.fee;
 
   // --- assertions ---
   const task = await program.account.task.fetch(taskPda);

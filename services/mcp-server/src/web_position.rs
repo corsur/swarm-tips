@@ -454,6 +454,7 @@ async fn read_cached_extensions_and_positions(
     (
         Arc<Vec<crate::solana_reads::ExtensionData>>,
         Arc<HashMap<String, f64>>,
+        Duration,
     ),
     crate::errors::McpServiceError,
 > {
@@ -468,12 +469,14 @@ async fn read_cached_extensions_and_positions(
                 return Ok((
                     Arc::clone(&entry.extensions),
                     positions_for_entry(entry, &delegates),
+                    age,
                 ));
             }
             if age < EXTENSION_CACHE_STALE_TTL {
                 let stale = (
                     Arc::clone(&entry.extensions),
                     positions_for_entry(entry, &delegates),
+                    age,
                 );
                 drop(guard);
                 spawn_background_extension_refresh(client.clone(), rpc_url.to_string(), delegates);
@@ -501,10 +504,12 @@ async fn read_cached_extensions_and_positions(
     {
         let guard = cache.read().unwrap_or_else(|e| e.into_inner());
         if let Some(entry) = guard.get(rpc_url) {
-            if now.saturating_duration_since(entry.fetched_at) < EXTENSION_CACHE_TTL {
+            let age = now.saturating_duration_since(entry.fetched_at);
+            if age < EXTENSION_CACHE_TTL {
                 return Ok((
                     Arc::clone(&entry.extensions),
                     positions_for_entry(entry, &delegates),
+                    age,
                 ));
             }
         }
@@ -524,7 +529,8 @@ async fn read_cached_extensions_and_positions(
         }
     }
 
-    fetch_and_store_extensions(client, rpc_url, delegates).await
+    let (fresh, positions) = fetch_and_store_extensions(client, rpc_url, delegates).await?;
+    Ok((fresh, positions, Duration::ZERO))
 }
 
 /// Read all active extensions for `rpc_url`, caching successful RPC responses
@@ -536,7 +542,7 @@ pub async fn read_cached_extensions(
     client: &reqwest::Client,
     rpc_url: &str,
 ) -> Result<Arc<Vec<crate::solana_reads::ExtensionData>>, crate::errors::McpServiceError> {
-    let (extensions, _) = read_cached_extensions_and_positions(client, rpc_url).await?;
+    let (extensions, _, _) = read_cached_extensions_and_positions(client, rpc_url).await?;
     Ok(extensions)
 }
 
@@ -559,17 +565,94 @@ pub async fn agent_web_position(
     }
 }
 
+/// Minimum warm-cache age before running single-PDA miss fallback on a `received == 0`
+/// lookup, avoiding redundant `getAccountInfo` calls immediately after a fresh full
+/// `getProgramAccounts` graph fetch.
+const EXTENSION_MISS_FALLBACK_MIN_CACHE_AGE: Duration = Duration::from_secs(2);
+
 pub async fn try_agent_web_position_typed(
     client: &reqwest::Client,
     rpc_url: &str,
     agent: &str,
 ) -> Result<(Option<f64>, u64), crate::errors::McpServiceError> {
-    let (extensions, positions) = read_cached_extensions_and_positions(client, rpc_url).await?;
-    if extensions.is_empty() {
+    let (extensions, positions, cache_age) =
+        read_cached_extensions_and_positions(client, rpc_url).await?;
+    let received = extensions.iter().filter(|e| e.recipient == agent).count() as u64;
+    if received == 0
+        && cache_age >= EXTENSION_MISS_FALLBACK_MIN_CACHE_AGE
+        && !crate::solana_reads::is_nonblocking_rpc_reads()
+    {
+        // Targeted single-PDA miss fallback: if this agent was freshly onboarded
+        // while the 5-minute extension graph cache was warm, probe the direct
+        // Extension PDAs from the root, delegates, and onboarding sponsors
+        // (`getAccountInfo`, zero `getProgramAccounts` amplification) and merge
+        // any newly live edge into the cache immediately so `$0`-onboarded agents
+        // don't wait 5-30m.
+        let delegates = resolve_web_position_delegates();
+        let onboarding = resolve_onboarding_sponsor_wallets();
+        let mut extenders: HashSet<String> = HashSet::new();
+        extenders.insert(WEB_POSITION_ROOT.to_string());
+        extenders.extend(delegates.iter().cloned());
+        extenders.extend(onboarding.iter().cloned());
+        for direct in extensions
+            .iter()
+            .filter(|e| e.extender == WEB_POSITION_ROOT)
+            .take(8)
+        {
+            extenders.insert(direct.recipient.clone());
+        }
+        let mut discovered = Vec::new();
+        for extender in extenders {
+            if extender == agent {
+                continue;
+            }
+            if let Ok(Some(edge)) =
+                crate::solana_reads::read_single_extension(client, rpc_url, &extender, agent).await
+            {
+                discovered.push(edge);
+            }
+        }
+        if !discovered.is_empty() {
+            let mut merged: Vec<crate::solana_reads::ExtensionData> = (*extensions).clone();
+            for edge in discovered {
+                if !merged
+                    .iter()
+                    .any(|e| e.extender == edge.extender && e.recipient == edge.recipient)
+                {
+                    merged.push(edge);
+                }
+            }
+            let updated_positions = compute_positions_for_extensions(&merged, &delegates);
+            let updated_extensions = Arc::new(merged);
+            let cache = EXTENSION_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+            {
+                let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+                let fetched_at = guard
+                    .get(rpc_url)
+                    .map(|e| e.fetched_at)
+                    .unwrap_or_else(Instant::now);
+                guard.insert(
+                    rpc_url.to_string(),
+                    ExtensionCacheEntry {
+                        fetched_at,
+                        extensions: Arc::clone(&updated_extensions),
+                        delegates_snapshot: delegates,
+                        positions: Arc::clone(&updated_positions),
+                    },
+                );
+            }
+            let new_received = updated_extensions
+                .iter()
+                .filter(|e| e.recipient == agent)
+                .count() as u64;
+            let pos = updated_positions.get(agent).copied().filter(|p| {
+                p.is_finite() && *p > chain_registry::platform_constants::EIGENTRUST_SCORE_FLOOR
+            });
+            return Ok((pos, new_received));
+        }
         return Ok((None, 0));
     }
-    let received = extensions.iter().filter(|e| e.recipient == agent).count() as u64;
-    if received == 0 {
+    if extensions.is_empty() || received == 0 {
         return Ok((None, 0));
     }
     let position = positions.get(agent).copied().filter(|p| {

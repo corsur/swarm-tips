@@ -93,11 +93,17 @@ async function main(): Promise<void> {
   const bal = (pk: PublicKey): Promise<number> =>
     connection.getBalance(pk, "confirmed");
   const feeOf = async (sig: string): Promise<number> => {
-    const tx = await connection.getTransaction(sig, {
-      commitment: "confirmed",
-      maxSupportedTransactionVersion: 0,
-    });
-    return tx?.meta?.fee ?? 0;
+    for (let attempt = 0; attempt < 10; attempt++) {
+      const tx = await connection.getTransaction(sig, {
+        commitment: "confirmed",
+        maxSupportedTransactionVersion: 0,
+      });
+      if (tx?.meta?.fee !== undefined && tx.meta.fee !== null) {
+        return tx.meta.fee;
+      }
+      await new Promise((r) => setTimeout(r, 500));
+    }
+    throw new Error(`getTransaction(${sig}) returned no meta.fee after retries`);
   };
 
   console.log(`root  (backer/authority): ${root.publicKey.toBase58()}`);
@@ -285,8 +291,8 @@ async function main(): Promise<void> {
     `agent received exactly the surplus (${toRecipient})`
   );
   check(
-    Math.abs((await bal(advance)) - rentFloor) < 100,
-    "vault drained to the rent floor"
+    (await bal(advance)) === rentFloor,
+    `vault drained exactly to rent floor (${rentFloor})`
   );
   check(
     toBacker + toRecipient === available,
@@ -338,7 +344,7 @@ async function main(): Promise<void> {
       .rpc({ commitment: "confirmed" });
 
     // Withdraw before request_unbond MUST fail (UnbondNotRequested).
-    let preRequestRejected = false;
+    let preRequestErr: unknown;
     try {
       await registry.methods
         .withdrawExtension()
@@ -348,12 +354,15 @@ async function main(): Promise<void> {
           recipient: unbondRecipient,
         })
         .rpc({ commitment: "confirmed" });
-    } catch {
-      preRequestRejected = true;
+    } catch (e: unknown) {
+      preRequestErr = e;
     }
     check(
-      preRequestRejected,
-      "withdraw_extension rejected before request_unbond (UnbondNotRequested)"
+      preRequestErr !== undefined &&
+        String(preRequestErr).includes("UnbondNotRequested"),
+      `withdraw_extension rejected before request_unbond (UnbondNotRequested; got ${String(
+        preRequestErr ?? "no error"
+      ).slice(0, 120)})`
     );
 
     await registry.methods
@@ -371,7 +380,7 @@ async function main(): Promise<void> {
     );
 
     // Immediate withdraw after request_unbond MUST fail (UnbondCooldownActive).
-    let midCooldownRejected = false;
+    let midCooldownErr: unknown;
     try {
       await registry.methods
         .withdrawExtension()
@@ -381,12 +390,15 @@ async function main(): Promise<void> {
           recipient: unbondRecipient,
         })
         .rpc({ commitment: "confirmed" });
-    } catch {
-      midCooldownRejected = true;
+    } catch (e: unknown) {
+      midCooldownErr = e;
     }
     check(
-      midCooldownRejected,
-      "immediate withdraw_extension rejected during 7-day cooldown (UnbondCooldownActive)"
+      midCooldownErr !== undefined &&
+        String(midCooldownErr).includes("UnbondCooldownActive"),
+      `immediate withdraw_extension rejected during 7-day cooldown (UnbondCooldownActive; got ${String(
+        midCooldownErr ?? "no error"
+      ).slice(0, 120)})`
     );
   } else {
     const unbondingAcct = await registry.account.extension.fetch(unbondExt);
@@ -422,7 +434,7 @@ async function main(): Promise<void> {
       );
       const delta = (await bal(root.publicKey)) - rootBeforeWithdraw;
       check(
-        Math.abs(delta - (extBalanceBefore - fee)) <= 100,
+        delta === extBalanceBefore - fee,
         `matured extension bond + rent fully returned (delta ${delta} == ${
           extBalanceBefore - fee
         })`

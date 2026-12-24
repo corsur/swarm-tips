@@ -152,13 +152,14 @@ describe("coordination-game cross-chain contested (bankrun, harness)", () => {
     await assertOracleOutcome(view, checkpointOracleInput(cp));
 
     // settle before the window must revert (state-machine guard).
-    let rejected = false;
+    let settleEarlyErr: unknown;
     try {
       await settleXclaim(ctx, m);
-    } catch {
-      rejected = true;
+    } catch (e) {
+      settleEarlyErr = e;
     }
-    assert.isTrue(rejected, "settle before window-end must revert");
+    assert.isDefined(settleEarlyErr, "settle before window-end must revert");
+    assert.match(String(settleEarlyErr), /XDeadlineNotReached/);
 
     await ctx.rt.warpTo(m.windowEnd + 1);
     const led = await ledgerAround(m);
@@ -197,13 +198,14 @@ describe("coordination-game cross-chain contested (bankrun, harness)", () => {
     await openXclaim(ctx, m, openCp);
 
     // Equal-step supersede must revert — only strictly-higher steps override.
-    let equalRejected = false;
+    let equalErr: unknown;
     try {
       await supersedeXclaim(ctx, m, openCp);
-    } catch {
-      equalRejected = true;
+    } catch (e) {
+      equalErr = e;
     }
-    assert.isTrue(equalRejected, "equal-step supersede must revert");
+    assert.isDefined(equalErr, "equal-step supersede must revert");
+    assert.match(String(equalErr), /XBadOutcome|XInvalidStatus/);
 
     const termCp: Checkpoint = {
       matchLiveDigest: m.liveDigest,
@@ -291,13 +293,14 @@ describe("coordination-game cross-chain contested (bankrun, harness)", () => {
     const opensAt = await refundTimeoutOpensAt(ctx, m);
 
     // Before the window: rejected.
-    let early = false;
+    let earlyErr: unknown;
     try {
       await refundXmatchTimeout(ctx, m);
-    } catch {
-      early = true;
+    } catch (e) {
+      earlyErr = e;
     }
-    assert.isTrue(early, "timeout refund before the window must revert");
+    assert.isDefined(earlyErr, "timeout refund before the window must revert");
+    assert.match(String(earlyErr), /XDeadlineNotReached/);
 
     await ctx.rt.warpTo(opensAt + 1);
     const led = await ledgerAround(m);

@@ -777,7 +777,6 @@ describe("shillbot-guards (bankrun, discrete)", () => {
           },
         ])
         .instruction();
-      reopenIx.keys[2].isSigner = true;
       const reopenTx = new Transaction().add(reopenIx);
       reopenTx.feePayer = ctx.authority.publicKey;
       reopenTx.recentBlockhash =
@@ -964,7 +963,6 @@ describe("shillbot-guards (bankrun, discrete)", () => {
           switchboardFeed: imposter.publicKey,
         })
         .instruction();
-      badIx.keys[2].isSigner = true;
       await expectErr(
         ctx.rt.program.provider.sendAndConfirm!(new Transaction().add(badIx), [
           imposter,

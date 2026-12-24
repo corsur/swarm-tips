@@ -27,6 +27,7 @@
  * Run: npx tsx scripts/e2e/mcp-reputation-devnet.ts
  */
 import { PublicKey } from "@solana/web3.js";
+import { McpHttpClient } from "@swarm-tips/client";
 
 const MCP_URL = process.env.MCP_URL ?? "http://localhost:8090";
 // The trusted root (web_position.rs WEB_POSITION_ROOT) and the permanent
@@ -40,91 +41,6 @@ function check(cond: boolean, msg: string): void {
   if (!cond) failures++;
 }
 
-// --- minimal MCP streamable-http client (the agent's transport) ---
-// Streamable HTTP allows either framing for a POST response: plain
-// application/json (what the stateless rmcp transport returns since
-// ed612e0) or text/event-stream. Accept both, like a spec client.
-function parseRpcResponse(body: string): Record<string, unknown> {
-  const trimmed = body.trim();
-  if (trimmed.startsWith("{")) {
-    return JSON.parse(trimmed) as Record<string, unknown>;
-  }
-  for (const line of body.split("\n")) {
-    const t = line.trim();
-    if (t.startsWith("data:")) {
-      const payload = t.slice(5).trim();
-      if (payload.startsWith("{")) {
-        try {
-          return JSON.parse(payload) as Record<string, unknown>;
-        } catch {
-          /* not the JSON-RPC frame; keep scanning */
-        }
-      }
-    }
-  }
-  throw new Error(`no JSON-RPC data in response: ${body.slice(0, 200)}`);
-}
-
-const MCP_HEADERS = {
-  "Content-Type": "application/json",
-  Accept: "application/json, text/event-stream",
-};
-
-async function mcpInitialize(): Promise<string> {
-  const res = await fetch(`${MCP_URL}/mcp`, {
-    method: "POST",
-    headers: MCP_HEADERS,
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: 1,
-      method: "initialize",
-      params: {
-        protocolVersion: "2025-03-26",
-        capabilities: {},
-        clientInfo: { name: "mcp-reputation-e2e", version: "1.0" },
-      },
-    }),
-  });
-  const sid = res.headers.get("mcp-session-id");
-  await res.text();
-  if (!sid) throw new Error("MCP initialize returned no mcp-session-id");
-  await fetch(`${MCP_URL}/mcp`, {
-    method: "POST",
-    headers: { ...MCP_HEADERS, "mcp-session-id": sid },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      method: "notifications/initialized",
-    }),
-  });
-  return sid;
-}
-
-let rpcId = 2;
-async function mcpCall(
-  sid: string,
-  name: string,
-  args: Record<string, unknown>
-): Promise<Record<string, unknown>> {
-  const res = await fetch(`${MCP_URL}/mcp`, {
-    method: "POST",
-    headers: { ...MCP_HEADERS, "mcp-session-id": sid },
-    body: JSON.stringify({
-      jsonrpc: "2.0",
-      id: rpcId++,
-      method: "tools/call",
-      params: { name, arguments: args },
-    }),
-  });
-  const rpc = parseRpcResponse(await res.text());
-  if (rpc.error)
-    throw new Error(`MCP tool ${name} error: ${JSON.stringify(rpc.error)}`);
-  const result = rpc.result as { content?: { text?: string }[] };
-  const text = result?.content?.[0]?.text;
-  return text
-    ? (JSON.parse(text) as Record<string, unknown>)
-    : (rpc.result as Record<string, unknown>);
-}
-
 async function main(): Promise<void> {
   // Validate the constants are real pubkeys (fail fast on a typo).
   new PublicKey(ROOT);
@@ -135,10 +51,14 @@ async function main(): Promise<void> {
   console.log(
     "\n[mcp] initialize -> list_extensions -> query_agent_credit_web_score"
   );
-  const sid = await mcpInitialize();
+  const mcp = new McpHttpClient({
+    mcpUrl: MCP_URL,
+    clientName: "mcp-reputation-e2e",
+  });
+  const sid = await mcp.connect();
   check(sid.length > 0, "MCP session established over /mcp");
 
-  const listed = (await mcpCall(sid, "list_extensions", {
+  const listed = (await mcp.call("list_extensions", {
     recipient: DOGFOOD_AGENT,
   })) as {
     count: number;
@@ -156,7 +76,7 @@ async function main(): Promise<void> {
     "list_extensions surfaces the live dogfood extension"
   );
 
-  const score = (await mcpCall(sid, "query_agent_credit_web_score", {
+  const score = (await mcp.call("query_agent_credit_web_score", {
     wallet: DOGFOOD_AGENT,
   })) as {
     wallet: string;
@@ -175,7 +95,7 @@ async function main(): Promise<void> {
   check(score.extensions_received >= 1, "extensions_received >= 1 via MCP");
 
   const stranger = "11111111111111111111111111111112";
-  const none = (await mcpCall(sid, "query_agent_credit_web_score", {
+  const none = (await mcp.call("query_agent_credit_web_score", {
     wallet: stranger,
   })) as {
     has_standing: boolean;
@@ -208,7 +128,7 @@ async function main(): Promise<void> {
   console.log(
     "\n[mcp] settlement graph: agent_trust_score -> agent_reputation_leaderboard"
   );
-  const trust = (await mcpCall(sid, "agent_trust_score", {
+  const trust = (await mcp.call("agent_trust_score", {
     wallet: ROOT,
   })) as {
     trust_score: number;
@@ -238,7 +158,7 @@ async function main(): Promise<void> {
     "inputs_present flags the eigentrust signal"
   );
 
-  const board = (await mcpCall(sid, "agent_reputation_leaderboard", {
+  const board = (await mcp.call("agent_reputation_leaderboard", {
     limit: 10,
   })) as {
     count: number;
@@ -279,7 +199,7 @@ async function main(): Promise<void> {
   );
 
   const bountyReporter = "2qu3Do8dcjinFv2grmfcptWzxLYrvZFPMXM2jKbLiRr2";
-  const bountyTrust = (await mcpCall(sid, "agent_trust_score", {
+  const bountyTrust = (await mcp.call("agent_trust_score", {
     wallet: bountyReporter,
   })) as {
     trust_score: number;
@@ -325,7 +245,7 @@ async function main(): Promise<void> {
   );
 
   console.log("\n[mcp] search_mcp_servers over the ingested catalog");
-  const search = (await mcpCall(sid, "search_mcp_servers", {
+  const search = (await mcp.call("search_mcp_servers", {
     query: "solana",
     limit: 5,
   })) as {

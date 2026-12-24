@@ -5068,64 +5068,26 @@ pub(crate) async fn execute_external_fetch_with_identity(
         }
     }
 
-    let requested_cost_hint = req
-        .max_cost_micro_usdc
-        .unwrap_or(DEFAULT_EXTERNAL_CALL_MAX_MICRO_USDC);
-
-    // 1b. Emit `402 payment_required` BEFORE `403` for authenticated `SessionVerified` wallets
-    //     that have 0 Prepaid USDC and no inline x402 payment header, so zero-deposit callers
-    //     immediately receive a machine-readable `PAYMENT-REQUIRED` challenge / top-up command.
-    let effective_egress_tier = match tier {
-        SenderTier::Reputable => SenderTier::Reputable,
-        SenderTier::WalletVerified => SenderTier::WalletVerified,
-        SenderTier::SessionVerified => {
-            if inline_payment_signature.is_some() {
-                SenderTier::WalletVerified
-            } else {
-                let egress_configured = mcp.code_mode_limiters().egress_url().is_some()
-                    && mcp
-                        .code_mode_limiters()
-                        .shillbot_internal_api_key()
-                        .is_some();
-                let funded = prepaid_session_verified
-                    || (wallet_key.is_some()
-                        && egress_configured
-                        && has_funded_prepaid_bucket2(mcp, bearer_jwt, ip_key).await);
-                if funded {
-                    SenderTier::WalletVerified
-                } else {
-                    let prepaid_info = code_mode_gateway::fetch_cached_prepaid_info(mcp).await;
-                    let pay_err = code_mode_gateway::build_payment_required_error(
-                        tier,
-                        requested_cost_hint,
-                        0,
-                        "https://mcp.swarm.tips/v1/code/external-fetch",
-                        &format!("1P API call ({})", req.provider_id.trim()),
-                        None,
-                        prepaid_info.as_ref(),
-                    );
-                    return Err((StatusCode::PAYMENT_REQUIRED, Box::new(pay_err), 0));
-                }
-            }
-        }
-        SenderTier::Unproven => {
-            return Err((
-                StatusCode::FORBIDDEN,
-                Box::new(CodeModeQuotaError::with_recovery(
-                    tier,
-                    "external_egress_requires_wallet_verified",
-                    "external_fetch requires an authenticated wallet Bearer JWT with Prepaid USDC ($0.25+) or inline PAYMENT-SIGNATURE (>=$0.01)."
-                        .to_string(),
-                    false,
-                    0,
-                    Some("session_verified"),
-                    "Authenticate with a wallet JWT (`swarm auth token`) and deposit $0.25+ Prepaid USDC (`swarm credits prepaid-deposit --amount-usdc 0.25 --auto-pay --max-spend-usdc 0.25`), or pass PAYMENT-SIGNATURE for calls >= $0.01.",
-                    None,
-                )),
+    // 1a. Require an authenticated wallet (`SessionVerified`+) before stateless
+    //     input validation or balance probing so unauthenticated callers always
+    //     receive `403 external_egress_requires_wallet_verified` / `401`.
+    if matches!(tier, SenderTier::Unproven) {
+        return Err((
+            StatusCode::FORBIDDEN,
+            Box::new(CodeModeQuotaError::with_recovery(
+                tier,
+                "external_egress_requires_wallet_verified",
+                "external_fetch requires an authenticated wallet Bearer JWT with Prepaid USDC ($0.25+) or inline PAYMENT-SIGNATURE (>=$0.01)."
+                    .to_string(),
+                false,
                 0,
-            ));
-        }
-    };
+                Some("session_verified"),
+                "Authenticate with a wallet JWT (`swarm auth token`) and deposit $0.25+ Prepaid USDC (`swarm credits prepaid-deposit --amount-usdc 0.25 --auto-pay --max-spend-usdc 0.25`), or pass PAYMENT-SIGNATURE for calls >= $0.01.",
+                None,
+            )),
+            0,
+        ));
+    }
     let Some(wallet) = wallet_key.map(str::trim).filter(|w| !w.is_empty()) else {
         return Err((
             StatusCode::UNAUTHORIZED,
@@ -5144,7 +5106,10 @@ pub(crate) async fn execute_external_fetch_with_identity(
         ));
     };
 
-    // 3. Pre-flight input validation BEFORE touching Bucket 2 balance or egress proxy.
+    // 2. Stateless pre-flight input validation BEFORE touching Bucket 2 balance,
+    //    `402 payment_required`, or the egress proxy so malformed inputs (e.g.
+    //    `400 forbidden_header`, `405 method_not_allowed`, invalid path/query)
+    //    fail fast with the exact 4xx even for unfunded wallets.
     let provider_id = req.provider_id.trim().to_string();
     if !is_valid_external_provider_id(&provider_id) {
         return Err((
@@ -5379,6 +5344,45 @@ pub(crate) async fn execute_external_fetch_with_identity(
             }
             Some(trimmed.to_string())
         }
+    };
+
+    // 3. Emit `402 payment_required` for authenticated `SessionVerified` wallets
+    //    that have 0 Prepaid USDC and no inline x402 payment header, so zero-deposit
+    //    callers immediately receive a machine-readable `PAYMENT-REQUIRED` challenge.
+    let requested_cost_hint = max_cost_micro_usdc;
+    let effective_egress_tier = match tier {
+        SenderTier::Reputable => SenderTier::Reputable,
+        SenderTier::WalletVerified => SenderTier::WalletVerified,
+        SenderTier::SessionVerified => {
+            if inline_payment_signature.is_some() {
+                SenderTier::WalletVerified
+            } else {
+                let egress_configured = mcp.code_mode_limiters().egress_url().is_some()
+                    && mcp
+                        .code_mode_limiters()
+                        .shillbot_internal_api_key()
+                        .is_some();
+                let funded = prepaid_session_verified
+                    || (egress_configured
+                        && has_funded_prepaid_bucket2(mcp, bearer_jwt, ip_key).await);
+                if funded {
+                    SenderTier::WalletVerified
+                } else {
+                    let prepaid_info = code_mode_gateway::fetch_cached_prepaid_info(mcp).await;
+                    let pay_err = code_mode_gateway::build_payment_required_error(
+                        tier,
+                        requested_cost_hint,
+                        0,
+                        "https://mcp.swarm.tips/v1/code/external-fetch",
+                        &format!("1P API call ({})", provider_id),
+                        None,
+                        prepaid_info.as_ref(),
+                    );
+                    return Err((StatusCode::PAYMENT_REQUIRED, Box::new(pay_err), 0));
+                }
+            }
+        }
+        SenderTier::Unproven => unreachable!("Unproven returned above"),
     };
 
     // 4. Require configured isolated egress URL & internal prepaid ledger key (fail closed,

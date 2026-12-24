@@ -402,8 +402,31 @@ export async function verifyEvmFundTarget(
 ): Promise<void> {
   if (readers.length < 2) throw new Error(`need >=2 RPCs for a pre-fund quorum read, got ${readers.length}`);
   const matchId = match.match_id as Hex;
-  const stakes = await Promise.all(readers.map((reader) => reader.stakeWei(pin.contract)));
-  const statuses = await Promise.all(readers.map((reader) => reader.matchStatus(pin.contract, matchId)));
+  const results = await Promise.allSettled(
+    readers.map(async (reader) => {
+      const [stake, status] = await Promise.all([
+        reader.stakeWei(pin.contract),
+        reader.matchStatus(pin.contract, matchId),
+      ]);
+      return { stake, status };
+    }),
+  );
+  const fulfilled: Array<{ stake: bigint; status: number }> = [];
+  const errors: string[] = [];
+  for (const r of results) {
+    if (r.status === "fulfilled") {
+      fulfilled.push(r.value);
+    } else {
+      errors.push(r.reason instanceof Error ? r.reason.message : String(r.reason));
+    }
+  }
+  if (fulfilled.length < 2) {
+    throw new Error(
+      `pre-fund RPC quorum failed (${fulfilled.length}/${readers.length} succeeded, need >=2): ${errors.join("; ")}`,
+    );
+  }
+  const stakes = fulfilled.map((r) => r.stake);
+  const statuses = fulfilled.map((r) => r.status);
   if (!stakes.every((stake) => stake === stakes[0])) throw new Error(`RPCs disagree on stakeWei (${stakes.join(", ")}); refusing to fund`);
   if (!statuses.every((status) => status === statuses[0])) throw new Error(`RPCs disagree on match status (${statuses.join(", ")}); refusing to fund`);
   if (stakes[0] !== pin.stakeWei) throw new Error(`on-chain stakeWei ${stakes[0]} != pinned ${pin.stakeWei}; refusing to fund`);

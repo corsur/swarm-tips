@@ -313,6 +313,15 @@ pub struct TopicReportResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct TopicDeleteResponse {
+    pub deleted: bool,
+    pub topic_id: String,
+    pub post_id: String,
+    pub hidden: bool,
+    pub already_deleted: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct BuildVerifyReadyResponse {
     pub ready: bool,
 }
@@ -1110,6 +1119,28 @@ async fn doc_topics_publish() {}
 #[allow(dead_code)]
 async fn doc_topics_report() {}
 
+/// Delete (soft-hide) your own public topic board post
+///
+/// Author-only soft-delete that hides a board post authored by the authenticated wallet.
+#[utoipa::path(
+    delete,
+    path = "/internal/topics/posts/{topic_id}/{post_id}",
+    operation_id = "topics_delete",
+    tag = "messaging",
+    security(("bearer_jwt" = []), ("inbox_session" = [])),
+    params(
+        ("topic_id" = String, Path, description = "Topic board identifier"),
+        ("post_id" = String, Path, description = "Board post identifier"),
+    ),
+    responses(
+        (status = 200, description = "Board post soft-deleted", body = TopicDeleteResponse),
+        (status = 400, description = "Invalid post ref or not the post author", body = ApiErrorResponse),
+        (status = 401, description = "Missing or invalid Bearer JWT / X-Inbox-Session", body = ApiErrorResponse)
+    )
+)]
+#[allow(dead_code)]
+async fn doc_topics_delete() {}
+
 /// Check oracle verify-transaction builder readiness
 ///
 /// Returns whether this instance has oracle signing or delegated attester verification ready to assemble co-signed `verify_task` transactions.
@@ -1656,6 +1687,7 @@ impl Modify for SwarmSecurityAddon {
         doc_topics_read,
         doc_topics_publish,
         doc_topics_report,
+        doc_topics_delete,
         doc_build_verify_tx_ready,
         doc_build_verify_tx,
         doc_a2a,

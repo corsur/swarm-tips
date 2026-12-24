@@ -740,6 +740,52 @@ pub async fn read_all_extensions(
     Ok(out)
 }
 
+/// Targeted single-PDA `getAccountInfo` read for an `Extension` account
+/// (`seeds = ["extension", extender, recipient]`). Used as a fast cache-miss
+/// fallback when a freshly `$0`-onboarded agent is not yet in the 5-minute
+/// in-memory `getProgramAccounts` snapshot.
+pub async fn read_single_extension(
+    client: &reqwest::Client,
+    rpc_url: &str,
+    extender_b58: &str,
+    recipient_b58: &str,
+) -> Result<Option<ExtensionData>, McpServiceError> {
+    let Ok(extender_pk) = extender_b58.parse::<solana_sdk::pubkey::Pubkey>() else {
+        return Ok(None);
+    };
+    let Ok(recipient_pk) = recipient_b58.parse::<solana_sdk::pubkey::Pubkey>() else {
+        return Ok(None);
+    };
+    let Ok(program_id) = EXTENSION_REGISTRY_PROGRAM_ID_BASE58.parse::<solana_sdk::pubkey::Pubkey>()
+    else {
+        return Ok(None);
+    };
+    let (pda, _) = solana_sdk::pubkey::Pubkey::find_program_address(
+        &[b"extension", extender_pk.as_ref(), recipient_pk.as_ref()],
+        &program_id,
+    );
+    let expected_disc = anchor_discriminator("Extension");
+    let Some(bb) =
+        fetch_account_data(client, rpc_url, &pda.to_string(), Some(&expected_disc)).await?
+    else {
+        return Ok(None);
+    };
+    if bb.len() < EXTENSION_MIN_BODY_LEN {
+        return Ok(None);
+    }
+    let extender: [u8; 32] = bb[0..32]
+        .try_into()
+        .map_err(|_| McpServiceError::OrchestratorError("invalid extension extender".into()))?;
+    let recipient: [u8; 32] = bb[32..64]
+        .try_into()
+        .map_err(|_| McpServiceError::OrchestratorError("invalid extension recipient".into()))?;
+    Ok(Some(ExtensionData {
+        extender: bs58::encode(extender).into_string(),
+        recipient: bs58::encode(recipient).into_string(),
+        bond_lamports: read_u64_le(&bb[65..73])?,
+    }))
+}
+
 // ---------------------------------------------------------------------------
 // Helpers
 // ---------------------------------------------------------------------------

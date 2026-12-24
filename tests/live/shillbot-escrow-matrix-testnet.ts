@@ -41,7 +41,6 @@
  */
 import { readFileSync } from "fs";
 import { createHash } from "crypto";
-import { classifySendFailure, planRetry } from "./evm-send-retry";
 import { resolveRpcEndpoints } from "./rpc-endpoints";
 import {
   createPublicClient,
@@ -49,6 +48,7 @@ import {
   http,
   fallback,
   encodeAbiParameters,
+  encodeFunctionData,
   keccak256,
   parseAbi,
   parseEventLogs,
@@ -57,6 +57,7 @@ import {
   type Address,
   type WalletClient,
   type PublicClient,
+  type TransactionReceipt,
 } from "viem";
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import { baseSepolia, sepolia } from "viem/chains";
@@ -68,6 +69,13 @@ import {
   TaskScenario,
   MAX_SCORE,
 } from "@swarm-tips/client/shillbot";
+import {
+  pinnedGameReader,
+  sendConfirmedTx,
+  type FallbackReader,
+  type PinnedReader,
+  type TxSender,
+} from "@swarm-tips/client/evm";
 
 // Chain-parameterized. CAIP2 used to be hardcoded to eip155:84532 while RPC and
 // ESCROW were already env-driven, so pointing the runner at another chain
@@ -91,16 +99,11 @@ const CHAINS: Record<
     viemChain: baseSepolia,
   },
   "eip155:11155111": {
-    // Measured 2026-08-01 (5 block-number calls each): drpc 5/5 @102ms,
-    // publicnode 5/5 @168ms, 1rpc 5/5 @351ms; rpc.sepolia.org and
-    // blastapi were 0/5. A single public endpoint still drops writes
-    // mid-run ("HTTP request failed" / "gas required"), so fail over.
     rpcs: [
-      "https://sepolia.drpc.org",
       "https://ethereum-sepolia-rpc.publicnode.com",
       "https://1rpc.io/sepolia",
     ],
-    rpc: "https://sepolia.drpc.org",
+    rpc: "https://ethereum-sepolia-rpc.publicnode.com",
     escrow: "0x293AB2b2A7d862d8FbD6EB1E185f984E0a65882F" as Address,
     viemChain: sepolia,
   },
@@ -352,6 +355,7 @@ interface Roles {
 
 interface Env {
   pub: PublicClient;
+  pinned: PinnedReader;
   clientW: WalletClient;
   workerW: WalletClient;
   challengerW: WalletClient;
@@ -361,112 +365,67 @@ interface Env {
   txlog: Record<string, Hex>;
 }
 
-/** Max send attempts per call. Bounded per the "loops need a fixed bound" rule. */
-const MAX_SEND_ATTEMPTS = 4;
-
-/**
- * Send one contract call, retrying transport failures with a fresh `pending`
- * nonce. viem auto-fills the nonce from `latest`, which lags the mempool, so
- * consecutive sends from one account collide with "Nonce provided for the
- * transaction is lower than the current nonce of the account" — that killed
- * cells mid-run. A revert is never retried (see classifySendFailure).
- */
-async function sendWithRetry(
+async function writeAndWaitReceipt(
   env: Env,
   wallet: WalletClient,
-  account: PrivateKeyAccount,
-  send: (nonce?: number) => Promise<Hex>
-): Promise<Hex> {
-  let nonce: number | undefined;
-  for (let attempt = 1; attempt <= MAX_SEND_ATTEMPTS; attempt++) {
-    try {
-      return await send(nonce);
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      const step = planRetry(
-        attempt,
-        MAX_SEND_ATTEMPTS,
-        classifySendFailure(msg)
-      );
-      if (!step.retry) throw e;
-      if (step.refreshNonce) {
-        // `pending`, not `latest`: the whole point is to see our own in-flight tx.
-        nonce = await env.pub.getTransactionCount({
-          address: account.address,
-          blockTag: "pending",
-        });
-      }
-      console.warn(
-        `    send attempt ${attempt}/${MAX_SEND_ATTEMPTS} failed (${classifySendFailure(
-          msg
-        )}), ` +
-          `retrying in ${step.backoffMs}ms${
-            step.refreshNonce ? ` with nonce ${nonce}` : ""
-          }: ${msg.slice(0, 120)}`
-      );
-      await new Promise((r) => setTimeout(r, step.backoffMs));
-    }
-  }
-  throw new Error("unreachable: retry loop exhausted without returning");
+  functionName: string,
+  args: unknown[],
+  value = 0n
+): Promise<TransactionReceipt> {
+  const data = encodeFunctionData({
+    abi: ABI,
+    functionName: functionName as never,
+    args: args as never,
+  });
+  return sendConfirmedTx(
+    wallet as unknown as TxSender,
+    env.pinned,
+    VIEM_CHAIN,
+    { to: ESCROW, data, value },
+    `escrow-matrix.${functionName}`,
+    undefined,
+    env.pub as unknown as FallbackReader
+  );
 }
 
 async function writeAndWait(
   env: Env,
   wallet: WalletClient,
-  account: PrivateKeyAccount,
+  _account: PrivateKeyAccount,
   functionName: string,
   args: unknown[],
   value?: bigint
 ): Promise<Hex> {
-  const hash = await sendWithRetry(env, wallet, account, (nonce) =>
-    wallet.writeContract({
-      address: ESCROW,
-      abi: ABI,
-      functionName: functionName as never,
-      args: args as never,
-      account,
-      chain: VIEM_CHAIN,
-      ...(nonce !== undefined ? { nonce } : {}),
-      ...(value !== undefined ? { value } : {}),
-    })
+  const rcpt = await writeAndWaitReceipt(
+    env,
+    wallet,
+    functionName,
+    args,
+    value ?? 0n
   );
-  await env.pub.waitForTransactionReceipt({
-    hash,
-    timeout: 180_000,
-    retryCount: 5,
-  });
-  return hash;
+  if (rcpt.status !== "success") {
+    throw new Error(`${functionName} tx ${rcpt.transactionHash} reverted`);
+  }
+  return rcpt.transactionHash;
 }
 
-// createTask, returning the real task id from THIS tx's TaskCreated event (not a
-// pre-read of nextTaskId, which is off-by-one under any interleaving) and gating
-// on the task being visible before returning — the public Base Sepolia RPC is
-// load-balanced, so a follow-up read/estimateGas can hit a replica behind the
-// create block and observe an all-zero (state 0, escrow 0) struct.
 async function createTaskViaEvent(
   env: Env,
   cellName: string,
   client: PrivateKeyAccount,
   args: unknown[]
 ): Promise<bigint> {
-  const hash = await sendWithRetry(env, env.clientW, client, (nonce) =>
-    env.clientW.writeContract({
-      address: ESCROW,
-      abi: ABI,
-      functionName: "createTask",
-      args: args as never,
-      account: client,
-      chain: VIEM_CHAIN,
-      ...(nonce !== undefined ? { nonce } : {}),
-      value: ESCROW_WEI,
-    })
+  const rcpt = await writeAndWaitReceipt(
+    env,
+    env.clientW,
+    "createTask",
+    args,
+    ESCROW_WEI
   );
-  const rcpt = await env.pub.waitForTransactionReceipt({
-    hash,
-    timeout: 180_000,
-    retryCount: 5,
-  });
-  env.txlog[`${cellName}/create`] = hash;
+  if (rcpt.status !== "success") {
+    throw new Error(`${cellName}: createTask tx ${rcpt.transactionHash} reverted`);
+  }
+  env.txlog[`${cellName}/create`] = rcpt.transactionHash;
   const created = parseEventLogs({
     abi: ABI,
     eventName: "TaskCreated",
@@ -698,14 +657,8 @@ async function toVerified(
   return { taskId, challengeDeadline: v.challengeDeadline };
 }
 
-async function runChallengeCell(
-  env: Env,
-  cell: Cell,
-  isRetry = false
-): Promise<void> {
-  console.log(
-    `\n=== ${cell.name}${isRetry ? " (retry on DeadlinePassed)" : ""} ===`
-  );
+async function runChallengeCell(env: Env, cell: Cell): Promise<void> {
+  console.log(`\n=== ${cell.name} ===`);
   const expected = expectedByAddress(
     env.roles,
     deriveTaskOutcome(scenarioFor(env.cfg, cell))
@@ -713,28 +666,15 @@ async function runChallengeCell(
   const bond = ESCROW_WEI * BigInt(env.cfg.challengeBondMultiplier);
   const { taskId } = await toVerified(env, cell);
 
-  try {
-    env.txlog[`${cell.name}/challenge`] = await writeAndWait(
-      env,
-      env.challengerW,
-      env.roles.challenger,
-      "challengeTask",
-      [taskId],
-      bond
-    );
-  } catch (err: unknown) {
-    const errStr = String(err);
-    if (
-      !isRetry &&
-      (errStr.includes("DeadlinePassed") || errStr.includes("0x70f65caa"))
-    ) {
-      console.warn(
-        `    challenge window expired (DeadlinePassed); retrying ${cell.name} once with fresh task...`
-      );
-      return runChallengeCell(env, cell, true);
-    }
-    throw err;
-  }
+  // Never retry on DeadlinePassed: missing the challenge window is a real latency/timing failure.
+  env.txlog[`${cell.name}/challenge`] = await writeAndWait(
+    env,
+    env.challengerW,
+    env.roles.challenger,
+    "challengeTask",
+    [taskId],
+    bond
+  );
   await waitTaskState(env, taskId, 5); // Disputed — before resolveChallenge
 
   const before = await snapshot(env);
@@ -778,7 +718,9 @@ async function runExpireCell(
 async function main(): Promise<void> {
   const chk = new Checker();
   const client = privateKeyToAccount(loadKey("xchain-testnet"));
-  const worker = privateKeyToAccount(loadKey("evmgame-player-a"));
+  const worker = privateKeyToAccount(
+    loadKey(process.env.WORKER_KEY ?? "evmgame-player-a")
+  );
   const attester = privateKeyToAccount(loadKey("evmgame-player-b"));
   const challenger = attester; // attester EOA doubles as challenger (distinct from worker/client)
 
@@ -786,6 +728,10 @@ async function main(): Promise<void> {
     chain: VIEM_CHAIN,
     transport: TRANSPORT,
   }) as PublicClient;
+  const pinned = pinnedGameReader(
+    VIEM_CHAIN,
+    RPC_ENDPOINTS
+  ) as unknown as PinnedReader;
   const clientW = createWalletClient({
     account: client,
     chain: VIEM_CHAIN,
@@ -829,6 +775,11 @@ async function main(): Promise<void> {
     cfg.qualityThreshold === THRESHOLD,
     `live qualityThreshold == ${THRESHOLD} (score axis assumption)`
   );
+  if (cfg.treasury.toLowerCase() === worker.address.toLowerCase()) {
+    throw new Error(
+      `Refusing to run matrix with treasury === worker (${worker.address}): distinct treasury is required so fee vs payout accounting cannot mask bugs. Set WORKER_KEY or update contract treasury.`
+    );
+  }
 
   const roles: Roles = {
     client,
@@ -839,6 +790,7 @@ async function main(): Promise<void> {
   };
   const env: Env = {
     pub,
+    pinned,
     clientW,
     workerW,
     challengerW,
@@ -900,17 +852,24 @@ async function main(): Promise<void> {
   });
 
   const targets = [
-    ...pendingFinalize.map((p) => Number(p.challengeDeadline)),
-    ...(expireSetup ? [expireSetup.expireAt] : []),
+    ...pendingFinalize.map((p) => p.challengeDeadline),
+    ...(expireSetup ? [BigInt(expireSetup.expireAt)] : []),
   ];
-  const waitUntil = Math.max(...targets) + 5;
-  const waitMs = Math.max(0, waitUntil - Math.floor(Date.now() / 1000)) * 1000;
+  const waitUntil = targets.reduce((a, b) => (a > b ? a : b), 0n);
   console.log(
-    `\n… batched wait ${Math.round(
-      waitMs / 1000
-    )}s for challenge windows + expiry deadline`
+    `\n… waiting for chain block.timestamp > ${waitUntil} (challenge windows + expiry deadline)`
   );
-  await sleep(waitMs);
+  const waitDeadline = Date.now() + 240_000;
+  for (let i = 0; i < 120; i++) {
+    const block = await pub.getBlock({ blockTag: "latest" });
+    if (block.timestamp > waitUntil) break;
+    if (Date.now() >= waitDeadline) {
+      throw new Error(
+        `Timed out waiting for block.timestamp > ${waitUntil} (last: ${block.timestamp})`
+      );
+    }
+    await sleep(2_000);
+  }
 
   // 3) Finalize each verified task + assert.
   for (const p of pendingFinalize) {
