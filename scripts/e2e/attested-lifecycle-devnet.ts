@@ -24,8 +24,9 @@ import {
   connectDevnet,
   devnetCtx,
   Checker,
+  withChallengeWindow,
   ensureFunded,
-  waitUntilClusterTime,
+  sleep,
   DevnetHarness,
 } from "./devnet-harness";
 import {
@@ -65,16 +66,22 @@ async function main(): Promise<void> {
   await ensureFunded(h, h.attester.publicKey, 20_000_000);
   await ensureFunded(h, h.agent.publicKey, 6_000_000);
 
-  // Uses per-task challengeWindowOverride (Wave 3.1 devnet_enabled) so we never
-  // mutate shared devnet GlobalState across concurrent test runs.
-  await runLifecycle(
-    h,
-    ctx,
-    chk,
-    MAX_SCORE,
-    "happy path (score = MAX): agent paid"
-  );
-  await runLifecycle(h, ctx, chk, 0, "failing proof (score = 0): full refund");
+  await withChallengeWindow(h, DEMO_WINDOW, async () => {
+    await runLifecycle(
+      h,
+      ctx,
+      chk,
+      MAX_SCORE,
+      "happy path (score = MAX): agent paid"
+    );
+    await runLifecycle(
+      h,
+      ctx,
+      chk,
+      0,
+      "failing proof (score = 0): full refund"
+    );
+  });
 
   chk.finish();
 }
@@ -93,7 +100,7 @@ async function runLifecycle(
     platform: LEAN_PROOF_PLATFORM,
     verificationKind: 1,
     requiresApproval: !useM2Atomic,
-    challengeWindowOverride: DEMO_WINDOW,
+    challengeWindowOverride: 0, // use the shrunk global window
     contentTag: `theorem-${Date.now()}`,
   });
   const createdTask = await h.program.account.task.fetch(created.task);
@@ -149,10 +156,7 @@ async function runLifecycle(
     `payment == oracle agentLamports (${expected.agentLamports})`
   );
 
-  await waitUntilClusterTime(
-    h.connection,
-    (verified.challengeDeadline as BN).toNumber()
-  );
+  await sleep((DEMO_WINDOW + 3) * 1000);
   const agentBefore = await h.connection.getBalance(
     h.agent.publicKey,
     "confirmed"
