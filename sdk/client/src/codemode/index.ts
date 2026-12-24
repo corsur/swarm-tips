@@ -59,6 +59,8 @@ export {
   buildLocalCodeModePrintConfig,
   formatCodeModeReportLine,
   serveLocalCodeModeStdio,
+  type LocalCodeModePaidExecutorContext,
+  type LocalCodeModePaidStepResult,
   type LocalCodeModeStdioOptions,
 } from "./mcp-stdio.js";
 
@@ -502,7 +504,12 @@ export function createCodeModeToolMap(
   const allowMutations = opts.allowMutations === true;
   const allowSpend = opts.allowSpend === true;
   const executeSigned = opts.executeSigned === true;
-  const maxCalls = opts.maxCalls;
+  const maxCalls =
+    opts.maxCalls === undefined
+      ? undefined
+      : typeof opts.maxCalls === "number" && Number.isFinite(opts.maxCalls) && opts.maxCalls >= 0
+        ? Math.trunc(opts.maxCalls)
+        : 0;
   const network = bundle.network ?? "mainnet";
 
   const bindings = new Map<string, InternalBinding>();

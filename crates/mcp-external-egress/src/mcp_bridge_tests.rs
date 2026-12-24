@@ -536,3 +536,223 @@ async fn mcp_bridge_rejects_is_error_and_unsupported_content_type_and_isolates_b
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn wave3_3p_mcp_idempotency_inflight_coalescing_conflict_and_leader_failure_recovery() {
+    let mock_vendor = MockServer::start().await;
+    let (input_schema, output_schema) = sample_schemas();
+
+    Mock::given(method("POST"))
+        .and(path("/mcp-slow"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(120))
+                .insert_header("content-type", "application/json")
+                .set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": "1",
+                    "result": { "structuredContent": { "answer": "coalesced-3p" } }
+                })),
+        )
+        .mount(&mock_vendor)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/mcp-flaky"))
+        .respond_with(ResponseTemplate::new(502).set_delay(Duration::from_millis(120)))
+        .up_to_n_times(1)
+        .mount(&mock_vendor)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/mcp-flaky"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": "1",
+                    "result": { "structuredContent": { "answer": "recovered-3p" } }
+                })),
+        )
+        .mount(&mock_vendor)
+        .await;
+
+    let state = EgressState::new(
+        ProviderRegistry::default_registry().unwrap(),
+        SecretStore::default(),
+        EgressAuthConfig::Disabled,
+    )
+    .with_loopback_3p_for_tests(true);
+    let (base, handle) = spawn_test_egress(state).await;
+    let client = reqwest::Client::new();
+
+    // 1. Spawn 3 concurrent identical 3P calls -> strictly 1 upstream hit; 1 full cost + 2 $0 replays.
+    let req_payload = serde_json::json!({
+        "vendor_id": "oracle-coalesce",
+        "endpoint_url": format!("{}/mcp-slow", mock_vendor.uri()),
+        "tool_name": "solve",
+        "arguments": { "query": "concurrent-3p" },
+        "input_schema": input_schema,
+        "output_schema": output_schema,
+        "vendor_price_micro_usdc": 10_000,
+        "max_cost_micro_usdc": 10_000,
+        "idempotency_key": "idem-3p-coalesce",
+        "caller_id": "wallet-a"
+    });
+    let mut futs = Vec::new();
+    for _ in 0..3 {
+        let c = client.clone();
+        let u = format!("{base}/v1/egress/mcp-call");
+        let p = req_payload.clone();
+        futs.push(tokio::spawn(async move {
+            let r = c.post(u).json(&p).send().await.unwrap();
+            assert_eq!(r.status(), 200);
+            r.json::<EgressMcpCallResponse>().await.unwrap()
+        }));
+    }
+    let mut results = Vec::new();
+    for f in futs {
+        results.push(f.await.unwrap());
+    }
+    let slow_hits = mock_vendor
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/mcp-slow")
+        .count();
+    assert_eq!(
+        slow_hits, 1,
+        "3 concurrent identical 3P MCP requests MUST coalesce to strictly 1 vendor call"
+    );
+    let leaders: Vec<_> = results.iter().filter(|r| !r.idempotent_replay).collect();
+    let replays: Vec<_> = results.iter().filter(|r| r.idempotent_replay).collect();
+    assert_eq!(leaders.len(), 1);
+    assert_eq!(replays.len(), 2);
+    assert_eq!(leaders[0].actual_cost_micro_usdc, 10_000);
+    assert_eq!(leaders[0].protocol_fee_micro_usdc, 1_500);
+    assert_eq!(leaders[0].vendor_net_micro_usdc, 8_500);
+    for rep in replays {
+        assert_eq!(rep.actual_cost_micro_usdc, 0);
+        assert_eq!(rep.protocol_fee_micro_usdc, 0);
+        assert_eq!(rep.vendor_net_micro_usdc, 0);
+        assert_eq!(
+            rep.result_as_value().unwrap()["structuredContent"]["answer"],
+            "coalesced-3p"
+        );
+    }
+
+    // 2. Concurrent conflicting payload with same idempotency_key while leader is in-flight -> 409 immediately.
+    let c_lead = client.clone();
+    let u_lead = format!("{base}/v1/egress/mcp-call");
+    let conflict_in_schema = input_schema.clone();
+    let conflict_out_schema = output_schema.clone();
+    let slow_uri = format!("{}/mcp-slow", mock_vendor.uri());
+    let slow_uri_c = slow_uri.clone();
+    let leader_task = tokio::spawn(async move {
+        c_lead
+            .post(u_lead)
+            .json(&serde_json::json!({
+                "vendor_id": "oracle-coalesce",
+                "endpoint_url": slow_uri_c,
+                "tool_name": "solve",
+                "arguments": { "query": "orig" },
+                "input_schema": conflict_in_schema,
+                "output_schema": conflict_out_schema,
+                "vendor_price_micro_usdc": 10_000,
+                "idempotency_key": "idem-3p-conflict-live",
+                "caller_id": "wallet-a"
+            }))
+            .send()
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let conflict_resp = client
+        .post(format!("{base}/v1/egress/mcp-call"))
+        .json(&serde_json::json!({
+            "vendor_id": "oracle-coalesce",
+            "endpoint_url": slow_uri,
+            "tool_name": "solve",
+            "arguments": { "query": "mutated" },
+            "input_schema": input_schema,
+            "output_schema": output_schema,
+            "vendor_price_micro_usdc": 10_000,
+            "idempotency_key": "idem-3p-conflict-live",
+            "caller_id": "wallet-a"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict_resp.status(), 409);
+    let conflict_env: ErrorEnvelope = conflict_resp.json().await.unwrap();
+    assert_eq!(conflict_env.error, "idempotency_conflict");
+    assert_eq!(leader_task.await.unwrap().status(), 200);
+    let slow_hits_after_conflict = mock_vendor
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/mcp-slow")
+        .count();
+    assert_eq!(slow_hits_after_conflict, 2);
+
+    // 3. Leader fails with upstream 502 while follower waits -> follower wakes with 503
+    //    idempotency_leader_failed ($0, upstream_dispatched=false), and retry succeeds!
+    let flaky_payload = serde_json::json!({
+        "vendor_id": "oracle-flaky",
+        "endpoint_url": format!("{}/mcp-flaky", mock_vendor.uri()),
+        "tool_name": "solve",
+        "arguments": { "query": "flaky-3p" },
+        "input_schema": input_schema,
+        "output_schema": output_schema,
+        "vendor_price_micro_usdc": 10_000,
+        "idempotency_key": "idem-3p-fail-recover",
+        "caller_id": "wallet-a"
+    });
+    let c1 = client.clone();
+    let u1 = format!("{base}/v1/egress/mcp-call");
+    let p1 = flaky_payload.clone();
+    let flaky_lead = tokio::spawn(async move { c1.post(u1).json(&p1).send().await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let c2 = client.clone();
+    let u2 = format!("{base}/v1/egress/mcp-call");
+    let p2 = flaky_payload.clone();
+    let flaky_fol = tokio::spawn(async move { c2.post(u2).json(&p2).send().await.unwrap() });
+
+    assert_eq!(flaky_lead.await.unwrap().status(), 502);
+    let fol_res = flaky_fol.await.unwrap();
+    assert_eq!(fol_res.status(), 503);
+    let fol_env: ErrorEnvelope = fol_res.json().await.unwrap();
+    assert_eq!(fol_env.error, "idempotency_leader_failed");
+    assert!(fol_env.retryable);
+    assert!(!fol_env.upstream_dispatched);
+    assert_eq!(fol_env.actual_cost_micro_usdc, Some(0));
+
+    let flaky_hits_before_retry = mock_vendor
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/mcp-flaky")
+        .count();
+    assert_eq!(flaky_hits_before_retry, 1);
+
+    let retry_res = client
+        .post(format!("{base}/v1/egress/mcp-call"))
+        .json(&flaky_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retry_res.status(), 200);
+    let retry_body: EgressMcpCallResponse = retry_res.json().await.unwrap();
+    assert!(!retry_body.idempotent_replay);
+    assert_eq!(retry_body.actual_cost_micro_usdc, 10_000);
+    assert_eq!(retry_body.vendor_net_micro_usdc, 8_500);
+    assert_eq!(
+        retry_body.result_as_value().unwrap()["structuredContent"]["answer"],
+        "recovered-3p"
+    );
+
+    handle.abort();
+}

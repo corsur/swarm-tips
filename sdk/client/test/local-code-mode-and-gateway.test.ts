@@ -607,4 +607,230 @@ describe("LocalCodeModeMcpServer, stdio --report, --print-config & AndPay", () =
     expect((postedDryRunBody?.tools as Array<{ name: string }>)[0]?.name).toBe("suggest_tactic");
     expect(JSON.parse(vendorOut.join("")).dry_run).toBe(true);
   });
+
+  it("trims whitespace-padded paid tool names and caps concurrent run_tools RPCs to maxSpendMicroUsdc", async () => {
+    const client = new CodeModeClient({
+      baseUrl: "https://mcp.swarm.tips",
+      fetch: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    });
+    let mcpCalls = 0;
+    let fetchCalls = 0;
+    const server = new LocalCodeModeMcpServer({
+      toolMap: {},
+      codeModeClient: client,
+      maxSpendMicroUsdc: 10_000,
+      mcpCallExecutor: async () => {
+        mcpCalls += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        return { actual_cost_micro_usdc: 10_000 };
+      },
+      externalFetchExecutor: async () => {
+        fetchCalls += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        return { actual_cost_micro_usdc: 10_000 };
+      },
+    });
+
+    const paddedMcpRpc = (id: number) => ({
+      jsonrpc: "2.0",
+      id,
+      method: "tools/call",
+      params: {
+        name: "run_tools",
+        arguments: {
+          max_total_micro_usdc: 10_000,
+          steps: [
+            {
+              id: `pad_mcp_${id}`,
+              tool: " mcp_call ",
+              args: { vendor_id: "lean-oracle", tool_name: "suggest_tactic", arguments: {} },
+              max_cost_micro_usdc: 10_000,
+            },
+          ],
+        },
+      },
+    });
+    const paddedFetchRpc = (id: number) => ({
+      jsonrpc: "2.0",
+      id,
+      method: "tools/call",
+      params: {
+        name: "run_tools",
+        arguments: {
+          max_total_micro_usdc: 10_000,
+          steps: [
+            {
+              id: `pad_ext_${id}`,
+              tool: " external_fetch ",
+              args: { provider_id: "arxiv_api", method: "GET", path: "/api/query" },
+              max_cost_micro_usdc: 10_000,
+            },
+          ],
+        },
+      },
+    });
+
+    const responses = await Promise.all([
+      server.handleJsonRpc(paddedMcpRpc(1)),
+      server.handleJsonRpc(paddedMcpRpc(2)),
+      server.handleJsonRpc(paddedFetchRpc(3)),
+      server.handleJsonRpc(paddedFetchRpc(4)),
+    ]);
+
+    expect(mcpCalls + fetchCalls).toBe(1);
+    expect(server.getSessionSpentMicroUsdc()).toBe(10_000);
+    const okCount = responses.filter(
+      (r) => !(r?.result as { isError?: boolean } | undefined)?.isError,
+    ).length;
+    expect(okCount).toBe(1);
+  });
+
+  it("accounts inline-402 rail surcharge from payment_signed.amountMicroUsdc in LocalCodeModeMcpServer", async () => {
+    const client = new CodeModeClient({
+      baseUrl: "https://mcp.swarm.tips",
+      fetch: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    });
+    const server = new LocalCodeModeMcpServer({
+      toolMap: {},
+      codeModeClient: client,
+      maxSpendMicroUsdc: 20_000,
+      mcpCallExecutor: async () => ({
+        actual_cost_micro_usdc: 10_000,
+        payment_signed: { amountMicroUsdc: 11_500n },
+      }),
+    });
+
+    const res1 = await server.handleJsonRpc({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "run_tools",
+        arguments: {
+          steps: [
+            {
+              id: "inline1",
+              tool: "mcp_call",
+              args: { vendor_id: "lean-oracle", tool_name: "suggest_tactic", arguments: {} },
+              max_cost_micro_usdc: 12_000,
+            },
+          ],
+        },
+      },
+    });
+    const struct1 = (res1?.result as Record<string, unknown>)?.structuredContent as {
+      ok: boolean;
+      total_spent_micro_usdc: number;
+    };
+    expect(struct1.ok).toBe(true);
+    expect(struct1.total_spent_micro_usdc).toBe(11_500);
+    expect(server.getSessionSpentMicroUsdc()).toBe(11_500);
+
+    // Remaining session budget is 20_000 - 11_500 = 8_500, so a second 10_000 step MUST fail closed!
+    const res2 = await server.handleJsonRpc({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "run_tools",
+        arguments: {
+          steps: [
+            {
+              id: "inline2",
+              tool: "mcp_call",
+              args: { vendor_id: "lean-oracle", tool_name: "suggest_tactic", arguments: {} },
+              max_cost_micro_usdc: 10_000,
+            },
+          ],
+        },
+      },
+    });
+    expect((res2?.result as { isError?: boolean })?.isError).toBe(true);
+    expect(server.getSessionSpentMicroUsdc()).toBe(11_500);
+  });
+
+  it("wires executable Swarm tools cleanly in `swarm mcp --code` via toolMap.toCallableRecord()", async () => {
+    const outLines: string[] = [];
+    const reqLine =
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 42,
+        method: "tools/call",
+        params: {
+          name: "run_tools",
+          arguments: {
+            steps: [
+              {
+                id: "lb",
+                tool: "agent_reputation_leaderboard",
+                args: { limit: 5 },
+              },
+            ],
+          },
+        },
+      }) + "\n";
+
+    const exitCode = await runSwarmCli(["mcp", "--code"], {
+      env: {},
+      stdinStream: (async function* () {
+        yield reqLine;
+      })(),
+      stdout: {
+        isTTY: false,
+        write: (s) => {
+          outLines.push(s);
+          return true;
+        },
+      },
+      stderr: { write: () => true },
+      fetch: async (input) => {
+        const url = String(input);
+        expect(url).toContain("/internal/reputation/leaderboard");
+        return new Response(
+          JSON.stringify({
+            agents: [
+              {
+                wallet: "2qu3Do8dcjinFv2grmfcptWzxLYrvZFPMXM2jKbLiRr2",
+                eigentrust_score: 0.123,
+                rank: 1,
+                rank_normalized: 1.0,
+                settlements_received: 7,
+                settlements_paid: 0,
+                bug_bounties_received: 2,
+                counterparty_count: 1,
+                computed_at: "2026-12-24T00:00:00Z",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    expect(exitCode).toBe(0);
+    expect(outLines.length).toBe(1);
+    const parsed = JSON.parse(outLines[0]!) as {
+      id: number;
+      result: {
+        isError: boolean;
+        structuredContent: {
+          ok: boolean;
+          steps: Array<{
+            id: string;
+            ok: boolean;
+            result?: { count: number; agents: Array<{ wallet: string }> };
+            error?: string;
+          }>;
+        };
+      };
+    };
+    expect(parsed.id).toBe(42);
+    expect(parsed.result.isError).toBe(false);
+    expect(parsed.result.structuredContent.ok).toBe(true);
+    expect(parsed.result.structuredContent.steps[0]?.ok).toBe(true);
+    expect(parsed.result.structuredContent.steps[0]?.result?.count).toBe(1);
+    expect(parsed.result.structuredContent.steps[0]?.result?.agents[0]?.wallet).toBe(
+      "2qu3Do8dcjinFv2grmfcptWzxLYrvZFPMXM2jKbLiRr2",
+    );
+  });
 });

@@ -1368,10 +1368,23 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         allowMutations,
         allowSpend: false,
       });
-      const executableMap: Record<string, (args?: Record<string, unknown>) => Promise<unknown>> = {};
-      for (const [k, v] of Object.entries(toolMap)) {
-        executableMap[k] = (a) => v.execute(a ?? {});
-      }
+      const executableMap = toolMap.toCallableRecord();
+      const resolveInlinePayCap = (
+        reqMax: number | undefined,
+        remainingBudget: number | undefined,
+      ): bigint => {
+        const budgetCap =
+          remainingBudget !== undefined && Number.isFinite(remainingBudget) && remainingBudget >= 0
+            ? Math.min(maxSpendMicro, Math.trunc(remainingBudget))
+            : maxSpendMicro;
+        const candidate =
+          reqMax !== undefined
+            ? Number.isFinite(reqMax) && reqMax >= 0
+              ? Math.min(budgetCap, Math.trunc(reqMax))
+              : 0
+            : budgetCap;
+        return BigInt(Math.max(0, candidate));
+      };
       const stdinStream: AsyncIterable<string | Buffer> =
         io.stdinStream ??
         (io.stdin
@@ -1386,16 +1399,22 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
           codeModeClient: agent.codemode.api,
           externalFetchExecutor:
             maxSpendMicro > 0 && signer
-              ? (req) =>
+              ? (req, ctx) =>
                   agent.codemode.externalFetchAndPay(req, {
-                    maxAmountMicroUsdc: BigInt(req.max_cost_micro_usdc ?? maxSpendMicro),
+                    maxAmountMicroUsdc: resolveInlinePayCap(
+                      req.max_cost_micro_usdc,
+                      ctx?.remainingBudgetMicroUsdc,
+                    ),
                   })
               : undefined,
           mcpCallExecutor:
             maxSpendMicro > 0 && signer
-              ? (req) =>
+              ? (req, ctx) =>
                   agent.codemode.mcpCallAndPay(req, {
-                    maxAmountMicroUsdc: BigInt(req.max_cost_micro_usdc ?? maxSpendMicro),
+                    maxAmountMicroUsdc: resolveInlinePayCap(
+                      req.max_cost_micro_usdc,
+                      ctx?.remainingBudgetMicroUsdc,
+                    ),
                   })
               : undefined,
           maxSpendMicroUsdc: maxSpendMicro,

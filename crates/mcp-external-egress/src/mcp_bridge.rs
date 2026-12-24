@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
@@ -178,21 +178,131 @@ struct McpIdempotencyEntry {
     last_accessed: Instant,
 }
 
-pub(crate) enum McpIdempotencyLookup {
-    Miss,
+impl McpIdempotencyEntry {
+    fn to_replay_response(&self) -> Option<EgressMcpCallResponse> {
+        let result = RawValue::from_string(self.result_json.clone()).ok()?;
+        // Idempotent replay MUST report $0 cost/fee/vendor_net (matching 1P external_fetch
+        // in router.rs) so retries never double-bill the buyer or double-accrue the vendor.
+        Some(EgressMcpCallResponse {
+            vendor_id: self.vendor_id.clone(),
+            tool_name: self.tool_name.clone(),
+            result,
+            bytes_read: self.bytes_read,
+            actual_cost_micro_usdc: 0,
+            protocol_fee_micro_usdc: 0,
+            vendor_net_micro_usdc: 0,
+            latency_ms: 0,
+            idempotent_replay: true,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum McpIdempotencyInFlightOutcome {
+    Completed(EgressMcpCallResponse),
+    Failed,
+}
+
+#[derive(Debug)]
+enum McpIdempotencySlot {
+    InFlight {
+        leader_id: u64,
+        request_hash: [u8; 32],
+        rx: tokio::sync::watch::Receiver<Option<McpIdempotencyInFlightOutcome>>,
+    },
+    Completed(McpIdempotencyEntry),
+}
+
+pub(crate) enum McpIdempotencyAcquire {
     Hit(EgressMcpCallResponse),
     Conflict,
+    InFlight(tokio::sync::watch::Receiver<Option<McpIdempotencyInFlightOutcome>>),
+    Leader(McpIdempotencyLeaderGuard),
 }
 
 type McpIdempotencyKey = (String, String, String, String);
 
-/// Bounded 5-minute LRU/TTL idempotency cache for 3P MCP calls keyed by
-/// `(caller_scope, vendor_id, tool_name, idempotency_key)`.
+/// RAII guard for an in-flight 3P MCP idempotency leader slot.
+/// Dropping without calling [`Self::complete`] removes the `InFlight` slot (only if the same
+/// `leader_id` still occupies it) and broadcasts `Failed` so waiting followers never hang.
+pub(crate) struct McpIdempotencyLeaderGuard {
+    cache: Arc<McpIdempotencyCache>,
+    key: McpIdempotencyKey,
+    leader_id: u64,
+    request_hash: [u8; 32],
+    tx: Option<tokio::sync::watch::Sender<Option<McpIdempotencyInFlightOutcome>>>,
+    completed: bool,
+}
+
+impl McpIdempotencyLeaderGuard {
+    pub(crate) fn complete(mut self, result_json: String, bytes_read: usize) {
+        self.completed = true;
+        let tx = self.tx.take();
+        let now = Instant::now();
+        let entry = McpIdempotencyEntry {
+            request_hash: self.request_hash,
+            vendor_id: self.key.1.clone(),
+            tool_name: self.key.2.clone(),
+            result_json,
+            bytes_read,
+            inserted_at: now,
+            last_accessed: now,
+        };
+        let replay = entry.to_replay_response();
+        {
+            let mut guard = self.cache.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if replay.is_some() {
+                self.cache
+                    .evict_completed_if_full(&mut guard, &self.key, now);
+                guard.insert(self.key.clone(), McpIdempotencySlot::Completed(entry));
+            } else {
+                let is_same_leader = matches!(
+                    guard.get(&self.key),
+                    Some(McpIdempotencySlot::InFlight { leader_id, .. }) if *leader_id == self.leader_id
+                );
+                if is_same_leader {
+                    guard.remove(&self.key);
+                }
+            }
+        }
+        if let Some(tx) = tx {
+            let outcome = match replay {
+                Some(r) => McpIdempotencyInFlightOutcome::Completed(r),
+                None => McpIdempotencyInFlightOutcome::Failed,
+            };
+            let _ = tx.send(Some(outcome));
+        }
+    }
+}
+
+impl Drop for McpIdempotencyLeaderGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            {
+                let mut guard = self.cache.entries.lock().unwrap_or_else(|e| e.into_inner());
+                let is_same_leader = matches!(
+                    guard.get(&self.key),
+                    Some(McpIdempotencySlot::InFlight { leader_id, .. }) if *leader_id == self.leader_id
+                );
+                if is_same_leader {
+                    guard.remove(&self.key);
+                }
+            }
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send(Some(McpIdempotencyInFlightOutcome::Failed));
+            }
+        }
+    }
+}
+
+/// Bounded 5-minute LRU/TTL idempotency cache with atomic in-flight coalescing for 3P MCP calls,
+/// keyed by `(caller_scope, vendor_id, tool_name, idempotency_key)`.
 #[derive(Debug)]
 pub(crate) struct McpIdempotencyCache {
     max_entries: usize,
     ttl: Duration,
-    entries: std::sync::Mutex<HashMap<McpIdempotencyKey, McpIdempotencyEntry>>,
+    next_leader_id: AtomicU64,
+    entries: std::sync::Mutex<HashMap<McpIdempotencyKey, McpIdempotencySlot>>,
 }
 
 impl McpIdempotencyCache {
@@ -200,18 +310,50 @@ impl McpIdempotencyCache {
         Self {
             max_entries: max_entries.max(1),
             ttl,
+            next_leader_id: AtomicU64::new(1),
             entries: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
-    pub(crate) fn lookup(
+    fn evict_completed_if_full(
         &self,
+        guard: &mut HashMap<McpIdempotencyKey, McpIdempotencySlot>,
+        incoming_key: &McpIdempotencyKey,
+        now: Instant,
+    ) {
+        if guard.len() >= self.max_entries && !guard.contains_key(incoming_key) {
+            guard.retain(|_, slot| match slot {
+                McpIdempotencySlot::Completed(e) => {
+                    now.saturating_duration_since(e.inserted_at) < self.ttl
+                }
+                McpIdempotencySlot::InFlight { .. } => true,
+            });
+        }
+        if guard.len() >= self.max_entries && !guard.contains_key(incoming_key) {
+            if let Some(lru_key) = guard
+                .iter()
+                .filter_map(|(k, slot)| match slot {
+                    McpIdempotencySlot::Completed(e) if k != incoming_key => {
+                        Some((k, e.last_accessed))
+                    }
+                    _ => None,
+                })
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&lru_key);
+            }
+        }
+    }
+
+    pub(crate) fn acquire(
+        self: &Arc<Self>,
         caller: &str,
         vendor_id: &str,
         tool_name: &str,
         idem_key: &str,
         request_hash: [u8; 32],
-    ) -> McpIdempotencyLookup {
+    ) -> McpIdempotencyAcquire {
         let key = (
             caller.to_string(),
             vendor_id.to_string(),
@@ -220,71 +362,57 @@ impl McpIdempotencyCache {
         );
         let now = Instant::now();
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = guard.get_mut(&key) else {
-            return McpIdempotencyLookup::Miss;
-        };
-        if now.saturating_duration_since(entry.inserted_at) >= self.ttl {
-            guard.remove(&key);
-            return McpIdempotencyLookup::Miss;
-        }
-        if entry.request_hash != request_hash {
-            return McpIdempotencyLookup::Conflict;
-        }
-        entry.last_accessed = now;
-        let Ok(result) = RawValue::from_string(entry.result_json.clone()) else {
-            guard.remove(&key);
-            return McpIdempotencyLookup::Miss;
-        };
-        // Idempotent replay MUST report $0 cost/fee/vendor_net (matching 1P external_fetch
-        // in router.rs) so retries never double-bill the buyer or double-accrue the vendor.
-        McpIdempotencyLookup::Hit(EgressMcpCallResponse {
-            vendor_id: entry.vendor_id.clone(),
-            tool_name: entry.tool_name.clone(),
-            result,
-            bytes_read: entry.bytes_read,
-            actual_cost_micro_usdc: 0,
-            protocol_fee_micro_usdc: 0,
-            vendor_net_micro_usdc: 0,
-            latency_ms: 0,
-            idempotent_replay: true,
-        })
-    }
-
-    pub(crate) fn insert(
-        &self,
-        key: McpIdempotencyKey,
-        request_hash: [u8; 32],
-        result_json: String,
-        bytes_read: usize,
-    ) {
-        let vendor_id = key.1.clone();
-        let tool_name = key.2.clone();
-        let now = Instant::now();
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= self.max_entries && !guard.contains_key(&key) {
-            guard.retain(|_, v| now.saturating_duration_since(v.inserted_at) < self.ttl);
-        }
-        if guard.len() >= self.max_entries && !guard.contains_key(&key) {
-            if let Some(lru_key) = guard
-                .iter()
-                .min_by_key(|(_, v)| v.last_accessed)
-                .map(|(k, _)| k.clone())
-            {
-                guard.remove(&lru_key);
+        let mut remove_stale = false;
+        if let Some(slot) = guard.get_mut(&key) {
+            match slot {
+                McpIdempotencySlot::Completed(entry) => {
+                    if now.saturating_duration_since(entry.inserted_at) >= self.ttl {
+                        remove_stale = true;
+                    } else if entry.request_hash != request_hash {
+                        return McpIdempotencyAcquire::Conflict;
+                    } else {
+                        entry.last_accessed = now;
+                        if let Some(replay) = entry.to_replay_response() {
+                            return McpIdempotencyAcquire::Hit(replay);
+                        }
+                        remove_stale = true;
+                    }
+                }
+                McpIdempotencySlot::InFlight {
+                    request_hash: existing_hash,
+                    rx,
+                    ..
+                } => {
+                    if *existing_hash != request_hash {
+                        return McpIdempotencyAcquire::Conflict;
+                    }
+                    return McpIdempotencyAcquire::InFlight(rx.clone());
+                }
             }
         }
+        if remove_stale {
+            guard.remove(&key);
+        }
+
+        self.evict_completed_if_full(&mut guard, &key, now);
+        let leader_id = self.next_leader_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::watch::channel(None);
         guard.insert(
-            key,
-            McpIdempotencyEntry {
+            key.clone(),
+            McpIdempotencySlot::InFlight {
+                leader_id,
                 request_hash,
-                vendor_id,
-                tool_name,
-                result_json,
-                bytes_read,
-                inserted_at: now,
-                last_accessed: now,
+                rx,
             },
         );
+        McpIdempotencyAcquire::Leader(McpIdempotencyLeaderGuard {
+            cache: Arc::clone(self),
+            key,
+            leader_id,
+            request_hash,
+            tx: Some(tx),
+            completed: false,
+        })
     }
 }
 
@@ -678,22 +806,24 @@ pub(crate) async fn egress_mcp_call_handler(
         );
     }
 
-    // 5. Idempotency lookup (5-min LRU scoped per caller/vendor/tool/key).
+    // 5. Idempotency lookup & atomic in-flight coalescing (5-min LRU scoped per
+    //    caller/vendor/tool/key) BEFORE upstream dispatch.
     let request_hash = idempotency_key
         .as_ref()
         .map(|_| compute_mcp_request_hash(req.endpoint_url.trim(), tool_name, &rpc_bytes));
+    let mut idempotency_guard: Option<McpIdempotencyLeaderGuard> = None;
     if let (Some(ref idem_key), Some(hash)) = (&idempotency_key, request_hash) {
-        match state.mcp_idempotency_cache.lookup(
+        match state.mcp_idempotency_cache.acquire(
             &caller_scope,
             vendor_id,
             tool_name,
             idem_key,
             hash,
         ) {
-            McpIdempotencyLookup::Hit(cached) => {
+            McpIdempotencyAcquire::Hit(cached) => {
                 return (StatusCode::OK, Json(cached)).into_response();
             }
-            McpIdempotencyLookup::Conflict => {
+            McpIdempotencyAcquire::Conflict => {
                 return error_response(
                     StatusCode::CONFLICT,
                     "idempotency_conflict",
@@ -701,7 +831,32 @@ pub(crate) async fn egress_mcp_call_handler(
                     false,
                 );
             }
-            McpIdempotencyLookup::Miss => {}
+            McpIdempotencyAcquire::InFlight(mut rx) => {
+                let waited = rx
+                    .wait_for(|v| v.is_some())
+                    .await
+                    .ok()
+                    .and_then(|v| v.clone());
+                let outcome = waited.or_else(|| rx.borrow().clone());
+                return match outcome {
+                    Some(McpIdempotencyInFlightOutcome::Completed(cached)) => {
+                        (StatusCode::OK, Json(cached)).into_response()
+                    }
+                    Some(McpIdempotencyInFlightOutcome::Failed) | None => {
+                        error_response_with_dispatch(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "idempotency_leader_failed",
+                            "in-flight idempotent 3P MCP leader request did not complete; safe to retry",
+                            true,
+                            false,
+                            Some(0),
+                        )
+                    }
+                };
+            }
+            McpIdempotencyAcquire::Leader(guard) => {
+                idempotency_guard = Some(guard);
+            }
         }
     }
 
@@ -964,18 +1119,8 @@ pub(crate) async fn egress_mcp_call_handler(
     };
 
     let latency_ms = started.elapsed().as_millis() as u64;
-    if let (Some(ref idem_key), Some(hash)) = (&idempotency_key, request_hash) {
-        state.mcp_idempotency_cache.insert(
-            (
-                caller_scope,
-                vendor_id.to_string(),
-                tool_name.to_string(),
-                idem_key.clone(),
-            ),
-            hash,
-            result_json,
-            bytes_read,
-        );
+    if let Some(guard) = idempotency_guard.take() {
+        guard.complete(result_json, bytes_read);
     }
 
     (

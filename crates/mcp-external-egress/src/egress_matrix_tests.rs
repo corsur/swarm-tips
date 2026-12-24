@@ -859,3 +859,219 @@ async fn track1d_bug3_per_provider_bulkhead_prevents_slow_provider_from_starving
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn wave3_1p_idempotency_inflight_coalescing_conflict_and_leader_failure_recovery() {
+    use std::time::Duration;
+
+    let upstream = MockServer::start().await;
+    let upstream_port = upstream.address().port();
+
+    Mock::given(method("POST"))
+        .and(path("/v1/slow-search"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_delay(Duration::from_millis(120))
+                .set_body_json(serde_json::json!({ "answer": "coalesced-1p" })),
+        )
+        .mount(&upstream)
+        .await;
+
+    // First call to /v1/flaky-search returns 502 after 120ms; second call succeeds 200.
+    Mock::given(method("POST"))
+        .and(path("/v1/flaky-search"))
+        .respond_with(ResponseTemplate::new(502).set_delay(Duration::from_millis(120)))
+        .up_to_n_times(1)
+        .mount(&upstream)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/flaky-search"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({ "answer": "recovered-1p" })),
+        )
+        .mount(&upstream)
+        .await;
+
+    let spec = ExternalToolSpec {
+        provider_id: "coalesce_provider".to_string(),
+        allowed_hosts: vec!["127.0.0.1".to_string()],
+        base_url: upstream.uri(),
+        allowed_path_prefixes: vec!["/v1/".to_string()],
+        allowed_methods: vec!["POST".to_string()],
+        max_req_bytes: 4096,
+        max_resp_bytes: 4096,
+        unit_cost_micro_usdc: 12_000,
+        timeout_ms: 5_000,
+        auth_env_var: None,
+        auth_required: false,
+        auth_injection: None,
+        max_redirects: 0,
+        max_concurrent: 4,
+    };
+
+    let registry = ProviderRegistry::from_specs_allow_loopback_for_tests(vec![spec], upstream_port)
+        .expect("registry");
+    let state = EgressState::new(
+        registry,
+        SecretStore::from_map(BTreeMap::new()),
+        EgressAuthConfig::Disabled,
+    );
+    let (proxy_url, handle) = spawn_proxy(state).await;
+    let client = reqwest::Client::new();
+
+    // 1. Spawn 3 concurrent identical requests -> strictly 1 upstream hit; 1 billed leader + 2 $0 replays.
+    let payload = serde_json::json!({
+        "provider_id": "coalesce_provider",
+        "method": "POST",
+        "path": "/v1/slow-search",
+        "body": { "q": "concurrent-1p" },
+        "idempotency_key": "k-1p-coalesce",
+        "caller_id": "wallet_alice"
+    });
+    let mut futs = Vec::new();
+    for _ in 0..3 {
+        let c = client.clone();
+        let u = format!("{proxy_url}/v1/egress/call");
+        let p = payload.clone();
+        futs.push(tokio::spawn(async move {
+            let r = c.post(u).json(&p).send().await.unwrap();
+            assert_eq!(r.status(), 200);
+            r.json::<EgressCallResponse>().await.unwrap()
+        }));
+    }
+    let mut responses = Vec::new();
+    for f in futs {
+        responses.push(f.await.unwrap());
+    }
+    let slow_hits = upstream
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/v1/slow-search")
+        .count();
+    assert_eq!(
+        slow_hits, 1,
+        "3 concurrent identical 1P requests MUST coalesce to strictly 1 upstream call"
+    );
+    let leaders: Vec<_> = responses.iter().filter(|r| !r.idempotent_replay).collect();
+    let replays: Vec<_> = responses.iter().filter(|r| r.idempotent_replay).collect();
+    assert_eq!(leaders.len(), 1);
+    assert_eq!(replays.len(), 2);
+    assert_eq!(leaders[0].actual_cost_micro_usdc, 12_000);
+    for rep in replays {
+        assert_eq!(rep.actual_cost_micro_usdc, 0);
+        assert_eq!(
+            rep.body_as_value().unwrap(),
+            serde_json::json!({ "answer": "coalesced-1p" })
+        );
+    }
+
+    // 2. Concurrent conflicting payload with same idempotency_key while leader is in-flight -> 409 immediately.
+    let leader_c = client.clone();
+    let leader_url = format!("{proxy_url}/v1/egress/call");
+    let leader_task = tokio::spawn(async move {
+        leader_c
+            .post(leader_url)
+            .json(&serde_json::json!({
+                "provider_id": "coalesce_provider",
+                "method": "POST",
+                "path": "/v1/slow-search",
+                "body": { "q": "original-payload" },
+                "idempotency_key": "k-1p-conflict-inflight",
+                "caller_id": "wallet_alice"
+            }))
+            .send()
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let conflict_resp = client
+        .post(format!("{proxy_url}/v1/egress/call"))
+        .json(&serde_json::json!({
+            "provider_id": "coalesce_provider",
+            "method": "POST",
+            "path": "/v1/slow-search",
+            "body": { "q": "conflicting-payload" },
+            "idempotency_key": "k-1p-conflict-inflight",
+            "caller_id": "wallet_alice"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict_resp.status(), 409);
+    let conflict_env: ErrorEnvelope = conflict_resp.json().await.unwrap();
+    assert_eq!(conflict_env.error, "idempotency_conflict");
+    assert_eq!(leader_task.await.unwrap().status(), 200);
+    let slow_hits_after_conflict = upstream
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/v1/slow-search")
+        .count();
+    assert_eq!(
+        slow_hits_after_conflict, 2,
+        "conflicting concurrent request must not dispatch upstream"
+    );
+
+    // 3. Leader fails with upstream 502 while follower waits -> follower wakes with 503
+    //    idempotency_leader_failed ($0, upstream_dispatched=false), and retry succeeds!
+    let fail_payload = serde_json::json!({
+        "provider_id": "coalesce_provider",
+        "method": "POST",
+        "path": "/v1/flaky-search",
+        "body": { "q": "flaky" },
+        "idempotency_key": "k-1p-fail-recover",
+        "caller_id": "wallet_alice"
+    });
+    let c_lead = client.clone();
+    let u_lead = format!("{proxy_url}/v1/egress/call");
+    let p_lead = fail_payload.clone();
+    let flaky_leader =
+        tokio::spawn(async move { c_lead.post(u_lead).json(&p_lead).send().await.unwrap() });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let c_fol = client.clone();
+    let u_fol = format!("{proxy_url}/v1/egress/call");
+    let p_fol = fail_payload.clone();
+    let flaky_follower =
+        tokio::spawn(async move { c_fol.post(u_fol).json(&p_fol).send().await.unwrap() });
+
+    let lead_res = flaky_leader.await.unwrap();
+    assert_eq!(lead_res.status(), 502);
+    let fol_res = flaky_follower.await.unwrap();
+    assert_eq!(fol_res.status(), 503);
+    let fol_env: ErrorEnvelope = fol_res.json().await.unwrap();
+    assert_eq!(fol_env.error, "idempotency_leader_failed");
+    assert!(fol_env.retryable);
+    assert!(!fol_env.upstream_dispatched);
+    assert_eq!(fol_env.actual_cost_micro_usdc, Some(0));
+
+    let flaky_hits_before_retry = upstream
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .filter(|r| r.url.path() == "/v1/flaky-search")
+        .count();
+    assert_eq!(flaky_hits_before_retry, 1);
+
+    // Subsequent retry succeeds cleanly because failed leader slot was cleaned up on Drop!
+    let retry_res = client
+        .post(format!("{proxy_url}/v1/egress/call"))
+        .json(&fail_payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(retry_res.status(), 200);
+    let retry_body: EgressCallResponse = retry_res.json().await.unwrap();
+    assert!(!retry_body.idempotent_replay);
+    assert_eq!(retry_body.actual_cost_micro_usdc, 12_000);
+    assert_eq!(
+        retry_body.body_as_value().unwrap(),
+        serde_json::json!({ "answer": "recovered-1p" })
+    );
+
+    handle.abort();
+}
