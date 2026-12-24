@@ -18,6 +18,7 @@ import {
   Commit,
   generateCommit,
   depositStake,
+  escrowPda,
   createGameOnChain,
   joinGameOnChain,
   ensureConfigInitialized,
@@ -172,6 +173,30 @@ describe("payoff matrix — combinatorial on-chain resolution", () => {
       gameMinRent,
       "resolved game PDA must hold exact rent-exempt minimum (zero stranded stake)"
     );
+    const [p1Escrow] = escrowPda(program.programId, tId, player1.publicKey);
+    const [p2Escrow] = escrowPda(program.programId, tId, player2.publicKey);
+    const p1EscrowInfo = await provider.connection.getAccountInfo(p1Escrow);
+    const p2EscrowInfo = await provider.connection.getAccountInfo(p2Escrow);
+    assert.isNotNull(p1EscrowInfo, "p1 escrow account must exist");
+    assert.isNotNull(p2EscrowInfo, "p2 escrow account must exist");
+    const p1EscrowMinRent =
+      await provider.connection.getMinimumBalanceForRentExemption(
+        p1EscrowInfo!.data.length
+      );
+    const p2EscrowMinRent =
+      await provider.connection.getMinimumBalanceForRentExemption(
+        p2EscrowInfo!.data.length
+      );
+    assert.equal(
+      p1EscrowInfo!.lamports,
+      p1EscrowMinRent,
+      "consumed p1 escrow PDA must hold exact rent-exempt minimum (zero stranded stake)"
+    );
+    assert.equal(
+      p2EscrowInfo!.lamports,
+      p2EscrowMinRent,
+      "consumed p2 escrow PDA must hold exact rent-exempt minimum (zero stranded stake)"
+    );
     const p1ProfileInfo = await provider.connection.getAccountInfo(p1Profile);
     const p2ProfileInfo = await provider.connection.getAccountInfo(p2Profile);
     const p1ProfileRent = p1ProfileInfo?.lamports ?? 0;
@@ -183,11 +208,13 @@ describe("payoff matrix — combinatorial on-chain resolution", () => {
         (await provider.connection.getBalance(player1.publicKey)) -
         p1Before +
         p1ProfileRent +
+        p1EscrowMinRent +
         gameMinRent,
       p2Delta:
         (await provider.connection.getBalance(player2.publicKey)) -
         p2Before +
-        p2ProfileRent,
+        p2ProfileRent +
+        p2EscrowMinRent,
     };
   }
 
