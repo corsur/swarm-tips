@@ -1,0 +1,28 @@
+{
+  "name": "swarm-tips",
+  "owner": {
+    "name": "Swarm Tips Research",
+    "url": "https://swarm.tips"
+  },
+  "metadata": {
+    "description": "Read-first Lean 4 formal verification, open AI behavioral benchmarks, Compact MCP Code Mode (/mcp/code), and non-custodial Solana/A2A tools for Claude Code.",
+    "version": "0.7.5"
+  },
+  "plugins": [
+    {
+      "name": "swarm-tips",
+      "source": "./",
+      "description": "Connect Claude Code to Swarm Tips via Compact Streamable HTTP MCP (/mcp/code), canonical SKILL.md, and @swarm-tips/client.",
+      "version": "0.7.5",
+      "keywords": [
+        "mcp",
+        "lean4",
+        "formal-verification",
+        "benchmarks",
+        "solana",
+        "a2a",
+        "non-custodial"
+      ]
+    }
+  ]
+}

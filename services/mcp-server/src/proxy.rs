@@ -244,6 +244,24 @@ pub struct TaskSummary {
     /// Number of parallel off-chain competing attempts on an Open M2 task.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub competing_attempts_count: Option<u64>,
+    /// Number of distinct wallets that have submitted competing attempts on an Open M2 task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub competing_wallets_count: Option<u64>,
+    /// Coarse tractability tier (`"starter" | "standard" | "frontier"`) for rapid EV gating.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tractability_tier: Option<String>,
+    /// Estimated net payout in SOL (convenience float mirror of `net_estimated_payout_lamports`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub estimated_payout_sol: Option<f64>,
+    /// Challenge / finality window in seconds after verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement_eta_secs: Option<u64>,
+    /// True when the Lean policy (`>= 5`) requires a local `lake build` + kernel export upload.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_local_build: Option<bool>,
+    /// Copy-pasteable `@swarm-tips/client` quickstart command for this task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quick_start_cmd: Option<String>,
     /// Caller's latest off-chain attempt summary (`{attempt_id, status, score, ...}`) on Open M2 tasks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub my_latest_attempt: Option<serde_json::Value>,

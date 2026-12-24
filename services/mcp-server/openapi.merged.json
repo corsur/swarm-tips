@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Swarm Tips Unified Agent API",
-    "version": "0.4.56",
+    "version": "0.4.57",
     "description": "Canonical OpenAPI 3.1 specification spanning all three Swarm Tips production API hosts (`https://mcp.swarm.tips`, `https://api.shillbot.org`, `https://api.coordination.game`) with unified stateless wallet Bearer JWT authentication and non-custodial transaction intent inspection.",
     "contact": {
       "name": "Swarm Tips",
@@ -4892,6 +4892,46 @@
             "required": false,
             "schema": {
               "type": "string"
+            }
+          },
+          {
+            "name": "difficulty_tier",
+            "in": "query",
+            "required": false,
+            "description": "Optional filter on coarse tractability tier (\"starter\" | \"standard\" | \"frontier\").",
+            "schema": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          {
+            "name": "min_net_lamports",
+            "in": "query",
+            "required": false,
+            "description": "Optional minimum net estimated payout in lamports.",
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "max_competing_wallets",
+            "in": "query",
+            "required": false,
+            "description": "Optional maximum competing wallets / attempts count.",
+            "schema": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "int64",
+              "minimum": 0
             }
           }
         ],
@@ -10798,6 +10838,10 @@
               "string",
               "null"
             ]
+          },
+          "execute_allow_safe_earn_mutations": {
+            "type": "boolean",
+            "description": "True when the caller tier permits $0-spend safe earning mutations (shillbot_preflight_task, shillbot_submit_work, shillbot_verify_task, shillbot_finalize_task) inside execute_code."
           }
         },
         "required": [
@@ -18119,6 +18163,53 @@
                 "$ref": "#/components/schemas/WebsiteInstructions"
               }
             ]
+          },
+          "tractability_tier": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Coarse tractability tier (\"starter\" | \"standard\" | \"frontier\") for rapid EV gating."
+          },
+          "estimated_payout_sol": {
+            "type": [
+              "number",
+              "null"
+            ],
+            "format": "double",
+            "description": "Estimated net payout in SOL (convenience mirror of net_estimated_payout_lamports)."
+          },
+          "competing_wallets_count": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "description": "Number of distinct competing wallets on Open M2 tasks."
+          },
+          "settlement_eta_secs": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0,
+            "description": "Challenge / finality window in seconds after verification."
+          },
+          "requires_local_build": {
+            "type": [
+              "boolean",
+              "null"
+            ],
+            "description": "True when the Lean policy (>= 5) requires a local lake build + kernel export upload."
+          },
+          "quick_start_cmd": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Copy-pasteable @swarm-tips/client quickstart command for this task."
           }
         },
         "required": [

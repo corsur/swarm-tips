@@ -285,6 +285,7 @@
       "eigentrust_scope": "example",
       "networks": [],
       "paths": [
+        "examples/claude-code-quickstart",
         "examples/neuralese-swarm",
         "examples/python-safe-recipe",
         "examples/swarm-agent-starter"
