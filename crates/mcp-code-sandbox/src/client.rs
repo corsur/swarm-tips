@@ -9,6 +9,7 @@
 //!   `max_tool_calls`, `max_concurrent_subcalls <= 2`, and wall-clock deadline.
 
 use std::collections::HashSet;
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -86,6 +87,59 @@ pub struct SandboxRunOutcome {
     pub tool_trace: Vec<ToolTraceEntry>,
 }
 
+/// Typed transport/protocol failure returned by [`SandboxClient`].
+///
+/// Separates pre-dispatch errors (where no user script ever ran, so callers may
+/// safely refund daily free-preview quota and prepaid compute reservations) from
+/// post-`Start` mid-session errors (where the script was already dispatched and
+/// may have consumed compute or invoked tools, so callers MUST NOT refund quota
+/// or grant free retries).
+#[derive(Debug)]
+pub enum SandboxError {
+    /// Failed before the `Start` frame was dispatched (URL/header validation,
+    /// cleartext OIDC guard, Ed25519 signing, TCP/TLS/WS upgrade rejection,
+    /// connect timeout, or `Start` send failure).
+    PreDispatch(anyhow::Error),
+    /// Failed after `Start` was dispatched (premature socket close, Close frame
+    /// before `Done`, read error, malformed/oversized/duplicate frame, control-frame
+    /// limit, or rejected-call limit).
+    MidSession {
+        source: anyhow::Error,
+        elapsed_ms: u64,
+    },
+}
+
+impl SandboxError {
+    pub fn is_pre_dispatch(&self) -> bool {
+        matches!(self, Self::PreDispatch(_))
+    }
+
+    pub fn elapsed_ms(&self) -> u64 {
+        match self {
+            Self::PreDispatch(_) => 0,
+            Self::MidSession { elapsed_ms, .. } => *elapsed_ms,
+        }
+    }
+}
+
+impl fmt::Display for SandboxError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PreDispatch(err) => write!(f, "{err:#}"),
+            Self::MidSession { source, .. } => write!(f, "{source:#}"),
+        }
+    }
+}
+
+impl std::error::Error for SandboxError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::PreDispatch(err) => Some(err.as_ref()),
+            Self::MidSession { source, .. } => Some(source.as_ref()),
+        }
+    }
+}
+
 fn is_loopback_host(host: &str) -> bool {
     matches!(
         host.to_ascii_lowercase().as_str(),
@@ -155,7 +209,7 @@ impl SandboxClient {
         bearer_id_token: Option<&str>,
         start: StartRequest,
         on_tool_call: F,
-    ) -> Result<SandboxRunOutcome>
+    ) -> std::result::Result<SandboxRunOutcome, SandboxError>
     where
         F: Fn(String, Value) -> Fut + Sync,
         Fut: Future<Output = Result<Value, String>> + Send,
@@ -179,12 +233,13 @@ impl SandboxClient {
         bearer_id_token: Option<&str>,
         start: StartRequest,
         on_tool_call: F,
-    ) -> Result<SandboxRunOutcome>
+    ) -> std::result::Result<SandboxRunOutcome, SandboxError>
     where
         F: Fn(String, String, Value) -> Fut + Sync,
         Fut: Future<Output = Result<Value, String>> + Send,
     {
-        let env_signing_key = crate::auth::signing_key_from_env().map_err(anyhow::Error::msg)?;
+        let env_signing_key = crate::auth::signing_key_from_env()
+            .map_err(|msg| SandboxError::PreDispatch(anyhow::Error::msg(msg)))?;
         Self::run_with_id_and_signing_key(
             endpoint_url,
             bearer_id_token,
@@ -204,7 +259,7 @@ impl SandboxClient {
         signing_key: Option<&ed25519_dalek::SigningKey>,
         start: StartRequest,
         on_tool_call: F,
-    ) -> Result<SandboxRunOutcome>
+    ) -> std::result::Result<SandboxRunOutcome, SandboxError>
     where
         F: Fn(String, String, Value) -> Fut + Sync,
         Fut: Future<Output = Result<Value, String>> + Send,
@@ -229,7 +284,7 @@ impl SandboxClient {
         connect_timeout: Duration,
         client_timeout_grace: Duration,
         on_tool_call: F,
-    ) -> Result<SandboxRunOutcome>
+    ) -> std::result::Result<SandboxRunOutcome, SandboxError>
     where
         F: Fn(String, String, Value) -> Fut + Sync,
         Fut: Future<Output = Result<Value, String>> + Send,
@@ -273,27 +328,31 @@ impl SandboxClient {
             .available_tools
             .retain(|t| !t.is_empty() && t != "execute_code");
 
-        let ws_url = normalize_ws_run_url(endpoint_url)?;
-        let parsed_ws: http::Uri = ws_url
-            .parse()
-            .map_err(|_| anyhow!("invalid normalized sandbox WebSocket URL"))?;
+        let ws_url = normalize_ws_run_url(endpoint_url).map_err(SandboxError::PreDispatch)?;
+        let parsed_ws: http::Uri = ws_url.parse().map_err(|_| {
+            SandboxError::PreDispatch(anyhow!("invalid normalized sandbox WebSocket URL"))
+        })?;
         let host = parsed_ws.host().unwrap_or_default();
 
         // P3-H6: NEVER transmit a GCP OIDC Bearer token over cleartext `ws://` to non-loopback hosts.
         let clean_token = bearer_id_token.map(str::trim).filter(|t| !t.is_empty());
         if clean_token.is_some() && parsed_ws.scheme_str() != Some("wss") && !is_loopback_host(host)
         {
-            bail!("refusing to transmit OIDC bearer token over cleartext WebSocket to non-loopback host");
+            return Err(SandboxError::PreDispatch(anyhow!(
+                "refusing to transmit OIDC bearer token over cleartext WebSocket to non-loopback host"
+            )));
         }
 
         let mut req = ws_url
             .as_str()
             .into_client_request()
-            .context("invalid sandbox WebSocket request")?;
+            .context("invalid sandbox WebSocket request")
+            .map_err(SandboxError::PreDispatch)?;
 
         if let Some(token) = clean_token {
             let mut value = HeaderValue::from_str(&format!("Bearer {token}"))
-                .context("invalid bearer_id_token header value")?;
+                .context("invalid bearer_id_token header value")
+                .map_err(SandboxError::PreDispatch)?;
             value.set_sensitive(true);
             req.headers_mut().insert(AUTHORIZATION, value);
         }
@@ -314,7 +373,8 @@ impl SandboxClient {
                 &path_and_query,
                 &[],
                 ts,
-            )?;
+            )
+            .map_err(SandboxError::PreDispatch)?;
         }
 
         // P3-H5: Enforce strict 256 KiB tungstenite frame/message cap so a compromised sandbox
@@ -324,13 +384,14 @@ impl SandboxClient {
         ws_cfg.max_frame_size = Some(MAX_WS_MESSAGE_BYTES);
 
         let allowed_set: HashSet<String> = start.available_tools.iter().cloned().collect();
-        let start_json =
-            serde_json::to_string(&start).context("failed to serialize Start frame")?;
+        let start_json = serde_json::to_string(&start)
+            .context("failed to serialize Start frame")
+            .map_err(SandboxError::PreDispatch)?;
 
         // Phase 1: Establish WebSocket upgrade and dispatch the `Start` frame under a
         // dedicated `connect_timeout` so Cloud Run scale-to-zero cold starts (~12.5s)
         // never fail short-budget scripts as `wall_clock_timeout`, and connect failures
-        // surface strictly as `Err(...)` transport errors (never burning user quota/credit).
+        // surface strictly as `SandboxError::PreDispatch` (safe to refund quota/credit).
         let ws_stream = tokio::time::timeout(connect_timeout, async {
             let (mut ws_stream, _resp) =
                 tokio_tungstenite::connect_async_with_config(req, Some(ws_cfg), false)
@@ -352,11 +413,12 @@ impl SandboxClient {
         })
         .await
         .map_err(|_| {
-            anyhow!(
+            SandboxError::PreDispatch(anyhow!(
                 "timed out connecting to mcp-code-sandbox WebSocket after {}ms",
                 connect_timeout.as_millis()
-            )
-        })??;
+            ))
+        })?
+        .map_err(SandboxError::PreDispatch)?;
 
         // Phase 2: Start the strict post-connect script wall-clock timer ONLY after the
         // WebSocket handshake has completed and `Start` has been sent so cold starts can
@@ -379,7 +441,11 @@ impl SandboxClient {
         .await;
 
         match result {
-            Ok(inner) => inner,
+            Ok(Ok(outcome)) => Ok(outcome),
+            Ok(Err(source)) => Err(SandboxError::MidSession {
+                source,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+            }),
             Err(_) => {
                 // P3-M4: Preserve all executed and in-flight tool calls in the audit trail on timeout.
                 let (host_calls_seen, mut tool_trace) = match audit.lock() {
@@ -862,7 +928,11 @@ mod tests {
             |_, _, _| async { Ok(Value::Null) },
         )
         .await
-        .expect_err("hung WS upgrade must return transport Err so quota/credits are refunded");
+        .expect_err("hung WS upgrade must return PreDispatch Err so quota/credits are refunded");
+        assert!(
+            err.is_pre_dispatch(),
+            "connect timeout must be PreDispatch, got {err:?}"
+        );
         assert!(
             err.to_string().contains("timed out connecting"),
             "unexpected error: {err}"
@@ -872,5 +942,41 @@ mod tests {
             "connect timeout should fire at ~150ms, not wait for script timeout"
         );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn mid_session_disconnect_after_start_returns_mid_session_error() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _start = ws.next().await.expect("start frame").unwrap();
+            // Drop socket abruptly after Start without sending Done.
+            drop(ws);
+        });
+
+        let req = StartRequest {
+            op: Some("start".to_string()),
+            script: "return 1;".to_string(),
+            limits: crate::protocol::SandboxRunLimits::default(),
+            available_tools: vec![],
+        };
+        let err = SandboxClient::run_with_timeouts(
+            &format!("http://{addr}"),
+            None,
+            None,
+            req,
+            Duration::from_millis(2_000),
+            Duration::from_millis(2_000),
+            |_, _, _| async { Ok(Value::Null) },
+        )
+        .await
+        .expect_err("post-Start socket drop must return MidSession error");
+        assert!(
+            matches!(err, SandboxError::MidSession { .. }),
+            "expected SandboxError::MidSession, got {err:?}"
+        );
+        server.await.unwrap();
     }
 }

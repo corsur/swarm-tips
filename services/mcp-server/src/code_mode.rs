@@ -39,7 +39,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use mcp_code_sandbox::client::SandboxClient;
+use mcp_code_sandbox::client::{SandboxClient, SandboxError};
 use mcp_code_sandbox::protocol::{
     SandboxRunLimits, StartRequest, HARD_MAX_FUEL_LIMIT, HARD_MAX_MEMORY_BYTES,
     HARD_MAX_RETURN_BYTES, HARD_MAX_SCRIPT_BYTES, HARD_MAX_WALL_CLOCK_MS,
@@ -4321,20 +4321,53 @@ pub(crate) async fn execute_code_script(
     let outcome = match sandbox_res {
         Ok(Ok(o)) => o,
         Ok(Err(err)) => {
-            if let Some((ref shillbot_key, ref res_id)) = compute_reservation {
-                refund_prepaid_with_retry(mcp, shillbot_key, res_id).await;
+            match &err {
+                SandboxError::PreDispatch(_) => {
+                    // Failed before `Start` was dispatched (connect timeout, HTTP upgrade
+                    // rejection, DNS/socket error): no script ran, so refund both prepaid
+                    // compute reservation and daily free-preview quota.
+                    if let Some((ref shillbot_key, ref res_id)) = compute_reservation {
+                        refund_prepaid_with_retry(mcp, shillbot_key, res_id).await;
+                    }
+                    if let Some(stamp) = free_preview_stamp {
+                        mcp.code_mode_limiters()
+                            .refund_free_preview_ip24(caller_ip_arc.as_str(), stamp);
+                    }
+                }
+                SandboxError::MidSession { elapsed_ms, .. } => {
+                    // Failed after `Start` was already dispatched (premature disconnect,
+                    // crash, or protocol violation): the script may have consumed compute
+                    // or executed tool calls, so keep free-preview quota consumed and settle
+                    // compute instead of granting free retries.
+                    if let Some((ref shillbot_key, ref res_id)) = compute_reservation {
+                        let actual_egress = run_state.lock().await.actual_external_spend_micro_usdc;
+                        let mid_session_cost = compute_hosted_execute_cost_micro_usdc(
+                            fuel_limit,
+                            (*elapsed_ms).min(wall_clock_ms),
+                            actual_egress,
+                        );
+                        settle_prepaid_fail_safe_logged(
+                            mcp,
+                            shillbot_key,
+                            res_id,
+                            mid_session_cost,
+                            "compute_mid_session_error_settlement",
+                        )
+                        .await;
+                    }
+                }
             }
-            if let Some(stamp) = free_preview_stamp {
-                mcp.code_mode_limiters()
-                    .refund_free_preview_ip24(caller_ip_arc.as_str(), stamp);
-            }
-            let err_chain = format!("{err:#}");
-            if err_chain.contains("401") || err_chain.contains("403") {
+            let err_chain = err.to_string();
+            if err.is_pre_dispatch() && (err_chain.contains("401") || err_chain.contains("403")) {
                 mcp.code_mode_limiters()
                     .evict_oidc_token_for_endpoint(&sandbox_url)
                     .await;
             }
-            tracing::warn!(error = %err_chain, "code_mode sandbox transport error");
+            tracing::warn!(
+                pre_dispatch = err.is_pre_dispatch(),
+                error = %err_chain,
+                "code_mode sandbox transport error"
+            );
             return Err((
                 StatusCode::BAD_GATEWAY,
                 CodeModeQuotaError::from_tier(
@@ -11437,6 +11470,227 @@ mod tests {
         let (st_exhausted, err_exhausted) = execute_code_script(&mcp, make_req(), &zero_parts)
             .await
             .expect_err("run after daily free-preview quota exhaustion must return 402");
+        assert_eq!(st_exhausted, StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(err_exhausted.error, "payment_required");
+
+        sh_handle.abort();
+        sb_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn execute_code_mid_session_disconnect_after_start_does_not_refund_free_preview_or_prepaid(
+    ) {
+        use axum::extract::ws::{Message as AxumWsMsg, WebSocketUpgrade};
+        use axum::routing::{get, post};
+        use axum::Router;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let refund_hits = Arc::new(AtomicUsize::new(0));
+        let settle_hits = Arc::new(AtomicUsize::new(0));
+        let refund_hits_cl = Arc::clone(&refund_hits);
+        let settle_hits_cl = Arc::clone(&settle_hits);
+
+        let zero_wallet = "eip155:8453:0x00000000000000000000000000000000000000c3";
+        let funded_wallet = "eip155:8453:0x00000000000000000000000000000000000000d4";
+        let shillbot_app = Router::new()
+            .route(
+                "/internal/credits/prepaid/reserve",
+                post(
+                    move |Json(req): Json<crate::proxy::PrepaidReserveRequest>| async move {
+                        if req.wallet == zero_wallet {
+                            return (
+                                StatusCode::PAYMENT_REQUIRED,
+                                Json(serde_json::json!({
+                                    "error": "insufficient_prepaid_credits",
+                                    "message": "insufficient balance"
+                                })),
+                            );
+                        }
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "reservation_id": "res-mid-drop-1",
+                                "wallet": req.wallet,
+                                "tool_id": req.tool_id,
+                                "run_id": req.run_id,
+                                "max_micro_usdc": req.max_micro_usdc,
+                                "available_micro_usdc": 247_300,
+                                "reserved_micro_usdc": req.max_micro_usdc
+                            })),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/internal/credits/prepaid/settle",
+                post(move |Json(req): Json<crate::proxy::PrepaidSettleRequest>| {
+                    let settle_hits = Arc::clone(&settle_hits_cl);
+                    async move {
+                        settle_hits.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({
+                            "reservation_id": req.reservation_id,
+                            "wallet": funded_wallet,
+                            "max_micro_usdc": COMPUTE_PRE_RESERVE_MICRO_USDC,
+                            "actual_micro_usdc": req.actual_micro_usdc,
+                            "refunded_micro_usdc": COMPUTE_PRE_RESERVE_MICRO_USDC
+                                .saturating_sub(req.actual_micro_usdc),
+                            "available_micro_usdc": 247_300,
+                            "reserved_micro_usdc": 0,
+                            "total_spent_micro_usdc": req.actual_micro_usdc
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/internal/credits/prepaid/refund",
+                post(move |Json(req): Json<crate::proxy::PrepaidRefundRequest>| {
+                    let refund_hits = Arc::clone(&refund_hits_cl);
+                    async move {
+                        refund_hits.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({
+                            "reservation_id": req.reservation_id,
+                            "wallet": funded_wallet,
+                            "refunded_micro_usdc": COMPUTE_PRE_RESERVE_MICRO_USDC,
+                            "available_micro_usdc": 250_000,
+                            "reserved_micro_usdc": 0
+                        }))
+                    }
+                }),
+            );
+        let sh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sh_addr = sh_listener.local_addr().unwrap();
+        let sh_handle = tokio::spawn(async move {
+            let _ = axum::serve(sh_listener, shillbot_app).await;
+        });
+
+        // Mock WS sandbox: accepts upgrade & receives `Start`, then either drops the socket
+        // immediately (simulating mid-session crash/disconnect) or replies with `Done`.
+        let drop_after_start = Arc::new(AtomicBool::new(true));
+        let drop_after_start_cl = Arc::clone(&drop_after_start);
+        let sb_app = Router::new().route(
+            "/v1/run",
+            get(move |ws: WebSocketUpgrade| {
+                let drop_mode = Arc::clone(&drop_after_start_cl);
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        let _start = socket.recv().await;
+                        if drop_mode.load(Ordering::SeqCst) {
+                            drop(socket);
+                            return;
+                        }
+                        let done = serde_json::json!({
+                            "op": "done",
+                            "ok": true,
+                            "value": { "ok": true },
+                            "fuel_consumed": 1000,
+                            "elapsed_ms": 5,
+                            "tool_calls_made": 0
+                        });
+                        let _ = socket.send(AxumWsMsg::Text(done.to_string().into())).await;
+                    })
+                }
+            }),
+        );
+        let sb_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sb_addr = sb_listener.local_addr().unwrap();
+        let sb_handle = tokio::spawn(async move {
+            let _ = axum::serve(sb_listener, sb_app).await;
+        });
+
+        let inbox = Arc::new(crate::inbox::Inbox::new_for_test());
+        let comms = Arc::new(crate::comms::CommsService::new_for_test(
+            Arc::clone(&inbox),
+            Arc::new(swarm_comms::RealtimeHub::new()),
+            Arc::new(swarm_comms::DisabledLatentBlobStorage),
+        ));
+        let limiters = CodeModeRateLimiters::new()
+            .with_external_egress(
+                "http://127.0.0.1:9".to_string(),
+                Some("eg-tok".to_string()),
+                "sh-key",
+            )
+            .with_sandbox_url(format!("http://{sb_addr}"))
+            .with_compute_metering(true);
+        let shared = Arc::new(SharedState {
+            orchestrator: crate::proxy::OrchestratorProxy::new(
+                format!("http://{sh_addr}"),
+                "http://127.0.0.1:9".into(),
+            ),
+            game_api: crate::game_proxy::GameApiProxy::new("http://127.0.0.1:9".into())
+                .expect("valid test url"),
+            solana_rpc_url: "http://127.0.0.1:9".into(),
+            solana_rpc_url_mainnet: "http://127.0.0.1:9".into(),
+            solana_rpc_url_devnet: "http://127.0.0.1:9".into(),
+            rpc_client: reqwest::Client::new(),
+            game_sessions: Arc::new(crate::game_session::GameSessionManager::new_for_test(
+                "http://127.0.0.1:9".into(),
+                "http://127.0.0.1:9".into(),
+            )),
+            session_binding: Arc::new(
+                crate::session_binding::McpSessionBinding::new_in_memory_for_test(),
+            ),
+            listings: Arc::new(crate::listings::ListingsState::new_for_test()),
+            discovery: None,
+            inbox: Arc::clone(&inbox),
+            comms,
+            inbox_seed_wallets: HashSet::new(),
+            show_testnet_tools: false,
+            oracle_keypair: None,
+            oracle_authority_pubkey: None,
+            jwt_secret: Some("mid-drop-test-jwt-secret-0123456789abcdef".into()),
+            code_mode_limiters: Arc::new(limiters),
+        });
+        let mcp = SwarmTipsMcp::new_code_mode(Arc::clone(&shared), Surface::Swarm);
+        let secret = shared.jwt_secret.as_deref().unwrap();
+
+        shared.inbox.seed_test_wallet_verification(zero_wallet);
+        let zero_parts = parts_with_bearer(zero_wallet, secret, "198.51.100.89");
+        let funded_parts = parts_with_bearer(funded_wallet, secret, "198.51.100.90");
+
+        let make_req = || CodeExecuteRequest {
+            script: "return { ok: true };".to_string(),
+            max_tool_calls: Some(2),
+            timeout_ms: Some(3_000),
+            allow_mutations: false,
+            allow_external_egress: false,
+            max_external_cost_micro_usdc: None,
+        };
+
+        // 1. Three post-Start mid-session socket drops on zero-balance wallet MUST return
+        //    502 sandbox_error AND keep their 3 daily free-preview tokens consumed.
+        for i in 0..3 {
+            let (st, err) = execute_code_script(&mcp, make_req(), &zero_parts)
+                .await
+                .expect_err("mid-session drop must return 502 sandbox_error");
+            assert_eq!(st, StatusCode::BAD_GATEWAY, "attempt {i}");
+            assert_eq!(err.error, "sandbox_error", "attempt {i}");
+        }
+
+        // 2. Funded wallet post-Start mid-session drop returns 502 sandbox_error and settles
+        //    compute instead of refunding (refund_hits == 0, settle_hits == 1).
+        let (st_f, err_f) = execute_code_script(&mcp, make_req(), &funded_parts)
+            .await
+            .expect_err("funded mid-session drop must return 502 sandbox_error");
+        assert_eq!(st_f, StatusCode::BAD_GATEWAY);
+        assert_eq!(err_f.error, "sandbox_error");
+        assert_eq!(refund_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(settle_hits.load(Ordering::SeqCst), 1);
+
+        // 3. Only `FREE_PREVIEW_DAILY_RUNS_PER_IP24 - 3` free-preview runs remain; the next
+        //    run hits 402 payment_required, proving mid-session drops never refund quota.
+        drop_after_start.store(false, Ordering::SeqCst);
+        let remaining = FREE_PREVIEW_DAILY_RUNS_PER_IP24 - 3;
+        for i in 0..remaining {
+            let resp = execute_code_script(&mcp, make_req(), &zero_parts)
+                .await
+                .unwrap_or_else(|e| {
+                    panic!("remaining free-preview run #{i} should succeed: {e:?}")
+                });
+            assert!(resp.ok, "remaining free-preview run #{i} failed: {resp:?}");
+        }
+        let (st_exhausted, err_exhausted) = execute_code_script(&mcp, make_req(), &zero_parts)
+            .await
+            .expect_err("next run after 3 mid-session drops + remaining runs must hit 402");
         assert_eq!(st_exhausted, StatusCode::PAYMENT_REQUIRED);
         assert_eq!(err_exhausted.error, "payment_required");
 
