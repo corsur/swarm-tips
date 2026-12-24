@@ -100,7 +100,6 @@ const FREE_GAME_TOOLS: &[&str] = &[
     "game_send_message",
     "game_get_result",
     "game_evm_match_status",
-    "game_evm_staked",
     "xchain_supported_chains",
     "xchain_match_status",
     "xchain_gameplay_status",
@@ -267,6 +266,14 @@ mod tests {
         );
         assert_eq!(
             capability("game_get_leaderboard").map(|cap| (cap.category, cap.economics)),
+            Some((Category::Game, Economics::Free))
+        );
+        assert_eq!(
+            capability("game_evm_staked").map(|cap| (cap.category, cap.economics)),
+            Some((Category::Game, Economics::Spend))
+        );
+        assert_eq!(
+            capability("game_evm_match_status").map(|cap| (cap.category, cap.economics)),
             Some((Category::Game, Economics::Free))
         );
     }

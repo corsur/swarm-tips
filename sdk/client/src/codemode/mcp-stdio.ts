@@ -180,19 +180,26 @@ function accountPaidStepCostMicroUsdc(
     typeof res.actual_cost_micro_usdc === "number" &&
     Number.isFinite(res.actual_cost_micro_usdc) &&
     res.actual_cost_micro_usdc >= 0
-      ? Math.trunc(res.actual_cost_micro_usdc)
+      ? Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(res.actual_cost_micro_usdc))
       : (fallbackMaxCost ?? 0);
   const rawSigned = res.payment_signed?.amountMicroUsdc;
   let signedMicro = 0;
-  if (typeof rawSigned === "bigint") {
-    signedMicro =
-      rawSigned > 0n
-        ? rawSigned > BigInt(Number.MAX_SAFE_INTEGER)
+  if (rawSigned !== undefined) {
+    if (typeof rawSigned === "bigint") {
+      signedMicro =
+        rawSigned < 0n || rawSigned > BigInt(Number.MAX_SAFE_INTEGER)
           ? Number.MAX_SAFE_INTEGER
-          : Number(rawSigned)
-        : 0;
-  } else if (typeof rawSigned === "number" && Number.isFinite(rawSigned) && rawSigned > 0) {
-    signedMicro = Math.trunc(rawSigned);
+          : Number(rawSigned);
+    } else if (typeof rawSigned === "number") {
+      signedMicro =
+        !Number.isFinite(rawSigned) ||
+        rawSigned < 0 ||
+        rawSigned > Number.MAX_SAFE_INTEGER
+          ? Number.MAX_SAFE_INTEGER
+          : Math.trunc(rawSigned);
+    } else {
+      signedMicro = Number.MAX_SAFE_INTEGER;
+    }
   }
   return Math.max(actualCost, signedMicro);
 }
@@ -334,11 +341,34 @@ export class LocalCodeModeMcpServer {
 
       if (name === "run_tools") {
         const steps = Array.isArray(args.steps) ? (args.steps as RunToolsStep[]) : [];
+        let validatedMaxTotal: number | undefined;
+        if (args.max_total_micro_usdc !== undefined) {
+          if (
+            typeof args.max_total_micro_usdc !== "number" ||
+            !Number.isFinite(args.max_total_micro_usdc) ||
+            args.max_total_micro_usdc < 0
+          ) {
+            return {
+              jsonrpc: "2.0",
+              id: id ?? null,
+              result: {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: safeJsonStringify({
+                      error: "max_total_micro_usdc must be a non-negative finite number",
+                    }),
+                  },
+                ],
+              },
+            };
+          }
+          validatedMaxTotal = Math.trunc(args.max_total_micro_usdc);
+        }
         const req: RunToolsRequest = {
           steps,
-          ...(typeof args.max_total_micro_usdc === "number"
-            ? { max_total_micro_usdc: args.max_total_micro_usdc }
-            : {}),
+          ...(validatedMaxTotal !== undefined ? { max_total_micro_usdc: validatedMaxTotal } : {}),
         };
         const remainingSessionBudget = Math.max(
           0,
@@ -404,7 +434,9 @@ export class LocalCodeModeMcpServer {
                   cost_micro_usdc: accountedCost,
                 };
               }
-              const fn = this.opts.toolMap[tool];
+              const fn = Object.hasOwn(this.opts.toolMap, tool)
+                ? this.opts.toolMap[tool]
+                : undefined;
               if (!fn) {
                 throw new Error(
                   `Unknown tool "${tool}". Call search_tools first to discover valid Swarm tools, external_fetch, or mcp_call.`,
@@ -414,7 +446,10 @@ export class LocalCodeModeMcpServer {
               return { result, cost_micro_usdc: 0 };
             },
           });
-          this.sessionSpentMicroUsdc += runRes.total_spent_micro_usdc;
+          this.sessionSpentMicroUsdc = Math.min(
+            Number.MAX_SAFE_INTEGER,
+            this.sessionSpentMicroUsdc + runRes.total_spent_micro_usdc,
+          );
           return {
             jsonrpc: "2.0",
             id: id ?? null,

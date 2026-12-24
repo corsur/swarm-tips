@@ -320,6 +320,10 @@ fn uses_read_or_rpc_bucket(method: &Method, path: &str) -> bool {
         || (path.starts_with("/v1/code/") && !path.starts_with("/v1/code/external-fetch"))
 }
 
+fn is_comms_room_message_write(method: &Method, path: &str) -> bool {
+    *method == Method::POST && path.starts_with("/v1/comms/rooms/") && path.ends_with("/messages")
+}
+
 /// Axum middleware enforcing C8 bounded rate limits across public HTTP routes.
 pub async fn enforce_http_rate_limit(
     State(limiters): State<HttpRateLimiters>,
@@ -334,11 +338,12 @@ pub async fn enforce_http_rate_limit(
 
     let ip_key = caller_rate_key(req.headers());
     let is_read = uses_read_or_rpc_bucket(method, path);
-    // Key authenticated write requests by verified wallet principal (paired with
-    // the higher per-IP ceiling below) so multi-agent NAT cohorts do not starve
-    // each other on the 60/min write bucket, while unauthenticated or invalid
-    // Bearer headers remain strictly IP-keyed (`CRIT-05`).
-    let wallet_key = if !is_read {
+    // Scope per-wallet + `comms_write_ip` (240/min) write bucketing STRICTLY to
+    // authenticated `POST /v1/comms/rooms/*/messages` (`#86-M2`) so multi-agent
+    // NAT cohorts do not starve room messaging while all other write routes stay
+    // strictly IP-bucketed at `PUBLIC_WRITE_PER_MINUTE` (60/min), preventing
+    // rotating `$0` wallets from amplifying non-comms writes to 240/min.
+    let wallet_key = if is_comms_room_message_write(method, path) {
         verified_wallet_rate_key(req.headers(), limiters.jwt_secret.as_deref())
     } else {
         None
@@ -848,5 +853,149 @@ mod tests {
         limiter.release_entry("k", t2);
         limiter.release_entry("k", t3);
         assert_eq!(limiter.bucket_count(), 0, "empty bucket removed");
+    }
+
+    #[tokio::test]
+    async fn wallet_write_bucketing_is_strictly_scoped_to_comms_room_messages() {
+        use base64::Engine as _;
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+
+        assert!(is_comms_room_message_write(
+            &Method::POST,
+            "/v1/comms/rooms/r1/messages"
+        ));
+        assert!(!is_comms_room_message_write(
+            &Method::POST,
+            "/v1/inbox/send"
+        ));
+        assert!(!is_comms_room_message_write(
+            &Method::POST,
+            "/auth/challenge"
+        ));
+        assert!(!is_comms_room_message_write(
+            &Method::GET,
+            "/v1/comms/rooms/r1/messages"
+        ));
+
+        let secret = "rate-limit-comms-scope-secret-0123456789";
+        let mint_jwt = |wallet: &str| {
+            let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(r#"{"alg":"HS256","typ":"JWT"}"#);
+            let exp = chrono::Utc::now().timestamp().saturating_add(3600);
+            let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&serde_json::json!({
+                    "wallet": wallet,
+                    "exp": exp,
+                    "typ": "user",
+                    "aud": ["mcp"],
+                }))
+                .unwrap(),
+            );
+            let input = format!("{header}.{payload}");
+            let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+            mac.update(input.as_bytes());
+            let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(mac.finalize().into_bytes());
+            format!("{input}.{sig}")
+        };
+
+        // Strict write bucket = 1, higher comms_write_ip = 3.
+        let limiters = HttpRateLimiters {
+            read: Arc::new(RateLimiter::with_max_buckets(
+                10,
+                Duration::from_secs(60),
+                16,
+            )),
+            write: Arc::new(RateLimiter::with_max_buckets(
+                1,
+                Duration::from_secs(60),
+                16,
+            )),
+            comms_write_ip: Arc::new(RateLimiter::with_max_buckets(
+                3,
+                Duration::from_secs(60),
+                16,
+            )),
+            jwt_secret: Some(secret.to_string()),
+        };
+
+        let app = axum::Router::new()
+            .route(
+                "/v1/comms/rooms/{room_id}/messages",
+                axum::routing::post(|| async { "comms-ok" }),
+            )
+            .route(
+                "/v1/inbox/send",
+                axum::routing::post(|| async { "inbox-ok" }),
+            )
+            .route(
+                "/auth/challenge",
+                axum::routing::post(|| async { "auth-ok" }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                limiters,
+                enforce_http_rate_limit,
+            ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let w1 = solana_sdk::pubkey::Pubkey::new_from_array([21; 32]).to_string();
+        let w2 = solana_sdk::pubkey::Pubkey::new_from_array([22; 32]).to_string();
+        let w3 = solana_sdk::pubkey::Pubkey::new_from_array([23; 32]).to_string();
+
+        // 1. Authenticated POST /v1/comms/rooms/r1/messages uses wallet + comms_write_ip (3 allowed across 3 wallets).
+        for w in [&w1, &w2, &w3] {
+            let r = client
+                .post(format!("http://{addr}/v1/comms/rooms/r1/messages"))
+                .header("x-forwarded-for", "198.51.100.91")
+                .bearer_auth(mint_jwt(w))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+
+        // 2. Authenticated non-comms POSTs (/v1/inbox/send, /auth/challenge) stay strictly IP-bucketed
+        //    at `write` (cap = 1), so rotating to a second valid wallet from the same IP hits 429!
+        let ok1 = client
+            .post(format!("http://{addr}/v1/inbox/send"))
+            .header("x-forwarded-for", "198.51.100.92")
+            .bearer_auth(mint_jwt(&w1))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok1.status(), StatusCode::OK);
+
+        let blocked2 = client
+            .post(format!("http://{addr}/v1/inbox/send"))
+            .header("x-forwarded-for", "198.51.100.92")
+            .bearer_auth(mint_jwt(&w2))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            blocked2.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "rotating wallets on non-comms POST /v1/inbox/send must remain strictly IP-bucketed"
+        );
+
+        let blocked3 = client
+            .post(format!("http://{addr}/auth/challenge"))
+            .header("x-forwarded-for", "198.51.100.92")
+            .bearer_auth(mint_jwt(&w3))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            blocked3.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "rotating wallets on /auth/challenge must share the same strict IP write bucket"
+        );
     }
 }

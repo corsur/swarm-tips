@@ -833,4 +833,166 @@ describe("LocalCodeModeMcpServer, stdio --report, --print-config & AndPay", () =
       "2qu3Do8dcjinFv2grmfcptWzxLYrvZFPMXM2jKbLiRr2",
     );
   });
+
+  it("#90-M1/#90-L1/#90-H5: blocks prototype lookups, rejects non-number max_total_micro_usdc, bounds string expansion, and fails closed on BigInt overflow", async () => {
+    const client = new CodeModeClient({
+      baseUrl: "https://mcp.swarm.tips",
+      fetch: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    });
+    const server = new LocalCodeModeMcpServer({
+      toolMap: {},
+      codeModeClient: client,
+      allowMutations: true,
+      maxSpendMicroUsdc: 50_000,
+    });
+
+    // 1. #90-M1: Object.prototype properties (`toString`, `constructor`, `__proto__`) MUST NOT resolve on toolMap.
+    for (const protoTool of ["toString", "constructor", "__proto__"]) {
+      const resp = await server.handleJsonRpc({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "run_tools",
+          arguments: { steps: [{ id: "p", tool: protoTool }] },
+        },
+      });
+      const sc = (resp?.result as Record<string, unknown>)?.structuredContent as {
+        ok: boolean;
+        steps: Array<{ ok: boolean; error?: string }>;
+      };
+      expect(sc.ok).toBe(false);
+      expect(sc.steps[0]?.error).toContain("Unknown tool");
+    }
+
+    // 2. #90-M1: Forbidden prototype segments blocked in $steps interpolation & pick projections.
+    const protoDagRes = await runTools(
+      {
+        steps: [
+          {
+            id: "s1",
+            tool: "read_one",
+            pick: ["safe", "toString", "constructor", "__proto__"],
+          },
+          {
+            id: "s2",
+            tool: "read_two",
+            depends_on: ["s1"],
+            args: { x: "$steps.s1.result.constructor" },
+            on_error: "continue",
+          },
+          {
+            id: "s3",
+            tool: "read_two",
+            depends_on: ["s1"],
+            args: { x: "$steps.s1.result.__proto__.polluted" },
+            on_error: "continue",
+          },
+        ],
+      },
+      {
+        isReadOnly: () => true,
+        invoke: async () => ({ result: { safe: "ok" } }),
+      },
+    );
+    expect(protoDagRes.steps[0]?.ok).toBe(true);
+    expect(protoDagRes.steps[0]?.result).toEqual({ safe: "ok" });
+    expect(protoDagRes.steps[1]?.ok).toBe(false);
+    expect(protoDagRes.steps[1]?.error).toContain("Forbidden prototype path segment");
+    expect(protoDagRes.steps[2]?.ok).toBe(false);
+    expect(protoDagRes.steps[2]?.error).toContain("Forbidden prototype path segment");
+
+    // 3. #90-L1: String/non-finite/negative max_total_micro_usdc fails closed (never widens to remainingSessionBudget).
+    let paidInvoked = 0;
+    const strictCapServer = new LocalCodeModeMcpServer({
+      toolMap: {},
+      codeModeClient: client,
+      maxSpendMicroUsdc: 50_000,
+      mcpCallExecutor: async () => {
+        paidInvoked += 1;
+        return { actual_cost_micro_usdc: 10_000 };
+      },
+    });
+    for (const badCap of ["1000", -1, Number.NaN, Number.POSITIVE_INFINITY, null]) {
+      const resp = await strictCapServer.handleJsonRpc({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "run_tools",
+          arguments: {
+            max_total_micro_usdc: badCap,
+            steps: [{ id: "m1", tool: "mcp_call", max_cost_micro_usdc: 10_000 }],
+          },
+        },
+      });
+      expect((resp?.result as { isError?: boolean })?.isError).toBe(true);
+    }
+    expect(paidInvoked).toBe(0);
+
+    // 4. #90-L1: Exponential string doubling via chained ${$steps.<id>.result} fails cleanly at 256 KiB cap.
+    const bigSeed = "A".repeat(40_000);
+    const bombRes = await runTools(
+      {
+        steps: [
+          { id: "s1", tool: "seed" },
+          {
+            id: "s2",
+            tool: "echo",
+            depends_on: ["s1"],
+            args: {
+              // 8 * 40_000 = 320_000 bytes > 262_144 (256 KiB) per-string cap!
+              payload:
+                "${$steps.s1.result}${$steps.s1.result}${$steps.s1.result}${$steps.s1.result}${$steps.s1.result}${$steps.s1.result}${$steps.s1.result}${$steps.s1.result}",
+            },
+          },
+        ],
+      },
+      {
+        isReadOnly: () => true,
+        invoke: async (tool, args) =>
+          tool === "seed" ? { result: bigSeed } : { result: args.payload },
+      },
+    );
+    expect(bombRes.ok).toBe(false);
+    expect(bombRes.steps[1]?.ok).toBe(false);
+    expect(bombRes.steps[1]?.error).toContain("262144");
+
+    // 5. #90-H5: BigInt overflow (> MAX_SAFE_INTEGER) or negative signed amount fails closed,
+    //    exhausting remaining session budget so follow-up paid calls are blocked.
+    let overflowCalls = 0;
+    const overflowServer = new LocalCodeModeMcpServer({
+      toolMap: {},
+      codeModeClient: client,
+      maxSpendMicroUsdc: 50_000,
+      mcpCallExecutor: async () => {
+        overflowCalls += 1;
+        return {
+          actual_cost_micro_usdc: 10_000,
+          payment_signed: { amountMicroUsdc: BigInt(Number.MAX_SAFE_INTEGER) + 123n },
+        };
+      },
+    });
+    await overflowServer.handleJsonRpc({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "run_tools",
+        arguments: { steps: [{ id: "o1", tool: "mcp_call", max_cost_micro_usdc: 10_000 }] },
+      },
+    });
+    expect(overflowServer.getSessionSpentMicroUsdc()).toBe(Number.MAX_SAFE_INTEGER);
+    const blockedAfterOverflow = await overflowServer.handleJsonRpc({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: {
+        name: "run_tools",
+        arguments: { steps: [{ id: "o2", tool: "mcp_call", max_cost_micro_usdc: 10_000 }] },
+      },
+    });
+    expect((blockedAfterOverflow?.result as { isError?: boolean })?.isError).toBe(true);
+    expect(overflowCalls).toBe(1);
+  });
 });

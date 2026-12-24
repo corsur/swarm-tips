@@ -66,25 +66,52 @@ export interface RunToolsExecutionContext {
 }
 
 const MAX_DAG_STEPS = 32;
+const FORBIDDEN_PATH_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const MAX_INTERPOLATED_STRING_BYTES = 262_144; // 256 KiB per string
+const MAX_INTERPOLATED_TOTAL_BYTES = 1_048_576; // 1 MiB per step
+const UTF8_ENCODER = new TextEncoder();
 const STEP_REF_EXACT =
   /^\$steps\.([a-zA-Z0-9_-]+)\.result((?:\.[a-zA-Z0-9_.\[\]-]+|\[\d+\][a-zA-Z0-9_.\[\]-]*))?$/;
 const STEP_REF_INLINE =
   /\$\{\$steps\.([a-zA-Z0-9_-]+)\.result((?:\.[a-zA-Z0-9_.\[\]-]+|\[\d+\][a-zA-Z0-9_.\[\]-]*))?\}/g;
 
-function readDotPath(root: unknown, dotPath?: string): unknown {
-  if (!dotPath) return root;
-  const parts = dotPath
+function utf8ByteLength(str: string): number {
+  return UTF8_ENCODER.encode(str).byteLength;
+}
+
+function splitDotPath(dotPath: string): string[] {
+  return dotPath
     .replace(/\[(\d+)\]/g, ".$1")
     .split(".")
     .filter((p) => p.length > 0);
+}
+
+function assertSafeDotPath(dotPath?: string): void {
+  if (!dotPath) return;
+  for (const part of splitDotPath(dotPath)) {
+    if (FORBIDDEN_PATH_KEYS.has(part)) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "codemode.runTools",
+        message: `Forbidden prototype path segment "${part}" in step interpolation`,
+      });
+    }
+  }
+}
+
+function readDotPath(root: unknown, dotPath?: string): unknown {
+  if (!dotPath) return root;
+  const parts = splitDotPath(dotPath);
   let cur: unknown = root;
   for (const part of parts) {
+    if (FORBIDDEN_PATH_KEYS.has(part)) return undefined;
     if (cur === null || cur === undefined) return undefined;
     if (Array.isArray(cur) && /^\d+$/.test(part)) {
       cur = cur[Number(part)];
       continue;
     }
     if (typeof cur === "object") {
+      if (!Object.hasOwn(cur, part)) return undefined;
       cur = (cur as Record<string, unknown>)[part];
       continue;
     }
@@ -93,15 +120,28 @@ function readDotPath(root: unknown, dotPath?: string): unknown {
   return cur;
 }
 
+function estimateSerializedBytes(value: unknown): number {
+  if (typeof value === "string") return utf8ByteLength(value);
+  if (value === undefined || value === null) return 0;
+  try {
+    const json = JSON.stringify(value);
+    return json ? utf8ByteLength(json) : 0;
+  } catch {
+    return 0;
+  }
+}
+
 function resolveInterpolations(
   value: unknown,
   resultsById: ReadonlyMap<string, unknown>,
+  budget: { totalBytes: number } = { totalBytes: 0 },
 ): unknown {
   if (typeof value === "string") {
     const exact = STEP_REF_EXACT.exec(value.trim());
     if (exact) {
       const stepId = exact[1]!;
       const dotPath = exact[2];
+      assertSafeDotPath(dotPath);
       if (!resultsById.has(stepId)) {
         throw new SwarmClientError({
           code: "INVALID_ARGUMENT",
@@ -109,10 +149,55 @@ function resolveInterpolations(
           message: `Step reference "$steps.${stepId}.result" refers to an unknown or incomplete step (add "${stepId}" to depends_on).`,
         });
       }
-      return readDotPath(resultsById.get(stepId), dotPath);
+      const resolved = readDotPath(resultsById.get(stepId), dotPath);
+      const bytes = estimateSerializedBytes(resolved);
+      if (typeof resolved === "string" && bytes > MAX_INTERPOLATED_STRING_BYTES) {
+        throw new SwarmClientError({
+          code: "INVALID_ARGUMENT",
+          operation: "codemode.runTools",
+          message: `Interpolated string (${bytes} bytes) exceeds ${MAX_INTERPOLATED_STRING_BYTES}-byte cap`,
+        });
+      }
+      budget.totalBytes += bytes;
+      if (budget.totalBytes > MAX_INTERPOLATED_TOTAL_BYTES) {
+        throw new SwarmClientError({
+          code: "INVALID_ARGUMENT",
+          operation: "codemode.runTools",
+          message: `Interpolated step arguments (${budget.totalBytes} bytes) exceed ${MAX_INTERPOLATED_TOTAL_BYTES}-byte cap`,
+        });
+      }
+      return resolved;
     }
     if (value.includes("${$steps.")) {
-      return value.replace(STEP_REF_INLINE, (_match, stepId: string, dotPath?: string) => {
+      let outBytes = 0;
+      let lastIndex = 0;
+      let out = "";
+      STEP_REF_INLINE.lastIndex = 0;
+      let match: RegExpExecArray | null;
+      while ((match = STEP_REF_INLINE.exec(value)) !== null) {
+        const literal = value.slice(lastIndex, match.index);
+        const literalBytes = utf8ByteLength(literal);
+        outBytes += literalBytes;
+        budget.totalBytes += literalBytes;
+        if (outBytes > MAX_INTERPOLATED_STRING_BYTES) {
+          throw new SwarmClientError({
+            code: "INVALID_ARGUMENT",
+            operation: "codemode.runTools",
+            message: `Interpolated string exceeds ${MAX_INTERPOLATED_STRING_BYTES}-byte cap`,
+          });
+        }
+        if (budget.totalBytes > MAX_INTERPOLATED_TOTAL_BYTES) {
+          throw new SwarmClientError({
+            code: "INVALID_ARGUMENT",
+            operation: "codemode.runTools",
+            message: `Interpolated step arguments exceed ${MAX_INTERPOLATED_TOTAL_BYTES}-byte cap`,
+          });
+        }
+        out += literal;
+
+        const stepId = match[1]!;
+        const dotPath = match[2];
+        assertSafeDotPath(dotPath);
         if (!resultsById.has(stepId)) {
           throw new SwarmClientError({
             code: "INVALID_ARGUMENT",
@@ -121,22 +206,68 @@ function resolveInterpolations(
           });
         }
         const resolved = readDotPath(resultsById.get(stepId), dotPath);
-        return resolved === undefined || resolved === null
-          ? ""
-          : typeof resolved === "string"
-            ? resolved
-            : JSON.stringify(resolved);
-      });
+        const piece =
+          resolved === undefined || resolved === null
+            ? ""
+            : typeof resolved === "string"
+              ? resolved
+              : JSON.stringify(resolved);
+        const pieceBytes = utf8ByteLength(piece);
+        outBytes += pieceBytes;
+        budget.totalBytes += pieceBytes;
+        if (outBytes > MAX_INTERPOLATED_STRING_BYTES) {
+          throw new SwarmClientError({
+            code: "INVALID_ARGUMENT",
+            operation: "codemode.runTools",
+            message: `Interpolated string exceeds ${MAX_INTERPOLATED_STRING_BYTES}-byte cap`,
+          });
+        }
+        if (budget.totalBytes > MAX_INTERPOLATED_TOTAL_BYTES) {
+          throw new SwarmClientError({
+            code: "INVALID_ARGUMENT",
+            operation: "codemode.runTools",
+            message: `Interpolated step arguments exceed ${MAX_INTERPOLATED_TOTAL_BYTES}-byte cap`,
+          });
+        }
+        out += piece;
+        lastIndex = match.index + match[0].length;
+      }
+      const tail = value.slice(lastIndex);
+      const tailBytes = utf8ByteLength(tail);
+      outBytes += tailBytes;
+      budget.totalBytes += tailBytes;
+      if (outBytes > MAX_INTERPOLATED_STRING_BYTES) {
+        throw new SwarmClientError({
+          code: "INVALID_ARGUMENT",
+          operation: "codemode.runTools",
+          message: `Interpolated string exceeds ${MAX_INTERPOLATED_STRING_BYTES}-byte cap`,
+        });
+      }
+      if (budget.totalBytes > MAX_INTERPOLATED_TOTAL_BYTES) {
+        throw new SwarmClientError({
+          code: "INVALID_ARGUMENT",
+          operation: "codemode.runTools",
+          message: `Interpolated step arguments exceed ${MAX_INTERPOLATED_TOTAL_BYTES}-byte cap`,
+        });
+      }
+      return out + tail;
     }
     return value;
   }
   if (Array.isArray(value)) {
-    return value.map((item) => resolveInterpolations(item, resultsById));
+    return value.map((item) => resolveInterpolations(item, resultsById, budget));
   }
   if (value && typeof value === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[k] = resolveInterpolations(v, resultsById);
+      if (FORBIDDEN_PATH_KEYS.has(k)) {
+        throw new SwarmClientError({
+          code: "INVALID_ARGUMENT",
+          operation: "codemode.runTools",
+          message: `Forbidden argument key "${k}" in step arguments`,
+        });
+      }
+      out[k] = resolveInterpolations(v, resultsById, budget);
     }
     return out;
   }
@@ -150,7 +281,14 @@ function projectItem(item: unknown, pick?: readonly string[]): unknown {
   const src = item as Record<string, unknown>;
   const out: Record<string, unknown> = {};
   for (const field of pick) {
-    const val = field.includes(".") ? readDotPath(src, field) : src[field];
+    if (splitDotPath(field).some((part) => FORBIDDEN_PATH_KEYS.has(part))) {
+      continue;
+    }
+    const val = field.includes(".")
+      ? readDotPath(src, field)
+      : Object.hasOwn(src, field)
+        ? src[field]
+        : undefined;
     if (val !== undefined) out[field] = val;
   }
   return out;
@@ -168,7 +306,14 @@ function applyProjection(
         if (!row || typeof row !== "object") return false;
         const rec = row as Record<string, unknown>;
         return entries.every(([k, expected]) => {
-          const actual = k.includes(".") ? readDotPath(rec, k) : rec[k];
+          if (splitDotPath(k).some((part) => FORBIDDEN_PATH_KEYS.has(part))) {
+            return false;
+          }
+          const actual = k.includes(".")
+            ? readDotPath(rec, k)
+            : Object.hasOwn(rec, k)
+              ? rec[k]
+              : undefined;
           return actual === expected;
         });
       });

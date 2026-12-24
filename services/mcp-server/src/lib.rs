@@ -406,10 +406,13 @@ pub async fn initialize_with_dependencies(
         None if dependencies.offline_secrets => None,
         None => config::load_optional_secret(&cfg.gcp_project_id, "egress-internal-token").await,
     };
+    let reputation_db =
+        Arc::new(open_firestore_with_db(&cfg.gcp_project_id, database_id_override).await);
     let mut code_mode_limiters = code_mode::CodeModeRateLimiters::from_env_with_secrets(
         egress_internal_token.clone(),
         internal_api_key.clone(),
-    );
+    )
+    .with_mcp_idempotency_db(Arc::clone(&reputation_db));
     if let Some(sandbox_url) = &dependencies.sandbox_url {
         code_mode_limiters = code_mode_limiters.with_sandbox_url(sandbox_url.clone());
     }
@@ -467,8 +470,6 @@ pub async fn initialize_with_dependencies(
     };
     let code_http_state = code_mode::CodeHttpState { shared };
 
-    let reputation_db =
-        Arc::new(open_firestore_with_db(&cfg.gcp_project_id, database_id_override).await);
     let verify_state = BuildVerifyState {
         orchestrator,
         jwt_secret: game_jwt_secret,
