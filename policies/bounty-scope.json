@@ -6,8 +6,8 @@
     {
       "id": "shillbot-solana",
       "name": "Shillbot Solana Escrow & Lean 4 Verification",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet"
@@ -20,22 +20,22 @@
         "crates/lean-check",
         "crates/proof-registry"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-10",
-      "audit_commit": "6d828587daa31a657384fe941dda0b023c9230ef",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "shillbot-program.yml",
         "proof-registry-ci.yml",
         "rust-aeneas-extract.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Live Solana Mainnet escrow, VOW v1 OnChainAction, and Lean 4 Policies v1-v8."
+      "notes": "Live Solana Mainnet escrow, VOW v1 OnChainAction, and Lean 4 Policies v1-v8. Demoted to pre_audit (cash SOL bounties OFF) pending blind internal audit after unreviewed program edits in #86 (reverted here; mainnet auto-deploy halted prior to upgrade)."
     },
     {
       "id": "coordination-game-solana",
       "name": "Coordination Game & Cross-Chain Float (Solana)",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet"
@@ -45,15 +45,15 @@
         "crates/xchain-core",
         "crates/game-chain"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-10",
-      "audit_commit": "cac239fd87f6698080d094d25bf4263835543b07",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "coordination-game.yml",
         "rust-aeneas-extract.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Live Solana Mainnet Coordination Game, fixed global 7-epoch xchain schedule, and XPoolDailyWindow PDA."
+      "notes": "Live Solana Mainnet Coordination Game, fixed global 7-epoch xchain schedule, and XPoolDailyWindow PDA. Demoted to pre_audit (cash SOL bounties OFF) pending blind internal audit after unreviewed deposit_stake.rs edit in #86 (reverted here; mainnet auto-deploy halted prior to upgrade)."
     },
     {
       "id": "coordination-game-evm",

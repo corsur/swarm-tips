@@ -25,8 +25,6 @@ Canonical machine-readable allowlist: [`policies/bounty-scope.json`](../policies
 
 | Component ID | Paths | Networks | Approved | Audit Baseline |
 |---|---|---|---|---|
-| `shillbot-solana` | `programs/shillbot`, `crates/shillbot-core`, `crates/shillbot-chain`, `crates/protocol-math`, `crates/lean-check`, `crates/proof-registry` | `solana:mainnet` | corsur (2026-12-10) | `6d828587` |
-| `coordination-game-solana` | `programs/coordination-game`, `crates/xchain-core`, `crates/game-chain` | `solana:mainnet` | corsur (2026-12-10) | `cac239fd` |
 | `coordination-game-evm` | `evm/src/CoordinationGameV4.sol`, `evm/src/CrossChainGame.sol`, `evm/src/SeasonPot.sol`, `evm/src/CertLib.sol`, `evm/src/VerifyLib.sol`, `evm/src/base` | `eip155:8453`, `eip155:1` | corsur (2026-12-10) | `cac239fd` |
 | `mcp-server-and-reputation` | `services/mcp-server`, `services/eigentrust`, `crates/api-transport`, `crates/chain-core`, `crates/chain-registry`, `crates/evm-chain`, `crates/game-api-client`, `crates/reputation-indexer`, `crates/safe-http-fetch`, `crates/shared` | `solana:mainnet`, `eip155:8453`, `eip155:1` | corsur (2026-12-10) | `6d828587` |
 | `sdk-client` | `sdk/client` | `solana:mainnet`, `eip155:8453`, `eip155:1` | corsur (2026-12-10) | `6d828587` |
@@ -35,6 +33,8 @@ Canonical machine-readable allowlist: [`policies/bounty-scope.json`](../policies
 
 | Component ID | Paths | Notes |
 |---|---|---|
+| `shillbot-solana` | `programs/shillbot`, `crates/shillbot-core`, `crates/shillbot-chain`, `crates/protocol-math`, `crates/lean-check`, `crates/proof-registry` | Live Solana Mainnet escrow, VOW v1 OnChainAction, and Lean 4 Policies v1-v8. Demoted to pre_audit (cash SOL bounties OFF) pending blind internal audit after unreviewed program edits in #86 (reverted here; mainnet auto-deploy halted prior to upgrade). |
+| `coordination-game-solana` | `programs/coordination-game`, `crates/xchain-core`, `crates/game-chain` | Live Solana Mainnet Coordination Game, fixed global 7-epoch xchain schedule, and XPoolDailyWindow PDA. Demoted to pre_audit (cash SOL bounties OFF) pending blind internal audit after unreviewed deposit_stake.rs edit in #86 (reverted here; mainnet auto-deploy halted prior to upgrade). |
 | `shillbot-escrow-evm` | `evm/src/ShillbotEscrow.sol` | Testnet-only (Base Sepolia; None on Mainnets). Cash bounties OFF until pre-mainnet blind internal audit completes and founder promotes to in_scope. |
 | `extension-programs-solana` | `programs/extension-registry`, `programs/extension-credit`, `crates/extension-credit-core` | Deployed on Solana Mainnet and Devnet per Anchor.toml (H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j, Ec628D7GH3hwgnVf1gqrUh83qcZprYjmTzvtdHHEr7oh). Mainnet upgrade path restored in .github/mainnet-auto-deploy.yml with CI Rust unit + Bankrun + Aeneas extraction gates and P0/P2 audit fixes applied; remains pre_audit (cash SOL bounties OFF) until explicit founder promotion to in_scope. |
 | `swarm-comms-neuralese` | `crates/swarm-comms` | Experimental latent tensor wire protocol. Cash bounties OFF until blind internal audit + founder promotion. |
