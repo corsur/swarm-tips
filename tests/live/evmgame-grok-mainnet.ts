@@ -136,10 +136,11 @@ async function untilStatus(
     })) as unknown as unknown[];
     const st = Number((g as number[])[0]);
     if (st === 6) {
-      throw new Error(`game ${gameId} was CANCELLED (status=6) while waiting for ${label}`);
+      throw new Error(
+        `game ${gameId} was CANCELLED (status=6) while waiting for ${label}`
+      );
     }
-    if (st >= min)
-      return (g as unknown[]).map(Number) as number[];
+    if (st >= min) return (g as unknown[]).map(Number) as number[];
     await sleep(3000);
   }
   throw new Error(`timed out waiting for status >= ${min} (${label})`);
@@ -263,16 +264,27 @@ async function main() {
     args: [gameId, aSec.r, bComm.r_matchup as Hex],
   });
   const revealRcpt = await pub.waitForTransactionReceipt({
-    hash: await aw.sendTransaction({ to: contract, data: revealData, gas: 350_000n }),
+    hash: await aw.sendTransaction({
+      to: contract,
+      data: revealData,
+      gas: 350_000n,
+    }),
   });
   assert.equal(revealRcpt.status, "success", "human revealGuess reverted");
   console.log(`✅ human revealed; waiting for grok to reveal + resolve...`);
 
   // 8) grok reveals -> RESOLVED (strictly status === 5, never 6 Cancelled).
   const resolved = await untilStatus(pub, contract, gameId, 5, "resolved", 60);
-  assert.equal(resolved[0], 5, "game must resolve to status=5 (Resolved), not Cancelled");
+  assert.equal(
+    resolved[0],
+    5,
+    "game must resolve to status=5 (Resolved), not Cancelled"
+  );
   assert.equal(resolved[3], 1, "human p1Guess must equal committed guess 1");
-  assert(resolved[4] === 0 || resolved[4] === 1, `grok p2Guess must be 0 or 1, got ${resolved[4]}`);
+  assert(
+    resolved[4] === 0 || resolved[4] === 1,
+    `grok p2Guess must be 0 or 1, got ${resolved[4]}`
+  );
   const humanWithdrawableAfter = (await pub.readContract({
     address: contract,
     abi: ABI,
@@ -289,7 +301,9 @@ async function main() {
   const grokDelta = grokWithdrawableAfter - grokWithdrawableBefore;
   const stakeWei = BigInt(cc.value_wei);
   assert(
-    humanDelta >= 0n && grokDelta >= 0n && humanDelta + grokDelta <= 2n * stakeWei,
+    humanDelta >= 0n &&
+      grokDelta >= 0n &&
+      humanDelta + grokDelta <= 2n * stakeWei,
     `invalid withdrawable deltas: human=${humanDelta}, grok=${grokDelta}, stake=${stakeWei}`
   );
   console.log(

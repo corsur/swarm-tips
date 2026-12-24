@@ -194,7 +194,9 @@ async function main(): Promise<void> {
     await new Promise((r) => setTimeout(r, 500));
   }
   if (txInfo?.meta?.fee === undefined || txInfo.meta.fee === null) {
-    throw new Error(`getTransaction(${sig}) returned no meta.fee after retries`);
+    throw new Error(
+      `getTransaction(${sig}) returned no meta.fee after retries`
+    );
   }
   const fee = txInfo.meta.fee;
 

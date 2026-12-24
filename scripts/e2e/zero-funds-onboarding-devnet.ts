@@ -244,9 +244,14 @@ async function main(): Promise<void> {
     `${REPUTATION_URL}?wallet=${agent.publicKey.toBase58()}&network=devnet`
   );
   if (!repRes.ok) {
-    throw new Error(`reputation endpoint HTTP ${repRes.status}: ${await repRes.text()}`);
+    throw new Error(
+      `reputation endpoint HTTP ${repRes.status}: ${await repRes.text()}`
+    );
   }
-  const rep = (await repRes.json()) as { has_standing: boolean; web_position: number | null };
+  const rep = (await repRes.json()) as {
+    has_standing: boolean;
+    web_position: number | null;
+  };
   check(
     rep.has_standing === true,
     `agent has web standing immediately via single-PDA miss fallback (position ${rep.web_position})`
@@ -355,7 +360,9 @@ async function main(): Promise<void> {
     await new Promise((r) => setTimeout(r, 500));
   }
   if (txInfo?.meta?.fee === undefined || txInfo.meta.fee === null) {
-    throw new Error(`getTransaction(${sig}) returned no meta.fee after retries`);
+    throw new Error(
+      `getTransaction(${sig}) returned no meta.fee after retries`
+    );
   }
   const fee = txInfo.meta.fee;
 

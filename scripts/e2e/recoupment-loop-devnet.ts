@@ -548,7 +548,9 @@ async function main(): Promise<void> {
     action: "submit",
   });
   if (!cf.ok) {
-    throw new Error(`submit-confirm failed: HTTP ${cf.status} ${await cf.text()}`);
+    throw new Error(
+      `submit-confirm failed: HTTP ${cf.status} ${await cf.text()}`
+    );
   }
   const agentBeforeSettlement = await bal(agent.publicKey);
   console.log(

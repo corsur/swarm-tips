@@ -172,7 +172,9 @@ async function main(): Promise<void> {
   // MUST be genuinely claimable — never silently skip past 25 broken tasks.
   const candidate = tasks.find((t) => t.platform !== 10 && t.platform !== 11);
   if (!candidate) {
-    skip("no claim-first devnet task in the marketplace (only M2 open-competition listed)");
+    skip(
+      "no claim-first devnet task in the marketplace (only M2 open-competition listed)"
+    );
   }
   await signSubmit(mcp, agent, "claim", "shillbot_claim_task", {
     task_id: candidate.task_id,
@@ -328,7 +330,9 @@ async function earnings(mcp: McpHttpClient, wallet: string): Promise<number> {
   })) as { total_earned_lamports?: number };
   if (typeof e.total_earned_lamports !== "number") {
     throw new Error(
-      `shillbot_check_earnings omitted numeric total_earned_lamports: ${JSON.stringify(e)}`
+      `shillbot_check_earnings omitted numeric total_earned_lamports: ${JSON.stringify(
+        e
+      )}`
     );
   }
   return e.total_earned_lamports;

@@ -184,7 +184,9 @@ async function main(): Promise<void> {
   const attester = privateKeyToAccount(loadKey("evmgame-player-b"));
 
   const pub = createPublicClient({ chain: baseSepolia, transport: http(RPC) });
-  const pinned = pinnedGameReader(baseSepolia, [RPC]) as unknown as PinnedReader;
+  const pinned = pinnedGameReader(baseSepolia, [
+    RPC,
+  ]) as unknown as PinnedReader;
   const fallbackReader = pub as unknown as FallbackReader;
   const clientW = createWalletClient({
     account: client,
@@ -254,7 +256,10 @@ async function main(): Promise<void> {
     [statementCommitment, POLICY_ID, KIND_DETERMINISTIC, deadline, false],
     escrowWei
   );
-  check(createRcpt.status === "success", "createTask receipt.status === success");
+  check(
+    createRcpt.status === "success",
+    "createTask receipt.status === success"
+  );
   const created = parseEventLogs({
     abi: ABI,
     eventName: "TaskCreated",
@@ -306,7 +311,10 @@ async function main(): Promise<void> {
     sha256Hex("content-id"),
     artifactHash,
   ]);
-  check(submitRcpt.status === "success", "submitWork receipt.status === success");
+  check(
+    submitRcpt.status === "success",
+    "submitWork receipt.status === success"
+  );
   check(
     (await waitTaskState(pub, taskId, 2)) === 2,
     "submitWork accepted — state = Submitted"
@@ -390,17 +398,24 @@ async function main(): Promise<void> {
   })) as bigint;
   check(
     workerWdAfter - workerWdBefore === payment,
-    `worker withdrawable delta === exact pinned payment (${workerWdAfter - workerWdBefore} === ${payment})`
+    `worker withdrawable delta === exact pinned payment (${
+      workerWdAfter - workerWdBefore
+    } === ${payment})`
   );
   check(
     treasuryWdAfter - treasuryWdBefore === expectedFee,
-    `treasury withdrawable delta === exact pinned fee (${treasuryWdAfter - treasuryWdBefore} === ${expectedFee})`
+    `treasury withdrawable delta === exact pinned fee (${
+      treasuryWdAfter - treasuryWdBefore
+    } === ${expectedFee})`
   );
 
   // Pull-payment withdraw(): verify worker ETH balance delta accounts for gas.
   const ethBefore = await pub.getBalance({ address: worker.address });
   const withdrawRcpt = await sendCall(workerW, "withdraw", []);
-  check(withdrawRcpt.status === "success", "withdraw receipt.status === success");
+  check(
+    withdrawRcpt.status === "success",
+    "withdraw receipt.status === success"
+  );
   const ethAfter = await pub.getBalance({ address: worker.address });
   const wdRemaining = (await pub.readContract({
     address: ESCROW,
@@ -408,7 +423,10 @@ async function main(): Promise<void> {
     functionName: "withdrawable",
     args: [worker.address],
   })) as bigint;
-  check(wdRemaining === 0n, `worker withdrawable drained to 0n (got ${wdRemaining})`);
+  check(
+    wdRemaining === 0n,
+    `worker withdrawable drained to 0n (got ${wdRemaining})`
+  );
   // On Base L2 receipts may carry an additional L1 data fee; check exact upper bound & non-negative transfer.
   const l2Gas = withdrawRcpt.gasUsed * withdrawRcpt.effectiveGasPrice;
   const l1Fee =
@@ -418,7 +436,9 @@ async function main(): Promise<void> {
   const expectedEthDelta = workerWdAfter - l2Gas - l1Fee;
   check(
     ethAfter - ethBefore === expectedEthDelta,
-    `worker ETH delta (${ethAfter - ethBefore}) === withdrawable (${workerWdAfter}) − gas (${l2Gas + l1Fee})`
+    `worker ETH delta (${
+      ethAfter - ethBefore
+    }) === withdrawable (${workerWdAfter}) − gas (${l2Gas + l1Fee})`
   );
 
   console.log(

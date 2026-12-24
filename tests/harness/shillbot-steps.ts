@@ -801,10 +801,7 @@ export interface PayoutParties {
 export async function assertTerminalPayout(
   readBalance: BalanceReader,
   parties: PayoutParties,
-  expected: Pick<
-    TaskPayout,
-    "agentLamports" | "challengerLamports"
-  > &
+  expected: Pick<TaskPayout, "agentLamports" | "challengerLamports"> &
     Partial<Pick<TaskPayout, "clientLamports" | "treasuryLamports">>,
   label: string,
   check: (ok: boolean, msg: string) => void,
@@ -854,7 +851,8 @@ export async function assertTerminalPayout(
   }
 
   if (parties.treasury && expected.treasuryLamports !== undefined) {
-    const treasuryDelta = (await readBalance(parties.treasury)) - treasuryBefore;
+    const treasuryDelta =
+      (await readBalance(parties.treasury)) - treasuryBefore;
     check(
       treasuryDelta === expected.treasuryLamports,
       `${label}: treasury delta ${treasuryDelta} == oracle ${expected.treasuryLamports}`

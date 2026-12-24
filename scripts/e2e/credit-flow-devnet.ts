@@ -103,7 +103,9 @@ async function main(): Promise<void> {
       }
       await new Promise((r) => setTimeout(r, 500));
     }
-    throw new Error(`getTransaction(${sig}) returned no meta.fee after retries`);
+    throw new Error(
+      `getTransaction(${sig}) returned no meta.fee after retries`
+    );
   };
 
   console.log(`root  (backer/authority): ${root.publicKey.toBase58()}`);

@@ -186,8 +186,21 @@ async function runCell(
       const t = await h.program.account.task.fetch(created.task);
       const expiry = t.submittedAt.toNumber() + VERIFICATION_TIMEOUT;
       await waitUntilClusterTime(h.connection, expiry);
-      await assertTerminal(h, ctx, chk, cell, expected, challenger, undefined, async () =>
-        expireTask(ctx, created.task, h.agent.publicKey, h.authority.publicKey)
+      await assertTerminal(
+        h,
+        ctx,
+        chk,
+        cell,
+        expected,
+        challenger,
+        undefined,
+        async () =>
+          expireTask(
+            ctx,
+            created.task,
+            h.agent.publicKey,
+            h.authority.publicKey
+          )
       );
       return;
     }
@@ -227,8 +240,21 @@ async function runCell(
       h.connection,
       (vt.challengeDeadline as BN).toNumber()
     );
-    await assertTerminal(h, ctx, chk, cell, expected, challenger, undefined, async () =>
-      finalizeTask(ctx, created.task, h.agent.publicKey, h.authority.publicKey)
+    await assertTerminal(
+      h,
+      ctx,
+      chk,
+      cell,
+      expected,
+      challenger,
+      undefined,
+      async () =>
+        finalizeTask(
+          ctx,
+          created.task,
+          h.agent.publicKey,
+          h.authority.publicKey
+        )
     );
     return;
   }

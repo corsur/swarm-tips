@@ -2114,7 +2114,9 @@ impl GameSessionManager {
                 }
             }
             if let Some(e) = last_err {
-                anyhow::bail!("commit landed on-chain but notifying game-api (/games/committed) failed: {e}");
+                anyhow::bail!(
+                    "commit landed on-chain but notifying game-api (/games/committed) failed: {e}"
+                );
             }
         }
         tracing::info!(wallet = %wallet, "committed guess on-chain");
@@ -2757,10 +2759,7 @@ impl GameSessionManager {
     ///
     /// Returns `None` if still waiting for the opponent to commit.
     /// Returns `Some(UnsignedTx)` when ready — agent signs and submits via `game_submit_tx`.
-    pub async fn build_reveal_tx(
-        &self,
-        wallet: &str,
-    ) -> Result<RevealTxOutcome> {
+    pub async fn build_reveal_tx(&self, wallet: &str) -> Result<RevealTxOutcome> {
         let session = self
             .sessions
             .read()
@@ -3085,7 +3084,12 @@ impl GameSessionManager {
             "P1 create_game tx built with matchmaker cosign"
         );
 
-        Ok((unsigned, cosign_resp.signature, matchmaker.to_string(), game_id))
+        Ok((
+            unsigned,
+            cosign_resp.signature,
+            matchmaker.to_string(),
+            game_id,
+        ))
     }
 
     // -- internal helpers --

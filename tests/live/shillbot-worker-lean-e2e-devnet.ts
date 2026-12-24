@@ -316,7 +316,9 @@ async function main(): Promise<void> {
   if (verdict !== "accepted") {
     throw new Error(
       `FAIL: proof REJECTED or torn verified mirror — ` +
-        `score=${String(task.composite_score)} payment=${String(task.payment_amount)} (state=${finalState}). ` +
+        `score=${String(task.composite_score)} payment=${String(
+          task.payment_amount
+        )} (state=${finalState}). ` +
         `Expected composite_score=1000000 and non-null payment_amount > 0.`
     );
   }

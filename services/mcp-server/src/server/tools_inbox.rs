@@ -481,7 +481,9 @@ impl SwarmTipsMcp {
             .delete_post(&me, &args.topic_id, &args.post_id)
             .await
             .map_err(|e| self.map_inbox_error(e, None, Some(&args.topic_id), &prov))?;
-        Ok(text_result(&crate::inbox::delete_post_outcome_json(&outcome)))
+        Ok(text_result(&crate::inbox::delete_post_outcome_json(
+            &outcome,
+        )))
     }
 
     // -- Webhook push tools (opt-in push tier so daemon agents don't poll) --

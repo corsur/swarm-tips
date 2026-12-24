@@ -423,7 +423,9 @@ async function createTaskViaEvent(
     ESCROW_WEI
   );
   if (rcpt.status !== "success") {
-    throw new Error(`${cellName}: createTask tx ${rcpt.transactionHash} reverted`);
+    throw new Error(
+      `${cellName}: createTask tx ${rcpt.transactionHash} reverted`
+    );
   }
   env.txlog[`${cellName}/create`] = rcpt.transactionHash;
   const created = parseEventLogs({

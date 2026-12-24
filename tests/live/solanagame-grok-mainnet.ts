@@ -676,7 +676,9 @@ async function main() {
     );
 
     // Compute real on-chain payoff returns and assert exact SOL conservation.
-    const { resolvePayoff } = await import("@swarm-tips/client/coordination-game");
+    const { resolvePayoff } = await import(
+      "@swarm-tips/client/coordination-game"
+    );
     const payoff = resolvePayoff({
       stepCount: 4,
       matchupType: resolved.matchupType,
@@ -685,13 +687,18 @@ async function main() {
       firstCommitter: resolved.firstCommitter,
       stake: BigInt(STAKE_LAMPORTS),
     });
-    const balanceAfter = await connection.getBalance(human.publicKey, "confirmed");
+    const balanceAfter = await connection.getBalance(
+      human.publicKey,
+      "confirmed"
+    );
     const actualDelta = BigInt(balanceAfter - balanceBefore);
     const expectedNet = payoff.p1Return - BigInt(STAKE_LAMPORTS);
     const maxOverhead = 10_000_000n; // tx fees + initial profile rent
     assert(
       actualDelta <= expectedNet && actualDelta >= expectedNet - maxOverhead,
-      `human SOL delta ${actualDelta} outside [${expectedNet - maxOverhead}, ${expectedNet}] ` +
+      `human SOL delta ${actualDelta} outside [${
+        expectedNet - maxOverhead
+      }, ${expectedNet}] ` +
         `(p1Return=${payoff.p1Return}, stake=${STAKE_LAMPORTS})`
     );
 
