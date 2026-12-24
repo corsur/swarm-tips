@@ -174,9 +174,6 @@ struct McpIdempotencyEntry {
     tool_name: String,
     result_json: String,
     bytes_read: usize,
-    actual_cost_micro_usdc: u64,
-    protocol_fee_micro_usdc: u64,
-    vendor_net_micro_usdc: u64,
     inserted_at: Instant,
     last_accessed: Instant,
 }
@@ -238,29 +235,27 @@ impl McpIdempotencyCache {
             guard.remove(&key);
             return McpIdempotencyLookup::Miss;
         };
+        // Idempotent replay MUST report $0 cost/fee/vendor_net (matching 1P external_fetch
+        // in router.rs) so retries never double-bill the buyer or double-accrue the vendor.
         McpIdempotencyLookup::Hit(EgressMcpCallResponse {
             vendor_id: entry.vendor_id.clone(),
             tool_name: entry.tool_name.clone(),
             result,
             bytes_read: entry.bytes_read,
-            actual_cost_micro_usdc: entry.actual_cost_micro_usdc,
-            protocol_fee_micro_usdc: entry.protocol_fee_micro_usdc,
-            vendor_net_micro_usdc: entry.vendor_net_micro_usdc,
+            actual_cost_micro_usdc: 0,
+            protocol_fee_micro_usdc: 0,
+            vendor_net_micro_usdc: 0,
             latency_ms: 0,
             idempotent_replay: true,
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn insert(
         &self,
         key: McpIdempotencyKey,
         request_hash: [u8; 32],
         result_json: String,
         bytes_read: usize,
-        actual_cost_micro_usdc: u64,
-        protocol_fee_micro_usdc: u64,
-        vendor_net_micro_usdc: u64,
     ) {
         let vendor_id = key.1.clone();
         let tool_name = key.2.clone();
@@ -286,9 +281,6 @@ impl McpIdempotencyCache {
                 tool_name,
                 result_json,
                 bytes_read,
-                actual_cost_micro_usdc,
-                protocol_fee_micro_usdc,
-                vendor_net_micro_usdc,
                 inserted_at: now,
                 last_accessed: now,
             },
@@ -983,9 +975,6 @@ pub(crate) async fn egress_mcp_call_handler(
             hash,
             result_json,
             bytes_read,
-            req.vendor_price_micro_usdc,
-            protocol_fee_micro_usdc,
-            vendor_net_micro_usdc,
         );
     }
 

@@ -11193,6 +11193,215 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mcp_call_idempotent_replay_refunds_without_double_billing_or_vendor_accrual() {
+        use axum::routing::{get, post};
+        use axum::Router;
+        use std::sync::atomic::AtomicUsize;
+
+        let settle_hits = Arc::new(AtomicUsize::new(0));
+        let settle_hits_clone = Arc::clone(&settle_hits);
+        let refund_hits = Arc::new(AtomicUsize::new(0));
+        let refund_hits_clone = Arc::clone(&refund_hits);
+        let vendor_accrual_total = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let vendor_accrual_clone = Arc::clone(&vendor_accrual_total);
+        let egress_hits = Arc::new(AtomicUsize::new(0));
+        let egress_hits_clone = Arc::clone(&egress_hits);
+
+        let shillbot_app = Router::new()
+            .route(
+                "/v1/mcp/vendors",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "vendors": [{
+                            "vendor_id": "lean-oracle",
+                            "endpoint_url": "https://oracle.example.com/mcp",
+                            "payout_wallet": "0x1111111111111111111111111111111111111111",
+                            "description": "Lean tactic oracle",
+                            "active": true,
+                            "tools": [{
+                                "name": "suggest_tactic",
+                                "description": "Suggest Lean 4 tactic",
+                                "price_micro_usdc": 10_000,
+                                "input_schema": { "type": "object" },
+                                "output_schema": { "type": "object" }
+                            }]
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/internal/credits/prepaid/reserve",
+                post(
+                    |Json(req): Json<crate::proxy::PrepaidReserveRequest>| async move {
+                        Json(serde_json::json!({
+                            "reservation_id": format!("res-{}", req.run_id),
+                            "wallet": req.wallet,
+                            "tool_id": req.tool_id,
+                            "run_id": req.run_id,
+                            "max_micro_usdc": req.max_micro_usdc,
+                            "available_micro_usdc": 240_000,
+                            "reserved_micro_usdc": req.max_micro_usdc
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/internal/credits/prepaid/settle",
+                post(move |Json(req): Json<crate::proxy::PrepaidSettleRequest>| {
+                    let hits = Arc::clone(&settle_hits_clone);
+                    let accrual = Arc::clone(&vendor_accrual_clone);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        if let Some(vnet) = req.vendor_net_micro_usdc {
+                            accrual.fetch_add(vnet, Ordering::SeqCst);
+                        }
+                        Json(serde_json::json!({
+                            "reservation_id": req.reservation_id,
+                            "wallet": "w",
+                            "max_micro_usdc": req.actual_micro_usdc,
+                            "actual_micro_usdc": req.actual_micro_usdc,
+                            "refunded_micro_usdc": 0,
+                            "available_micro_usdc": 240_000,
+                            "reserved_micro_usdc": 0,
+                            "total_spent_micro_usdc": req.actual_micro_usdc
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/internal/credits/prepaid/refund",
+                post(move |Json(req): Json<crate::proxy::PrepaidRefundRequest>| {
+                    let hits = Arc::clone(&refund_hits_clone);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({
+                            "reservation_id": req.reservation_id,
+                            "wallet": "w",
+                            "refunded_micro_usdc": 10_000,
+                            "available_micro_usdc": 250_000,
+                            "reserved_micro_usdc": 0
+                        }))
+                    }
+                }),
+            );
+        let sh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sh_addr = sh_listener.local_addr().unwrap();
+        let sh_handle = tokio::spawn(async move {
+            let _ = axum::serve(sh_listener, shillbot_app).await;
+        });
+
+        let egress_app = Router::new().route(
+            "/v1/egress/mcp-call",
+            post(move |Json(_body): Json<serde_json::Value>| {
+                let n = egress_hits_clone.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    // Hit 0: initial execution (not a replay).
+                    // Hit 1: exact idempotent replay carrying the cached original cost (10_000 / 8_500).
+                    // Hit 2: idempotent replay whose cached original cost (25_000) exceeds current
+                    //        call_price (10_000) after a vendor price drop — must still refund $0,
+                    //        never trip cost_overrun.
+                    let (replay, orig_cost, orig_fee, orig_vnet) = match n {
+                        0 => (false, 10_000u64, 1_500u64, 8_500u64),
+                        1 => (true, 10_000u64, 1_500u64, 8_500u64),
+                        _ => (true, 25_000u64, 3_750u64, 21_250u64),
+                    };
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "vendor_id": "lean-oracle",
+                            "tool_name": "suggest_tactic",
+                            "result": { "structuredContent": { "tactic": "omega" } },
+                            "bytes_read": 43,
+                            "actual_cost_micro_usdc": orig_cost,
+                            "protocol_fee_micro_usdc": orig_fee,
+                            "vendor_net_micro_usdc": orig_vnet,
+                            "latency_ms": 5,
+                            "idempotent_replay": replay
+                        })),
+                    )
+                }
+            }),
+        );
+        let eg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let eg_addr = eg_listener.local_addr().unwrap();
+        let eg_handle = tokio::spawn(async move {
+            let _ = axum::serve(eg_listener, egress_app).await;
+        });
+
+        let (mcp, shared) = test_mcp_with_phase4(
+            None,
+            format!("http://{eg_addr}"),
+            "eg-tok",
+            format!("http://{sh_addr}"),
+            "sh-key",
+        );
+        let secret = shared.jwt_secret.as_deref().unwrap();
+        let parts = parts_with_bearer(
+            "eip155:8453:0x0000000000000000000000000000000000000009",
+            secret,
+            "198.51.100.77",
+        );
+
+        let make_req = || CodeMcpCallRequest {
+            vendor_id: "lean-oracle".into(),
+            tool_name: "suggest_tactic".into(),
+            arguments: serde_json::json!({ "goal": "n + 0 = n" }),
+            max_cost_micro_usdc: Some(10_000),
+            bucket: None,
+            idempotency_key: Some("idem-replay-test-1".into()),
+        };
+
+        // 1. Initial execution settles buyer & accrues vendor once.
+        let first = code_mode_gateway::execute_mcp_call(&mcp, make_req(), &parts)
+            .await
+            .expect("first 3P MCP call succeeds");
+        assert!(first.ok);
+        assert!(!first.idempotent_replay);
+        assert_eq!(first.actual_cost_micro_usdc, 10_000);
+        assert_eq!(first.protocol_fee_micro_usdc, 1_500);
+        assert_eq!(first.vendor_net_micro_usdc, 8_500);
+        assert_eq!(settle_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(refund_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(vendor_accrual_total.load(Ordering::SeqCst), 8_500);
+
+        // 2. First idempotent replay MUST refund the new reservation and NEVER call settle.
+        let replay1 = code_mode_gateway::execute_mcp_call(&mcp, make_req(), &parts)
+            .await
+            .expect("idempotent replay must succeed without double billing");
+        assert!(replay1.ok);
+        assert!(replay1.idempotent_replay);
+        assert_eq!(replay1.actual_cost_micro_usdc, 0);
+        assert_eq!(replay1.protocol_fee_micro_usdc, 0);
+        assert_eq!(replay1.vendor_net_micro_usdc, 0);
+        assert_eq!(replay1.refunded_micro_usdc, 10_000);
+        assert_eq!(replay1.available_micro_usdc, 250_000);
+        assert_eq!(
+            replay1.result["structuredContent"]["tactic"],
+            serde_json::json!("omega")
+        );
+        assert_eq!(settle_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(refund_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(vendor_accrual_total.load(Ordering::SeqCst), 8_500);
+
+        // 3. Replay after a vendor price drop (cached orig_cost 25_000 > call_price 10_000)
+        //    must STILL refund $0 and never fail with cost_overrun.
+        let replay2 = code_mode_gateway::execute_mcp_call(&mcp, make_req(), &parts)
+            .await
+            .expect("price-drop idempotent replay must refund cleanly");
+        assert!(replay2.ok);
+        assert!(replay2.idempotent_replay);
+        assert_eq!(replay2.actual_cost_micro_usdc, 0);
+        assert_eq!(replay2.vendor_net_micro_usdc, 0);
+        assert_eq!(replay2.refunded_micro_usdc, 10_000);
+        assert_eq!(settle_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(refund_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(vendor_accrual_total.load(Ordering::SeqCst), 8_500);
+
+        sh_handle.abort();
+        eg_handle.abort();
+    }
+
+    #[tokio::test]
     async fn list_external_providers_never_caches_empty_cold_start_response() {
         use axum::routing::get;
         use axum::Router;

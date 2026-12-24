@@ -137,6 +137,158 @@ describe("runTools declarative chaining, projections & fail-closed caps", () => 
       ),
     ).rejects.toThrow(/Cyclic/);
   });
+
+  it("enforces fail-closed spend cap across parallel paid DAG steps in the same layer", async () => {
+    let invokeCount = 0;
+    const parallelSteps = Array.from({ length: 10 }, (_, i) => ({
+      id: `p${i + 1}`,
+      tool: i % 2 === 0 ? "mcp_call" : "external_fetch",
+      max_cost_micro_usdc: 10_000,
+      on_error: "continue" as const,
+      args: { idx: i },
+    }));
+
+    // Cap = 10_000: strictly 1 parallel step may invoke; the other 9 fail closed pre-invoke.
+    const resSingle = await runTools(
+      { steps: parallelSteps, max_total_micro_usdc: 10_000 },
+      {
+        hostMaxSpendMicroUsdc: 100_000,
+        isReadOnly: () => false,
+        invoke: async () => {
+          invokeCount += 1;
+          await new Promise((r) => setTimeout(r, 5));
+          return { result: { ok: true }, cost_micro_usdc: 10_000 };
+        },
+      },
+    );
+    expect(invokeCount).toBe(1);
+    expect(resSingle.total_spent_micro_usdc).toBe(10_000);
+    expect(resSingle.steps.filter((s) => s.ok)).toHaveLength(1);
+    expect(resSingle.steps.filter((s) => !s.ok)).toHaveLength(9);
+
+    // Cap = 25_000 with implicit default per-step cap (10_000): strictly 2 full 10k calls + 1 capped at 5k = 25_000 total!
+    const capsPassed: number[] = [];
+    const resImplicit = await runTools(
+      {
+        steps: Array.from({ length: 6 }, (_, i) => ({
+          id: `imp_${i + 1}`,
+          tool: "mcp_call",
+          on_error: "continue" as const,
+        })),
+        max_total_micro_usdc: 25_000,
+      },
+      {
+        hostMaxSpendMicroUsdc: 25_000,
+        isReadOnly: () => false,
+        invoke: async (_tool, _args, meta) => {
+          capsPassed.push(meta.max_cost_micro_usdc ?? -1);
+          return { result: { ok: true }, cost_micro_usdc: meta.max_cost_micro_usdc ?? 0 };
+        },
+      },
+    );
+    expect(capsPassed).toEqual([10_000, 10_000, 5_000]);
+    expect(resImplicit.total_spent_micro_usdc).toBe(25_000);
+    expect(resImplicit.steps.filter((s) => s.ok)).toHaveLength(3);
+    expect(resImplicit.steps.filter((s) => !s.ok)).toHaveLength(3);
+  });
+
+  it("accounts worst-case or known spend on failed paid steps and frees unused reservations for later layers", async () => {
+    // 1. Layer 0 paid step throws after invoke starts (with on_error: "continue").
+    //    Worst-case reserved cap (10_000) MUST count against totalSpent so Layer 1 is blocked.
+    const called: string[] = [];
+    const failedLayerRes = await runTools(
+      {
+        steps: [
+          {
+            id: "s1",
+            tool: "mcp_call",
+            max_cost_micro_usdc: 10_000,
+            on_error: "continue",
+          },
+          {
+            id: "s2",
+            tool: "external_fetch",
+            max_cost_micro_usdc: 10_000,
+            depends_on: ["s1"],
+            on_error: "continue",
+          },
+          {
+            id: "s3_independent_layer",
+            tool: "mcp_call",
+            max_cost_micro_usdc: 10_000,
+            depends_on: ["gate"],
+            on_error: "continue",
+          },
+          {
+            id: "gate",
+            tool: "agent_trust_score",
+          },
+        ],
+        max_total_micro_usdc: 10_000,
+      },
+      {
+        hostMaxSpendMicroUsdc: 10_000,
+        isReadOnly: (t) => t === "agent_trust_score",
+        invoke: async (tool) => {
+          called.push(tool);
+          if (tool === "agent_trust_score") return { result: { ok: true } };
+          throw new Error("socket closed after server settlement");
+        },
+      },
+    );
+    expect(called).toEqual(["mcp_call", "agent_trust_score"]);
+    expect(failedLayerRes.steps.find((s) => s.id === "s1")?.cost_micro_usdc).toBe(10_000);
+    expect(failedLayerRes.total_spent_micro_usdc).toBe(10_000);
+    expect(failedLayerRes.steps.find((s) => s.id === "s3_independent_layer")?.ok).toBe(false);
+    expect(failedLayerRes.steps.find((s) => s.id === "s3_independent_layer")?.error).toContain(
+      "fail-closed spend cap",
+    );
+
+    // 2. Unused reservation freed across layers: Layer 0 reserves 10_000, actually spends 2_000
+    //    (e.g. partial cost or 0 on idempotent replay) -> Layer 1 can spend remaining 8_000.
+    const freedRes = await runTools(
+      {
+        steps: [
+          { id: "l0", tool: "mcp_call", max_cost_micro_usdc: 10_000 },
+          { id: "l1", tool: "mcp_call", depends_on: ["l0"], max_cost_micro_usdc: 8_000 },
+        ],
+        max_total_micro_usdc: 10_000,
+      },
+      {
+        hostMaxSpendMicroUsdc: 10_000,
+        isReadOnly: () => false,
+        invoke: async (_tool, _args, meta) => ({
+          result: { ok: true },
+          cost_micro_usdc: meta.max_cost_micro_usdc === 10_000 ? 2_000 : 8_000,
+        }),
+      },
+    );
+    expect(freedRes.ok).toBe(true);
+    expect(freedRes.total_spent_micro_usdc).toBe(10_000);
+
+    // 3. Non-finite / zero caps fail closed and never bypass spend guards.
+    let nanInvokes = 0;
+    const nanRes = await runTools(
+      {
+        steps: [
+          { id: "z", tool: "mcp_call", max_cost_micro_usdc: 0, on_error: "continue" },
+          { id: "n", tool: "mcp_call", max_cost_micro_usdc: Number.NaN, on_error: "continue" },
+        ],
+        max_total_micro_usdc: Number.NaN,
+      },
+      {
+        hostMaxSpendMicroUsdc: 50_000,
+        isReadOnly: () => false,
+        invoke: async () => {
+          nanInvokes += 1;
+          return { result: {}, cost_micro_usdc: 10_000 };
+        },
+      },
+    );
+    expect(nanInvokes).toBe(0);
+    expect(nanRes.ok).toBe(false);
+    expect(nanRes.total_spent_micro_usdc).toBe(0);
+  });
 });
 
 describe("LocalCodeModeMcpServer, stdio --report, --print-config & AndPay", () => {
@@ -255,6 +407,49 @@ describe("LocalCodeModeMcpServer, stdio --report, --print-config & AndPay", () =
     expect(formatCodeModeReportLine(10_000)).toBe(
       "Saved 21.7k tokens | Spent $0.01 | $0 billed on faults",
     );
+
+    // Concurrent `run_tools` RPC calls on the same server instance cannot race past `maxSpendMicroUsdc`.
+    let concurrentMcpCalls = 0;
+    const raceServer = new LocalCodeModeMcpServer({
+      toolMap: {},
+      codeModeClient: client,
+      maxSpendMicroUsdc: 10_000,
+      mcpCallExecutor: async () => {
+        concurrentMcpCalls += 1;
+        await new Promise((r) => setTimeout(r, 10));
+        return { actual_cost_micro_usdc: 10_000 };
+      },
+    });
+    const makeRpc = (id: number) => ({
+      jsonrpc: "2.0",
+      id,
+      method: "tools/call",
+      params: {
+        name: "run_tools",
+        arguments: {
+          max_total_micro_usdc: 10_000,
+          steps: [
+            {
+              id: `c_${id}`,
+              tool: "mcp_call",
+              args: { vendor_id: "lean-oracle", tool_name: "suggest_tactic", arguments: {} },
+              max_cost_micro_usdc: 10_000,
+            },
+          ],
+        },
+      },
+    });
+    const [r1, r2, r3] = await Promise.all([
+      raceServer.handleJsonRpc(makeRpc(10)),
+      raceServer.handleJsonRpc(makeRpc(11)),
+      raceServer.handleJsonRpc(makeRpc(12)),
+    ]);
+    expect(concurrentMcpCalls).toBe(1);
+    expect(raceServer.getSessionSpentMicroUsdc()).toBe(10_000);
+    const okCount = [r1, r2, r3].filter(
+      (r) => !(r?.result as { isError?: boolean } | undefined)?.isError,
+    ).length;
+    expect(okCount).toBe(1);
   });
 
   it("signs inline 402 PAYMENT-SIGNATURE automatically in mcpCallAndPay and respects C9 cap", async () => {

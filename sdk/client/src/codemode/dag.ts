@@ -218,10 +218,14 @@ export async function runTools(
 
   const allowMutations = Boolean(ctx.allowMutations);
   const isPaidTool = ctx.isPaidTool ?? defaultIsPaidTool;
-  const hostCap = Math.max(0, Math.trunc(ctx.hostMaxSpendMicroUsdc ?? 0));
+  const rawHostCap = ctx.hostMaxSpendMicroUsdc ?? 0;
+  const hostCap =
+    Number.isFinite(rawHostCap) && rawHostCap > 0 ? Math.trunc(rawHostCap) : 0;
   const reqCap =
     request.max_total_micro_usdc !== undefined
-      ? Math.max(0, Math.trunc(request.max_total_micro_usdc))
+      ? Number.isFinite(request.max_total_micro_usdc) && request.max_total_micro_usdc >= 0
+        ? Math.trunc(request.max_total_micro_usdc)
+        : 0
       : hostCap;
   const effectiveBudgetCap = Math.min(hostCap, reqCap);
 
@@ -332,6 +336,11 @@ export async function runTools(
       continue;
     }
 
+    // Track synchronous per-layer spend reservations BEFORE any `await ctx.invoke(...)`
+    // so parallel paid steps in the same DAG layer cannot concurrently pass the same
+    // `effectiveBudgetCap - totalSpent` check and overspend the run budget.
+    let layerReserved = 0;
+
     const layerResults = await Promise.all(
       layer.map(async (step): Promise<{ outcome: RunToolsStepOutcome; abortRun: boolean }> => {
         const started = Date.now();
@@ -390,7 +399,7 @@ export async function runTools(
 
         let stepMaxCost = step.max_cost_micro_usdc;
         if (paid) {
-          const remaining = effectiveBudgetCap - totalSpent;
+          const remaining = effectiveBudgetCap - totalSpent - layerReserved;
           if (effectiveBudgetCap <= 0 || remaining <= 0) {
             return {
               outcome: {
@@ -404,11 +413,25 @@ export async function runTools(
               abortRun: step.on_error !== "continue",
             };
           }
-          const requestedCap =
+          const rawRequestedCap =
             stepMaxCost ??
             (typeof resolvedArgs.max_cost_micro_usdc === "number"
               ? resolvedArgs.max_cost_micro_usdc
               : Math.min(remaining, 10_000));
+          if (!Number.isFinite(rawRequestedCap) || Math.trunc(rawRequestedCap) <= 0) {
+            return {
+              outcome: {
+                id: step.id,
+                tool: step.tool,
+                ok: false,
+                error: `Step "${step.id}" has invalid max_cost_micro_usdc (${String(rawRequestedCap)}); must be a positive integer.`,
+                cost_micro_usdc: 0,
+                duration_ms: Date.now() - started,
+              },
+              abortRun: step.on_error !== "continue",
+            };
+          }
+          const requestedCap = Math.trunc(rawRequestedCap);
           if (requestedCap > remaining) {
             return {
               outcome: {
@@ -422,35 +445,54 @@ export async function runTools(
               abortRun: step.on_error !== "continue",
             };
           }
+          // Reserve synchronously BEFORE yielding at `await ctx.invoke(...)`.
+          layerReserved += requestedCap;
           stepMaxCost = requestedCap;
         }
 
+        let knownCost: number | undefined;
         try {
           const invoked = await ctx.invoke(step.tool, resolvedArgs, {
             idempotency_key: step.idempotency_key,
             max_cost_micro_usdc: stepMaxCost,
           });
+          const rawActualCost = invoked.cost_micro_usdc;
+          knownCost =
+            typeof rawActualCost === "number" && Number.isFinite(rawActualCost) && rawActualCost >= 0
+              ? Math.trunc(rawActualCost)
+              : paid
+                ? Math.max(0, Math.trunc(stepMaxCost ?? 0))
+                : 0;
           const projected = applyProjection(invoked.result, step);
-          const cost = Math.max(0, Math.trunc(invoked.cost_micro_usdc ?? 0));
           return {
             outcome: {
               id: step.id,
               tool: step.tool,
               ok: true,
               result: projected,
-              cost_micro_usdc: cost,
+              cost_micro_usdc: knownCost,
               duration_ms: Date.now() - started,
             },
             abortRun: false,
           };
         } catch (err) {
+          // Fail-closed spend accounting: if a paid invocation threw (e.g., network drop
+          // after server settlement, or projection failure after invoke returned), count
+          // its known or worst-case reserved cap toward totalSpent so later layers cannot
+          // exceed `effectiveBudgetCap`.
+          const failedCost =
+            knownCost !== undefined
+              ? knownCost
+              : paid
+                ? Math.max(0, Math.trunc(stepMaxCost ?? 0))
+                : 0;
           return {
             outcome: {
               id: step.id,
               tool: step.tool,
               ok: false,
               error: err instanceof Error ? err.message : String(err),
-              cost_micro_usdc: 0,
+              cost_micro_usdc: failedCost,
               duration_ms: Date.now() - started,
             },
             abortRun: step.on_error !== "continue",
