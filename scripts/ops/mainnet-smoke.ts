@@ -244,7 +244,8 @@ async function mcpReachable(): Promise<boolean> {
     `${vtimeout}s`
   );
   c.check(
-    disputeWindow >= securityFloors.min_global_dispute_resolution_window_seconds,
+    disputeWindow >=
+      securityFloors.min_global_dispute_resolution_window_seconds,
     `GlobalState.dispute_resolution_window_seconds >= ${securityFloors.min_global_dispute_resolution_window_seconds}s`,
     `${disputeWindow}s (0 disables permissionless resolve_challenge_default liveness)`
   );

@@ -90,6 +90,78 @@ function loadKeypair(name: string): Keypair {
   );
   console.log("(all other 13 params preserved unchanged)");
 
+  // Refuse to re-sign GlobalState params that violate policies/security-floors.json.
+  const floorPolicy = JSON.parse(
+    readFileSync(
+      join(__dirname, "..", "..", "policies", "security-floors.json"),
+      "utf8"
+    )
+  ).mainnet_shillbot_global_state;
+  const floorViolations: string[] = [];
+  if (
+    floorPolicy.require_devnet_enabled_false &&
+    Boolean(s.devnetEnabled) !== false
+  ) {
+    floorViolations.push(
+      "GlobalState.devnet_enabled is true on mainnet (call set_devnet_enabled(false) first)"
+    );
+  }
+  if (
+    (s.challengeWindowSeconds as BN).toNumber() <
+    floorPolicy.min_global_challenge_window_seconds
+  ) {
+    floorViolations.push(
+      `challenge_window_seconds=${(
+        s.challengeWindowSeconds as BN
+      ).toString()}s < floor ${
+        floorPolicy.min_global_challenge_window_seconds
+      }s`
+    );
+  }
+  if (
+    (s.attestationDelaySeconds as BN).toNumber() <
+    floorPolicy.min_global_attestation_delay_seconds
+  ) {
+    floorViolations.push(
+      `attestation_delay_seconds=${(
+        s.attestationDelaySeconds as BN
+      ).toString()}s < floor ${
+        floorPolicy.min_global_attestation_delay_seconds
+      }s`
+    );
+  }
+  if (
+    (s.verificationTimeoutSeconds as BN).toNumber() <
+    floorPolicy.min_global_verification_timeout_seconds
+  ) {
+    floorViolations.push(
+      `verification_timeout_seconds=${(
+        s.verificationTimeoutSeconds as BN
+      ).toString()}s < floor ${
+        floorPolicy.min_global_verification_timeout_seconds
+      }s`
+    );
+  }
+  if (
+    (s.disputeResolutionWindowSeconds as BN).toNumber() <
+    floorPolicy.min_global_dispute_resolution_window_seconds
+  ) {
+    floorViolations.push(
+      `dispute_resolution_window_seconds=${(
+        s.disputeResolutionWindowSeconds as BN
+      ).toString()}s < floor ${
+        floorPolicy.min_global_dispute_resolution_window_seconds
+      }s`
+    );
+  }
+  if (floorViolations.length > 0) {
+    throw new Error(
+      `Refusing updateParams: resulting GlobalState violates policies/security-floors.json:\n  - ${floorViolations.join(
+        "\n  - "
+      )}`
+    );
+  }
+
   const args = [
     s.protocolFeeBps,
     s.qualityThreshold,
