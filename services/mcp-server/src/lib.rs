@@ -2540,6 +2540,15 @@ fn attach_public_discovery_routes_with_tasks_base(
             "/.well-known/ai-catalog.json",
             well_known_ai_catalog_handler(),
         )
+        .route(
+            "/.well-known/mcp/server-card.json",
+            openapi::well_known_mcp_server_card_handler(),
+        )
+        .route(
+            "/.well-known/mcp.json",
+            openapi::well_known_mcp_server_card_handler(),
+        )
+        .route("/SKILL.md", openapi::skill_md_redirect_handler())
 }
 
 const BUILD_VERIFY_CORS: [(&str, &str); 3] = [

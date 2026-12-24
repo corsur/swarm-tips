@@ -273,9 +273,12 @@ pub fn too_many_requests_response(retry_after_secs: u64) -> Response {
         StatusCode::TOO_MANY_REQUESTS,
         RATE_LIMIT_CORS,
         axum::Json(serde_json::json!({
-            "error": "rate limit exceeded",
+            "error": "rate_limited",
             "reason": "rate_limited",
+            "message": "Rate limit exceeded for this bucket.",
+            "retryable": true,
             "retry_after_secs": retry_after_secs,
+            "recovery": "Wait retry_after_secs (see Retry-After header). For unauthenticated discovery, read cached GET https://api.shillbot.org/tasks/feed.json or GET https://api.coordination.game/v1/multiplayer/behavior; for higher wallet-scoped quotas, authenticate with Authorization: Bearer <jwt>.",
         })),
     )
         .into_response();

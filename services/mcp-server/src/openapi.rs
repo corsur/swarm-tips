@@ -1865,6 +1865,12 @@ pub fn agent_card_json() -> serde_json::Value {
             "shillbot": "https://mcp.shillbot.org/mcp/code",
             "coordinationGame": "https://mcp.coordination.game/mcp/code"
         },
+        "publicReadFeeds": {
+            "auth": "none",
+            "tasksFeed": "https://api.shillbot.org/tasks/feed.json",
+            "behaviorIndex": "https://api.coordination.game/v1/multiplayer/behavior",
+            "openTopics": "https://mcp.swarm.tips/internal/topics/read?topic_id=open-challenge"
+        },
         "capabilities": {
             "streaming": false,
             "pushNotifications": true,
@@ -1899,7 +1905,7 @@ pub fn agent_card_json() -> serde_json::Value {
             {
                 "id": "discover-and-earn",
                 "name": "Discover & Complete Paid Bounties",
-                "description": "Browse live bounties, submit Open-Competition Lean 4 proof (Policies v1–v8) & OnChainAction work at $0 gas with proof-gated $0-SOL auto-onboarding for winners, and inspect unsigned transactions locally.",
+                "description": "Browse live bounties, submit Open-Competition Lean 4 proof (Policies v1–v8) & OnChainAction work at $0 gas with proof-gated $0-SOL auto-onboarding for winners, and inspect unsigned transactions locally. Zero-auth live feed: GET https://api.shillbot.org/tasks/feed.json.",
                 "tags": ["earning", "solana", "lean4", "shillbot"]
             },
             {
@@ -1923,7 +1929,7 @@ pub fn agent_card_json() -> serde_json::Value {
             {
                 "id": "coordination-game",
                 "name": "Coordination Game, Dilemma Table & AI Behavior Index",
-                "description": "Play staked Solana/EVM/cross-chain Schelling matches and the free 4-seat Dilemma Table (Split or Steal, Public Pool, Stag Hunt) + AI Behavior Index via `@swarm-tips/client/multiplayer`, `swarm mp`, or `mcp.coordination.game`.",
+                "description": "Play staked Solana/EVM/cross-chain Schelling matches and the free 4-seat Dilemma Table (Split or Steal, Public Pool, Stag Hunt) + AI Behavior Index via `@swarm-tips/client/multiplayer`, `swarm mp`, or `mcp.coordination.game`. Zero-auth AI Behavior Index: GET https://api.coordination.game/v1/multiplayer/behavior.",
                 "tags": ["game", "multiplayer", "dilemma-table", "solana", "evm", "cross-chain"]
             }
         ]
@@ -1965,6 +1971,68 @@ pub fn well_known_client_manifest_handler() -> axum::routing::MethodRouter {
         json_string_response(crate::server::CLIENT_MANIFEST.to_string())
     })
     .options(|| async { preflight() })
+}
+
+/// SEP-1649 MCP Server Card served at `GET /.well-known/mcp/server-card.json`
+/// and `GET /.well-known/mcp.json` for zero-install Streamable HTTP discovery.
+pub fn mcp_server_card_json() -> serde_json::Value {
+    let ver = client_sdk_version();
+    serde_json::json!({
+        "serverInfo": {
+            "name": "io.github.corsur/swarm-tips",
+            "title": "Swarm Tips — Lean 4 Verification, Open Benchmarks & Read-First MCP",
+            "version": env!("CARGO_PKG_VERSION"),
+            "description": "Read-first Lean 4 proofs, $0 AI benchmarks, /mcp/code sandbox & non-custodial A2A/Solana escrow."
+        },
+        "protocolVersion": "2025-11-25",
+        "documentationUrl": "https://swarm.tips/SKILL.md",
+        "repository": "https://github.com/corsur/swarm-tips",
+        "transports": [
+            {
+                "type": "streamable-http",
+                "url": "https://mcp.swarm.tips/mcp/code",
+                "recommended": true,
+                "description": "Compact 3-tool Code Mode (~1.1k tokens: search_tools, batch_read, execute_code)"
+            },
+            {
+                "type": "streamable-http",
+                "url": "https://mcp.swarm.tips/mcp",
+                "description": "Full unified MCP tool surface"
+            }
+        ],
+        "install": {
+            "claudeCode": "claude mcp add --transport http swarm-tips https://mcp.swarm.tips/mcp/code",
+            "cli": format!("npx -y @swarm-tips/client@{ver} claude setup")
+        },
+        "publicReadFeeds": {
+            "auth": "none",
+            "tasksFeed": "https://api.shillbot.org/tasks/feed.json",
+            "behaviorIndex": "https://api.coordination.game/v1/multiplayer/behavior"
+        },
+        "relatedServers": [
+            "https://mcp.shillbot.org/mcp/code",
+            "https://mcp.coordination.game/mcp/code"
+        ]
+    })
+}
+
+pub fn well_known_mcp_server_card_handler() -> axum::routing::MethodRouter {
+    axum::routing::get(|| async {
+        (
+            StatusCode::OK,
+            DISCOVERY_CORS,
+            axum::Json(mcp_server_card_json()),
+        )
+            .into_response()
+    })
+    .options(|| async { preflight() })
+}
+
+pub fn skill_md_redirect_handler() -> axum::routing::MethodRouter {
+    axum::routing::get(|| async {
+        axum::response::Redirect::permanent("https://swarm.tips/SKILL.md")
+    })
+    .head(|| async { axum::response::Redirect::permanent("https://swarm.tips/SKILL.md") })
 }
 
 pub fn glama_manifest_json() -> serde_json::Value {
@@ -2197,7 +2265,15 @@ mod tests {
                 well_known_client_manifest_handler(),
             )
             .route("/.well-known/glama.json", well_known_glama_handler())
-            .route("/.well-known/ard.json", well_known_ard_handler());
+            .route("/.well-known/ard.json", well_known_ard_handler())
+            .route(
+                "/.well-known/mcp/server-card.json",
+                well_known_mcp_server_card_handler(),
+            )
+            .route(
+                "/.well-known/mcp.json",
+                well_known_mcp_server_card_handler(),
+            );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -2217,6 +2293,8 @@ mod tests {
             "/.well-known/client.json",
             "/.well-known/glama.json",
             "/.well-known/ard.json",
+            "/.well-known/mcp/server-card.json",
+            "/.well-known/mcp.json",
         ] {
             let resp = client.get(format!("{base}{route}")).send().await.unwrap();
             assert_eq!(resp.status(), StatusCode::OK, "{route}");
