@@ -161,6 +161,17 @@ describe("payoff matrix — combinatorial on-chain resolution", () => {
     const tournament = await program.account.tournament.fetch(tPda);
     const prizeDelta =
       BigInt(tournament.prizeLamports.toString()) - prizeBefore;
+    const gameInfo = await provider.connection.getAccountInfo(gPda);
+    assert.isNotNull(gameInfo, "resolved game account must exist");
+    const gameMinRent =
+      await provider.connection.getMinimumBalanceForRentExemption(
+        gameInfo!.data.length
+      );
+    assert.equal(
+      gameInfo!.lamports,
+      gameMinRent,
+      "resolved game PDA must hold exact rent-exempt minimum (zero stranded stake)"
+    );
     const p1ProfileInfo = await provider.connection.getAccountInfo(p1Profile);
     const p2ProfileInfo = await provider.connection.getAccountInfo(p2Profile);
     const p1ProfileRent = p1ProfileInfo?.lamports ?? 0;
@@ -171,7 +182,8 @@ describe("payoff matrix — combinatorial on-chain resolution", () => {
       p1Delta:
         (await provider.connection.getBalance(player1.publicKey)) -
         p1Before +
-        p1ProfileRent,
+        p1ProfileRent +
+        gameMinRent,
       p2Delta:
         (await provider.connection.getBalance(player2.publicKey)) -
         p2Before +

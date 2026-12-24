@@ -104,7 +104,7 @@ async function signSubmitTx(
     `live.shillbotMcpLeanMainnet.${action}`
   );
   const signed = signBase64(unsigned, agent);
-  return mcp.call("shillbot_submit_tx", {
+  return mcp.callTool("shillbot_submit_tx", {
     task_id: TASK_ID,
     action,
     signed_transaction: signed,
@@ -114,31 +114,34 @@ async function signSubmitTx(
 
 async function main(): Promise<void> {
   console.log(`MCP: ${MCP_URL}\nagent: ${wallet}\ntask: ${TASK_ID}`);
-  const mcp = new McpHttpClient({ mcpUrl: MCP_URL });
-  await mcp.connect();
+  const mcp = new McpHttpClient({ url: MCP_URL });
+  await mcp.initialize();
 
   // 1) Register and verify wallet ownership via `agent_verify_wallet` (required
   //    for private Shillbot task submission/verify tools).
-  const reg = (await mcp.call("register_wallet", { pubkey: wallet })) as {
+  const reg = await mcp.callTool<{
     status?: string;
     verify_nonce?: string;
-  };
+  }>("register_wallet", { pubkey: wallet });
   console.log(`register_wallet → ${reg.status}`);
   let nonce = typeof reg.verify_nonce === "string" ? reg.verify_nonce : null;
   if (!nonce) {
-    const challenge = (await mcp.call("agent_verify_wallet", {})) as {
+    const challenge = await mcp.callTool<{
       nonce?: string;
-    };
+    }>("agent_verify_wallet", {});
     nonce = typeof challenge.nonce === "string" ? challenge.nonce : null;
   }
   if (!nonce) {
     throw new Error("agent_verify_wallet did not return a challenge nonce");
   }
   const sig = signEd25519Nonce(agent.secretKey, nonce);
-  const verified = (await mcp.call("agent_verify_wallet", {
+  const verified = await mcp.callTool<{
+    verified?: boolean;
+    sender_tier?: string;
+  }>("agent_verify_wallet", {
     nonce,
     signature: sig,
-  })) as { verified?: boolean; sender_tier?: string };
+  });
   if (!verified.verified) {
     throw new Error(`agent_verify_wallet failed: ${JSON.stringify(verified)}`);
   }
@@ -149,10 +152,13 @@ async function main(): Promise<void> {
   );
 
   // 2) Inspect target task details.
-  const details = (await mcp.call("shillbot_get_task_details", {
-    task_id: TASK_ID,
-    network: NETWORK,
-  })) as LeanTaskDetails;
+  const details = await mcp.callTool<LeanTaskDetails>(
+    "shillbot_get_task_details",
+    {
+      task_id: TASK_ID,
+      network: NETWORK,
+    }
+  );
   console.log(
     `task → platform ${details.platform} state ${details.state} policy ${details.lean_policy}`
   );
@@ -172,14 +178,14 @@ async function main(): Promise<void> {
     submitArgs.content_id = PROOF_URL;
   }
 
-  const submitted = (await mcp.call("shillbot_submit_work", submitArgs)) as {
+  const submitted = await mcp.callTool<{
     mode?: string;
     attempt_id?: string;
     status?: string;
     unsigned_tx?: string;
     transaction?: string;
     task_pda?: string;
-  };
+  }>("shillbot_submit_work", submitArgs);
 
   if (submitted.mode === "open_competition" || submitted.attempt_id) {
     const attemptId = submitted.attempt_id;
@@ -192,10 +198,13 @@ async function main(): Promise<void> {
     let attemptStatus = submitted.status ?? "verifying";
     let passedAttemptId = attemptId;
     while (Date.now() < verifyDeadline) {
-      const polled = (await mcp.call("shillbot_get_task_details", {
-        task_id: TASK_ID,
-        network: NETWORK,
-      })) as LeanTaskDetails;
+      const polled = await mcp.callTool<LeanTaskDetails>(
+        "shillbot_get_task_details",
+        {
+          task_id: TASK_ID,
+          network: NETWORK,
+        }
+      );
       const latest = polled.my_latest_attempt;
       if (latest?.attempt_id) {
         passedAttemptId = latest.attempt_id;
@@ -227,15 +236,15 @@ async function main(): Promise<void> {
     }
 
     // 5) Build, locally verify, sign, and broadcast the 1-tx M2 Open->Verified bundle.
-    const verifyBuilt = (await mcp.call("shillbot_verify_task", {
-      task_id: TASK_ID,
-      ...(passedAttemptId ? { attempt_id: passedAttemptId } : {}),
-      network: NETWORK,
-    })) as {
+    const verifyBuilt = await mcp.callTool<{
       unsigned_tx?: string;
       transaction?: string;
       task_pda?: string;
-    };
+    }>("shillbot_verify_task", {
+      task_id: TASK_ID,
+      ...(passedAttemptId ? { attempt_id: passedAttemptId } : {}),
+      network: NETWORK,
+    });
     await signSubmitTx(mcp, "verify", verifyBuilt, details.task_pda);
     console.log(
       "✓ M2 shillbot_verify_task 1-tx Open->Verified bundle confirmed"
@@ -252,10 +261,10 @@ async function main(): Promise<void> {
   let last = "";
   let settled: LeanTaskDetails = {};
   while (Date.now() < deadline) {
-    settled = (await mcp.call("shillbot_get_task_details", {
+    settled = await mcp.callTool<LeanTaskDetails>("shillbot_get_task_details", {
       task_id: TASK_ID,
       network: NETWORK,
-    })) as LeanTaskDetails;
+    });
     const state = String(settled.state ?? "?");
     if (state !== last) {
       console.log(`  state → ${state}`);

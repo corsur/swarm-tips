@@ -124,41 +124,49 @@ async function main(): Promise<void> {
   console.log(`MCP:    ${MCP_URL}`);
   console.log(`wallet: ${wallet}`);
 
-  const mcp = new McpHttpClient({ mcpUrl: MCP_URL });
+  const mcp = new McpHttpClient({ url: MCP_URL });
   try {
-    await mcp.connect();
+    await mcp.initialize();
   } catch (e) {
     skip(`MCP unreachable at ${MCP_URL}: ${String(e).slice(0, 120)}`);
   }
   check(true, "MCP session established over /mcp");
 
   // --- read path (always runs) ---
-  const reg = (await mcp.call("register_wallet", { pubkey: wallet })) as any;
+  const reg = (await mcp.callTool("register_wallet", {
+    pubkey: wallet,
+  })) as any;
   check(reg.status === "registered", "register_wallet: wallet registered");
 
   // Authenticate session for private tools (mandatory, never silently skipped)
   let nonce = typeof reg.verify_nonce === "string" ? reg.verify_nonce : null;
   if (!nonce) {
-    const challenge = (await mcp.call("agent_verify_wallet", {})) as any;
+    const challenge = (await mcp.callTool("agent_verify_wallet", {})) as any;
     nonce = typeof challenge.nonce === "string" ? challenge.nonce : null;
   }
   if (!nonce) {
     throw new Error("agent_verify_wallet did not return a challenge nonce");
   }
   const signature = signEd25519Nonce(agent.secretKey, nonce);
-  const verified = (await mcp.call("agent_verify_wallet", {
-    nonce,
-    signature,
-  })) as { verified?: boolean };
+  const verified = await mcp.callTool<{ verified?: boolean }>(
+    "agent_verify_wallet",
+    {
+      nonce,
+      signature,
+    }
+  );
   check(verified.verified === true, "agent_verify_wallet: verified === true");
   if (verified.verified !== true) {
     throw new Error(`agent_verify_wallet failed: ${JSON.stringify(verified)}`);
   }
 
-  const listed = (await mcp.call("shillbot_list_available_tasks", {
-    network: "devnet",
-    limit: 25,
-  })) as { tasks?: TaskListItem[] };
+  const listed = await mcp.callTool<{ tasks?: TaskListItem[] }>(
+    "shillbot_list_available_tasks",
+    {
+      network: "devnet",
+      limit: 25,
+    }
+  );
   const tasks = listed.tasks ?? [];
   check(Array.isArray(tasks), "list_available_tasks returned a task array");
   console.log(`  (${tasks.length} devnet task(s) listed)`);
@@ -183,7 +191,7 @@ async function main(): Promise<void> {
   const task: TaskListItem = candidate;
   check(true, `claim broadcast + confirmed (task ${task.task_id})`);
 
-  await mcp.call("shillbot_get_task_details", {
+  await mcp.callTool("shillbot_get_task_details", {
     task_id: task.task_id,
     network: "devnet",
   });
@@ -227,14 +235,14 @@ async function main(): Promise<void> {
   // Best-effort metamorphic cross-check: the verified task's payment matches the
   // oracle for its realized score (exact on-chain assertion is in the devnet
   // harness; get_task_details may not expose the raw score).
-  const details = (await mcp.call("shillbot_get_task_details", {
-    task_id: task.task_id,
-    network: "devnet",
-  })) as {
+  const details = await mcp.callTool<{
     composite_score?: number;
     escrow_lamports?: number;
     payment_amount?: number;
-  };
+  }>("shillbot_get_task_details", {
+    task_id: task.task_id,
+    network: "devnet",
+  });
   if (
     typeof details.composite_score === "number" &&
     typeof details.escrow_lamports === "number" &&
@@ -295,10 +303,10 @@ async function signSubmit(
   tool: string,
   args: Record<string, unknown>
 ): Promise<void> {
-  const built = (await mcp.call(tool, args)) as {
+  const built = await mcp.callTool<{
     unsigned_tx?: string;
     task_pda?: string;
-  };
+  }>(tool, args);
   if (!built.unsigned_tx) throw new Error(`${tool} returned no unsigned_tx`);
   verifyBuiltTransaction(
     built.unsigned_tx,
@@ -315,7 +323,7 @@ async function signSubmit(
     `live.shillbotMcpE2eTestnet.${action}`
   );
   const signed = signBase64(built.unsigned_tx, signer);
-  await mcp.call("shillbot_submit_tx", {
+  await mcp.callTool("shillbot_submit_tx", {
     task_id: args.task_id,
     action,
     signed_transaction: signed,
@@ -324,10 +332,13 @@ async function signSubmit(
 }
 
 async function earnings(mcp: McpHttpClient, wallet: string): Promise<number> {
-  const e = (await mcp.call("shillbot_check_earnings", {
-    wallet,
-    network: "devnet",
-  })) as { total_earned_lamports?: number };
+  const e = await mcp.callTool<{ total_earned_lamports?: number }>(
+    "shillbot_check_earnings",
+    {
+      wallet,
+      network: "devnet",
+    }
+  );
   if (typeof e.total_earned_lamports !== "number") {
     throw new Error(
       `shillbot_check_earnings omitted numeric total_earned_lamports: ${JSON.stringify(

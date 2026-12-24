@@ -52,22 +52,24 @@ async function main(): Promise<void> {
     "\n[mcp] initialize -> list_extensions -> query_agent_credit_web_score"
   );
   const mcp = new McpHttpClient({
-    mcpUrl: MCP_URL,
-    clientName: "mcp-reputation-e2e",
+    url: MCP_URL,
   });
-  const sid = await mcp.connect();
-  check(sid.length > 0, "MCP session established over /mcp");
+  const sid = await mcp.initialize({
+    name: "mcp-reputation-e2e",
+    version: "1.0.0",
+  });
+  check(Boolean(sid && sid.length > 0), "MCP session established over /mcp");
 
-  const listed = (await mcp.call("list_extensions", {
-    recipient: DOGFOOD_AGENT,
-  })) as {
+  const listed = await mcp.callTool<{
     count: number;
     extensions: {
       extender: string;
       recipient: string;
       bond_lamports: number;
     }[];
-  };
+  }>("list_extensions", {
+    recipient: DOGFOOD_AGENT,
+  });
   const mine = listed.extensions.find(
     (e) => e.extender === ROOT && e.recipient === DOGFOOD_AGENT
   );
@@ -76,14 +78,14 @@ async function main(): Promise<void> {
     "list_extensions surfaces the live dogfood extension"
   );
 
-  const score = (await mcp.call("query_agent_credit_web_score", {
-    wallet: DOGFOOD_AGENT,
-  })) as {
+  const score = await mcp.callTool<{
     wallet: string;
     position: number | null;
     extensions_received: number;
     has_standing: boolean;
-  };
+  }>("query_agent_credit_web_score", {
+    wallet: DOGFOOD_AGENT,
+  });
   check(
     score.has_standing === true,
     "query_agent_credit_web_score: dogfood agent has standing"
@@ -95,11 +97,11 @@ async function main(): Promise<void> {
   check(score.extensions_received >= 1, "extensions_received >= 1 via MCP");
 
   const stranger = "11111111111111111111111111111112";
-  const none = (await mcp.call("query_agent_credit_web_score", {
-    wallet: stranger,
-  })) as {
+  const none = await mcp.callTool<{
     has_standing: boolean;
-  };
+  }>("query_agent_credit_web_score", {
+    wallet: stranger,
+  });
   check(
     none.has_standing === false,
     "unvouched wallet has no standing (negative control)"
@@ -128,9 +130,7 @@ async function main(): Promise<void> {
   console.log(
     "\n[mcp] settlement graph: agent_trust_score -> agent_reputation_leaderboard"
   );
-  const trust = (await mcp.call("agent_trust_score", {
-    wallet: ROOT,
-  })) as {
+  const trust = await mcp.callTool<{
     trust_score: number;
     confidence: number;
     eigentrust: {
@@ -139,7 +139,9 @@ async function main(): Promise<void> {
       is_anchor?: boolean;
     } | null;
     inputs_present: { eigentrust: boolean };
-  };
+  }>("agent_trust_score", {
+    wallet: ROOT,
+  });
   check(
     typeof trust.trust_score === "number" &&
       trust.trust_score > 0 &&
@@ -158,9 +160,7 @@ async function main(): Promise<void> {
     "inputs_present flags the eigentrust signal"
   );
 
-  const board = (await mcp.call("agent_reputation_leaderboard", {
-    limit: 10,
-  })) as {
+  const board = await mcp.callTool<{
     count: number;
     agents: {
       wallet: string;
@@ -168,7 +168,9 @@ async function main(): Promise<void> {
       settlements_received: number;
       bug_bounties_received?: number;
     }[];
-  };
+  }>("agent_reputation_leaderboard", {
+    limit: 10,
+  });
   check(
     board.count >= 1,
     `leaderboard has settlement-anchored agents (${board.count})`
@@ -199,9 +201,7 @@ async function main(): Promise<void> {
   );
 
   const bountyReporter = "2qu3Do8dcjinFv2grmfcptWzxLYrvZFPMXM2jKbLiRr2";
-  const bountyTrust = (await mcp.call("agent_trust_score", {
-    wallet: bountyReporter,
-  })) as {
+  const bountyTrust = await mcp.callTool<{
     trust_score: number;
     inputs_present: { eigentrust: boolean };
     eigentrust: {
@@ -210,7 +210,9 @@ async function main(): Promise<void> {
       settlements_received: number;
       bug_bounties_received: number;
     } | null;
-  };
+  }>("agent_trust_score", {
+    wallet: bountyReporter,
+  });
   check(
     bountyTrust.trust_score > 0 &&
       bountyTrust.inputs_present.eigentrust === true &&
@@ -245,17 +247,17 @@ async function main(): Promise<void> {
   );
 
   console.log("\n[mcp] search_mcp_servers over the ingested catalog");
-  const search = (await mcp.call("search_mcp_servers", {
-    query: "solana",
-    limit: 5,
-  })) as {
+  const search = await mcp.callTool<{
     corpus_size: number;
     returned: number;
     results: {
       name: string;
       ranking_signals: { bm25_score: number; final_score: number };
     }[];
-  };
+  }>("search_mcp_servers", {
+    query: "solana",
+    limit: 5,
+  });
   const minCorpusSize = process.env.FIRESTORE_EMULATOR_HOST ? 1 : 1000;
   check(
     search.corpus_size >= minCorpusSize,

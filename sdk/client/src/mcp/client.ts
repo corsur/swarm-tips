@@ -149,12 +149,34 @@ export class McpHttpClient {
     return rpc;
   }
 
-  async initialize(clientInfo = { name: "@swarm-tips/client", version: "1.0.0" }): Promise<void> {
+  async initialize(
+    clientInfo = { name: "@swarm-tips/client", version: "1.0.0" },
+  ): Promise<string | null> {
     await this.request("initialize", {
       protocolVersion: "2025-03-26",
       capabilities: {},
       clientInfo,
     });
+    const headers: Record<string, string> = {
+      "content-type": "application/json",
+      accept: "application/json, text/event-stream",
+      ...this.extraHeaders,
+    };
+    if (this.sessionId) {
+      headers["mcp-session-id"] = this.sessionId;
+    }
+    if (this.getToken) {
+      const token =
+        typeof this.getToken === "function" ? await this.getToken() : this.getToken;
+      if (token) headers["authorization"] = `Bearer ${token}`;
+    }
+    const res = await this.fetchImpl(`${this.baseUrl}/mcp`, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    });
+    await res.text().catch(() => {});
+    return this.sessionId;
   }
 
   async listTools(): Promise<Array<{ name: string; description?: string; inputSchema?: unknown }>> {
