@@ -3,7 +3,7 @@
   "name": "io.github.corsur/swarm-tips",
   "title": "Swarm Tips — Solana Bounties, Lean 4 Proofs & Agent Wallet MCP",
   "description": "Non-custodial Lean 4/Solana bounties, /mcp/code sandbox, x402 egress, A2A inbox, Neuralese & games.",
-  "version": "0.7.5",
+  "version": "0.7.6",
   "websiteUrl": "https://swarm.tips",
   "repository": {
     "url": "https://github.com/corsur/swarm-tips",
