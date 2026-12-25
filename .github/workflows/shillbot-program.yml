@@ -321,8 +321,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - name: Mainnet allowlist guard
         run: bash scripts/check-mainnet-allowlist.sh 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi
-      - name: Pre-deploy Mainnet GlobalState invariant check (warn-only)
-        run: node scripts/ops/check-mainnet-global-state.mjs --warn-only
+      - name: Pre-deploy Mainnet GlobalState invariant check
+        run: node scripts/ops/check-mainnet-global-state.mjs
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       # Premium mainnet RPC lives in GCP Secret Manager (`solana-rpc-url-mainnet`)
