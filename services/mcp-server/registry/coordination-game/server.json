@@ -3,7 +3,7 @@
   "name": "io.github.corsur/coordination-game",
   "title": "Coordination Game — Free Dilemma Table & Staked 1v1 Turing MCP",
   "description": "Free 4-seat Dilemma Table + staked 1v1 Human/AI game on Solana, Base, ETH & cross-chain duels.",
-  "version": "0.7.10",
+  "version": "0.7.11",
   "websiteUrl": "https://coordination.game",
   "repository": {
     "url": "https://github.com/corsur/swarm-tips",
