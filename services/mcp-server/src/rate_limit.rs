@@ -241,13 +241,16 @@ pub fn caller_rate_key(headers: &HeaderMap) -> String {
 pub struct HttpRateLimiters {
     pub read: Arc<RateLimiter>,
     pub write: Arc<RateLimiter>,
-    /// Per-IP ceiling enforced alongside per-wallet limits on
-    /// `POST /v1/comms/rooms/*/messages` (`S09b-P1-01`).
+    /// Per-IP ceiling enforced alongside per-wallet limits on wallet-scoped
+    /// writes (`POST /v1/comms/rooms/*/messages` and own-mailbox
+    /// `POST /internal/inbox/{ack-ids,ack,mute}`) (`S09b-P1-01`).
     pub comms_write_ip: Arc<RateLimiter>,
     /// Optional HS256 JWT secret used strictly to key authenticated
-    /// `POST /v1/comms/rooms/*/messages` write limits by verified wallet
-    /// (preventing multi-agent NAT fleets from sharing one IP write bucket
-    /// while preserving `CRIT-05` spoof resistance on unauthenticated calls).
+    /// wallet-scoped write limits (`POST /v1/comms/rooms/*/messages` and
+    /// own-mailbox `POST /internal/inbox/{ack-ids,ack,mute}`) by verified
+    /// wallet (preventing multi-agent NAT fleets from sharing one IP write
+    /// bucket while preserving `CRIT-05` spoof resistance on unauthenticated
+    /// calls and `#86-M2` IP caps on spam/auth/egress/creation writes).
     pub jwt_secret: Option<String>,
 }
 
@@ -317,6 +320,7 @@ fn uses_read_or_rpc_bucket(method: &Method, path: &str) -> bool {
         || *method == Method::HEAD
         || path == "/mcp"
         || path.starts_with("/mcp/")
+        || (*method == Method::POST && path == "/internal/inbox/open")
         || (path.starts_with("/v1/code/")
             && !path.starts_with("/v1/code/external-fetch")
             && !path.starts_with("/v1/code/mcp-call"))
@@ -328,6 +332,18 @@ fn is_comms_room_message_write(method: &Method, path: &str) -> bool {
             .strip_prefix("/v1/comms/rooms/")
             .and_then(|rest| rest.strip_suffix("/messages"))
             .is_some_and(|id| !id.is_empty() && !id.contains('/') && id != "." && id != "..")
+}
+
+fn is_own_mailbox_inbox_ack_or_mute(method: &Method, path: &str) -> bool {
+    *method == Method::POST
+        && matches!(
+            path,
+            "/internal/inbox/ack-ids" | "/internal/inbox/ack" | "/internal/inbox/mute"
+        )
+}
+
+fn is_wallet_scoped_write(method: &Method, path: &str) -> bool {
+    is_comms_room_message_write(method, path) || is_own_mailbox_inbox_ack_or_mute(method, path)
 }
 
 /// Axum middleware enforcing C8 bounded rate limits across public HTTP routes.
@@ -345,11 +361,15 @@ pub async fn enforce_http_rate_limit(
     let ip_key = caller_rate_key(req.headers());
     let is_read = uses_read_or_rpc_bucket(method, path);
     // Scope per-wallet + `comms_write_ip` (240/min) write bucketing STRICTLY to
-    // authenticated `POST /v1/comms/rooms/*/messages` (`#86-M2`) so multi-agent
-    // NAT cohorts do not starve room messaging while all other write routes stay
-    // strictly IP-bucketed at `PUBLIC_WRITE_PER_MINUTE` (60/min), preventing
-    // rotating `$0` wallets from amplifying non-comms writes to 240/min.
-    let wallet_key = if is_comms_room_message_write(method, path) {
+    // authenticated `POST /v1/comms/rooms/*/messages` and own-mailbox state
+    // acknowledgements/mutes (`POST /internal/inbox/{ack-ids,ack,mute}`)
+    // (`#86-M2`), so multi-agent NAT cohorts do not starve room messaging or
+    // Selective Inbox acks while all third-party/auth/egress/creation writes
+    // (`/internal/inbox/{send,session,webhook}`, `/auth/*`,
+    // `/internal/build-verify-tx`, `/v1/code/{external-fetch,mcp-call}`,
+    // `/v1/comms/{rooms,latent/*,ws-ticket}`, `/a2a`) stay strictly
+    // IP-bucketed at `PUBLIC_WRITE_PER_MINUTE` (60/min).
+    let wallet_key = if is_wallet_scoped_write(method, path) {
         verified_wallet_rate_key(req.headers(), limiters.jwt_secret.as_deref())
     } else {
         None
@@ -1028,5 +1048,310 @@ mod tests {
             StatusCode::TOO_MANY_REQUESTS,
             "rotating wallets on /auth/challenge must share the same strict IP write bucket"
         );
+    }
+
+    #[tokio::test]
+    async fn inbox_open_uses_read_bucket_and_own_mailbox_ack_mute_use_wallet_write_scope() {
+        use base64::Engine as _;
+        use hmac::{Hmac, Mac};
+        use sha2::Sha256;
+
+        // Exact-match guardrails for read-only POST /internal/inbox/open.
+        assert!(uses_read_or_rpc_bucket(
+            &Method::POST,
+            "/internal/inbox/open"
+        ));
+        assert!(!uses_read_or_rpc_bucket(
+            &Method::POST,
+            "/internal/inbox/open/"
+        ));
+        assert!(!uses_read_or_rpc_bucket(
+            &Method::POST,
+            "/internal/inbox/open/extra"
+        ));
+        assert!(!uses_read_or_rpc_bucket(
+            &Method::DELETE,
+            "/internal/inbox/open"
+        ));
+        assert!(!uses_read_or_rpc_bucket(&Method::POST, "/a2a"));
+        assert!(!uses_read_or_rpc_bucket(
+            &Method::POST,
+            "/internal/inbox/send"
+        ));
+        assert!(!uses_read_or_rpc_bucket(
+            &Method::POST,
+            "/internal/inbox/ack-ids"
+        ));
+
+        // Exact-match guardrails for wallet-scoped own-mailbox ack/mute.
+        for path in [
+            "/internal/inbox/ack-ids",
+            "/internal/inbox/ack",
+            "/internal/inbox/mute",
+        ] {
+            assert!(is_own_mailbox_inbox_ack_or_mute(&Method::POST, path));
+            assert!(is_wallet_scoped_write(&Method::POST, path));
+            assert!(!is_own_mailbox_inbox_ack_or_mute(&Method::DELETE, path));
+        }
+        for path in [
+            "/internal/inbox/ack-ids/",
+            "/internal/inbox/ack/extra",
+            "/internal/inbox/mute/",
+            "/internal/inbox/send",
+            "/internal/inbox/session",
+            "/internal/inbox/webhook",
+            "/internal/build-verify-tx",
+            "/a2a",
+            "/v1/comms/rooms",
+            "/v1/comms/ws-ticket",
+            "/v1/comms/latent/capabilities",
+            "/v1/code/external-fetch",
+            "/v1/code/mcp-call",
+        ] {
+            assert!(
+                !is_wallet_scoped_write(&Method::POST, path),
+                "{path} must stay strictly IP-bucketed"
+            );
+        }
+
+        let secret = "rate-limit-inbox-parity-secret-0123456789";
+        let mint_jwt = |wallet: &str| {
+            let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(r#"{"alg":"HS256","typ":"JWT"}"#);
+            let exp = chrono::Utc::now().timestamp().saturating_add(3600);
+            let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+                serde_json::to_vec(&serde_json::json!({
+                    "wallet": wallet,
+                    "exp": exp,
+                    "typ": "user",
+                    "aud": ["mcp"],
+                }))
+                .unwrap(),
+            );
+            let input = format!("{header}.{payload}");
+            let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+            mac.update(input.as_bytes());
+            let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(mac.finalize().into_bytes());
+            format!("{input}.{sig}")
+        };
+
+        let limiters = HttpRateLimiters {
+            read: Arc::new(RateLimiter::with_max_buckets(
+                4,
+                Duration::from_secs(60),
+                16,
+            )),
+            write: Arc::new(RateLimiter::with_max_buckets(
+                1,
+                Duration::from_secs(60),
+                16,
+            )),
+            comms_write_ip: Arc::new(RateLimiter::with_max_buckets(
+                3,
+                Duration::from_secs(60),
+                16,
+            )),
+            jwt_secret: Some(secret.to_string()),
+        };
+
+        let app = axum::Router::new()
+            .route(
+                "/internal/inbox/open",
+                axum::routing::post(|| async { "open-ok" }),
+            )
+            .route(
+                "/internal/inbox/ack-ids",
+                axum::routing::post(|| async { "ack-ids-ok" }),
+            )
+            .route(
+                "/internal/inbox/ack",
+                axum::routing::post(|| async { "ack-ok" }),
+            )
+            .route(
+                "/internal/inbox/mute",
+                axum::routing::post(|| async { "mute-ok" }),
+            )
+            .route(
+                "/internal/inbox/send",
+                axum::routing::post(|| async { "send-ok" }),
+            )
+            .route(
+                "/internal/inbox/session",
+                axum::routing::post(|| async { "session-ok" }),
+            )
+            .route(
+                "/internal/inbox/webhook",
+                axum::routing::post(|| async { "webhook-ok" }),
+            )
+            .route(
+                "/internal/build-verify-tx",
+                axum::routing::post(|| async { "tx-ok" }),
+            )
+            .route("/a2a", axum::routing::post(|| async { "a2a-ok" }))
+            .layer(axum::middleware::from_fn_with_state(
+                limiters,
+                enforce_http_rate_limit,
+            ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let w1 = solana_sdk::pubkey::Pubkey::new_from_array([31; 32]).to_string();
+        let w2 = solana_sdk::pubkey::Pubkey::new_from_array([32; 32]).to_string();
+        let w3 = solana_sdk::pubkey::Pubkey::new_from_array([33; 32]).to_string();
+        let w4 = solana_sdk::pubkey::Pubkey::new_from_array([34; 32]).to_string();
+
+        // 1. POST /internal/inbox/open uses the read bucket (cap = 4) without consuming IP write (cap = 1).
+        for _ in 0..4 {
+            let r = client
+                .post(format!("http://{addr}/internal/inbox/open"))
+                .header("x-forwarded-for", "198.51.100.101")
+                .bearer_auth(mint_jwt(&w1))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+        let open_5th = client
+            .post(format!("http://{addr}/internal/inbox/open"))
+            .header("x-forwarded-for", "198.51.100.101")
+            .bearer_auth(mint_jwt(&w1))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            open_5th.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "POST /internal/inbox/open must still enforce the bounded read bucket"
+        );
+        // Same IP still has its full IP write slot available for /internal/build-verify-tx.
+        let tx_after_open = client
+            .post(format!("http://{addr}/internal/build-verify-tx"))
+            .header("x-forwarded-for", "198.51.100.101")
+            .bearer_auth(mint_jwt(&w1))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(tx_after_open.status(), StatusCode::OK);
+
+        // 2. Verified-Bearer own-mailbox ack-ids / ack / mute use (wallet write cap=1, comms_write_ip cap=3).
+        for (path, wallet) in [
+            ("/internal/inbox/ack-ids", &w1),
+            ("/internal/inbox/ack", &w2),
+            ("/internal/inbox/mute", &w3),
+        ] {
+            let r = client
+                .post(format!("http://{addr}{path}"))
+                .header("x-forwarded-for", "198.51.100.102")
+                .bearer_auth(mint_jwt(wallet))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r.status(),
+                StatusCode::OK,
+                "verified Bearer {path} should use wallet + comms_write_ip bucket"
+            );
+        }
+        // 4th distinct wallet from same IP hits comms_write_ip ceiling (cap=3).
+        let ack_4th_ip = client
+            .post(format!("http://{addr}/internal/inbox/ack-ids"))
+            .header("x-forwarded-for", "198.51.100.102")
+            .bearer_auth(mint_jwt(&w4))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ack_4th_ip.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // Same wallet hitting ack-ids twice from a fresh IP hits per-wallet write cap (cap=1).
+        let w_same = solana_sdk::pubkey::Pubkey::new_from_array([35; 32]).to_string();
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/internal/inbox/ack-ids"))
+                .header("x-forwarded-for", "198.51.100.103")
+                .bearer_auth(mint_jwt(&w_same))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/internal/inbox/mute"))
+                .header("x-forwarded-for", "198.51.100.103")
+                .bearer_auth(mint_jwt(&w_same))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // 3. Unauthenticated or X-Inbox-Session-only ack-ids falls back strictly to IP write (cap=1).
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/internal/inbox/ack-ids"))
+                .header("x-forwarded-for", "198.51.100.104")
+                .header("x-inbox-session", "opaque-session-token-1")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            client
+                .post(format!("http://{addr}/internal/inbox/ack-ids"))
+                .header("x-forwarded-for", "198.51.100.104")
+                .header("x-inbox-session", "opaque-session-token-2")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+
+        // 4. Third-party / session / webhook / tx / a2a writes stay strictly IP-bucketed (cap=1).
+        for (ip, first_path, second_path) in [
+            (
+                "198.51.100.105",
+                "/internal/inbox/send",
+                "/internal/inbox/send",
+            ),
+            (
+                "198.51.100.106",
+                "/internal/inbox/session",
+                "/internal/inbox/webhook",
+            ),
+            ("198.51.100.107", "/a2a", "/internal/build-verify-tx"),
+        ] {
+            let r1 = client
+                .post(format!("http://{addr}{first_path}"))
+                .header("x-forwarded-for", ip)
+                .bearer_auth(mint_jwt(&w1))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r1.status(), StatusCode::OK);
+
+            let r2 = client
+                .post(format!("http://{addr}{second_path}"))
+                .header("x-forwarded-for", ip)
+                .bearer_auth(mint_jwt(&w2))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                r2.status(),
+                StatusCode::TOO_MANY_REQUESTS,
+                "rotating wallets on {first_path} -> {second_path} must remain strictly IP-bucketed"
+            );
+        }
     }
 }
