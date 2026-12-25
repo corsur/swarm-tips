@@ -20,6 +20,8 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 #[cfg(test)]
 use std::collections::HashMap;
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -160,21 +162,16 @@ pub fn compute_doc_id(
 }
 
 /// Compute the deterministic Firestore document ID for a 1P `external_fetch` idempotency key.
+/// Scoped to the 3-tuple `(wallet, provider_id, idempotency_key)` (matching
+/// `mcp-external-egress/src/router.rs`) while `method` and `path` live inside `request_hash`,
+/// so reusing the same key across different paths or methods returns `409 idempotency_conflict`
+/// in Step 2.5 BEFORE touching Prepaid reserves or inline-402 settlement.
 pub fn compute_external_fetch_doc_id(
     wallet: &str,
     provider_id: &str,
-    method: &str,
-    path: &str,
     idempotency_key: &str,
 ) -> String {
-    length_prefixed_sha256_hex(&[
-        "ext-fetch-idem-v1",
-        wallet,
-        provider_id,
-        method,
-        path,
-        idempotency_key,
-    ])
+    length_prefixed_sha256_hex(&["ext-fetch-idem-v1", wallet, provider_id, idempotency_key])
 }
 
 /// Recursively canonicalize JSON values by sorting object keys deterministically
@@ -238,7 +235,8 @@ pub fn compute_mcp_request_hash(
 }
 
 /// Compute the canonical SHA-256 request hash for a 1P `external_fetch` call over
-/// `(provider_id, method, path, query, body, headers)`.
+/// `(provider_id, method, path, query, body, normalized_headers)` where header names are
+/// trimmed/lowercased and header values trimmed so `Accept` vs `accept` hash identically.
 pub fn compute_external_fetch_request_hash(
     provider_id: &str,
     method: &str,
@@ -247,9 +245,13 @@ pub fn compute_external_fetch_request_hash(
     body: Option<&serde_json::Value>,
     headers: &BTreeMap<String, String>,
 ) -> String {
+    let normalized_headers: BTreeMap<String, String> = headers
+        .iter()
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
     let canonical = serde_json::json!({
         "body": body.map(canonicalize_json),
-        "headers": headers,
+        "headers": normalized_headers,
         "method": method,
         "path": path,
         "provider_id": provider_id,
@@ -358,7 +360,10 @@ enum Backend {
     Firestore(Arc<FirestoreDb>),
     Unavailable,
     #[cfg(test)]
-    InMemory(tokio::sync::Mutex<HashMap<String, McpCallIdempotencyDoc>>),
+    InMemory {
+        docs: tokio::sync::Mutex<HashMap<String, McpCallIdempotencyDoc>>,
+        fail_record_reservation: AtomicBool,
+    },
 }
 
 /// Durable cross-replica idempotency store backed by Firestore transactions in production.
@@ -384,7 +389,21 @@ impl McpCallIdempotencyStore {
     #[cfg(test)]
     pub fn new_in_memory() -> Self {
         Self {
-            backend: Backend::InMemory(tokio::sync::Mutex::new(HashMap::new())),
+            backend: Backend::InMemory {
+                docs: tokio::sync::Mutex::new(HashMap::new()),
+                fail_record_reservation: AtomicBool::new(false),
+            },
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_fail_record_reservation_for_test(&self, fail: bool) {
+        if let Backend::InMemory {
+            fail_record_reservation,
+            ..
+        } = &self.backend
+        {
+            fail_record_reservation.store(fail, Ordering::SeqCst);
         }
     }
 
@@ -421,7 +440,7 @@ impl McpCallIdempotencyStore {
                 .await
                 .map_err(|e| format!("firestore idempotency settled lookup failed: {e}"))?,
             #[cfg(test)]
-            Backend::InMemory(mem) => mem.lock().await.get(doc_id).cloned(),
+            Backend::InMemory { docs, .. } => docs.lock().await.get(doc_id).cloned(),
         };
 
         let Some(doc) = existing else {
@@ -517,8 +536,8 @@ impl McpCallIdempotencyStore {
                 Ok(outcome)
             }
             #[cfg(test)]
-            Backend::InMemory(mem) => {
-                let mut guard = mem.lock().await;
+            Backend::InMemory { docs, .. } => {
+                let mut guard = docs.lock().await;
                 if guard.len() >= MCP_IDEM_MEM_MAX_ENTRIES && !guard.contains_key(doc_id) {
                     guard.retain(|_, v| {
                         (v.status == STATUS_IN_FLIGHT && v.lease_expires_at.0 > now)
@@ -608,8 +627,14 @@ impl McpCallIdempotencyStore {
                 Ok(())
             }
             #[cfg(test)]
-            Backend::InMemory(mem) => {
-                let mut guard = mem.lock().await;
+            Backend::InMemory {
+                docs,
+                fail_record_reservation,
+            } => {
+                if fail_record_reservation.load(Ordering::SeqCst) {
+                    return Err("injected record_reservation store failure".to_string());
+                }
+                let mut guard = docs.lock().await;
                 if let Some(doc) = guard.get_mut(doc_id) {
                     if doc.status == STATUS_IN_FLIGHT
                         && doc.claim_nonce == claim_nonce
@@ -700,8 +725,8 @@ impl McpCallIdempotencyStore {
                 Ok(outcome)
             }
             #[cfg(test)]
-            Backend::InMemory(mem) => {
-                let mut guard = mem.lock().await;
+            Backend::InMemory { docs, .. } => {
+                let mut guard = docs.lock().await;
                 let Some(doc) = guard.get_mut(doc_id) else {
                     return Ok(MarkSettledOutcome::FencedOut);
                 };
@@ -781,16 +806,36 @@ impl McpCallIdempotencyStore {
     /// OR `refund_prepaid_with_retry` affirmatively confirmed `Refunded`. Never overwrites
     /// `settled`, `settlement_unknown`, or a newer `claim_nonce`.
     pub async fn mark_aborted(&self, doc_id: &str, claim_nonce: &str) {
-        self.transition_inflight_status(doc_id, claim_nonce, STATUS_ABORTED, true)
+        self.transition_inflight_status(doc_id, claim_nonce, STATUS_ABORTED, true, None)
             .await;
     }
 
     /// Fenced fail-closed marker: records `settlement_unknown` when settlement failed/was
-    /// ambiguous or refund was NOT affirmatively confirmed, preventing a blind Attempt-2
-    /// double-charge until the reservation TTL expires.
+    /// ambiguous or refund was NOT affirmatively confirmed, extending `expires_at` to a full
+    /// `MCP_IDEM_TTL_SECS` (`300s`) from the ambiguous settlement event so retries cannot
+    /// blindly double-charge.
     pub async fn mark_settlement_unknown(&self, doc_id: &str, claim_nonce: &str) {
-        self.transition_inflight_status(doc_id, claim_nonce, STATUS_SETTLEMENT_UNKNOWN, false)
+        self.mark_settlement_unknown_at(doc_id, claim_nonce, Utc::now())
             .await;
+    }
+
+    pub async fn mark_settlement_unknown_at(
+        &self,
+        doc_id: &str,
+        claim_nonce: &str,
+        now: DateTime<Utc>,
+    ) {
+        let min_expiry = now
+            .checked_add_signed(ChronoDuration::seconds(MCP_IDEM_TTL_SECS))
+            .unwrap_or(now);
+        self.transition_inflight_status(
+            doc_id,
+            claim_nonce,
+            STATUS_SETTLEMENT_UNKNOWN,
+            false,
+            Some(min_expiry),
+        )
+        .await;
     }
 
     async fn transition_inflight_status(
@@ -799,6 +844,7 @@ impl McpCallIdempotencyStore {
         claim_nonce: &str,
         target_status: &'static str,
         clear_reservation: bool,
+        extend_expires_at: Option<DateTime<Utc>>,
     ) {
         match &self.backend {
             Backend::Unavailable => {}
@@ -826,6 +872,11 @@ impl McpCallIdempotencyStore {
                                         doc.status = target_status.to_string();
                                         if clear_reservation {
                                             doc.active_reservation_id = None;
+                                        }
+                                        if let Some(min_exp) = extend_expires_at {
+                                            if min_exp > doc.expires_at.0 {
+                                                doc.expires_at = FirestoreTimestamp(min_exp);
+                                            }
                                         }
                                         tx_db
                                             .fluent()
@@ -855,13 +906,18 @@ impl McpCallIdempotencyStore {
                 }
             }
             #[cfg(test)]
-            Backend::InMemory(mem) => {
-                let mut guard = mem.lock().await;
+            Backend::InMemory { docs, .. } => {
+                let mut guard = docs.lock().await;
                 if let Some(doc) = guard.get_mut(doc_id) {
                     if doc.status == STATUS_IN_FLIGHT && doc.claim_nonce == claim_nonce {
                         doc.status = target_status.to_string();
                         if clear_reservation {
                             doc.active_reservation_id = None;
+                        }
+                        if let Some(min_exp) = extend_expires_at {
+                            if min_exp > doc.expires_at.0 {
+                                doc.expires_at = FirestoreTimestamp(min_exp);
+                            }
                         }
                     }
                 }
@@ -926,8 +982,8 @@ mod tests {
             compute_doc_id("a", "bc", "t", "k")
         );
         assert_ne!(
-            compute_external_fetch_doc_id("w", "p", "GET", "/a", "k"),
-            compute_external_fetch_doc_id("w", "p", "POST", "/a", "k")
+            compute_external_fetch_doc_id("ab", "c", "k"),
+            compute_external_fetch_doc_id("a", "bc", "k")
         );
     }
 
@@ -1116,8 +1172,8 @@ mod tests {
             IdempotencyClaimOutcome::Claimed { attempt: 2 }
         ));
 
-        // Case B: Explicit mark_settlement_unknown (e.g. settle returned ambiguous error or refund unconfirmed)
-        // blocks Attempt 2 until expires_at and CANNOT be overwritten by a late mark_aborted.
+        // Case B: Explicit mark_settlement_unknown extends expires_at to a full 300s from the
+        // ambiguous settlement event and CANNOT be overwritten by a late mark_aborted.
         let doc_unk = compute_doc_id("w1", "v1", "t1", "k-unk");
         assert!(matches!(
             store
@@ -1126,14 +1182,82 @@ mod tests {
                 .unwrap(),
             IdempotencyClaimOutcome::Claimed { attempt: 1 }
         ));
-        store.mark_settlement_unknown(&doc_unk, "u1").await;
+        let t_ambiguous = t0.checked_add_signed(ChronoDuration::seconds(120)).unwrap();
+        store
+            .mark_settlement_unknown_at(&doc_unk, "u1", t_ambiguous)
+            .await;
         store.mark_aborted(&doc_unk, "u1").await;
-        assert!(matches!(
-            store
-                .claim_or_replay::<CodeMcpCallResponse>(&doc_unk, &h, None, "u2", t0)
-                .await
-                .unwrap(),
-            IdempotencyClaimOutcome::SettlementUnknown
-        ));
+        // At t0 + 350s (past original t0 + 300s expiry, but within t_ambiguous + 300s = t0 + 420s),
+        // the extended fence MUST STILL return SettlementUnknown!
+        let t_past_orig_ttl = t0
+            .checked_add_signed(ChronoDuration::seconds(
+                MCP_IDEM_TTL_SECS.saturating_add(50),
+            ))
+            .unwrap();
+        assert!(
+            matches!(
+                store
+                    .claim_or_replay::<CodeMcpCallResponse>(
+                        &doc_unk,
+                        &h,
+                        None,
+                        "u2",
+                        t_past_orig_ttl
+                    )
+                    .await
+                    .unwrap(),
+                IdempotencyClaimOutcome::SettlementUnknown
+            ),
+            "mark_settlement_unknown must extend expires_at to a full 300s from the ambiguous event"
+        );
+    }
+
+    #[test]
+    fn external_fetch_doc_id_is_3_tuple_and_request_hash_normalizes_headers() {
+        let doc1 = compute_external_fetch_doc_id("w1", "tavily_search", "idem-1");
+        let doc2 = compute_external_fetch_doc_id("w1", "tavily_search", "idem-1");
+        assert_eq!(doc1, doc2);
+
+        let mut h_upper = BTreeMap::new();
+        h_upper.insert("Accept".to_string(), " application/json ".to_string());
+        h_upper.insert("X-Custom-Mode".to_string(), "fast".to_string());
+        let mut h_lower = BTreeMap::new();
+        h_lower.insert("accept".to_string(), "application/json".to_string());
+        h_lower.insert("x-custom-mode".to_string(), " fast ".to_string());
+
+        let q = BTreeMap::new();
+        let hash1 = compute_external_fetch_request_hash(
+            "tavily_search",
+            "POST",
+            "/search",
+            &q,
+            Some(&serde_json::json!({"b": 2, "a": 1})),
+            &h_upper,
+        );
+        let hash2 = compute_external_fetch_request_hash(
+            "tavily_search",
+            "POST",
+            "/search",
+            &q,
+            Some(&serde_json::json!({"a": 1, "b": 2})),
+            &h_lower,
+        );
+        assert_eq!(
+            hash1, hash2,
+            "case-differing and whitespace-padded headers must produce identical 1P request hashes"
+        );
+
+        let hash_diff_path = compute_external_fetch_request_hash(
+            "tavily_search",
+            "POST",
+            "/extract",
+            &q,
+            Some(&serde_json::json!({"a": 1, "b": 2})),
+            &h_lower,
+        );
+        assert_ne!(
+            hash1, hash_diff_path,
+            "different paths under the same 3-tuple doc_id must diverge in request_hash"
+        );
     }
 }

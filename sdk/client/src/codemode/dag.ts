@@ -70,6 +70,7 @@ const FORBIDDEN_PATH_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 const MAX_INTERPOLATED_STRING_BYTES = 262_144; // 256 KiB per string
 const MAX_INTERPOLATED_TOTAL_BYTES = 1_048_576; // 1 MiB per step
 const MAX_INTERPOLATED_NODES = 50_000;
+const MAX_SANITIZE_DEPTH = 64;
 const UTF8_ENCODER = new TextEncoder();
 const STEP_REF_EXACT =
   /^\$steps\.([a-zA-Z0-9_-]+)\.result((?:\.[a-zA-Z0-9_.\[\]-]+|\[\d+\][a-zA-Z0-9_.\[\]-]*))?$/;
@@ -125,7 +126,15 @@ function sanitizeInterpolatedValue(
   value: unknown,
   seen: WeakSet<object> = new WeakSet(),
   nodeBudget: { count: number } = { count: 0 },
+  depth = 0,
 ): unknown {
+  if (depth > MAX_SANITIZE_DEPTH) {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation: "codemode.runTools",
+      message: `Step value exceeds maximum nesting depth (${MAX_SANITIZE_DEPTH})`,
+    });
+  }
   if (value === null || value === undefined || typeof value !== "object") {
     return value;
   }
@@ -147,7 +156,7 @@ function sanitizeInterpolatedValue(
   seen.add(value);
   try {
     if (Array.isArray(value)) {
-      return value.map((item) => sanitizeInterpolatedValue(item, seen, nodeBudget));
+      return value.map((item) => sanitizeInterpolatedValue(item, seen, nodeBudget, depth + 1));
     }
     const out: Record<string, unknown> = {};
     for (const key of Object.keys(value as Record<string, unknown>)) {
@@ -158,6 +167,7 @@ function sanitizeInterpolatedValue(
         (value as Record<string, unknown>)[key],
         seen,
         nodeBudget,
+        depth + 1,
       );
     }
     return out;
@@ -411,12 +421,12 @@ function applyProjection(
     if (step.pick && step.pick.length > 0) {
       out = (out as unknown[]).map((row) => projectItem(row, step.pick));
     }
-    return out;
+    return sanitizeInterpolatedValue(out);
   }
   if (step.pick && step.pick.length > 0) {
-    return projectItem(out, step.pick);
+    return sanitizeInterpolatedValue(projectItem(out, step.pick));
   }
-  return out;
+  return sanitizeInterpolatedValue(out);
 }
 
 function defaultIsPaidTool(tool: string): boolean {

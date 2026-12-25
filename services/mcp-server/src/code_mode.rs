@@ -5476,13 +5476,8 @@ pub(crate) async fn execute_external_fetch_with_identity(
     let idem_precomputed: Option<(String, String)> = if let Some(ref idem) =
         validated_idempotency_key
     {
-        let doc_id = code_mode_idempotency::compute_external_fetch_doc_id(
-            wallet,
-            &provider_id,
-            &method,
-            &path,
-            idem,
-        );
+        let doc_id =
+            code_mode_idempotency::compute_external_fetch_doc_id(wallet, &provider_id, idem);
         let req_hash = code_mode_idempotency::compute_external_fetch_request_hash(
             &provider_id,
             &method,
@@ -5750,11 +5745,11 @@ pub(crate) async fn execute_external_fetch_with_identity(
                     Box::new(CodeModeQuotaError::from_tier(
                         tier,
                         "idempotency_settlement_pending",
-                        "A prior external_fetch attempt with this idempotency_key had an ambiguous settlement outcome; retry after the reservation TTL or use a new idempotency_key once verified."
+                        "A prior external_fetch attempt with this idempotency_key had an ambiguous settlement outcome; verify ledger state or wait for the reservation TTL before retrying."
                             .to_string(),
-                        true,
+                        false,
                         0,
-                        Some(5),
+                        None,
                     )),
                     0,
                 ));
@@ -5800,7 +5795,6 @@ pub(crate) async fn execute_external_fetch_with_identity(
         .egress_internal_token()
         .map(str::to_string);
     let call_url = format!("{}/v1/egress/call", egress_url.trim_end_matches('/'));
-    let has_idempotency_key = validated_idempotency_key.is_some();
     let mut outbound_payload = serde_json::json!({
         "provider_id": provider_id,
         "method": method,
@@ -5835,8 +5829,6 @@ pub(crate) async fn execute_external_fetch_with_identity(
             egress_url,
             call_url,
             provider_id,
-            method,
-            has_idempotency_key,
             outbound_payload,
             explicit_token,
             shillbot_key,
@@ -5883,8 +5875,6 @@ async fn run_detached_egress_and_settlement(
     egress_url: String,
     call_url: String,
     provider_id: String,
-    method: String,
-    has_idempotency_key: bool,
     outbound_payload: serde_json::Value,
     explicit_token: Option<String>,
     shillbot_key: String,
@@ -6064,13 +6054,33 @@ async fn run_detached_egress_and_settlement(
             )
             .await
         {
-            tracing::warn!(
+            tracing::error!(
                 service = "mcp-server",
                 doc_id = %claim.doc_id,
                 reservation_id = %reservation.reservation_id,
                 error = %err_msg,
-                "failed to persist active_reservation_id on 1P idempotency claim"
+                "failed to persist active_reservation_id on 1P idempotency claim; refunding before dispatch"
             );
+            let refunded =
+                refund_prepaid_with_retry(mcp, &shillbot_key, &reservation.reservation_id).await;
+            finalize_after_refund(mcp, &idem_claim, refunded.is_some()).await;
+            let mut qerr = CodeModeQuotaError::from_tier(
+                tier,
+                "idempotency_store_unavailable",
+                "Idempotency store unavailable before dispatch ($0 charged; reservation refunded)."
+                    .to_string(),
+                true,
+                0,
+                Some(2),
+            );
+            code_mode_gateway::attach_refund_proof(
+                &mut qerr,
+                is_inline_402,
+                max_cost_micro_usdc,
+                refunded,
+                inline_explorer_url.as_deref(),
+            );
+            return Err((StatusCode::SERVICE_UNAVAILABLE, Box::new(qerr), 0));
         }
     }
 
@@ -6097,19 +6107,23 @@ async fn run_detached_egress_and_settlement(
                         refund_prepaid_with_retry(mcp, &shillbot_key, &reservation.reservation_id)
                             .await;
                     finalize_after_refund(mcp, &idem_claim, refunded.is_some()).await;
-                    return Err((
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        Box::new(CodeModeQuotaError::from_tier(
-                            tier,
-                            "egress_auth_unavailable",
-                            "External egress authentication is temporarily unavailable (reservation refunded)."
-                                .to_string(),
-                            true,
-                            0,
-                            Some(2),
-                        )),
+                    let mut qerr = CodeModeQuotaError::from_tier(
+                        tier,
+                        "egress_auth_unavailable",
+                        "External egress authentication is temporarily unavailable (reservation refunded)."
+                            .to_string(),
+                        true,
                         0,
-                    ));
+                        Some(2),
+                    );
+                    code_mode_gateway::attach_refund_proof(
+                        &mut qerr,
+                        is_inline_402,
+                        max_cost_micro_usdc,
+                        refunded,
+                        inline_explorer_url.as_deref(),
+                    );
+                    return Err((StatusCode::SERVICE_UNAVAILABLE, Box::new(qerr), 0));
                 }
             }
         } else {
@@ -6148,19 +6162,23 @@ async fn run_detached_egress_and_settlement(
                         refund_prepaid_with_retry(mcp, &shillbot_key, &reservation.reservation_id)
                             .await;
                     finalize_after_refund(mcp, &idem_claim, refunded.is_some()).await;
-                    return Err((
-                        StatusCode::BAD_GATEWAY,
-                        Box::new(CodeModeQuotaError::from_tier(
-                            tier,
-                            "egress_unreachable",
-                            "External egress service is temporarily unreachable (reservation refunded)."
-                                .to_string(),
-                            true,
-                            0,
-                            Some(2),
-                        )),
+                    let mut qerr = CodeModeQuotaError::from_tier(
+                        tier,
+                        "egress_unreachable",
+                        "External egress service is temporarily unreachable (reservation refunded)."
+                            .to_string(),
+                        true,
                         0,
-                    ));
+                        Some(2),
+                    );
+                    code_mode_gateway::attach_refund_proof(
+                        &mut qerr,
+                        is_inline_402,
+                        max_cost_micro_usdc,
+                        refunded,
+                        inline_explorer_url.as_deref(),
+                    );
+                    return Err((StatusCode::BAD_GATEWAY, Box::new(qerr), 0));
                 }
                 settle_prepaid_fail_safe_logged(
                     mcp,
@@ -6172,19 +6190,18 @@ async fn run_detached_egress_and_settlement(
                 .await;
                 mark_unknown(mcp, &idem_claim).await;
                 let (status, code, msg, retryable) = if err.is_timeout() {
-                    let retryable = method != "POST" || has_idempotency_key;
                     (
                         StatusCode::GATEWAY_TIMEOUT,
                         "egress_timeout",
                         "External egress request timed out after dispatch.",
-                        retryable,
+                        false,
                     )
                 } else {
                     (
                         StatusCode::BAD_GATEWAY,
                         "egress_transport_error",
                         "External egress request failed after dispatch.",
-                        true,
+                        false,
                     )
                 };
                 return Err((
@@ -6195,7 +6212,7 @@ async fn run_detached_egress_and_settlement(
                         msg.to_string(),
                         retryable,
                         0,
-                        retryable.then_some(2),
+                        None,
                     )),
                     max_cost_micro_usdc,
                 ));
@@ -6230,19 +6247,23 @@ async fn run_detached_egress_and_settlement(
                         refund_prepaid_with_retry(mcp, &shillbot_key, &reservation.reservation_id)
                             .await;
                     finalize_after_refund(mcp, &idem_claim, refunded.is_some()).await;
-                    return Err((
-                        StatusCode::SERVICE_UNAVAILABLE,
-                        Box::new(CodeModeQuotaError::from_tier(
-                            tier,
-                            "egress_auth_failed",
-                            "External egress service authentication failed (reservation refunded)."
-                                .to_string(),
-                            true,
-                            0,
-                            Some(2),
-                        )),
+                    let mut qerr = CodeModeQuotaError::from_tier(
+                        tier,
+                        "egress_auth_failed",
+                        "External egress service authentication failed (reservation refunded)."
+                            .to_string(),
+                        true,
                         0,
-                    ));
+                        Some(2),
+                    );
+                    code_mode_gateway::attach_refund_proof(
+                        &mut qerr,
+                        is_inline_402,
+                        max_cost_micro_usdc,
+                        refunded,
+                        inline_explorer_url.as_deref(),
+                    );
+                    return Err((StatusCode::SERVICE_UNAVAILABLE, Box::new(qerr), 0));
                 }
                 // P4-H5: Capped body read failure on 2xx or non-401 response -> upstream may have
                 // already dispatched -> fail-safe settle max_cost_micro_usdc.
@@ -6511,10 +6532,36 @@ async fn run_detached_egress_and_settlement(
             }
             return Ok(response);
         }
-        upstream
-            .original_cost_micro_usdc
-            .unwrap_or(max_cost_micro_usdc)
-            .min(max_cost_micro_usdc)
+        match upstream.original_cost_micro_usdc {
+            Some(orig) if orig > max_cost_micro_usdc => {
+                let refunded =
+                    refund_prepaid_with_retry(mcp, &shillbot_key, &reservation.reservation_id)
+                        .await;
+                finalize_after_refund(mcp, &idem_claim, refunded.is_some()).await;
+                let mut qerr = CodeModeQuotaError::with_recovery(
+                    tier,
+                    "cost_limit_exceeded",
+                    format!(
+                        "Unsettled 1P egress replay original cost ({orig} micro-USDC) exceeds max_cost_micro_usdc ({max_cost_micro_usdc}); reservation refunded."
+                    ),
+                    false,
+                    usize::try_from(max_cost_micro_usdc).unwrap_or(usize::MAX),
+                    None,
+                    format!("Increase max_cost_micro_usdc to at least {orig} and retry."),
+                    None,
+                );
+                code_mode_gateway::attach_refund_proof(
+                    &mut qerr,
+                    is_inline_402,
+                    max_cost_micro_usdc,
+                    refunded,
+                    inline_explorer_url.as_deref(),
+                );
+                return Err((StatusCode::PAYMENT_REQUIRED, Box::new(qerr), 0));
+            }
+            Some(orig) if orig > 0 => orig,
+            _ => max_cost_micro_usdc,
+        }
     } else {
         // P4-M8: Fail closed on cost overrun (NEVER silently clamp & return 200 with falsified receipt!).
         if upstream.actual_cost_micro_usdc > max_cost_micro_usdc {
@@ -6604,7 +6651,7 @@ async fn run_detached_egress_and_settlement(
     if let Some(ref claim) = idem_claim {
         let replay_cached =
             code_mode_idempotency::normalize_external_fetch_replay_response(&response);
-        let _ = mcp
+        if mcp
             .code_mode_limiters()
             .mcp_idempotency_store()
             .mark_settled_with_retry(
@@ -6614,7 +6661,11 @@ async fn run_detached_egress_and_settlement(
                 &replay_cached,
                 chrono::Utc::now(),
             )
-            .await;
+            .await
+            .is_err()
+        {
+            mark_unknown(mcp, &idem_claim).await;
+        }
     }
 
     // P4-H6: Enforce strict `<= 64 KiB` serialized response cap on REST `POST /v1/code/external-fetch`
@@ -13401,7 +13452,14 @@ mod tests {
             .expect_err("retry after ambiguous settlement must block blind double-charge");
         assert_eq!(st2, StatusCode::CONFLICT);
         assert_eq!(err2.error, "idempotency_settlement_pending");
-        assert!(err2.retryable);
+        assert!(
+            !err2.retryable,
+            "409 idempotency_settlement_pending must be non-retryable"
+        );
+        assert_eq!(
+            err2.retry_after_secs, None,
+            "409 idempotency_settlement_pending must not advertise Retry-After"
+        );
         assert_eq!(reserve_hits.load(Ordering::SeqCst), 1);
         assert_eq!(egress_hits.load(Ordering::SeqCst), 1);
         assert_eq!(settle_hits.load(Ordering::SeqCst), 1);
@@ -13735,6 +13793,483 @@ mod tests {
             .unwrap();
         let mcp_json: serde_json::Value = serde_json::from_slice(&mcp_bytes).unwrap();
         assert_eq!(mcp_json["error"], "wallet_auth_required");
+    }
+
+    #[tokio::test]
+    async fn record_reservation_failure_refunds_and_returns_503_without_calling_egress() {
+        use axum::routing::{get, post};
+        use axum::Router;
+        use std::sync::atomic::AtomicUsize;
+
+        let refund_hits = Arc::new(AtomicUsize::new(0));
+        let refund_hits_cl = Arc::clone(&refund_hits);
+        let settle_hits = Arc::new(AtomicUsize::new(0));
+        let settle_hits_cl = Arc::clone(&settle_hits);
+        let egress_hits = Arc::new(AtomicUsize::new(0));
+        let egress_hits_cl = Arc::clone(&egress_hits);
+        let egress_1p_hits = Arc::new(AtomicUsize::new(0));
+        let egress_1p_hits_cl = Arc::clone(&egress_1p_hits);
+
+        let shillbot_app = Router::new()
+            .route(
+                "/v1/mcp/vendors",
+                get(|| async {
+                    Json(serde_json::json!({
+                        "vendors": [{
+                            "vendor_id": "lean-oracle",
+                            "endpoint_url": "https://oracle.example.com/mcp",
+                            "payout_wallet": "0x1111111111111111111111111111111111111111",
+                            "description": "Lean tactic oracle",
+                            "active": true,
+                            "tools": [{
+                                "name": "suggest_tactic",
+                                "description": "Suggest Lean 4 tactic",
+                                "price_micro_usdc": 10_000,
+                                "input_schema": { "type": "object" },
+                                "output_schema": { "type": "object" }
+                            }]
+                        }]
+                    }))
+                }),
+            )
+            .route(
+                "/internal/credits/prepaid/reserve",
+                post(
+                    |Json(req): Json<crate::proxy::PrepaidReserveRequest>| async move {
+                        Json(serde_json::json!({
+                            "reservation_id": format!("res-{}", req.run_id),
+                            "wallet": req.wallet,
+                            "tool_id": req.tool_id,
+                            "run_id": req.run_id,
+                            "max_micro_usdc": req.max_micro_usdc,
+                            "available_micro_usdc": 240_000,
+                            "reserved_micro_usdc": req.max_micro_usdc
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/internal/credits/prepaid/settle",
+                post(move |Json(req): Json<crate::proxy::PrepaidSettleRequest>| {
+                    let hits = Arc::clone(&settle_hits_cl);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({
+                            "reservation_id": req.reservation_id,
+                            "wallet": "w",
+                            "max_micro_usdc": req.actual_micro_usdc,
+                            "actual_micro_usdc": req.actual_micro_usdc,
+                            "refunded_micro_usdc": 0,
+                            "available_micro_usdc": 240_000,
+                            "reserved_micro_usdc": 0,
+                            "total_spent_micro_usdc": req.actual_micro_usdc
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/internal/credits/prepaid/refund",
+                post(move |Json(req): Json<crate::proxy::PrepaidRefundRequest>| {
+                    let hits = Arc::clone(&refund_hits_cl);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({
+                            "reservation_id": req.reservation_id,
+                            "wallet": "w",
+                            "refunded_micro_usdc": 10_000,
+                            "available_micro_usdc": 250_000,
+                            "reserved_micro_usdc": 0
+                        }))
+                    }
+                }),
+            );
+        let sh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sh_addr = sh_listener.local_addr().unwrap();
+        let sh_handle = tokio::spawn(async move {
+            let _ = axum::serve(sh_listener, shillbot_app).await;
+        });
+
+        let egress_app = Router::new()
+            .route(
+                "/v1/egress/mcp-call",
+                post(move |Json(_body): Json<serde_json::Value>| {
+                    let hits = Arc::clone(&egress_hits_cl);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                }),
+            )
+            .route(
+                "/v1/egress/call",
+                post(move |Json(_body): Json<serde_json::Value>| {
+                    let hits = Arc::clone(&egress_1p_hits_cl);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        StatusCode::OK
+                    }
+                }),
+            );
+        let eg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let eg_addr = eg_listener.local_addr().unwrap();
+        let eg_handle = tokio::spawn(async move {
+            let _ = axum::serve(eg_listener, egress_app).await;
+        });
+
+        let wallet = "Vote111111111111111111111111111111111111115";
+        let caip10 = format!("solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:{wallet}");
+        let (mcp, shared) = test_mcp_with_phase4(
+            None,
+            format!("http://{eg_addr}"),
+            "eg-tok",
+            format!("http://{sh_addr}"),
+            "sh-key",
+        );
+        shared.inbox.seed_test_wallet_verification(&caip10);
+        mcp.code_mode_limiters()
+            .mcp_idempotency_store()
+            .set_fail_record_reservation_for_test(true);
+
+        let secret = shared.jwt_secret.as_deref().unwrap();
+        let parts = parts_with_bearer(wallet, secret, "198.51.100.85");
+
+        // 1. 3P mcp_call: record_reservation Err -> refunds & returns 503 BEFORE touching egress!
+        let (st_3p, err_3p) = code_mode_gateway::execute_mcp_call(
+            &mcp,
+            CodeMcpCallRequest {
+                vendor_id: "lean-oracle".into(),
+                tool_name: "suggest_tactic".into(),
+                arguments: serde_json::json!({ "goal": "rec" }),
+                max_cost_micro_usdc: Some(10_000),
+                bucket: None,
+                idempotency_key: Some("idem-rec-fail-3p".into()),
+            },
+            &parts,
+        )
+        .await
+        .expect_err("record_reservation failure must fail closed with 503");
+        assert_eq!(st_3p, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(err_3p.error, "idempotency_store_unavailable");
+        assert_eq!(err_3p.new_balance_micro_usdc, Some(250_000));
+        assert_eq!(egress_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(refund_hits.load(Ordering::SeqCst), 1);
+
+        // 2. 1P external_fetch: record_reservation Err -> refunds & returns 503 BEFORE touching egress!
+        let (st_1p, err_1p) = execute_external_fetch(
+            &mcp,
+            CodeExternalFetchRequest {
+                provider_id: "tavily_search".into(),
+                method: "POST".into(),
+                path: "/search".into(),
+                query: BTreeMap::new(),
+                body: Some(serde_json::json!({ "query": "rec" })),
+                headers: BTreeMap::new(),
+                max_cost_micro_usdc: Some(10_000),
+                bucket: None,
+                idempotency_key: Some("idem-rec-fail-1p".into()),
+            },
+            &parts,
+        )
+        .await
+        .expect_err("1P record_reservation failure must fail closed with 503");
+        assert_eq!(st_1p, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(err_1p.error, "idempotency_store_unavailable");
+        assert_eq!(err_1p.new_balance_micro_usdc, Some(250_000));
+        assert_eq!(egress_1p_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(refund_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(settle_hits.load(Ordering::SeqCst), 0);
+
+        sh_handle.abort();
+        eg_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn external_fetch_unsettled_ram_replay_enforces_original_cost_cap_and_3tuple_conflict() {
+        use axum::routing::post;
+        use axum::Router;
+        use std::sync::atomic::{AtomicU64, AtomicUsize};
+
+        let reserve_hits = Arc::new(AtomicUsize::new(0));
+        let reserve_hits_cl = Arc::clone(&reserve_hits);
+        let inline_402_hits = Arc::new(AtomicUsize::new(0));
+        let inline_402_hits_cl = Arc::clone(&inline_402_hits);
+        let settle_hits = Arc::new(AtomicUsize::new(0));
+        let settle_hits_cl = Arc::clone(&settle_hits);
+        let settled_total = Arc::new(AtomicU64::new(0));
+        let settled_total_cl = Arc::clone(&settled_total);
+        let refund_hits = Arc::new(AtomicUsize::new(0));
+        let refund_hits_cl = Arc::clone(&refund_hits);
+        let egress_hits = Arc::new(AtomicUsize::new(0));
+        let egress_hits_cl = Arc::clone(&egress_hits);
+
+        let shillbot_app = Router::new()
+            .route(
+                "/internal/credits/prepaid/reserve",
+                post(
+                    move |Json(req): Json<crate::proxy::PrepaidReserveRequest>| {
+                        let hits = Arc::clone(&reserve_hits_cl);
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            Json(serde_json::json!({
+                                "reservation_id": format!("res-{}", req.run_id),
+                                "wallet": req.wallet,
+                                "tool_id": req.tool_id,
+                                "run_id": req.run_id,
+                                "max_micro_usdc": req.max_micro_usdc,
+                                "available_micro_usdc": 240_000,
+                                "reserved_micro_usdc": req.max_micro_usdc
+                            }))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/internal/credits/prepaid/inline-402-reserve",
+                post(
+                    move |Json(req): Json<crate::proxy::PrepaidInline402ReserveRequest>| {
+                        let hits = Arc::clone(&inline_402_hits_cl);
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            Json(serde_json::json!({
+                                "reservation_id": format!("res-inline-{}", req.run_id),
+                                "wallet": req.wallet,
+                                "tool_id": req.tool_id,
+                                "run_id": req.run_id,
+                                "max_micro_usdc": req.call_price_micro_usdc,
+                                "available_micro_usdc": 0,
+                                "reserved_micro_usdc": req.call_price_micro_usdc
+                            }))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/internal/credits/prepaid/settle",
+                post(move |Json(req): Json<crate::proxy::PrepaidSettleRequest>| {
+                    let hits = Arc::clone(&settle_hits_cl);
+                    let total = Arc::clone(&settled_total_cl);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        total.fetch_add(req.actual_micro_usdc, Ordering::SeqCst);
+                        Json(serde_json::json!({
+                            "reservation_id": req.reservation_id,
+                            "wallet": "w",
+                            "max_micro_usdc": req.actual_micro_usdc,
+                            "actual_micro_usdc": req.actual_micro_usdc,
+                            "refunded_micro_usdc": 0,
+                            "available_micro_usdc": 230_000,
+                            "reserved_micro_usdc": 0,
+                            "total_spent_micro_usdc": req.actual_micro_usdc
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/internal/credits/prepaid/refund",
+                post(move |Json(req): Json<crate::proxy::PrepaidRefundRequest>| {
+                    let hits = Arc::clone(&refund_hits_cl);
+                    async move {
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        Json(serde_json::json!({
+                            "reservation_id": req.reservation_id,
+                            "wallet": "w",
+                            "refunded_micro_usdc": 10_000,
+                            "available_micro_usdc": 250_000,
+                            "reserved_micro_usdc": 0
+                        }))
+                    }
+                }),
+            );
+        let sh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sh_addr = sh_listener.local_addr().unwrap();
+        let sh_handle = tokio::spawn(async move {
+            let _ = axum::serve(sh_listener, shillbot_app).await;
+        });
+
+        let egress_app = Router::new().route(
+            "/v1/egress/call",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let n = egress_hits_cl.fetch_add(1, Ordering::SeqCst);
+                async move {
+                    if body["idempotency_key"].as_str() == Some("idem-overcap") {
+                        // Unsettled 1P RAM replay with original_cost 25_000 > max_cost 10_000
+                        return Json(serde_json::json!({
+                            "status": 200,
+                            "body": { "expensive": true },
+                            "bytes_read": 20,
+                            "actual_cost_micro_usdc": 0u64,
+                            "original_cost_micro_usdc": 25_000u64,
+                            "latency_ms": 0,
+                            "provider_id": "tavily_search",
+                            "idempotent_replay": true
+                        }));
+                    }
+                    if body["idempotency_key"].as_str() == Some("idem-zero-guard") {
+                        // Unsettled 1P RAM replay with original_cost == Some(0) must charge max_cost
+                        return Json(serde_json::json!({
+                            "status": 200,
+                            "body": { "guarded": true },
+                            "bytes_read": 18,
+                            "actual_cost_micro_usdc": 0u64,
+                            "original_cost_micro_usdc": 0u64,
+                            "latency_ms": 0,
+                            "provider_id": "tavily_search",
+                            "idempotent_replay": true
+                        }));
+                    }
+                    let _ = n;
+                    Json(serde_json::json!({
+                        "status": 200,
+                        "body": { "ok": true },
+                        "bytes_read": 12,
+                        "actual_cost_micro_usdc": 10_000u64,
+                        "latency_ms": 5,
+                        "provider_id": "tavily_search",
+                        "idempotent_replay": false
+                    }))
+                }
+            }),
+        );
+        let eg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let eg_addr = eg_listener.local_addr().unwrap();
+        let eg_handle = tokio::spawn(async move {
+            let _ = axum::serve(eg_listener, egress_app).await;
+        });
+
+        let wallet = "Vote111111111111111111111111111111111111116";
+        let caip10 = format!("solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:{wallet}");
+        let (mcp, shared) = test_mcp_with_phase4(
+            None,
+            format!("http://{eg_addr}"),
+            "eg-tok",
+            format!("http://{sh_addr}"),
+            "sh-key",
+        );
+        shared.inbox.seed_test_wallet_verification(&caip10);
+        let secret = shared.jwt_secret.as_deref().unwrap();
+        let parts = parts_with_bearer(wallet, secret, "198.51.100.86");
+
+        // 1. Unsettled 1P RAM replay with original_cost (25_000) > max_cost (10_000) MUST NOT
+        //    silently clamp; it must refund 100% and return 402 cost_limit_exceeded!
+        let (st_cap, err_cap) = execute_external_fetch(
+            &mcp,
+            CodeExternalFetchRequest {
+                provider_id: "tavily_search".into(),
+                method: "POST".into(),
+                path: "/search".into(),
+                query: BTreeMap::new(),
+                body: Some(serde_json::json!({ "query": "big" })),
+                headers: BTreeMap::new(),
+                max_cost_micro_usdc: Some(10_000),
+                bucket: None,
+                idempotency_key: Some("idem-overcap".into()),
+            },
+            &parts,
+        )
+        .await
+        .expect_err("unsettled replay exceeding max_cost must return 402 cost_limit_exceeded");
+        assert_eq!(st_cap, StatusCode::PAYMENT_REQUIRED);
+        assert_eq!(err_cap.error, "cost_limit_exceeded");
+        assert_eq!(err_cap.new_balance_micro_usdc, Some(250_000));
+        assert_eq!(settle_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(refund_hits.load(Ordering::SeqCst), 1);
+
+        // 2. Unsettled 1P RAM replay with original_cost == Some(0) settles max_cost (12_000), not 0!
+        let zero_guard = execute_external_fetch(
+            &mcp,
+            CodeExternalFetchRequest {
+                provider_id: "tavily_search".into(),
+                method: "POST".into(),
+                path: "/search".into(),
+                query: BTreeMap::new(),
+                body: Some(serde_json::json!({ "query": "guard" })),
+                headers: BTreeMap::new(),
+                max_cost_micro_usdc: Some(12_000),
+                bucket: None,
+                idempotency_key: Some("idem-zero-guard".into()),
+            },
+            &parts,
+        )
+        .await
+        .expect("Some(0) original_cost falls back to max_cost");
+        assert_eq!(zero_guard.actual_cost_micro_usdc, 12_000);
+        assert_eq!(settled_total.load(Ordering::SeqCst), 12_000);
+
+        // 3. 3-tuple doc_id `(wallet, provider_id, idempotency_key)`: reusing the settled key
+        //    with a DIFFERENT path or method returns 409 idempotency_conflict in Step 2.5 BEFORE
+        //    touching reserve or inline-402!
+        let settled_call = execute_external_fetch(
+            &mcp,
+            CodeExternalFetchRequest {
+                provider_id: "tavily_search".into(),
+                method: "POST".into(),
+                path: "/search".into(),
+                query: BTreeMap::new(),
+                body: Some(serde_json::json!({ "query": "tuple" })),
+                headers: BTreeMap::new(),
+                max_cost_micro_usdc: Some(10_000),
+                bucket: None,
+                idempotency_key: Some("idem-3tuple".into()),
+            },
+            &parts,
+        )
+        .await
+        .expect("initial 3-tuple call succeeds");
+        assert_eq!(settled_call.actual_cost_micro_usdc, 10_000);
+
+        let reserves_before = reserve_hits.load(Ordering::SeqCst);
+        let mut inline_parts = parts.clone();
+        inline_parts.headers.insert(
+            axum::http::header::HeaderName::from_static("payment-signature"),
+            axum::http::HeaderValue::from_static("must-not-settle-inline"),
+        );
+
+        let (st_path, err_path) = execute_external_fetch(
+            &mcp,
+            CodeExternalFetchRequest {
+                provider_id: "tavily_search".into(),
+                method: "POST".into(),
+                path: "/extract".into(),
+                query: BTreeMap::new(),
+                body: Some(serde_json::json!({ "query": "tuple" })),
+                headers: BTreeMap::new(),
+                max_cost_micro_usdc: Some(10_000),
+                bucket: None,
+                idempotency_key: Some("idem-3tuple".into()),
+            },
+            &inline_parts,
+        )
+        .await
+        .expect_err("reusing 1P key on different path must return 409 idempotency_conflict");
+        assert_eq!(st_path, StatusCode::CONFLICT);
+        assert_eq!(err_path.error, "idempotency_conflict");
+
+        let (st_method, err_method) = execute_external_fetch(
+            &mcp,
+            CodeExternalFetchRequest {
+                provider_id: "tavily_search".into(),
+                method: "GET".into(),
+                path: "/search".into(),
+                query: BTreeMap::new(),
+                body: None,
+                headers: BTreeMap::new(),
+                max_cost_micro_usdc: Some(10_000),
+                bucket: None,
+                idempotency_key: Some("idem-3tuple".into()),
+            },
+            &inline_parts,
+        )
+        .await
+        .expect_err("reusing 1P key on different method must return 409 idempotency_conflict");
+        assert_eq!(st_method, StatusCode::CONFLICT);
+        assert_eq!(err_method.error, "idempotency_conflict");
+
+        // Neither cross-path nor cross-method conflict touched reserve or inline-402!
+        assert_eq!(reserve_hits.load(Ordering::SeqCst), reserves_before);
+        assert_eq!(inline_402_hits.load(Ordering::SeqCst), 0);
+
+        sh_handle.abort();
+        eg_handle.abort();
     }
 
     #[tokio::test]

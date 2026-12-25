@@ -1051,11 +1051,11 @@ pub(crate) async fn execute_mcp_call_with_identity(
                     Box::new(CodeModeQuotaError::from_tier(
                         tier,
                         "idempotency_settlement_pending",
-                        "A prior attempt with this idempotency_key had an ambiguous settlement outcome; retry after the reservation TTL or use a new idempotency_key once verified."
+                        "A prior attempt with this idempotency_key had an ambiguous settlement outcome; verify ledger state or wait for the reservation TTL before retrying."
                             .to_string(),
-                        true,
+                        false,
                         0,
-                        Some(5),
+                        None,
                     )),
                     0,
                 ));
@@ -1334,13 +1334,32 @@ async fn run_detached_mcp_call_and_settlement(
             )
             .await
         {
-            tracing::warn!(
+            tracing::error!(
                 service = "mcp-server",
                 doc_id = %claim.doc_id,
                 reservation_id = %reservation_id,
                 error = %err_msg,
-                "failed to persist active_reservation_id on 3P idempotency claim"
+                "failed to persist active_reservation_id on 3P idempotency claim; refunding before dispatch"
             );
+            let refunded = refund_prepaid_with_retry(mcp, &shillbot_key, &reservation_id).await;
+            finalize_after_refund(mcp, &idem_claim, refunded.is_some()).await;
+            let mut qerr = CodeModeQuotaError::from_tier(
+                tier,
+                "idempotency_store_unavailable",
+                "Idempotency store unavailable before dispatch ($0 charged; reservation refunded)."
+                    .to_string(),
+                true,
+                0,
+                Some(2),
+            );
+            attach_refund_proof(
+                &mut qerr,
+                is_inline_402,
+                call_price,
+                refunded,
+                inline_explorer_url.as_deref(),
+            );
+            return Err((StatusCode::SERVICE_UNAVAILABLE, Box::new(qerr), 0));
         }
     }
 
@@ -1661,7 +1680,7 @@ async fn run_detached_mcp_call_and_settlement(
 
     if let Some(ref claim) = idem_claim {
         let replay_cached = normalize_mcp_replay_response(&response);
-        let _ = mcp
+        if mcp
             .code_mode_limiters()
             .mcp_idempotency_store()
             .mark_settled_with_retry(
@@ -1671,7 +1690,11 @@ async fn run_detached_mcp_call_and_settlement(
                 &replay_cached,
                 chrono::Utc::now(),
             )
-            .await;
+            .await
+            .is_err()
+        {
+            mark_unknown(mcp, &idem_claim).await;
+        }
     }
 
     if matches!(channel, ExternalFetchChannel::Rest) {

@@ -1994,10 +1994,29 @@ export class CodeModeClient {
         const res = await this.externalFetch(request, signed.paymentSignature);
         return { ...res, payment_signed: signed };
       } catch (postSignErr) {
-        if (postSignErr && typeof postSignErr === "object") {
-          (postSignErr as { payment_signed?: CodeModeSignedPaymentResult }).payment_signed = signed;
+        if (postSignErr && typeof postSignErr === "object" && Object.isExtensible(postSignErr)) {
+          try {
+            (postSignErr as { payment_signed?: CodeModeSignedPaymentResult }).payment_signed =
+              signed;
+            throw postSignErr;
+          } catch (attachErr) {
+            if (attachErr === postSignErr) throw postSignErr;
+          }
         }
-        throw postSignErr;
+        const wrapped = new SwarmClientError({
+          code: postSignErr instanceof SwarmClientError ? postSignErr.code : "NETWORK_ERROR",
+          operation: "codemode.externalFetchAndPay",
+          message:
+            postSignErr instanceof Error
+              ? postSignErr.message
+              : typeof postSignErr === "string"
+                ? postSignErr
+                : "Post-sign externalFetch failed",
+          status: postSignErr instanceof SwarmClientError ? postSignErr.status : undefined,
+          cause: postSignErr,
+        }) as SwarmClientError & { payment_signed?: CodeModeSignedPaymentResult };
+        wrapped.payment_signed = signed;
+        throw wrapped;
       }
     }
   }
@@ -2073,10 +2092,29 @@ export class CodeModeClient {
         const res = await this.mcpCall(request, signed.paymentSignature);
         return { ...res, payment_signed: signed };
       } catch (postSignErr) {
-        if (postSignErr && typeof postSignErr === "object") {
-          (postSignErr as { payment_signed?: CodeModeSignedPaymentResult }).payment_signed = signed;
+        if (postSignErr && typeof postSignErr === "object" && Object.isExtensible(postSignErr)) {
+          try {
+            (postSignErr as { payment_signed?: CodeModeSignedPaymentResult }).payment_signed =
+              signed;
+            throw postSignErr;
+          } catch (attachErr) {
+            if (attachErr === postSignErr) throw postSignErr;
+          }
         }
-        throw postSignErr;
+        const wrapped = new SwarmClientError({
+          code: postSignErr instanceof SwarmClientError ? postSignErr.code : "NETWORK_ERROR",
+          operation: "codemode.mcpCallAndPay",
+          message:
+            postSignErr instanceof Error
+              ? postSignErr.message
+              : typeof postSignErr === "string"
+                ? postSignErr
+                : "Post-sign mcpCall failed",
+          status: postSignErr instanceof SwarmClientError ? postSignErr.status : undefined,
+          cause: postSignErr,
+        }) as SwarmClientError & { payment_signed?: CodeModeSignedPaymentResult };
+        wrapped.payment_signed = signed;
+        throw wrapped;
       }
     }
   }

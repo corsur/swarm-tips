@@ -317,7 +317,9 @@ fn uses_read_or_rpc_bucket(method: &Method, path: &str) -> bool {
         || *method == Method::HEAD
         || path == "/mcp"
         || path.starts_with("/mcp/")
-        || (path.starts_with("/v1/code/") && !path.starts_with("/v1/code/external-fetch"))
+        || (path.starts_with("/v1/code/")
+            && !path.starts_with("/v1/code/external-fetch")
+            && !path.starts_with("/v1/code/mcp-call"))
 }
 
 fn is_comms_room_message_write(method: &Method, path: &str) -> bool {
@@ -766,6 +768,11 @@ mod tests {
         assert!(!uses_read_or_rpc_bucket(
             &Method::POST,
             "/v1/code/external-fetch/"
+        ));
+        assert!(!uses_read_or_rpc_bucket(&Method::POST, "/v1/code/mcp-call"));
+        assert!(!uses_read_or_rpc_bucket(
+            &Method::POST,
+            "/v1/code/mcp-call/"
         ));
         assert!(uses_read_or_rpc_bucket(&Method::POST, "/v1/code/search"));
         assert!(uses_read_or_rpc_bucket(

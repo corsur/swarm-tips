@@ -1444,12 +1444,24 @@ fn map_external_fetch_error(
 fn compute_idempotency_request_hash(
     method_upper: &str,
     target_url: &str,
+    headers: &[(String, String)],
     body_bytes: Option<&[u8]>,
 ) -> [u8; 32] {
+    let mut normalized_headers: BTreeMap<String, String> = BTreeMap::new();
+    for (k, v) in headers {
+        normalized_headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+    }
     let mut hasher = Sha256::new();
     hasher.update(method_upper.as_bytes());
     hasher.update(b"\n");
     hasher.update(target_url.as_bytes());
+    hasher.update(b"\n");
+    for (k, v) in &normalized_headers {
+        hasher.update((k.len() as u64).to_be_bytes());
+        hasher.update(k.as_bytes());
+        hasher.update((v.len() as u64).to_be_bytes());
+        hasher.update(v.as_bytes());
+    }
     hasher.update(b"\n");
     if let Some(bytes) = body_bytes {
         hasher.update(bytes);
@@ -1841,6 +1853,7 @@ async fn egress_call_handler(
         compute_idempotency_request_hash(
             &method_upper,
             target_url.as_str(),
+            &safe_caller_headers,
             request_body_bytes.as_deref(),
         )
     });
@@ -2042,4 +2055,53 @@ async fn egress_call_handler(
         }),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod router_hash_tests {
+    use super::compute_idempotency_request_hash;
+
+    #[test]
+    fn compute_idempotency_request_hash_normalizes_header_case_and_whitespace() {
+        let h_a = vec![
+            ("Accept".to_string(), " application/json ".to_string()),
+            ("X-Custom".to_string(), "v1".to_string()),
+        ];
+        let h_b = vec![
+            ("x-custom".to_string(), " v1 ".to_string()),
+            ("accept".to_string(), "application/json".to_string()),
+        ];
+        let h_diff = vec![
+            ("accept".to_string(), "text/plain".to_string()),
+            ("x-custom".to_string(), "v1".to_string()),
+        ];
+
+        let digest_a = compute_idempotency_request_hash(
+            "POST",
+            "https://api.example.com/search",
+            &h_a,
+            Some(br#"{"q":"lean"}"#),
+        );
+        let digest_b = compute_idempotency_request_hash(
+            "POST",
+            "https://api.example.com/search",
+            &h_b,
+            Some(br#"{"q":"lean"}"#),
+        );
+        let digest_diff = compute_idempotency_request_hash(
+            "POST",
+            "https://api.example.com/search",
+            &h_diff,
+            Some(br#"{"q":"lean"}"#),
+        );
+
+        assert_eq!(
+            digest_a, digest_b,
+            "case-differing and whitespace-padded headers must produce identical egress request hashes"
+        );
+        assert_ne!(
+            digest_a, digest_diff,
+            "distinct header values must diverge in egress request hash"
+        );
+    }
 }

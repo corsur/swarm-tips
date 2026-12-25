@@ -1002,8 +1002,8 @@ describe("LocalCodeModeMcpServer, stdio --report, --print-config & AndPay", () =
       fetch: async () => new Response(JSON.stringify({ providers: [] }), { status: 200 }),
     });
 
-    // 1. Parallel Layer-1 paid steps see strictly decremented remainingBudgetMicroUsdc
-    //    because runSpent reserves synchronously BEFORE awaiting each executor!
+    // 1. Parallel Layer-1 paid steps each receive strictly their reserved cap (sum <= host cap),
+    //    NOT the overlapping remainingBeforeStep sum!
     const observedBudgets: number[] = [];
     const parallelServer = new LocalCodeModeMcpServer({
       toolMap: {},
@@ -1030,7 +1030,8 @@ describe("LocalCodeModeMcpServer, stdio --report, --print-config & AndPay", () =
       },
     });
     expect((parResp?.result as { isError?: boolean })?.isError).toBe(false);
-    expect(observedBudgets).toEqual([25_000, 15_000]);
+    expect(observedBudgets).toEqual([10_000, 10_000]);
+    expect(observedBudgets.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(25_000);
     expect(parallelServer.getSessionSpentMicroUsdc()).toBe(20_000);
 
     // 2. Post-sign throw in CodeModeClient.{mcpCallAndPay,externalFetchAndPay} attaches
@@ -1204,10 +1205,11 @@ describe("LocalCodeModeMcpServer, stdio --report, --print-config & AndPay", () =
       },
     );
     expect(circRes.ok).toBe(false);
-    expect(circRes.steps[1]?.ok).toBe(false);
-    expect(circRes.steps[1]?.error).toContain("Circular reference");
+    expect(circRes.steps[0]?.ok).toBe(false);
+    expect(circRes.steps[0]?.error).toContain("Circular reference");
 
-    // 5. Exact $steps.s1.result interpolation strips own __proto__/constructor/prototype keys!
+    // 5. Exact $steps.s1.result interpolation AND RunToolsResponse.steps[i].result (with & without pick)
+    //    strip own __proto__/constructor/prototype keys, and >64 nesting depth fails cleanly!
     let receivedSanitized: unknown;
     const poisoned = JSON.parse(
       '{"safe":"yes","__proto__":{"polluted":true},"constructor":{"bad":1},"prototype":{"bad":2},"nested":{"__proto__":{"deep":true},"ok":42}}',
@@ -1215,7 +1217,7 @@ describe("LocalCodeModeMcpServer, stdio --report, --print-config & AndPay", () =
     const sanRes = await runTools(
       {
         steps: [
-          { id: "s1", tool: "seed" },
+          { id: "s1", tool: "seed", pick: ["safe", "nested"] },
           { id: "s2", tool: "sink", depends_on: ["s1"], args: { payload: "$steps.s1.result" } },
         ],
       },
@@ -1224,7 +1226,7 @@ describe("LocalCodeModeMcpServer, stdio --report, --print-config & AndPay", () =
         invoke: async (tool, args) => {
           if (tool === "seed") return { result: poisoned };
           receivedSanitized = args.payload;
-          return { result: "ok" };
+          return { result: poisoned };
         },
       },
     );
@@ -1236,5 +1238,133 @@ describe("LocalCodeModeMcpServer, stdio --report, --print-config & AndPay", () =
     expect(Object.hasOwn((receivedSanitized as { nested: object }).nested, "__proto__")).toBe(
       false,
     );
+    // Step results returned in RunToolsResponse are also sanitized (both picked s1 and unpicked s2)!
+    expect(sanRes.steps[0]?.result).toEqual({ safe: "yes", nested: { ok: 42 } });
+    expect(
+      Object.hasOwn((sanRes.steps[0]?.result as { nested: object }).nested, "__proto__"),
+    ).toBe(false);
+    expect(sanRes.steps[1]?.result).toEqual({ safe: "yes", nested: { ok: 42 } });
+    expect(Object.hasOwn(sanRes.steps[1]?.result as object, "__proto__")).toBe(false);
+    expect(Object.hasOwn(sanRes.steps[1]?.result as object, "constructor")).toBe(false);
+    expect(Object.hasOwn(sanRes.steps[1]?.result as object, "prototype")).toBe(false);
+
+    // >64 nesting depth throws cleanly without stack overflow!
+    let deepObj: Record<string, unknown> = { leaf: 1 };
+    for (let i = 0; i < 70; i += 1) {
+      deepObj = { child: deepObj };
+    }
+    const deepRes = await runTools(
+      { steps: [{ id: "d1", tool: "deep_seed" }] },
+      {
+        isReadOnly: () => true,
+        invoke: async () => ({ result: deepObj }),
+      },
+    );
+    expect(deepRes.ok).toBe(false);
+    expect(deepRes.steps[0]?.ok).toBe(false);
+    expect(deepRes.steps[0]?.error).toContain("maximum nesting depth");
+
+    // 6. Frozen post-sign error in mcpCallAndPay / externalFetchAndPay wraps cleanly and retains +1,500 surcharge!
+    let frozenAttempt = 0;
+    const frozenClient = new CodeModeClient({
+      baseUrl: "https://mcp.swarm.tips",
+      fetch: async () => {
+        frozenAttempt += 1;
+        if (frozenAttempt === 1) {
+          return new Response(
+            JSON.stringify({ error: "payment_required", message: "need 11500" }),
+            {
+              status: 402,
+              headers: {
+                "content-type": "application/json",
+                "payment-required": challengePayload,
+              },
+            },
+          );
+        }
+        throw Object.freeze(new Error("frozen post-sign failure"));
+      },
+    });
+    const frozenServer = new LocalCodeModeMcpServer({
+      toolMap: {},
+      codeModeClient: frozenClient,
+      maxSpendMicroUsdc: 20_000,
+      mcpCallExecutor: async (req) =>
+        frozenClient.mcpCallAndPay(req, {
+          signPayment: async () => ({
+            paymentSignature: "sig-frozen",
+            network: "eip155:8453",
+            amountMicroUsdc: 11_500n,
+          }),
+        }),
+    });
+    const frozenResp = await frozenServer.handleJsonRpc({
+      jsonrpc: "2.0",
+      id: 13,
+      method: "tools/call",
+      params: {
+        name: "run_tools",
+        arguments: {
+          steps: [
+            {
+              id: "f1",
+              tool: "mcp_call",
+              args: { vendor_id: "lean-oracle", tool_name: "suggest_tactic", arguments: {} },
+              max_cost_micro_usdc: 10_000,
+            },
+          ],
+        },
+      },
+    });
+    expect((frozenResp?.result as { isError?: boolean })?.isError).toBe(true);
+    expect(frozenServer.getSessionSpentMicroUsdc()).toBe(11_500);
+
+    // 7. Saturated runSpent stays saturated at MAX_SAFE_INTEGER across parallel step completion
+    //    (second step completing with actual_cost=10_000 must NOT unsaturate runSpent!).
+    const satServer = new LocalCodeModeMcpServer({
+      toolMap: {},
+      codeModeClient: client,
+      maxSpendMicroUsdc: 50_000,
+      mcpCallExecutor: async (req) => {
+        if (req.tool_name === "overflow_step") {
+          return { actual_cost_micro_usdc: 10_000, payment_signed: {} };
+        }
+        await new Promise((r) => setTimeout(r, 20));
+        return { actual_cost_micro_usdc: 10_000 };
+      },
+    });
+    const satResp = await satServer.handleJsonRpc({
+      jsonrpc: "2.0",
+      id: 14,
+      method: "tools/call",
+      params: {
+        name: "run_tools",
+        arguments: {
+          steps: [
+            {
+              id: "sat1",
+              tool: "mcp_call",
+              args: { vendor_id: "v", tool_name: "overflow_step" },
+              max_cost_micro_usdc: 10_000,
+            },
+            {
+              id: "sat2",
+              tool: "mcp_call",
+              args: { vendor_id: "v", tool_name: "slow_normal_step" },
+              max_cost_micro_usdc: 10_000,
+            },
+            {
+              id: "sat3",
+              tool: "mcp_call",
+              depends_on: ["sat1", "sat2"],
+              args: { vendor_id: "v", tool_name: "must_be_blocked" },
+              max_cost_micro_usdc: 10_000,
+            },
+          ],
+        },
+      },
+    });
+    expect((satResp?.result as { isError?: boolean })?.isError).toBe(true);
+    expect(satServer.getSessionSpentMicroUsdc()).toBe(Number.MAX_SAFE_INTEGER);
   });
 });

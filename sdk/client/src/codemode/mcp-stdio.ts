@@ -196,6 +196,13 @@ function parseSignedAmountFailClosed(paymentSigned: unknown): number {
   return Number.MAX_SAFE_INTEGER;
 }
 
+function reconcileRunSpent(current: number, reserved: number, actual: number): number {
+  if (current >= Number.MAX_SAFE_INTEGER || actual >= Number.MAX_SAFE_INTEGER) {
+    return Number.MAX_SAFE_INTEGER;
+  }
+  return Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, current - reserved) + actual);
+}
+
 function accountPaidStepCostMicroUsdc(
   res: LocalCodeModePaidStepResult,
   fallbackMaxCost?: number,
@@ -422,14 +429,11 @@ export class LocalCodeModeMcpServer {
                 try {
                   const res = this.opts.externalFetchExecutor
                     ? await this.opts.externalFetchExecutor(fetchReq, {
-                        remainingBudgetMicroUsdc: remainingBeforeStep,
+                        remainingBudgetMicroUsdc: reserved,
                       })
                     : await this.opts.codeModeClient.externalFetch(fetchReq);
                   const accountedCost = accountPaidStepCostMicroUsdc(res, reserved);
-                  runSpent = Math.min(
-                    Number.MAX_SAFE_INTEGER,
-                    Math.max(0, runSpent - reserved) + accountedCost,
-                  );
+                  runSpent = reconcileRunSpent(runSpent, reserved, accountedCost);
                   return {
                     result: res,
                     cost_micro_usdc: accountedCost,
@@ -442,10 +446,7 @@ export class LocalCodeModeMcpServer {
                         )
                       : 0;
                   const failedCost = Math.max(reserved, signedOnErr);
-                  runSpent = Math.min(
-                    Number.MAX_SAFE_INTEGER,
-                    Math.max(0, runSpent - reserved) + failedCost,
-                  );
+                  runSpent = reconcileRunSpent(runSpent, reserved, failedCost);
                   throw err;
                 }
               }
@@ -469,14 +470,11 @@ export class LocalCodeModeMcpServer {
                 try {
                   const res = this.opts.mcpCallExecutor
                     ? await this.opts.mcpCallExecutor(mcpReq, {
-                        remainingBudgetMicroUsdc: remainingBeforeStep,
+                        remainingBudgetMicroUsdc: reserved,
                       })
                     : await this.opts.codeModeClient.mcpCall(mcpReq);
                   const accountedCost = accountPaidStepCostMicroUsdc(res, reserved);
-                  runSpent = Math.min(
-                    Number.MAX_SAFE_INTEGER,
-                    Math.max(0, runSpent - reserved) + accountedCost,
-                  );
+                  runSpent = reconcileRunSpent(runSpent, reserved, accountedCost);
                   return {
                     result: res,
                     cost_micro_usdc: accountedCost,
@@ -489,10 +487,7 @@ export class LocalCodeModeMcpServer {
                         )
                       : 0;
                   const failedCost = Math.max(reserved, signedOnErr);
-                  runSpent = Math.min(
-                    Number.MAX_SAFE_INTEGER,
-                    Math.max(0, runSpent - reserved) + failedCost,
-                  );
+                  runSpent = reconcileRunSpent(runSpent, reserved, failedCost);
                   throw err;
                 }
               }
