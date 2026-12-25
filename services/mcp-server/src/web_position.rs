@@ -291,6 +291,15 @@ const EXTENSION_CACHE_TTL: Duration = Duration::from_secs(300);
 /// Stale-while-revalidate window (30 minutes): callers receive stale cached
 /// positions immediately while a single background task refreshes Solana RPC.
 const EXTENSION_CACHE_STALE_TTL: Duration = Duration::from_secs(1_800);
+/// Negative-miss cache TTL for single-PDA miss fallback lookups (`#86-H1`).
+const EXTENSION_MISS_NEG_TTL: Duration = Duration::from_secs(30);
+/// Hard cap on negative-miss cache entries (`#86-H1` OOM guard).
+const MAX_MISS_NEG_ENTRIES: usize = 4_096;
+/// Hard cap on per-`(rpc_url, agent)` miss singleflight locks (`#86-H1` OOM guard).
+const MAX_MISS_INFLIGHT: usize = 1_024;
+/// Dedicated concurrency ceiling for unauthenticated miss-fallback PDA probes so random-pubkey
+/// floods can never starve all 8 global `SOLANA_RPC_READS_SEMAPHORE` permits (`#86-H1`).
+const EXTENSION_MISS_FALLBACK_MAX_CONCURRENT: usize = 2;
 
 struct ExtensionCacheEntry {
     fetched_at: Instant,
@@ -299,10 +308,24 @@ struct ExtensionCacheEntry {
     positions: Arc<HashMap<String, f64>>,
 }
 
+type MissInflightMap = std::sync::Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>>;
+
 static EXTENSION_CACHE: OnceLock<RwLock<HashMap<String, ExtensionCacheEntry>>> = OnceLock::new();
 static EXTENSION_INFLIGHT: OnceLock<
     std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 > = OnceLock::new();
+static EXTENSION_MISS_NEG_CACHE: OnceLock<RwLock<HashMap<(String, String), Instant>>> =
+    OnceLock::new();
+static EXTENSION_MISS_INFLIGHT: OnceLock<MissInflightMap> = OnceLock::new();
+static EXTENSION_MISS_FALLBACK_SEMAPHORE: OnceLock<Arc<tokio::sync::Semaphore>> = OnceLock::new();
+
+fn miss_fallback_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
+    EXTENSION_MISS_FALLBACK_SEMAPHORE.get_or_init(|| {
+        Arc::new(tokio::sync::Semaphore::new(
+            EXTENSION_MISS_FALLBACK_MAX_CONCURRENT,
+        ))
+    })
+}
 
 fn inflight_lock_for(rpc_url: &str) -> Arc<tokio::sync::Mutex<()>> {
     let locks = EXTENSION_INFLIGHT.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
@@ -312,6 +335,62 @@ fn inflight_lock_for(rpc_url: &str) -> Arc<tokio::sync::Mutex<()>> {
             .entry(rpc_url.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(()))),
     )
+}
+
+fn miss_neg_cache() -> &'static RwLock<HashMap<(String, String), Instant>> {
+    EXTENSION_MISS_NEG_CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn is_miss_neg_cached(rpc_url: &str, agent: &str, now: Instant) -> bool {
+    let guard = miss_neg_cache().read().unwrap_or_else(|e| e.into_inner());
+    guard
+        .get(&(rpc_url.to_string(), agent.to_string()))
+        .is_some_and(|&ts| now.saturating_duration_since(ts) < EXTENSION_MISS_NEG_TTL)
+}
+
+fn record_miss_neg(rpc_url: &str, agent: &str, now: Instant) {
+    let key = (rpc_url.to_string(), agent.to_string());
+    let mut guard = miss_neg_cache().write().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= MAX_MISS_NEG_ENTRIES && !guard.contains_key(&key) {
+        guard.retain(|_, &mut ts| now.saturating_duration_since(ts) < EXTENSION_MISS_NEG_TTL);
+        if guard.len() >= MAX_MISS_NEG_ENTRIES {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, &ts)| ts)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+    }
+    guard.insert(key, now);
+}
+
+fn clear_miss_neg(rpc_url: &str, agent: &str) {
+    miss_neg_cache()
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&(rpc_url.to_string(), agent.to_string()));
+}
+
+fn miss_inflight_lock_for(rpc_url: &str, agent: &str) -> Arc<tokio::sync::Mutex<()>> {
+    let locks = EXTENSION_MISS_INFLIGHT.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let key = (rpc_url.to_string(), agent.to_string());
+    let mut guard = locks.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(existing) = guard.get(&key) {
+        return Arc::clone(existing);
+    }
+    if guard.len() >= MAX_MISS_INFLIGHT {
+        guard.retain(|_, lock| Arc::strong_count(lock) > 1 || lock.try_lock().is_err());
+        if guard.len() >= MAX_MISS_INFLIGHT {
+            if let Some(evict_key) = guard.keys().next().cloned() {
+                guard.remove(&evict_key);
+            }
+        }
+    }
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    guard.insert(key, Arc::clone(&lock));
+    lock
 }
 
 fn compute_positions_for_extensions(
@@ -357,6 +436,17 @@ pub(crate) fn clear_extension_cache_for_url_for_test(rpc_url: &str) {
         errs.write()
             .unwrap_or_else(|e| e.into_inner())
             .remove(rpc_url);
+    }
+    if let Some(neg) = EXTENSION_MISS_NEG_CACHE.get() {
+        neg.write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(url, _), _| url != rpc_url);
+    }
+    if let Some(inflight) = EXTENSION_MISS_INFLIGHT.get() {
+        inflight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(url, _), _| url != rpc_url);
     }
 }
 
@@ -582,19 +672,64 @@ pub async fn try_agent_web_position_typed(
         && cache_age >= EXTENSION_MISS_FALLBACK_MIN_CACHE_AGE
         && !crate::solana_reads::is_nonblocking_rpc_reads()
     {
+        // `#86-H1` fast path: suppress repeat miss probes for recently unvouched agents.
+        if is_miss_neg_cached(rpc_url, agent, Instant::now()) {
+            return Ok((None, 0));
+        }
+
+        // Per-`(rpc_url, agent)` singleflight coalescing so concurrent miss lookups
+        // share one PDA probe batch rather than amplifying RPC calls.
+        let miss_lock = miss_inflight_lock_for(rpc_url, agent);
+        let _miss_guard = miss_lock.lock().await;
+
+        let delegates = resolve_web_position_delegates();
+        // Re-check BOTH `EXTENSION_CACHE` and `EXTENSION_MISS_NEG_CACHE` after acquiring
+        // the singleflight lock in case a peer request just populated either cache.
+        let live_extensions = {
+            let cache = EXTENSION_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+            let guard = cache.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get(rpc_url) {
+                let live_received = entry
+                    .extensions
+                    .iter()
+                    .filter(|e| e.recipient == agent)
+                    .count() as u64;
+                if live_received > 0 {
+                    let live_positions = positions_for_entry(entry, &delegates);
+                    let pos = live_positions.get(agent).copied().filter(|p| {
+                        p.is_finite()
+                            && *p > chain_registry::platform_constants::EIGENTRUST_SCORE_FLOOR
+                    });
+                    return Ok((pos, live_received));
+                }
+                Arc::clone(&entry.extensions)
+            } else {
+                Arc::clone(&extensions)
+            }
+        };
+        if is_miss_neg_cached(rpc_url, agent, Instant::now()) {
+            return Ok((None, 0));
+        }
+
+        // Dedicated non-blocking semaphore (`2` permits) so unauthenticated random-pubkey
+        // miss floods fail fast (`Ok((None, 0))`) instead of starving all global RPC permits.
+        let Ok(_miss_fallback_permit) = Arc::clone(miss_fallback_semaphore()).try_acquire_owned()
+        else {
+            return Ok((None, 0));
+        };
+
         // Targeted single-PDA miss fallback: if this agent was freshly onboarded
         // while the 5-minute extension graph cache was warm, probe the direct
         // Extension PDAs from the root, delegates, and onboarding sponsors
         // (`getAccountInfo`, zero `getProgramAccounts` amplification) and merge
-        // any newly live edge into the cache immediately so `$0`-onboarded agents
-        // don't wait 5-30m.
-        let delegates = resolve_web_position_delegates();
+        // any newly live edge into the LIVE cache entry immediately so `$0`-onboarded
+        // agents don't wait 5-30m.
         let onboarding = resolve_onboarding_sponsor_wallets();
         let mut extenders: HashSet<String> = HashSet::new();
         extenders.insert(WEB_POSITION_ROOT.to_string());
         extenders.extend(delegates.iter().cloned());
         extenders.extend(onboarding.iter().cloned());
-        for direct in extensions
+        for direct in live_extensions
             .iter()
             .filter(|e| e.extender == WEB_POSITION_ROOT)
             .take(8)
@@ -602,35 +737,42 @@ pub async fn try_agent_web_position_typed(
             extenders.insert(direct.recipient.clone());
         }
         let mut discovered = Vec::new();
+        let mut all_probes_ok = true;
         for extender in extenders {
             if extender == agent {
                 continue;
             }
-            if let Ok(Some(edge)) =
-                crate::solana_reads::read_single_extension(client, rpc_url, &extender, agent).await
+            match crate::solana_reads::read_single_extension(client, rpc_url, &extender, agent)
+                .await
             {
-                discovered.push(edge);
+                Ok(Some(edge)) => discovered.push(edge),
+                Ok(None) => {}
+                Err(_) => {
+                    all_probes_ok = false;
+                }
             }
         }
         if !discovered.is_empty() {
-            let mut merged: Vec<crate::solana_reads::ExtensionData> = (*extensions).clone();
-            for edge in discovered {
-                if !merged
-                    .iter()
-                    .any(|e| e.extender == edge.extender && e.recipient == edge.recipient)
-                {
-                    merged.push(edge);
-                }
-            }
-            let updated_positions = compute_positions_for_extensions(&merged, &delegates);
-            let updated_extensions = Arc::new(merged);
-            let cache = EXTENSION_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
-            {
+            // `#86-H1` safe live-map merge: merge into the LIVE `EXTENSION_CACHE` entry
+            // under write lock (never overwriting concurrent refreshes/discoveries with a
+            // stale pre-await snapshot).
+            let (updated_extensions, updated_positions) = {
+                let cache = EXTENSION_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
                 let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
-                let fetched_at = guard
-                    .get(rpc_url)
-                    .map(|e| e.fetched_at)
-                    .unwrap_or_else(Instant::now);
+                let (fetched_at, mut merged) = match guard.get(rpc_url) {
+                    Some(live) => (live.fetched_at, (*live.extensions).clone()),
+                    None => (Instant::now(), (*live_extensions).clone()),
+                };
+                for edge in discovered {
+                    if !merged
+                        .iter()
+                        .any(|e| e.extender == edge.extender && e.recipient == edge.recipient)
+                    {
+                        merged.push(edge);
+                    }
+                }
+                let updated_positions = compute_positions_for_extensions(&merged, &delegates);
+                let updated_extensions = Arc::new(merged);
                 guard.insert(
                     rpc_url.to_string(),
                     ExtensionCacheEntry {
@@ -640,7 +782,9 @@ pub async fn try_agent_web_position_typed(
                         positions: Arc::clone(&updated_positions),
                     },
                 );
-            }
+                (updated_extensions, updated_positions)
+            };
+            clear_miss_neg(rpc_url, agent);
             let new_received = updated_extensions
                 .iter()
                 .filter(|e| e.recipient == agent)
@@ -649,6 +793,9 @@ pub async fn try_agent_web_position_typed(
                 p.is_finite() && *p > chain_registry::platform_constants::EIGENTRUST_SCORE_FLOOR
             });
             return Ok((pos, new_received));
+        }
+        if all_probes_ok {
+            record_miss_neg(rpc_url, agent, Instant::now());
         }
         return Ok((None, 0));
     }
@@ -1127,5 +1274,370 @@ mod tests {
             onboarded_pos < MIN_ANCHORED_WEB_POSITION_FLOOR,
             "onboarding-sponsored agent must stay strictly below 0.50 anchored floor, got {onboarded_pos}"
         );
+    }
+
+    fn seed_warm_extension_cache(
+        rpc_url: &str,
+        age: Duration,
+        edges: Vec<crate::solana_reads::ExtensionData>,
+    ) {
+        let delegates = resolve_web_position_delegates();
+        let positions = compute_positions_for_extensions(&edges, &delegates);
+        let fetched_at = Instant::now().checked_sub(age).expect("warm instant");
+        let cache = EXTENSION_CACHE.get_or_init(|| RwLock::new(HashMap::new()));
+        let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+        guard.insert(
+            rpc_url.to_string(),
+            ExtensionCacheEntry {
+                fetched_at,
+                extensions: Arc::new(edges),
+                delegates_snapshot: delegates,
+                positions,
+            },
+        );
+    }
+
+    fn encode_anchor_extension_account(
+        extender: &solana_sdk::pubkey::Pubkey,
+        recipient: &solana_sdk::pubkey::Pubkey,
+        bond_lamports: u64,
+    ) -> String {
+        use base64::Engine as _;
+        use sha2::{Digest, Sha256};
+
+        let mut h = Sha256::new();
+        h.update(b"account:Extension");
+        let disc = &h.finalize()[0..8];
+        let mut raw = Vec::with_capacity(8 + 128);
+        raw.extend_from_slice(disc);
+        let mut body = [0u8; 128];
+        body[0..32].copy_from_slice(extender.as_ref());
+        body[32..64].copy_from_slice(recipient.as_ref());
+        body[65..73].copy_from_slice(&bond_lamports.to_le_bytes());
+        raw.extend_from_slice(&body);
+        base64::engine::general_purpose::STANDARD.encode(raw)
+    }
+
+    fn miss_fallback_test_lock() -> &'static tokio::sync::Mutex<()> {
+        static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+    }
+
+    #[tokio::test]
+    async fn miss_fallback_negative_cache_suppresses_repeat_rpc_probes_within_ttl() {
+        let _guard = miss_fallback_test_lock().lock().await;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": { "value": null } }),
+            ))
+            .mount(&server)
+            .await;
+
+        let uri = server.uri();
+        clear_extension_cache_for_url_for_test(&uri);
+        seed_warm_extension_cache(&uri, Duration::from_secs(10), vec![]);
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let unknown_agent = solana_sdk::pubkey::Pubkey::new_from_array([77; 32]).to_string();
+
+        let (p1, c1) = try_agent_web_position_typed(&client, &uri, &unknown_agent)
+            .await
+            .expect("first miss lookup ok");
+        assert_eq!((p1, c1), (None, 0));
+        let hits_after_first = server.received_requests().await.unwrap().len();
+        assert!(
+            hits_after_first > 0,
+            "first miss probe must query getAccountInfo"
+        );
+
+        // Repeat lookups within 30s negative-miss TTL MUST fire ZERO additional RPCs!
+        for _ in 0..3 {
+            let (p2, c2) = try_agent_web_position_typed(&client, &uri, &unknown_agent)
+                .await
+                .expect("cached negative miss ok");
+            assert_eq!((p2, c2), (None, 0));
+        }
+        let hits_after_repeat = server.received_requests().await.unwrap().len();
+        assert_eq!(
+            hits_after_repeat, hits_after_first,
+            "negative-miss cache must suppress repeat getAccountInfo RPC probes within TTL"
+        );
+
+        clear_extension_cache_for_url_for_test(&uri);
+    }
+
+    #[tokio::test]
+    async fn miss_fallback_singleflight_coalesces_concurrent_probes_for_same_agent() {
+        let _guard = miss_fallback_test_lock().lock().await;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_delay(Duration::from_millis(40))
+                    .set_body_json(serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": { "value": null } })),
+            )
+            .mount(&server)
+            .await;
+
+        let uri = server.uri();
+        clear_extension_cache_for_url_for_test(&uri);
+        seed_warm_extension_cache(&uri, Duration::from_secs(10), vec![]);
+
+        let mut expected_extenders: HashSet<String> = HashSet::new();
+        expected_extenders.insert(WEB_POSITION_ROOT.to_string());
+        expected_extenders.extend(resolve_web_position_delegates());
+        expected_extenders.extend(resolve_onboarding_sponsor_wallets());
+        let expected_batch = expected_extenders.len();
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let unknown_agent = solana_sdk::pubkey::Pubkey::new_from_array([88; 32]).to_string();
+
+        // 6 concurrent lookups for the same unknown agent must coalesce to 1 probe batch.
+        let futs = (0..6).map(|_| try_agent_web_position_typed(&client, &uri, &unknown_agent));
+        let results = futures_util::future::join_all(futs).await;
+        for r in results {
+            assert_eq!(r.expect("coalesced miss ok"), (None, 0));
+        }
+
+        let total_hits = server.received_requests().await.unwrap().len();
+        assert_eq!(
+            total_hits, expected_batch,
+            "6 concurrent miss lookups for the same agent must coalesce to exactly 1 probe batch"
+        );
+
+        clear_extension_cache_for_url_for_test(&uri);
+    }
+
+    #[tokio::test]
+    async fn miss_fallback_live_map_merge_preserves_concurrently_inserted_edges() {
+        let _guard = miss_fallback_test_lock().lock().await;
+        use axum::routing::post;
+        use axum::Router;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let root_pk: solana_sdk::pubkey::Pubkey = WEB_POSITION_ROOT.parse().unwrap();
+        let agent_a_pk = solana_sdk::pubkey::Pubkey::new_from_array([91; 32]);
+        let agent_a = agent_a_pk.to_string();
+        let agent_b = solana_sdk::pubkey::Pubkey::new_from_array([92; 32]).to_string();
+        let program_id: solana_sdk::pubkey::Pubkey =
+            chain_registry::platform_constants::EXTENSION_REGISTRY_PROGRAM_ID
+                .parse()
+                .unwrap();
+        let (root_to_a_pda, _) = solana_sdk::pubkey::Pubkey::find_program_address(
+            &[b"extension", root_pk.as_ref(), agent_a_pk.as_ref()],
+            &program_id,
+        );
+        let target_pda = root_to_a_pda.to_string();
+        let encoded_account = encode_anchor_extension_account(&root_pk, &agent_a_pk, 5_000_000);
+
+        let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+        let arrived_slot = Arc::new(std::sync::Mutex::new(Some(arrived_tx)));
+        let release_slot = Arc::new(std::sync::Mutex::new(Some(release_rx)));
+        let signaled = Arc::new(AtomicBool::new(false));
+
+        let app = Router::new().route(
+            "/",
+            post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let target_pda = target_pda.clone();
+                let encoded_account = encoded_account.clone();
+                let arrived_slot = Arc::clone(&arrived_slot);
+                let release_slot = Arc::clone(&release_slot);
+                let signaled = Arc::clone(&signaled);
+                async move {
+                    let queried = body["params"][0].as_str().unwrap_or_default();
+                    if queried == target_pda {
+                        if !signaled.swap(true, Ordering::SeqCst) {
+                            if let Some(tx) = arrived_slot.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            let rx = release_slot.lock().unwrap().take();
+                            if let Some(rx) = rx {
+                                let _ = rx.await;
+                            }
+                        }
+                        return axum::Json(serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": 1,
+                            "result": { "value": { "data": [encoded_account, "base64"] } }
+                        }));
+                    }
+                    axum::Json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "result": { "value": null }
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let uri = format!("http://{addr}");
+
+        clear_extension_cache_for_url_for_test(&uri);
+        seed_warm_extension_cache(&uri, Duration::from_secs(10), vec![]);
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let client_cl = client.clone();
+        let uri_cl = uri.clone();
+        let agent_a_cl = agent_a.clone();
+        let probe_task = tokio::spawn(async move {
+            try_agent_web_position_typed(&client_cl, &uri_cl, &agent_a_cl).await
+        });
+
+        // Wait until agent_a's PDA probe is actively awaiting on our gate, then simulate
+        // a concurrent refresh/discovery inserting `root -> agent_b` into EXTENSION_CACHE!
+        arrived_rx.await.expect("probe arrived at target PDA");
+        seed_warm_extension_cache(
+            &uri,
+            Duration::from_secs(5),
+            vec![crate::solana_reads::ExtensionData {
+                extender: WEB_POSITION_ROOT.to_string(),
+                recipient: agent_b.clone(),
+                bond_lamports: 5_000_000,
+            }],
+        );
+        let _ = release_tx.send(());
+
+        let (pos_a, count_a) = probe_task
+            .await
+            .unwrap()
+            .expect("agent_a miss discovery ok");
+        assert_eq!(count_a, 1);
+        assert!(pos_a.is_some());
+
+        // Live-map merge MUST retain BOTH concurrently inserted `agent_b` AND newly discovered `agent_a`!
+        let cached_after = read_cached_extensions(&client, &uri)
+            .await
+            .expect("read cached extensions after merge");
+        assert!(
+            cached_after.iter().any(|e| e.recipient == agent_a),
+            "discovered agent_a must be present in EXTENSION_CACHE"
+        );
+        assert!(
+            cached_after.iter().any(|e| e.recipient == agent_b),
+            "concurrently inserted agent_b MUST NOT be clobbered by stale-snapshot merge"
+        );
+
+        handle.abort();
+        clear_extension_cache_for_url_for_test(&uri);
+    }
+
+    #[tokio::test]
+    async fn miss_fallback_rpc_error_does_not_poison_negative_cache() {
+        let _guard = miss_fallback_test_lock().lock().await;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server)
+            .await;
+
+        let uri = server.uri();
+        clear_extension_cache_for_url_for_test(&uri);
+        seed_warm_extension_cache(&uri, Duration::from_secs(10), vec![]);
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let agent = solana_sdk::pubkey::Pubkey::new_from_array([93; 32]).to_string();
+
+        let (p1, c1) = try_agent_web_position_typed(&client, &uri, &agent)
+            .await
+            .expect("transient 503 miss probe returns Ok((None, 0))");
+        assert_eq!((p1, c1), (None, 0));
+        assert!(
+            !is_miss_neg_cached(&uri, &agent, Instant::now()),
+            "transient RPC error MUST NOT poison the 30s negative-miss cache"
+        );
+        let hits_first = server.received_requests().await.unwrap().len();
+        assert!(hits_first > 0);
+
+        // Second lookup MUST still probe rather than being suppressed by negative cache!
+        let _ = try_agent_web_position_typed(&client, &uri, &agent)
+            .await
+            .unwrap();
+        let hits_second = server.received_requests().await.unwrap().len();
+        assert!(
+            hits_second > hits_first,
+            "lookup after RPC error must not be suppressed by negative cache"
+        );
+
+        clear_extension_cache_for_url_for_test(&uri);
+    }
+
+    #[tokio::test]
+    async fn miss_fallback_semaphore_fails_fast_when_permits_saturated() {
+        let _guard = miss_fallback_test_lock().lock().await;
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "jsonrpc": "2.0", "id": 1, "result": { "value": null } }),
+            ))
+            .mount(&server)
+            .await;
+
+        let uri = server.uri();
+        clear_extension_cache_for_url_for_test(&uri);
+        seed_warm_extension_cache(&uri, Duration::from_secs(10), vec![]);
+
+        // Occupy all 2 permits of the dedicated miss-fallback semaphore.
+        let p1 = Arc::clone(miss_fallback_semaphore())
+            .acquire_owned()
+            .await
+            .unwrap();
+        let p2 = Arc::clone(miss_fallback_semaphore())
+            .acquire_owned()
+            .await
+            .unwrap();
+
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let flood_agent = solana_sdk::pubkey::Pubkey::new_from_array([94; 32]).to_string();
+
+        let res = try_agent_web_position_typed(&client, &uri, &flood_agent)
+            .await
+            .expect("saturated miss fallback fails fast with Ok((None, 0))");
+        assert_eq!(res, (None, 0));
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            0,
+            "3rd concurrent unknown-wallet probe must fail fast with 0 RPC calls when semaphore is saturated"
+        );
+        assert!(
+            !is_miss_neg_cached(&uri, &flood_agent, Instant::now()),
+            "semaphore-shed lookup must not poison negative cache"
+        );
+
+        drop(p1);
+        drop(p2);
+        clear_extension_cache_for_url_for_test(&uri);
     }
 }

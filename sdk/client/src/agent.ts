@@ -1476,8 +1476,37 @@ export class SwarmAgent {
             nowSecs: opts.nowSecs,
             operation: "codemode.externalFetchAndPay",
           });
-          const res = await self.codeModeClient.externalFetch(req, signed.paymentSignature);
-          return { ...res, payment_signed: signed };
+          try {
+            const res = await self.codeModeClient.externalFetch(req, signed.paymentSignature);
+            return { ...res, payment_signed: signed };
+          } catch (postSignErr) {
+            if (postSignErr && typeof postSignErr === "object" && Object.isExtensible(postSignErr)) {
+              try {
+                (
+                  postSignErr as {
+                    payment_signed?: { amountMicroUsdc?: bigint | number };
+                  }
+                ).payment_signed = signed;
+                throw postSignErr;
+              } catch (attachErr) {
+                if (attachErr === postSignErr) throw postSignErr;
+              }
+            }
+            const wrapped = new SwarmClientError({
+              code: postSignErr instanceof SwarmClientError ? postSignErr.code : "NETWORK_ERROR",
+              operation: "codemode.externalFetchAndPay",
+              message:
+                postSignErr instanceof Error
+                  ? postSignErr.message
+                  : typeof postSignErr === "string"
+                    ? postSignErr
+                    : "Post-sign externalFetch failed",
+              status: postSignErr instanceof SwarmClientError ? postSignErr.status : undefined,
+              cause: postSignErr,
+            }) as SwarmClientError & { payment_signed?: { amountMicroUsdc?: bigint | number } };
+            wrapped.payment_signed = signed;
+            throw wrapped;
+          }
         }
       },
       mcpCall: (req, paymentSignature) =>
@@ -1504,8 +1533,37 @@ export class SwarmAgent {
             nowSecs: opts.nowSecs,
             operation: "codemode.mcpCallAndPay",
           });
-          const res = await self.codeModeClient.mcpCall(req, signed.paymentSignature);
-          return { ...res, payment_signed: signed };
+          try {
+            const res = await self.codeModeClient.mcpCall(req, signed.paymentSignature);
+            return { ...res, payment_signed: signed };
+          } catch (postSignErr) {
+            if (postSignErr && typeof postSignErr === "object" && Object.isExtensible(postSignErr)) {
+              try {
+                (
+                  postSignErr as {
+                    payment_signed?: { amountMicroUsdc?: bigint | number };
+                  }
+                ).payment_signed = signed;
+                throw postSignErr;
+              } catch (attachErr) {
+                if (attachErr === postSignErr) throw postSignErr;
+              }
+            }
+            const wrapped = new SwarmClientError({
+              code: postSignErr instanceof SwarmClientError ? postSignErr.code : "NETWORK_ERROR",
+              operation: "codemode.mcpCallAndPay",
+              message:
+                postSignErr instanceof Error
+                  ? postSignErr.message
+                  : typeof postSignErr === "string"
+                    ? postSignErr
+                    : "Post-sign mcpCall failed",
+              status: postSignErr instanceof SwarmClientError ? postSignErr.status : undefined,
+              cause: postSignErr,
+            }) as SwarmClientError & { payment_signed?: { amountMicroUsdc?: bigint | number } };
+            wrapped.payment_signed = signed;
+            throw wrapped;
+          }
         }
       },
       listMcpVendors: () => self.shillbotClient.listMcpVendors(),

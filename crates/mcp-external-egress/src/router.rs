@@ -24,7 +24,7 @@ use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use subtle::ConstantTimeEq;
@@ -592,25 +592,127 @@ struct IdempotencyCacheEntry {
     body_json: String,
     bytes_read: usize,
     provider_id: String,
+    original_cost_micro_usdc: u64,
     inserted_at: Instant,
     last_accessed: Instant,
 }
 
-enum IdempotencyLookup {
-    Miss,
+impl IdempotencyCacheEntry {
+    fn to_replay_response(&self) -> EgressCallResponse {
+        let body = RawValue::from_string(self.body_json.clone())
+            .unwrap_or_else(|_| RawValue::NULL.to_owned());
+        EgressCallResponse {
+            status: self.status,
+            body,
+            bytes_read: self.bytes_read,
+            actual_cost_micro_usdc: 0,
+            original_cost_micro_usdc: Some(self.original_cost_micro_usdc),
+            latency_ms: 0,
+            provider_id: self.provider_id.clone(),
+            idempotent_replay: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum IdempotencyInFlightOutcome {
+    Completed(EgressCallResponse),
+    Failed,
+}
+
+#[derive(Debug)]
+enum IdempotencySlot {
+    InFlight {
+        leader_id: u64,
+        request_hash: [u8; 32],
+        rx: tokio::sync::watch::Receiver<Option<IdempotencyInFlightOutcome>>,
+    },
+    Completed(IdempotencyCacheEntry),
+}
+
+enum IdempotencyAcquire {
     Hit(EgressCallResponse),
     Conflict,
+    InFlight(tokio::sync::watch::Receiver<Option<IdempotencyInFlightOutcome>>),
+    Leader(IdempotencyLeaderGuard),
 }
 
 type IdempotencyKey = (String, String, String);
 
-/// Bounded in-memory LRU/TTL idempotency cache keyed strictly by
-/// `(wallet_or_caller, provider_id, idempotency_key)` (Track 1D Bug #2).
+/// RAII guard for an in-flight idempotency leader slot.
+/// Dropping without calling [`Self::complete`] removes the `InFlight` slot (only if the same
+/// `leader_id` still occupies it) and broadcasts `Failed` so waiting followers never hang.
+struct IdempotencyLeaderGuard {
+    cache: Arc<IdempotencyCache>,
+    key: IdempotencyKey,
+    leader_id: u64,
+    request_hash: [u8; 32],
+    tx: Option<tokio::sync::watch::Sender<Option<IdempotencyInFlightOutcome>>>,
+    completed: bool,
+}
+
+impl IdempotencyLeaderGuard {
+    fn complete(
+        mut self,
+        status: u16,
+        body_json: String,
+        bytes_read: usize,
+        original_cost_micro_usdc: u64,
+    ) {
+        self.completed = true;
+        let tx = self.tx.take();
+        let now = Instant::now();
+        let entry = IdempotencyCacheEntry {
+            request_hash: self.request_hash,
+            status,
+            body_json,
+            bytes_read,
+            provider_id: self.key.1.clone(),
+            original_cost_micro_usdc,
+            inserted_at: now,
+            last_accessed: now,
+        };
+        let replay = entry.to_replay_response();
+        {
+            let mut guard = self.cache.entries.lock().unwrap_or_else(|e| e.into_inner());
+            self.cache
+                .evict_completed_if_full(&mut guard, &self.key, now);
+            guard.insert(self.key.clone(), IdempotencySlot::Completed(entry));
+        }
+        if let Some(tx) = tx {
+            let _ = tx.send(Some(IdempotencyInFlightOutcome::Completed(replay)));
+        }
+    }
+}
+
+impl Drop for IdempotencyLeaderGuard {
+    fn drop(&mut self) {
+        if !self.completed {
+            {
+                let mut guard = self.cache.entries.lock().unwrap_or_else(|e| e.into_inner());
+                let is_same_leader = matches!(
+                    guard.get(&self.key),
+                    Some(IdempotencySlot::InFlight { leader_id, .. }) if *leader_id == self.leader_id
+                );
+                if is_same_leader {
+                    guard.remove(&self.key);
+                }
+            }
+            if let Some(tx) = self.tx.take() {
+                let _ = tx.send(Some(IdempotencyInFlightOutcome::Failed));
+            }
+        }
+    }
+}
+
+/// Bounded in-memory LRU/TTL idempotency cache with atomic in-flight coalescing,
+/// keyed strictly by `(wallet_or_caller, provider_id, idempotency_key)` (Track 1D Bug #2).
 #[derive(Debug)]
 struct IdempotencyCache {
     max_entries: usize,
     ttl: Duration,
-    entries: std::sync::Mutex<HashMap<IdempotencyKey, IdempotencyCacheEntry>>,
+    next_leader_id: AtomicU64,
+    entries: std::sync::Mutex<HashMap<IdempotencyKey, IdempotencySlot>>,
 }
 
 impl IdempotencyCache {
@@ -618,17 +720,49 @@ impl IdempotencyCache {
         Self {
             max_entries: max_entries.max(1),
             ttl,
+            next_leader_id: AtomicU64::new(1),
             entries: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
-    fn lookup(
+    fn evict_completed_if_full(
         &self,
+        guard: &mut HashMap<IdempotencyKey, IdempotencySlot>,
+        incoming_key: &IdempotencyKey,
+        now: Instant,
+    ) {
+        if guard.len() >= self.max_entries && !guard.contains_key(incoming_key) {
+            guard.retain(|_, slot| match slot {
+                IdempotencySlot::Completed(e) => {
+                    now.saturating_duration_since(e.inserted_at) < self.ttl
+                }
+                IdempotencySlot::InFlight { .. } => true,
+            });
+        }
+        if guard.len() >= self.max_entries && !guard.contains_key(incoming_key) {
+            if let Some(lru_key) = guard
+                .iter()
+                .filter_map(|(k, slot)| match slot {
+                    IdempotencySlot::Completed(e) if k != incoming_key => {
+                        Some((k, e.last_accessed))
+                    }
+                    _ => None,
+                })
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&lru_key);
+            }
+        }
+    }
+
+    fn acquire(
+        self: &Arc<Self>,
         caller: &str,
         provider_id: &str,
         idempotency_key: &str,
         request_hash: [u8; 32],
-    ) -> IdempotencyLookup {
+    ) -> IdempotencyAcquire {
         let key = (
             caller.to_string(),
             provider_id.to_string(),
@@ -636,65 +770,54 @@ impl IdempotencyCache {
         );
         let now = Instant::now();
         let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(entry) = guard.get_mut(&key) else {
-            return IdempotencyLookup::Miss;
-        };
-        if now.saturating_duration_since(entry.inserted_at) >= self.ttl {
-            guard.remove(&key);
-            return IdempotencyLookup::Miss;
-        }
-        if entry.request_hash != request_hash {
-            return IdempotencyLookup::Conflict;
-        }
-        entry.last_accessed = now;
-        let body = RawValue::from_string(entry.body_json.clone())
-            .unwrap_or_else(|_| RawValue::NULL.to_owned());
-        IdempotencyLookup::Hit(EgressCallResponse {
-            status: entry.status,
-            body,
-            bytes_read: entry.bytes_read,
-            actual_cost_micro_usdc: 0,
-            latency_ms: 0,
-            provider_id: entry.provider_id.clone(),
-            idempotent_replay: true,
-        })
-    }
-
-    fn insert(
-        &self,
-        key: IdempotencyKey,
-        request_hash: [u8; 32],
-        status: u16,
-        body_json: String,
-        bytes_read: usize,
-    ) {
-        let provider_id = key.1.clone();
-        let now = Instant::now();
-        let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        if guard.len() >= self.max_entries && !guard.contains_key(&key) {
-            guard.retain(|_, v| now.saturating_duration_since(v.inserted_at) < self.ttl);
-        }
-        if guard.len() >= self.max_entries && !guard.contains_key(&key) {
-            if let Some(lru_key) = guard
-                .iter()
-                .min_by_key(|(_, v)| v.last_accessed)
-                .map(|(k, _)| k.clone())
-            {
-                guard.remove(&lru_key);
+        let mut expired = false;
+        if let Some(slot) = guard.get_mut(&key) {
+            match slot {
+                IdempotencySlot::Completed(entry) => {
+                    if now.saturating_duration_since(entry.inserted_at) >= self.ttl {
+                        expired = true;
+                    } else if entry.request_hash != request_hash {
+                        return IdempotencyAcquire::Conflict;
+                    } else {
+                        entry.last_accessed = now;
+                        return IdempotencyAcquire::Hit(entry.to_replay_response());
+                    }
+                }
+                IdempotencySlot::InFlight {
+                    request_hash: existing_hash,
+                    rx,
+                    ..
+                } => {
+                    if *existing_hash != request_hash {
+                        return IdempotencyAcquire::Conflict;
+                    }
+                    return IdempotencyAcquire::InFlight(rx.clone());
+                }
             }
         }
+        if expired {
+            guard.remove(&key);
+        }
+
+        self.evict_completed_if_full(&mut guard, &key, now);
+        let leader_id = self.next_leader_id.fetch_add(1, Ordering::Relaxed);
+        let (tx, rx) = tokio::sync::watch::channel(None);
         guard.insert(
-            key,
-            IdempotencyCacheEntry {
+            key.clone(),
+            IdempotencySlot::InFlight {
+                leader_id,
                 request_hash,
-                status,
-                body_json,
-                bytes_read,
-                provider_id,
-                inserted_at: now,
-                last_accessed: now,
+                rx,
             },
         );
+        IdempotencyAcquire::Leader(IdempotencyLeaderGuard {
+            cache: Arc::clone(self),
+            key,
+            leader_id,
+            request_hash,
+            tx: Some(tx),
+            completed: false,
+        })
     }
 }
 
@@ -949,6 +1072,10 @@ pub struct EgressCallResponse {
     pub body: Box<RawValue>,
     pub bytes_read: usize,
     pub actual_cost_micro_usdc: u64,
+    /// Original billed provider cost cached on the leader execution (populated ONLY on
+    /// `idempotent_replay: true` so gateway `#90-H2` recovery can settle unsettled replays).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_cost_micro_usdc: Option<u64>,
     pub latency_ms: u64,
     pub provider_id: String,
     /// `true` when returned from the bounded idempotency cache without re-dispatching upstream.
@@ -1317,12 +1444,24 @@ fn map_external_fetch_error(
 fn compute_idempotency_request_hash(
     method_upper: &str,
     target_url: &str,
+    headers: &[(String, String)],
     body_bytes: Option<&[u8]>,
 ) -> [u8; 32] {
+    let mut normalized_headers: BTreeMap<String, String> = BTreeMap::new();
+    for (k, v) in headers {
+        normalized_headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+    }
     let mut hasher = Sha256::new();
     hasher.update(method_upper.as_bytes());
     hasher.update(b"\n");
     hasher.update(target_url.as_bytes());
+    hasher.update(b"\n");
+    for (k, v) in &normalized_headers {
+        hasher.update((k.len() as u64).to_be_bytes());
+        hasher.update(k.as_bytes());
+        hasher.update((v.len() as u64).to_be_bytes());
+        hasher.update(v.as_bytes());
+    }
     hasher.update(b"\n");
     if let Some(bytes) = body_bytes {
         hasher.update(bytes);
@@ -1707,26 +1846,29 @@ async fn egress_call_handler(
         }
     }
 
-    // 7b. Idempotency cache lookup (Track 1D Bug #2): replay cached response without
-    //     re-dispatching upstream or charging a second time, strictly scoped per caller.
+    // 7b. Idempotency cache & in-flight coalescing (Track 1D Bug #2 / Wave 3):
+    //     atomically deduplicate concurrent identical requests BEFORE upstream dispatch so
+    //     only one leader hits upstream and waiting followers receive a $0 idempotent replay.
     let request_hash = idempotency_key.as_ref().map(|_| {
         compute_idempotency_request_hash(
             &method_upper,
             target_url.as_str(),
+            &safe_caller_headers,
             request_body_bytes.as_deref(),
         )
     });
+    let mut idempotency_guard: Option<IdempotencyLeaderGuard> = None;
     if let (Some(ref idem_key), Some(hash)) = (&idempotency_key, request_hash) {
-        match state.idempotency_cache.lookup(
+        match state.idempotency_cache.acquire(
             &caller_scope,
             &provider.spec.provider_id,
             idem_key,
             hash,
         ) {
-            IdempotencyLookup::Hit(cached) => {
+            IdempotencyAcquire::Hit(cached) => {
                 return (StatusCode::OK, Json(cached)).into_response();
             }
-            IdempotencyLookup::Conflict => {
+            IdempotencyAcquire::Conflict => {
                 return error_response(
                     StatusCode::CONFLICT,
                     "idempotency_conflict",
@@ -1734,7 +1876,32 @@ async fn egress_call_handler(
                     false,
                 );
             }
-            IdempotencyLookup::Miss => {}
+            IdempotencyAcquire::InFlight(mut rx) => {
+                let waited = rx
+                    .wait_for(|v| v.is_some())
+                    .await
+                    .ok()
+                    .and_then(|v| v.clone());
+                let outcome = waited.or_else(|| rx.borrow().clone());
+                return match outcome {
+                    Some(IdempotencyInFlightOutcome::Completed(cached)) => {
+                        (StatusCode::OK, Json(cached)).into_response()
+                    }
+                    Some(IdempotencyInFlightOutcome::Failed) | None => {
+                        error_response_with_dispatch(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            "idempotency_leader_failed",
+                            "in-flight idempotent leader request did not complete; safe to retry",
+                            true,
+                            false,
+                            Some(0),
+                        )
+                    }
+                };
+            }
+            IdempotencyAcquire::Leader(guard) => {
+                idempotency_guard = Some(guard);
+            }
         }
     }
 
@@ -1865,17 +2032,12 @@ async fn egress_call_handler(
     let redacted_body = redact_secrets_bytes(resp.body, &active_secrets);
     let body = bytes_to_raw_json_body(redacted_body);
 
-    if let (Some(ref idem_key), Some(hash)) = (&idempotency_key, request_hash) {
-        state.idempotency_cache.insert(
-            (
-                caller_scope,
-                provider.spec.provider_id.clone(),
-                idem_key.clone(),
-            ),
-            hash,
+    if let Some(guard) = idempotency_guard.take() {
+        guard.complete(
             resp.status,
             body.get().to_string(),
             bytes_read,
+            effective_cost_micro_usdc,
         );
     }
 
@@ -1886,10 +2048,60 @@ async fn egress_call_handler(
             body,
             bytes_read,
             actual_cost_micro_usdc: effective_cost_micro_usdc,
+            original_cost_micro_usdc: None,
             latency_ms,
             provider_id: provider.spec.provider_id.clone(),
             idempotent_replay: false,
         }),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod router_hash_tests {
+    use super::compute_idempotency_request_hash;
+
+    #[test]
+    fn compute_idempotency_request_hash_normalizes_header_case_and_whitespace() {
+        let h_a = vec![
+            ("Accept".to_string(), " application/json ".to_string()),
+            ("X-Custom".to_string(), "v1".to_string()),
+        ];
+        let h_b = vec![
+            ("x-custom".to_string(), " v1 ".to_string()),
+            ("accept".to_string(), "application/json".to_string()),
+        ];
+        let h_diff = vec![
+            ("accept".to_string(), "text/plain".to_string()),
+            ("x-custom".to_string(), "v1".to_string()),
+        ];
+
+        let digest_a = compute_idempotency_request_hash(
+            "POST",
+            "https://api.example.com/search",
+            &h_a,
+            Some(br#"{"q":"lean"}"#),
+        );
+        let digest_b = compute_idempotency_request_hash(
+            "POST",
+            "https://api.example.com/search",
+            &h_b,
+            Some(br#"{"q":"lean"}"#),
+        );
+        let digest_diff = compute_idempotency_request_hash(
+            "POST",
+            "https://api.example.com/search",
+            &h_diff,
+            Some(br#"{"q":"lean"}"#),
+        );
+
+        assert_eq!(
+            digest_a, digest_b,
+            "case-differing and whitespace-padded headers must produce identical egress request hashes"
+        );
+        assert_ne!(
+            digest_a, digest_diff,
+            "distinct header values must diverge in egress request hash"
+        );
+    }
 }

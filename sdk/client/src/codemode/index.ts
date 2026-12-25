@@ -59,6 +59,8 @@ export {
   buildLocalCodeModePrintConfig,
   formatCodeModeReportLine,
   serveLocalCodeModeStdio,
+  type LocalCodeModePaidExecutorContext,
+  type LocalCodeModePaidStepResult,
   type LocalCodeModeStdioOptions,
 } from "./mcp-stdio.js";
 
@@ -502,7 +504,12 @@ export function createCodeModeToolMap(
   const allowMutations = opts.allowMutations === true;
   const allowSpend = opts.allowSpend === true;
   const executeSigned = opts.executeSigned === true;
-  const maxCalls = opts.maxCalls;
+  const maxCalls =
+    opts.maxCalls === undefined
+      ? undefined
+      : typeof opts.maxCalls === "number" && Number.isFinite(opts.maxCalls) && opts.maxCalls >= 0
+        ? Math.trunc(opts.maxCalls)
+        : 0;
   const network = bundle.network ?? "mainnet";
 
   const bindings = new Map<string, InternalBinding>();
@@ -1983,8 +1990,34 @@ export class CodeModeClient {
         err.paymentRequired,
         "codemode.externalFetchAndPay",
       );
-      const res = await this.externalFetch(request, signed.paymentSignature);
-      return { ...res, payment_signed: signed };
+      try {
+        const res = await this.externalFetch(request, signed.paymentSignature);
+        return { ...res, payment_signed: signed };
+      } catch (postSignErr) {
+        if (postSignErr && typeof postSignErr === "object" && Object.isExtensible(postSignErr)) {
+          try {
+            (postSignErr as { payment_signed?: CodeModeSignedPaymentResult }).payment_signed =
+              signed;
+            throw postSignErr;
+          } catch (attachErr) {
+            if (attachErr === postSignErr) throw postSignErr;
+          }
+        }
+        const wrapped = new SwarmClientError({
+          code: postSignErr instanceof SwarmClientError ? postSignErr.code : "NETWORK_ERROR",
+          operation: "codemode.externalFetchAndPay",
+          message:
+            postSignErr instanceof Error
+              ? postSignErr.message
+              : typeof postSignErr === "string"
+                ? postSignErr
+                : "Post-sign externalFetch failed",
+          status: postSignErr instanceof SwarmClientError ? postSignErr.status : undefined,
+          cause: postSignErr,
+        }) as SwarmClientError & { payment_signed?: CodeModeSignedPaymentResult };
+        wrapped.payment_signed = signed;
+        throw wrapped;
+      }
     }
   }
 
@@ -2055,8 +2088,34 @@ export class CodeModeClient {
         err.paymentRequired,
         "codemode.mcpCallAndPay",
       );
-      const res = await this.mcpCall(request, signed.paymentSignature);
-      return { ...res, payment_signed: signed };
+      try {
+        const res = await this.mcpCall(request, signed.paymentSignature);
+        return { ...res, payment_signed: signed };
+      } catch (postSignErr) {
+        if (postSignErr && typeof postSignErr === "object" && Object.isExtensible(postSignErr)) {
+          try {
+            (postSignErr as { payment_signed?: CodeModeSignedPaymentResult }).payment_signed =
+              signed;
+            throw postSignErr;
+          } catch (attachErr) {
+            if (attachErr === postSignErr) throw postSignErr;
+          }
+        }
+        const wrapped = new SwarmClientError({
+          code: postSignErr instanceof SwarmClientError ? postSignErr.code : "NETWORK_ERROR",
+          operation: "codemode.mcpCallAndPay",
+          message:
+            postSignErr instanceof Error
+              ? postSignErr.message
+              : typeof postSignErr === "string"
+                ? postSignErr
+                : "Post-sign mcpCall failed",
+          status: postSignErr instanceof SwarmClientError ? postSignErr.status : undefined,
+          cause: postSignErr,
+        }) as SwarmClientError & { payment_signed?: CodeModeSignedPaymentResult };
+        wrapped.payment_signed = signed;
+        throw wrapped;
+      }
     }
   }
 }

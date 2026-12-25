@@ -1769,8 +1769,9 @@ mod auth_tests {
             .unwrap_err();
         assert_eq!(err.0, StatusCode::UNAUTHORIZED);
 
-        // Expired timestamp (>60s old) & far-future (>60s ahead) -> 401
-        for skewed_ts in [now.saturating_sub(61), now.saturating_add(61)] {
+        // Expired timestamp (>60s old) & far-future (>60s ahead) -> 401.
+        // Use +/-65s so a 1s wall-clock rollover between `now` and `verify_request` cannot flake.
+        for skewed_ts in [now.saturating_sub(65), now.saturating_add(65)] {
             let mut skewed_headers = HeaderMap::new();
             crate::auth::attach_signature_headers(
                 &mut skewed_headers,

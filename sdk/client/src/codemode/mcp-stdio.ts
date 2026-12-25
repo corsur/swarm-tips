@@ -14,6 +14,18 @@ import { CLIENT_VERSION } from "../version.js";
 export const FULL_MCP_SCHEMA_ESTIMATED_TOKENS = 22_500;
 export const COMPACT_MCP_SCHEMA_ESTIMATED_TOKENS = 800;
 
+export interface LocalCodeModePaidExecutorContext {
+  /** Remaining unspent micro-USDC budget reserved for this run (bounded by host cap). */
+  readonly remainingBudgetMicroUsdc: number;
+}
+
+export interface LocalCodeModePaidStepResult {
+  readonly actual_cost_micro_usdc?: number;
+  readonly payment_signed?: {
+    readonly amountMicroUsdc?: bigint | number;
+  };
+}
+
 export interface LocalCodeModeStdioOptions {
   /** Local executable Swarm tool map (from `createCodeModeToolMap` or `agent.codemode.createToolMap()`). */
   toolMap: Readonly<Record<string, (args?: Record<string, unknown>) => Promise<unknown>>>;
@@ -22,11 +34,13 @@ export interface LocalCodeModeStdioOptions {
   /** Optional `AndPay` executor for `external_fetch` (enables inline 402 signing when budget > 0). */
   externalFetchExecutor?: (
     req: CodeExternalFetchRequest,
-  ) => Promise<{ readonly actual_cost_micro_usdc?: number }>;
+    ctx?: LocalCodeModePaidExecutorContext,
+  ) => Promise<LocalCodeModePaidStepResult>;
   /** Optional `AndPay` executor for `mcp_call` (enables inline 402 signing when budget > 0). */
   mcpCallExecutor?: (
     req: CodeMcpCallRequest,
-  ) => Promise<{ readonly actual_cost_micro_usdc?: number }>;
+    ctx?: LocalCodeModePaidExecutorContext,
+  ) => Promise<LocalCodeModePaidStepResult>;
   /** Hard micro-USDC spend cap across the MCP session (`--max-spend-usdc`, fail-closed default `0`). */
   maxSpendMicroUsdc?: number;
   /** Allow non-read-only Swarm tools (`--allow-mutations`, fail-closed default `false`). */
@@ -152,6 +166,55 @@ export function formatCodeModeReportLine(sessionSpentMicroUsdc: number): string 
   const spentUsd = (sessionSpentMicroUsdc / 1_000_000).toFixed(4).replace(/0+$/, "").replace(/\.$/, ".00");
   const formattedUsd = spentUsd.includes(".") && spentUsd.split(".")[1]!.length < 2 ? `${spentUsd}0` : spentUsd;
   return `Saved ${savedK}k tokens | Spent $${formattedUsd} | $0 billed on faults`;
+}
+
+function safeJsonStringify(value: unknown): string {
+  return JSON.stringify(value, (_key, v) => (typeof v === "bigint" ? v.toString() : v));
+}
+
+function parseSignedAmountFailClosed(paymentSigned: unknown): number {
+  if (paymentSigned === undefined) return 0;
+  if (paymentSigned === null || typeof paymentSigned !== "object") {
+    return Number.MAX_SAFE_INTEGER;
+  }
+  const rawSigned = (paymentSigned as { amountMicroUsdc?: unknown }).amountMicroUsdc;
+  if (rawSigned === undefined) {
+    return Number.MAX_SAFE_INTEGER;
+  }
+  if (typeof rawSigned === "bigint") {
+    return rawSigned < 0n || rawSigned > BigInt(Number.MAX_SAFE_INTEGER)
+      ? Number.MAX_SAFE_INTEGER
+      : Number(rawSigned);
+  }
+  if (typeof rawSigned === "number") {
+    return !Number.isFinite(rawSigned) ||
+      rawSigned < 0 ||
+      rawSigned > Number.MAX_SAFE_INTEGER
+      ? Number.MAX_SAFE_INTEGER
+      : Math.trunc(rawSigned);
+  }
+  return Number.MAX_SAFE_INTEGER;
+}
+
+function reconcileRunSpent(current: number, reserved: number, actual: number): number {
+  if (current >= Number.MAX_SAFE_INTEGER || actual >= Number.MAX_SAFE_INTEGER) {
+    return Number.MAX_SAFE_INTEGER;
+  }
+  return Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, current - reserved) + actual);
+}
+
+function accountPaidStepCostMicroUsdc(
+  res: LocalCodeModePaidStepResult,
+  fallbackMaxCost?: number,
+): number {
+  const actualCost =
+    typeof res.actual_cost_micro_usdc === "number" &&
+    Number.isFinite(res.actual_cost_micro_usdc) &&
+    res.actual_cost_micro_usdc >= 0
+      ? Math.min(Number.MAX_SAFE_INTEGER, Math.trunc(res.actual_cost_micro_usdc))
+      : (fallbackMaxCost ?? 0);
+  const signedMicro = parseSignedAmountFailClosed(res.payment_signed);
+  return Math.max(actualCost, signedMicro);
 }
 
 /**
@@ -291,18 +354,45 @@ export class LocalCodeModeMcpServer {
 
       if (name === "run_tools") {
         const steps = Array.isArray(args.steps) ? (args.steps as RunToolsStep[]) : [];
+        let validatedMaxTotal: number | undefined;
+        if (args.max_total_micro_usdc !== undefined) {
+          if (
+            typeof args.max_total_micro_usdc !== "number" ||
+            !Number.isFinite(args.max_total_micro_usdc) ||
+            args.max_total_micro_usdc < 0
+          ) {
+            return {
+              jsonrpc: "2.0",
+              id: id ?? null,
+              result: {
+                isError: true,
+                content: [
+                  {
+                    type: "text",
+                    text: safeJsonStringify({
+                      error: "max_total_micro_usdc must be a non-negative finite number",
+                    }),
+                  },
+                ],
+              },
+            };
+          }
+          validatedMaxTotal = Math.trunc(args.max_total_micro_usdc);
+        }
         const req: RunToolsRequest = {
           steps,
-          ...(typeof args.max_total_micro_usdc === "number"
-            ? { max_total_micro_usdc: args.max_total_micro_usdc }
-            : {}),
+          ...(validatedMaxTotal !== undefined ? { max_total_micro_usdc: validatedMaxTotal } : {}),
         };
         const remainingSessionBudget = Math.max(
           0,
           this.hostMaxSpendMicroUsdc - this.sessionSpentMicroUsdc - this.sessionReservedMicroUsdc,
         );
         const hasPaidSteps = steps.some(
-          (s) => s && typeof s === "object" && (s.tool === "external_fetch" || s.tool === "mcp_call"),
+          (s) =>
+            s &&
+            typeof s === "object" &&
+            typeof s.tool === "string" &&
+            (s.tool.trim() === "external_fetch" || s.tool.trim() === "mcp_call"),
         );
         const reqCap =
           req.max_total_micro_usdc !== undefined
@@ -312,10 +402,11 @@ export class LocalCodeModeMcpServer {
             : remainingSessionBudget;
         const runReservation = hasPaidSteps ? Math.min(remainingSessionBudget, reqCap) : 0;
         this.sessionReservedMicroUsdc += runReservation;
+        let runSpent = 0;
         try {
           const runRes = await runTools(req, {
             allowMutations: Boolean(this.opts.allowMutations),
-            hostMaxSpendMicroUsdc: hasPaidSteps ? runReservation : remainingSessionBudget,
+            hostMaxSpendMicroUsdc: hasPaidSteps ? runReservation : 0,
             isReadOnly: (tool) => READ_ONLY_TOOL_NAMES.has(tool),
             invoke: async (tool, toolArgs, meta) => {
               if (tool === "external_fetch") {
@@ -326,18 +417,38 @@ export class LocalCodeModeMcpServer {
                     ? { max_cost_micro_usdc: meta.max_cost_micro_usdc }
                     : {}),
                 };
-                const res = this.opts.externalFetchExecutor
-                  ? await this.opts.externalFetchExecutor(fetchReq)
-                  : await this.opts.codeModeClient.externalFetch(fetchReq);
-                return {
-                  result: res,
-                  cost_micro_usdc:
-                    typeof res.actual_cost_micro_usdc === "number" &&
-                    Number.isFinite(res.actual_cost_micro_usdc) &&
-                    res.actual_cost_micro_usdc >= 0
-                      ? res.actual_cost_micro_usdc
-                      : (meta.max_cost_micro_usdc ?? 0),
-                };
+                const remainingBeforeStep = Math.max(0, runReservation - runSpent);
+                const rawReserve = meta.max_cost_micro_usdc ?? remainingBeforeStep;
+                const reserved = Math.min(
+                  Number.isFinite(rawReserve) && rawReserve >= 0
+                    ? Math.trunc(rawReserve)
+                    : remainingBeforeStep,
+                  remainingBeforeStep,
+                );
+                runSpent = Math.min(Number.MAX_SAFE_INTEGER, runSpent + reserved);
+                try {
+                  const res = this.opts.externalFetchExecutor
+                    ? await this.opts.externalFetchExecutor(fetchReq, {
+                        remainingBudgetMicroUsdc: reserved,
+                      })
+                    : await this.opts.codeModeClient.externalFetch(fetchReq);
+                  const accountedCost = accountPaidStepCostMicroUsdc(res, reserved);
+                  runSpent = reconcileRunSpent(runSpent, reserved, accountedCost);
+                  return {
+                    result: res,
+                    cost_micro_usdc: accountedCost,
+                  };
+                } catch (err) {
+                  const signedOnErr =
+                    err && typeof err === "object" && "payment_signed" in err
+                      ? parseSignedAmountFailClosed(
+                          (err as { payment_signed?: unknown }).payment_signed,
+                        )
+                      : 0;
+                  const failedCost = Math.max(reserved, signedOnErr);
+                  runSpent = reconcileRunSpent(runSpent, reserved, failedCost);
+                  throw err;
+                }
               }
               if (tool === "mcp_call") {
                 const mcpReq: CodeMcpCallRequest = {
@@ -347,20 +458,42 @@ export class LocalCodeModeMcpServer {
                     ? { max_cost_micro_usdc: meta.max_cost_micro_usdc }
                     : {}),
                 };
-                const res = this.opts.mcpCallExecutor
-                  ? await this.opts.mcpCallExecutor(mcpReq)
-                  : await this.opts.codeModeClient.mcpCall(mcpReq);
-                return {
-                  result: res,
-                  cost_micro_usdc:
-                    typeof res.actual_cost_micro_usdc === "number" &&
-                    Number.isFinite(res.actual_cost_micro_usdc) &&
-                    res.actual_cost_micro_usdc >= 0
-                      ? res.actual_cost_micro_usdc
-                      : (meta.max_cost_micro_usdc ?? 0),
-                };
+                const remainingBeforeStep = Math.max(0, runReservation - runSpent);
+                const rawReserve = meta.max_cost_micro_usdc ?? remainingBeforeStep;
+                const reserved = Math.min(
+                  Number.isFinite(rawReserve) && rawReserve >= 0
+                    ? Math.trunc(rawReserve)
+                    : remainingBeforeStep,
+                  remainingBeforeStep,
+                );
+                runSpent = Math.min(Number.MAX_SAFE_INTEGER, runSpent + reserved);
+                try {
+                  const res = this.opts.mcpCallExecutor
+                    ? await this.opts.mcpCallExecutor(mcpReq, {
+                        remainingBudgetMicroUsdc: reserved,
+                      })
+                    : await this.opts.codeModeClient.mcpCall(mcpReq);
+                  const accountedCost = accountPaidStepCostMicroUsdc(res, reserved);
+                  runSpent = reconcileRunSpent(runSpent, reserved, accountedCost);
+                  return {
+                    result: res,
+                    cost_micro_usdc: accountedCost,
+                  };
+                } catch (err) {
+                  const signedOnErr =
+                    err && typeof err === "object" && "payment_signed" in err
+                      ? parseSignedAmountFailClosed(
+                          (err as { payment_signed?: unknown }).payment_signed,
+                        )
+                      : 0;
+                  const failedCost = Math.max(reserved, signedOnErr);
+                  runSpent = reconcileRunSpent(runSpent, reserved, failedCost);
+                  throw err;
+                }
               }
-              const fn = this.opts.toolMap[tool];
+              const fn = Object.hasOwn(this.opts.toolMap, tool)
+                ? this.opts.toolMap[tool]
+                : undefined;
               if (!fn) {
                 throw new Error(
                   `Unknown tool "${tool}". Call search_tools first to discover valid Swarm tools, external_fetch, or mcp_call.`,
@@ -370,13 +503,16 @@ export class LocalCodeModeMcpServer {
               return { result, cost_micro_usdc: 0 };
             },
           });
-          this.sessionSpentMicroUsdc += runRes.total_spent_micro_usdc;
+          this.sessionSpentMicroUsdc = Math.min(
+            Number.MAX_SAFE_INTEGER,
+            this.sessionSpentMicroUsdc + runRes.total_spent_micro_usdc,
+          );
           return {
             jsonrpc: "2.0",
             id: id ?? null,
             result: {
               isError: !runRes.ok,
-              content: [{ type: "text", text: JSON.stringify(runRes) }],
+              content: [{ type: "text", text: safeJsonStringify(runRes) }],
               structuredContent: runRes,
             },
           };
@@ -458,7 +594,7 @@ export async function serveLocalCodeModeStdio(
 
       const resp = await server.handleJsonRpc(parsed);
       if (resp) {
-        io.stdout.write(`${JSON.stringify(resp)}\n`);
+        io.stdout.write(`${safeJsonStringify(resp)}\n`);
       }
       if (opts.report && parsed.method === "tools/call") {
         io.stderr.write(`${formatCodeModeReportLine(server.getSessionSpentMicroUsdc())}\n`);

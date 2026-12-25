@@ -535,6 +535,7 @@ const CODEMODE_SHILLBOT_CLIENT_TOOLS = new Set([
   "shillbot_dm_subcontract",
   "shillbot_list_pending_approval",
   "shillbot_approve_task",
+  "shillbot_reject_task",
 ]);
 
 const CODEMODE_FREE_GAME_TOOLS = new Set([

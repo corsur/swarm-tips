@@ -255,6 +255,26 @@ describe("Pure-HTTP createCodeModeToolMap safety, budgets & tracing", () => {
     expect(toolMap.getTrace().every((t) => t.ok && t.permission === "read")).toBe(true);
   });
 
+  it("fails closed on NaN, non-finite, or negative maxCalls in createCodeModeToolMap", async () => {
+    const mockFetch = vi.fn(
+      async () =>
+        new Response(JSON.stringify({ agents: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+    );
+    const swarm = new SwarmClient({ baseUrl: "https://mcp.swarm.tips", fetch: mockFetch });
+
+    for (const badMax of [Number.NaN, -1, -5, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+      const map = createCodeModeToolMap({ swarm }, { maxCalls: badMax });
+      await expect(map.call("agent_reputation_leaderboard", { limit: 5 })).rejects.toMatchObject({
+        name: "SwarmClientError",
+        errorCode: "call_budget_exceeded",
+      });
+    }
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
   it("allows opted-in host-side signing via SwarmAgent.codemode only when allowMutations & executeSigned are true", async () => {
     const agent = new SwarmAgent({
       fetch: vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 200 })) as typeof fetch,

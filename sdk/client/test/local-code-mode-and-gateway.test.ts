@@ -607,4 +607,764 @@ describe("LocalCodeModeMcpServer, stdio --report, --print-config & AndPay", () =
     expect((postedDryRunBody?.tools as Array<{ name: string }>)[0]?.name).toBe("suggest_tactic");
     expect(JSON.parse(vendorOut.join("")).dry_run).toBe(true);
   });
+
+  it("trims whitespace-padded paid tool names and caps concurrent run_tools RPCs to maxSpendMicroUsdc", async () => {
+    const client = new CodeModeClient({
+      baseUrl: "https://mcp.swarm.tips",
+      fetch: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    });
+    let mcpCalls = 0;
+    let fetchCalls = 0;
+    const server = new LocalCodeModeMcpServer({
+      toolMap: {},
+      codeModeClient: client,
+      maxSpendMicroUsdc: 10_000,
+      mcpCallExecutor: async () => {
+        mcpCalls += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        return { actual_cost_micro_usdc: 10_000 };
+      },
+      externalFetchExecutor: async () => {
+        fetchCalls += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        return { actual_cost_micro_usdc: 10_000 };
+      },
+    });
+
+    const paddedMcpRpc = (id: number) => ({
+      jsonrpc: "2.0",
+      id,
+      method: "tools/call",
+      params: {
+        name: "run_tools",
+        arguments: {
+          max_total_micro_usdc: 10_000,
+          steps: [
+            {
+              id: `pad_mcp_${id}`,
+              tool: " mcp_call ",
+              args: { vendor_id: "lean-oracle", tool_name: "suggest_tactic", arguments: {} },
+              max_cost_micro_usdc: 10_000,
+            },
+          ],
+        },
+      },
+    });
+    const paddedFetchRpc = (id: number) => ({
+      jsonrpc: "2.0",
+      id,
+      method: "tools/call",
+      params: {
+        name: "run_tools",
+        arguments: {
+          max_total_micro_usdc: 10_000,
+          steps: [
+            {
+              id: `pad_ext_${id}`,
+              tool: " external_fetch ",
+              args: { provider_id: "arxiv_api", method: "GET", path: "/api/query" },
+              max_cost_micro_usdc: 10_000,
+            },
+          ],
+        },
+      },
+    });
+
+    const responses = await Promise.all([
+      server.handleJsonRpc(paddedMcpRpc(1)),
+      server.handleJsonRpc(paddedMcpRpc(2)),
+      server.handleJsonRpc(paddedFetchRpc(3)),
+      server.handleJsonRpc(paddedFetchRpc(4)),
+    ]);
+
+    expect(mcpCalls + fetchCalls).toBe(1);
+    expect(server.getSessionSpentMicroUsdc()).toBe(10_000);
+    const okCount = responses.filter(
+      (r) => !(r?.result as { isError?: boolean } | undefined)?.isError,
+    ).length;
+    expect(okCount).toBe(1);
+  });
+
+  it("accounts inline-402 rail surcharge from payment_signed.amountMicroUsdc in LocalCodeModeMcpServer", async () => {
+    const client = new CodeModeClient({
+      baseUrl: "https://mcp.swarm.tips",
+      fetch: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    });
+    const server = new LocalCodeModeMcpServer({
+      toolMap: {},
+      codeModeClient: client,
+      maxSpendMicroUsdc: 20_000,
+      mcpCallExecutor: async () => ({
+        actual_cost_micro_usdc: 10_000,
+        payment_signed: { amountMicroUsdc: 11_500n },
+      }),
+    });
+
+    const res1 = await server.handleJsonRpc({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "run_tools",
+        arguments: {
+          steps: [
+            {
+              id: "inline1",
+              tool: "mcp_call",
+              args: { vendor_id: "lean-oracle", tool_name: "suggest_tactic", arguments: {} },
+              max_cost_micro_usdc: 12_000,
+            },
+          ],
+        },
+      },
+    });
+    const struct1 = (res1?.result as Record<string, unknown>)?.structuredContent as {
+      ok: boolean;
+      total_spent_micro_usdc: number;
+    };
+    expect(struct1.ok).toBe(true);
+    expect(struct1.total_spent_micro_usdc).toBe(11_500);
+    expect(server.getSessionSpentMicroUsdc()).toBe(11_500);
+
+    // Remaining session budget is 20_000 - 11_500 = 8_500, so a second 10_000 step MUST fail closed!
+    const res2 = await server.handleJsonRpc({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: {
+        name: "run_tools",
+        arguments: {
+          steps: [
+            {
+              id: "inline2",
+              tool: "mcp_call",
+              args: { vendor_id: "lean-oracle", tool_name: "suggest_tactic", arguments: {} },
+              max_cost_micro_usdc: 10_000,
+            },
+          ],
+        },
+      },
+    });
+    expect((res2?.result as { isError?: boolean })?.isError).toBe(true);
+    expect(server.getSessionSpentMicroUsdc()).toBe(11_500);
+  });
+
+  it("wires executable Swarm tools cleanly in `swarm mcp --code` via toolMap.toCallableRecord()", async () => {
+    const outLines: string[] = [];
+    const reqLine =
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 42,
+        method: "tools/call",
+        params: {
+          name: "run_tools",
+          arguments: {
+            steps: [
+              {
+                id: "lb",
+                tool: "agent_reputation_leaderboard",
+                args: { limit: 5 },
+              },
+            ],
+          },
+        },
+      }) + "\n";
+
+    const exitCode = await runSwarmCli(["mcp", "--code"], {
+      env: {},
+      stdinStream: (async function* () {
+        yield reqLine;
+      })(),
+      stdout: {
+        isTTY: false,
+        write: (s) => {
+          outLines.push(s);
+          return true;
+        },
+      },
+      stderr: { write: () => true },
+      fetch: async (input) => {
+        const url = String(input);
+        expect(url).toContain("/internal/reputation/leaderboard");
+        return new Response(
+          JSON.stringify({
+            agents: [
+              {
+                wallet: "2qu3Do8dcjinFv2grmfcptWzxLYrvZFPMXM2jKbLiRr2",
+                eigentrust_score: 0.123,
+                rank: 1,
+                rank_normalized: 1.0,
+                settlements_received: 7,
+                settlements_paid: 0,
+                bug_bounties_received: 2,
+                counterparty_count: 1,
+                computed_at: "2026-12-24T00:00:00Z",
+              },
+            ],
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+
+    expect(exitCode).toBe(0);
+    expect(outLines.length).toBe(1);
+    const parsed = JSON.parse(outLines[0]!) as {
+      id: number;
+      result: {
+        isError: boolean;
+        structuredContent: {
+          ok: boolean;
+          steps: Array<{
+            id: string;
+            ok: boolean;
+            result?: { count: number; agents: Array<{ wallet: string }> };
+            error?: string;
+          }>;
+        };
+      };
+    };
+    expect(parsed.id).toBe(42);
+    expect(parsed.result.isError).toBe(false);
+    expect(parsed.result.structuredContent.ok).toBe(true);
+    expect(parsed.result.structuredContent.steps[0]?.ok).toBe(true);
+    expect(parsed.result.structuredContent.steps[0]?.result?.count).toBe(1);
+    expect(parsed.result.structuredContent.steps[0]?.result?.agents[0]?.wallet).toBe(
+      "2qu3Do8dcjinFv2grmfcptWzxLYrvZFPMXM2jKbLiRr2",
+    );
+  });
+
+  it("#90-M1/#90-L1/#90-H5: blocks prototype lookups, rejects non-number max_total_micro_usdc, bounds string expansion, and fails closed on BigInt overflow", async () => {
+    const client = new CodeModeClient({
+      baseUrl: "https://mcp.swarm.tips",
+      fetch: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    });
+    const server = new LocalCodeModeMcpServer({
+      toolMap: {},
+      codeModeClient: client,
+      allowMutations: true,
+      maxSpendMicroUsdc: 50_000,
+    });
+
+    // 1. #90-M1: Object.prototype properties (`toString`, `constructor`, `__proto__`) MUST NOT resolve on toolMap.
+    for (const protoTool of ["toString", "constructor", "__proto__"]) {
+      const resp = await server.handleJsonRpc({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "run_tools",
+          arguments: { steps: [{ id: "p", tool: protoTool }] },
+        },
+      });
+      const sc = (resp?.result as Record<string, unknown>)?.structuredContent as {
+        ok: boolean;
+        steps: Array<{ ok: boolean; error?: string }>;
+      };
+      expect(sc.ok).toBe(false);
+      expect(sc.steps[0]?.error).toContain("Unknown tool");
+    }
+
+    // 2. #90-M1: Forbidden prototype segments blocked in $steps interpolation & pick projections.
+    const protoDagRes = await runTools(
+      {
+        steps: [
+          {
+            id: "s1",
+            tool: "read_one",
+            pick: ["safe", "toString", "constructor", "__proto__"],
+          },
+          {
+            id: "s2",
+            tool: "read_two",
+            depends_on: ["s1"],
+            args: { x: "$steps.s1.result.constructor" },
+            on_error: "continue",
+          },
+          {
+            id: "s3",
+            tool: "read_two",
+            depends_on: ["s1"],
+            args: { x: "$steps.s1.result.__proto__.polluted" },
+            on_error: "continue",
+          },
+        ],
+      },
+      {
+        isReadOnly: () => true,
+        invoke: async () => ({ result: { safe: "ok" } }),
+      },
+    );
+    expect(protoDagRes.steps[0]?.ok).toBe(true);
+    expect(protoDagRes.steps[0]?.result).toEqual({ safe: "ok" });
+    expect(protoDagRes.steps[1]?.ok).toBe(false);
+    expect(protoDagRes.steps[1]?.error).toContain("Forbidden prototype path segment");
+    expect(protoDagRes.steps[2]?.ok).toBe(false);
+    expect(protoDagRes.steps[2]?.error).toContain("Forbidden prototype path segment");
+
+    // 3. #90-L1: String/non-finite/negative max_total_micro_usdc fails closed (never widens to remainingSessionBudget).
+    let paidInvoked = 0;
+    const strictCapServer = new LocalCodeModeMcpServer({
+      toolMap: {},
+      codeModeClient: client,
+      maxSpendMicroUsdc: 50_000,
+      mcpCallExecutor: async () => {
+        paidInvoked += 1;
+        return { actual_cost_micro_usdc: 10_000 };
+      },
+    });
+    for (const badCap of ["1000", -1, Number.NaN, Number.POSITIVE_INFINITY, null]) {
+      const resp = await strictCapServer.handleJsonRpc({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "run_tools",
+          arguments: {
+            max_total_micro_usdc: badCap,
+            steps: [{ id: "m1", tool: "mcp_call", max_cost_micro_usdc: 10_000 }],
+          },
+        },
+      });
+      expect((resp?.result as { isError?: boolean })?.isError).toBe(true);
+    }
+    expect(paidInvoked).toBe(0);
+
+    // 4. #90-L1: Exponential string doubling via chained ${$steps.<id>.result} fails cleanly at 256 KiB cap.
+    const bigSeed = "A".repeat(40_000);
+    const bombRes = await runTools(
+      {
+        steps: [
+          { id: "s1", tool: "seed" },
+          {
+            id: "s2",
+            tool: "echo",
+            depends_on: ["s1"],
+            args: {
+              // 8 * 40_000 = 320_000 bytes > 262_144 (256 KiB) per-string cap!
+              payload:
+                "${$steps.s1.result}${$steps.s1.result}${$steps.s1.result}${$steps.s1.result}${$steps.s1.result}${$steps.s1.result}${$steps.s1.result}${$steps.s1.result}",
+            },
+          },
+        ],
+      },
+      {
+        isReadOnly: () => true,
+        invoke: async (tool, args) =>
+          tool === "seed" ? { result: bigSeed } : { result: args.payload },
+      },
+    );
+    expect(bombRes.ok).toBe(false);
+    expect(bombRes.steps[1]?.ok).toBe(false);
+    expect(bombRes.steps[1]?.error).toContain("262144");
+
+    // 5. #90-H5: BigInt overflow (> MAX_SAFE_INTEGER) or negative signed amount fails closed,
+    //    exhausting remaining session budget so follow-up paid calls are blocked.
+    let overflowCalls = 0;
+    const overflowServer = new LocalCodeModeMcpServer({
+      toolMap: {},
+      codeModeClient: client,
+      maxSpendMicroUsdc: 50_000,
+      mcpCallExecutor: async () => {
+        overflowCalls += 1;
+        return {
+          actual_cost_micro_usdc: 10_000,
+          payment_signed: { amountMicroUsdc: BigInt(Number.MAX_SAFE_INTEGER) + 123n },
+        };
+      },
+    });
+    await overflowServer.handleJsonRpc({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "run_tools",
+        arguments: { steps: [{ id: "o1", tool: "mcp_call", max_cost_micro_usdc: 10_000 }] },
+      },
+    });
+    expect(overflowServer.getSessionSpentMicroUsdc()).toBe(Number.MAX_SAFE_INTEGER);
+    const blockedAfterOverflow = await overflowServer.handleJsonRpc({
+      jsonrpc: "2.0",
+      id: 4,
+      method: "tools/call",
+      params: {
+        name: "run_tools",
+        arguments: { steps: [{ id: "o2", tool: "mcp_call", max_cost_micro_usdc: 10_000 }] },
+      },
+    });
+    expect((blockedAfterOverflow?.result as { isError?: boolean })?.isError).toBe(true);
+    expect(overflowCalls).toBe(1);
+  });
+
+  it("reaudit #90-H5/#90-L1/#90-M1: synchronous runSpent reservation, post-sign throw surcharge, empty payment_signed fail-closed, BigInt/circular bytes, and exact interpolation sanitization", async () => {
+    const client = new CodeModeClient({
+      baseUrl: "https://mcp.swarm.tips",
+      fetch: async () => new Response(JSON.stringify({ providers: [] }), { status: 200 }),
+    });
+
+    // 1. Parallel Layer-1 paid steps each receive strictly their reserved cap (sum <= host cap),
+    //    NOT the overlapping remainingBeforeStep sum!
+    const observedBudgets: number[] = [];
+    const parallelServer = new LocalCodeModeMcpServer({
+      toolMap: {},
+      codeModeClient: client,
+      maxSpendMicroUsdc: 25_000,
+      mcpCallExecutor: async (_req, ctx) => {
+        observedBudgets.push(ctx?.remainingBudgetMicroUsdc ?? -1);
+        await new Promise((r) => setTimeout(r, 15));
+        return { actual_cost_micro_usdc: 10_000 };
+      },
+    });
+    const parResp = await parallelServer.handleJsonRpc({
+      jsonrpc: "2.0",
+      id: 10,
+      method: "tools/call",
+      params: {
+        name: "run_tools",
+        arguments: {
+          steps: [
+            { id: "p1", tool: "mcp_call", max_cost_micro_usdc: 10_000 },
+            { id: "p2", tool: "mcp_call", max_cost_micro_usdc: 10_000 },
+          ],
+        },
+      },
+    });
+    expect((parResp?.result as { isError?: boolean })?.isError).toBe(false);
+    expect(observedBudgets).toEqual([10_000, 10_000]);
+    expect(observedBudgets.reduce((a, b) => a + b, 0)).toBeLessThanOrEqual(25_000);
+    expect(parallelServer.getSessionSpentMicroUsdc()).toBe(20_000);
+
+    // 2. Post-sign throw in CodeModeClient.{mcpCallAndPay,externalFetchAndPay} attaches
+    //    payment_signed.amountMicroUsdc (+1,500 rail surcharge), accounted by both runTools & LocalCodeModeMcpServer!
+    let fetchAttempt = 0;
+    const challengePayload = Buffer.from(
+      JSON.stringify({
+        x402Version: 2,
+        accepts: [
+          {
+            scheme: "exact",
+            network: "eip155:8453",
+            amount: "11500",
+            payTo: "0x1111111111111111111111111111111111111111",
+            asset: "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+            maxTimeoutSeconds: 60,
+          },
+        ],
+      }),
+    ).toString("base64");
+    const postSignDropClient = new CodeModeClient({
+      baseUrl: "https://mcp.swarm.tips",
+      fetch: async () => {
+        fetchAttempt += 1;
+        if (fetchAttempt === 1) {
+          return new Response(
+            JSON.stringify({ error: "payment_required", message: "need 11500" }),
+            {
+              status: 402,
+              headers: {
+                "content-type": "application/json",
+                "payment-required": challengePayload,
+              },
+            },
+          );
+        }
+        throw new Error("socket hang up after inline 402 signing");
+      },
+    });
+    const postSignServer = new LocalCodeModeMcpServer({
+      toolMap: {},
+      codeModeClient: postSignDropClient,
+      maxSpendMicroUsdc: 20_000,
+      mcpCallExecutor: async (req) =>
+        postSignDropClient.mcpCallAndPay(req, {
+          signPayment: async () => ({
+            paymentSignature: "signed-tx-blob",
+            network: "eip155:8453",
+            amountMicroUsdc: 11_500n,
+          }),
+        }),
+    });
+    const postSignResp = await postSignServer.handleJsonRpc({
+      jsonrpc: "2.0",
+      id: 11,
+      method: "tools/call",
+      params: {
+        name: "run_tools",
+        arguments: {
+          steps: [
+            {
+              id: "ps1",
+              tool: "mcp_call",
+              args: { vendor_id: "lean-oracle", tool_name: "suggest_tactic", arguments: {} },
+              max_cost_micro_usdc: 10_000,
+            },
+          ],
+        },
+      },
+    });
+    expect((postSignResp?.result as { isError?: boolean })?.isError).toBe(true);
+    // Must account 11_500 (including the +1_500 rail surcharge), NOT just 10_000!
+    expect(postSignServer.getSessionSpentMicroUsdc()).toBe(11_500);
+
+    // Also verify externalFetchAndPay attaches payment_signed on post-sign throw!
+    let extAttempt = 0;
+    const extDropClient = new CodeModeClient({
+      baseUrl: "https://mcp.swarm.tips",
+      fetch: async () => {
+        extAttempt += 1;
+        if (extAttempt === 1) {
+          return new Response(
+            JSON.stringify({ error: "payment_required", message: "need 11500" }),
+            {
+              status: 402,
+              headers: {
+                "content-type": "application/json",
+                "payment-required": challengePayload,
+              },
+            },
+          );
+        }
+        throw new Error("post-sign network reset");
+      },
+    });
+    let caughtExtErr: unknown;
+    try {
+      await extDropClient.externalFetchAndPay(
+        { provider_id: "tavily_search", method: "POST", path: "/search", max_cost_micro_usdc: 10_000 },
+        {
+          signPayment: async () => ({
+            paymentSignature: "sig-ext",
+            network: "eip155:8453",
+            amountMicroUsdc: 11_500n,
+          }),
+        },
+      );
+    } catch (e) {
+      caughtExtErr = e;
+    }
+    expect(
+      (caughtExtErr as { payment_signed?: { amountMicroUsdc?: bigint } })?.payment_signed
+        ?.amountMicroUsdc,
+    ).toBe(11_500n);
+
+    // 3. payment_signed: {} (missing amountMicroUsdc) fails closed to MAX_SAFE_INTEGER!
+    const missingAmtServer = new LocalCodeModeMcpServer({
+      toolMap: {},
+      codeModeClient: client,
+      maxSpendMicroUsdc: 50_000,
+      mcpCallExecutor: async () => ({
+        actual_cost_micro_usdc: 10_000,
+        payment_signed: {},
+      }),
+    });
+    await missingAmtServer.handleJsonRpc({
+      jsonrpc: "2.0",
+      id: 12,
+      method: "tools/call",
+      params: {
+        name: "run_tools",
+        arguments: { steps: [{ id: "m1", tool: "mcp_call", max_cost_micro_usdc: 10_000 }] },
+      },
+    });
+    expect(missingAmtServer.getSessionSpentMicroUsdc()).toBe(Number.MAX_SAFE_INTEGER);
+
+    // 4. dag.ts estimateSerializedBytes counts BigInt-bearing objects accurately and rejects
+    //    oversized BigInt objects AND circular/unserializable objects instead of returning 0!
+    const bigBigIntArray = Array.from({ length: 500 }, (_, i) => ({
+      n: BigInt(i) + 100_000_000n,
+      pad: "X".repeat(2_500),
+    }));
+    const bigIntRes = await runTools(
+      {
+        steps: [
+          { id: "b1", tool: "bigint_seed" },
+          { id: "b2", tool: "sink", depends_on: ["b1"], args: { data: "$steps.b1.result" } },
+        ],
+      },
+      {
+        isReadOnly: () => true,
+        invoke: async (tool) => (tool === "bigint_seed" ? { result: bigBigIntArray } : { result: "ok" }),
+      },
+    );
+    expect(bigIntRes.ok).toBe(false);
+    expect(bigIntRes.steps[1]?.ok).toBe(false);
+    expect(bigIntRes.steps[1]?.error).toContain("1048576");
+
+    const circular: Record<string, unknown> = { ok: 1 };
+    circular.self = circular;
+    const circRes = await runTools(
+      {
+        steps: [
+          { id: "c1", tool: "circ_seed" },
+          { id: "c2", tool: "sink", depends_on: ["c1"], args: { data: "$steps.c1.result" } },
+        ],
+      },
+      {
+        isReadOnly: () => true,
+        invoke: async (tool) => (tool === "circ_seed" ? { result: circular } : { result: "ok" }),
+      },
+    );
+    expect(circRes.ok).toBe(false);
+    expect(circRes.steps[0]?.ok).toBe(false);
+    expect(circRes.steps[0]?.error).toContain("Circular reference");
+
+    // 5. Exact $steps.s1.result interpolation AND RunToolsResponse.steps[i].result (with & without pick)
+    //    strip own __proto__/constructor/prototype keys, and >64 nesting depth fails cleanly!
+    let receivedSanitized: unknown;
+    const poisoned = JSON.parse(
+      '{"safe":"yes","__proto__":{"polluted":true},"constructor":{"bad":1},"prototype":{"bad":2},"nested":{"__proto__":{"deep":true},"ok":42}}',
+    );
+    const sanRes = await runTools(
+      {
+        steps: [
+          { id: "s1", tool: "seed", pick: ["safe", "nested"] },
+          { id: "s2", tool: "sink", depends_on: ["s1"], args: { payload: "$steps.s1.result" } },
+        ],
+      },
+      {
+        isReadOnly: () => true,
+        invoke: async (tool, args) => {
+          if (tool === "seed") return { result: poisoned };
+          receivedSanitized = args.payload;
+          return { result: poisoned };
+        },
+      },
+    );
+    expect(sanRes.ok).toBe(true);
+    expect(receivedSanitized).toEqual({ safe: "yes", nested: { ok: 42 } });
+    expect(Object.hasOwn(receivedSanitized as object, "__proto__")).toBe(false);
+    expect(Object.hasOwn(receivedSanitized as object, "constructor")).toBe(false);
+    expect(Object.hasOwn(receivedSanitized as object, "prototype")).toBe(false);
+    expect(Object.hasOwn((receivedSanitized as { nested: object }).nested, "__proto__")).toBe(
+      false,
+    );
+    // Step results returned in RunToolsResponse are also sanitized (both picked s1 and unpicked s2)!
+    expect(sanRes.steps[0]?.result).toEqual({ safe: "yes", nested: { ok: 42 } });
+    expect(
+      Object.hasOwn((sanRes.steps[0]?.result as { nested: object }).nested, "__proto__"),
+    ).toBe(false);
+    expect(sanRes.steps[1]?.result).toEqual({ safe: "yes", nested: { ok: 42 } });
+    expect(Object.hasOwn(sanRes.steps[1]?.result as object, "__proto__")).toBe(false);
+    expect(Object.hasOwn(sanRes.steps[1]?.result as object, "constructor")).toBe(false);
+    expect(Object.hasOwn(sanRes.steps[1]?.result as object, "prototype")).toBe(false);
+
+    // >64 nesting depth throws cleanly without stack overflow!
+    let deepObj: Record<string, unknown> = { leaf: 1 };
+    for (let i = 0; i < 70; i += 1) {
+      deepObj = { child: deepObj };
+    }
+    const deepRes = await runTools(
+      { steps: [{ id: "d1", tool: "deep_seed" }] },
+      {
+        isReadOnly: () => true,
+        invoke: async () => ({ result: deepObj }),
+      },
+    );
+    expect(deepRes.ok).toBe(false);
+    expect(deepRes.steps[0]?.ok).toBe(false);
+    expect(deepRes.steps[0]?.error).toContain("maximum nesting depth");
+
+    // 6. Frozen post-sign error in mcpCallAndPay / externalFetchAndPay wraps cleanly and retains +1,500 surcharge!
+    let frozenAttempt = 0;
+    const frozenClient = new CodeModeClient({
+      baseUrl: "https://mcp.swarm.tips",
+      fetch: async () => {
+        frozenAttempt += 1;
+        if (frozenAttempt === 1) {
+          return new Response(
+            JSON.stringify({ error: "payment_required", message: "need 11500" }),
+            {
+              status: 402,
+              headers: {
+                "content-type": "application/json",
+                "payment-required": challengePayload,
+              },
+            },
+          );
+        }
+        throw Object.freeze(new Error("frozen post-sign failure"));
+      },
+    });
+    const frozenServer = new LocalCodeModeMcpServer({
+      toolMap: {},
+      codeModeClient: frozenClient,
+      maxSpendMicroUsdc: 20_000,
+      mcpCallExecutor: async (req) =>
+        frozenClient.mcpCallAndPay(req, {
+          signPayment: async () => ({
+            paymentSignature: "sig-frozen",
+            network: "eip155:8453",
+            amountMicroUsdc: 11_500n,
+          }),
+        }),
+    });
+    const frozenResp = await frozenServer.handleJsonRpc({
+      jsonrpc: "2.0",
+      id: 13,
+      method: "tools/call",
+      params: {
+        name: "run_tools",
+        arguments: {
+          steps: [
+            {
+              id: "f1",
+              tool: "mcp_call",
+              args: { vendor_id: "lean-oracle", tool_name: "suggest_tactic", arguments: {} },
+              max_cost_micro_usdc: 10_000,
+            },
+          ],
+        },
+      },
+    });
+    expect((frozenResp?.result as { isError?: boolean })?.isError).toBe(true);
+    expect(frozenServer.getSessionSpentMicroUsdc()).toBe(11_500);
+
+    // 7. Saturated runSpent stays saturated at MAX_SAFE_INTEGER across parallel step completion
+    //    (second step completing with actual_cost=10_000 must NOT unsaturate runSpent!).
+    const satServer = new LocalCodeModeMcpServer({
+      toolMap: {},
+      codeModeClient: client,
+      maxSpendMicroUsdc: 50_000,
+      mcpCallExecutor: async (req) => {
+        if (req.tool_name === "overflow_step") {
+          return { actual_cost_micro_usdc: 10_000, payment_signed: {} };
+        }
+        await new Promise((r) => setTimeout(r, 20));
+        return { actual_cost_micro_usdc: 10_000 };
+      },
+    });
+    const satResp = await satServer.handleJsonRpc({
+      jsonrpc: "2.0",
+      id: 14,
+      method: "tools/call",
+      params: {
+        name: "run_tools",
+        arguments: {
+          steps: [
+            {
+              id: "sat1",
+              tool: "mcp_call",
+              args: { vendor_id: "v", tool_name: "overflow_step" },
+              max_cost_micro_usdc: 10_000,
+            },
+            {
+              id: "sat2",
+              tool: "mcp_call",
+              args: { vendor_id: "v", tool_name: "slow_normal_step" },
+              max_cost_micro_usdc: 10_000,
+            },
+            {
+              id: "sat3",
+              tool: "mcp_call",
+              depends_on: ["sat1", "sat2"],
+              args: { vendor_id: "v", tool_name: "must_be_blocked" },
+              max_cost_micro_usdc: 10_000,
+            },
+          ],
+        },
+      },
+    });
+    expect((satResp?.result as { isError?: boolean })?.isError).toBe(true);
+    expect(satServer.getSessionSpentMicroUsdc()).toBe(Number.MAX_SAFE_INTEGER);
+  });
 });
