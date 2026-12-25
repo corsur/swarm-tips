@@ -895,8 +895,8 @@ fn security_floors_manifest_prevents_silent_timing_floor_or_compat_weakening() {
         );
     }
 
-    // 5. Mainnet GlobalState invariant checker stays wired into both daily mainnet-smoke
-    //    (hard-fail) and shillbot-program deploy-mainnet (warn-only).
+    // 5. Mainnet GlobalState invariant checker stays wired hard-fail into both
+    //    daily mainnet-smoke and shillbot-program deploy-mainnet (no --warn-only slack).
     let smoke_wf = std::fs::read_to_string(root.join(".github/workflows/mainnet-smoke.yml"))
         .expect("read mainnet-smoke.yml");
     assert!(
@@ -906,7 +906,11 @@ fn security_floors_manifest_prevents_silent_timing_floor_or_compat_weakening() {
     let shillbot_wf = std::fs::read_to_string(root.join(".github/workflows/shillbot-program.yml"))
         .expect("read shillbot-program.yml");
     assert!(
-        shillbot_wf.contains("scripts/ops/check-mainnet-global-state.mjs --warn-only"),
-        "shillbot-program.yml must invoke scripts/ops/check-mainnet-global-state.mjs --warn-only"
+        shillbot_wf.contains("scripts/ops/check-mainnet-global-state.mjs"),
+        "shillbot-program.yml must invoke scripts/ops/check-mainnet-global-state.mjs"
+    );
+    assert!(
+        !shillbot_wf.contains("check-mainnet-global-state.mjs --warn-only"),
+        "shillbot-program.yml must hard-fail on Mainnet GlobalState invariant violations (no --warn-only)"
     );
 }
