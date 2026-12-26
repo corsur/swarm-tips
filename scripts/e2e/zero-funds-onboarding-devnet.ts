@@ -42,7 +42,7 @@ import {
   Transaction,
 } from "@solana/web3.js";
 import { createHash, randomBytes } from "crypto";
-import { readFileSync } from "fs";
+import { existsSync, readFileSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
 import type { ExtensionRegistry } from "../../target/types/extension_registry";
@@ -91,10 +91,24 @@ async function main(): Promise<void> {
   const root = loadKeypair(join(homedir(), ".config/solana/id.json"));
   // Reuse a persistent devnet onboarding authority so we never burn a fresh
   // 0.001 SOL root->onbAuth bond into 7-day unbond cooldown on every run.
-  const onbAuthPath =
-    process.env.DEVNET_ONBOARDING_AUTHORITY_KEYPAIR ??
-    join(homedir(), ".config/solana/shillbot-x-agent.json");
-  const onbAuth = loadKeypair(onbAuthPath);
+  // In CI (where `~/.config/solana/shillbot-x-agent.json` is absent), derive a
+  // deterministic Devnet-only keypair from the root deploy keypair so every run
+  // reuses the same persistent authority without extra secrets.
+  const explicitOnbAuthPath = process.env.DEVNET_ONBOARDING_AUTHORITY_KEYPAIR;
+  const defaultOnbAuthPath = join(
+    homedir(),
+    ".config/solana/shillbot-x-agent.json"
+  );
+  const onbAuth = explicitOnbAuthPath
+    ? loadKeypair(explicitOnbAuthPath)
+    : existsSync(defaultOnbAuthPath)
+    ? loadKeypair(defaultOnbAuthPath)
+    : Keypair.fromSeed(
+        createHash("sha256")
+          .update(root.secretKey)
+          .update("devnet-zero-funds-onboarding-authority-v1")
+          .digest()
+      );
   const agent = Keypair.generate(); // the fresh, $0 agent
   const connection = new Connection(DEVNET, "confirmed");
   const provider = new anchor.AnchorProvider(
