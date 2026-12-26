@@ -253,10 +253,39 @@ export class LocalCodeModeMcpServer {
     }
   }
 
-  async handleJsonRpc(msg: JsonRpcRequest): Promise<Record<string, unknown> | null> {
-    const id = msg.id;
-    const method = msg.method ?? "";
-    const params = (msg.params ?? {}) as Record<string, unknown>;
+  async handleJsonRpc(msg: JsonRpcRequest | unknown): Promise<Record<string, unknown> | null> {
+    if (!msg || typeof msg !== "object" || Array.isArray(msg)) {
+      return {
+        jsonrpc: "2.0",
+        id: null,
+        error: {
+          code: -32600,
+          message: "Invalid Request: expected a JSON-RPC request object",
+        },
+      };
+    }
+    const req = msg as JsonRpcRequest;
+    const rawId = req.id;
+    const safeId =
+      typeof rawId === "string" || typeof rawId === "number" || rawId === null
+        ? rawId
+        : null;
+    if (typeof req.method !== "string" || req.method.length === 0) {
+      return {
+        jsonrpc: "2.0",
+        id: safeId,
+        error: {
+          code: -32600,
+          message: 'Invalid Request: JSON-RPC "method" must be a non-empty string',
+        },
+      };
+    }
+    const id = rawId;
+    const method = req.method;
+    const params =
+      req.params !== null && typeof req.params === "object" && !Array.isArray(req.params)
+        ? (req.params as Record<string, unknown>)
+        : {};
 
     // Notifications (no `id`) receive no response per JSON-RPC 2.0 / MCP spec.
     if (id === undefined && method.startsWith("notifications/")) {
@@ -562,7 +591,7 @@ export const MAX_STDIO_LINE_BYTES = 4 * 1024 * 1024;
 export async function serveLocalCodeModeStdio(
   opts: LocalCodeModeStdioOptions,
   io: {
-    stdin: AsyncIterable<string | Buffer>;
+    stdin: AsyncIterable<string | Buffer | Uint8Array>;
     stdout: { write: (chunk: string) => unknown };
     stderr: { write: (chunk: string) => unknown };
   },
@@ -573,6 +602,7 @@ export async function serveLocalCodeModeStdio(
   }
 
   const encoder = new TextEncoder();
+  const decoder = new TextDecoder("utf-8");
   const emitOversizedLineError = () => {
     const reqErr = {
       jsonrpc: "2.0",
@@ -590,7 +620,10 @@ export async function serveLocalCodeModeStdio(
   let droppingOversizedLine = false;
 
   for await (const chunk of io.stdin) {
-    let textChunk = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+    let textChunk =
+      typeof chunk === "string"
+        ? chunk
+        : decoder.decode(chunk, { stream: true });
 
     while (textChunk.length > 0) {
       const nlIdx = textChunk.indexOf("\n");
@@ -635,9 +668,9 @@ export async function serveLocalCodeModeStdio(
       bufferBytes = 0;
       if (!line) continue;
 
-      let parsed: JsonRpcRequest;
+      let parsed: unknown;
       try {
-        parsed = JSON.parse(line) as JsonRpcRequest;
+        parsed = JSON.parse(line);
       } catch (err) {
         const parseErr = {
           jsonrpc: "2.0",
@@ -651,14 +684,60 @@ export async function serveLocalCodeModeStdio(
         continue;
       }
 
-      const resp = await server.handleJsonRpc(parsed);
+      if (
+        !parsed ||
+        typeof parsed !== "object" ||
+        Array.isArray(parsed) ||
+        typeof (parsed as Record<string, unknown>).method !== "string" ||
+        ((parsed as Record<string, unknown>).method as string).length === 0
+      ) {
+        const rawId =
+          parsed && typeof parsed === "object" && !Array.isArray(parsed)
+            ? (parsed as Record<string, unknown>).id
+            : null;
+        const safeId =
+          typeof rawId === "string" || typeof rawId === "number" || rawId === null
+            ? rawId
+            : null;
+        const invalidReqErr = {
+          jsonrpc: "2.0",
+          id: safeId,
+          error: {
+            code: -32600,
+            message:
+              'Invalid Request: JSON-RPC message must be a JSON object with a non-empty string "method"',
+          },
+        };
+        io.stdout.write(`${JSON.stringify(invalidReqErr)}\n`);
+        continue;
+      }
+
+      const rpcMsg = parsed as JsonRpcRequest;
+      const safeId =
+        typeof rpcMsg.id === "string" || typeof rpcMsg.id === "number" || rpcMsg.id === null
+          ? rpcMsg.id
+          : null;
+      let resp: Record<string, unknown> | null;
+      try {
+        resp = await server.handleJsonRpc(rpcMsg);
+      } catch (err) {
+        resp = {
+          jsonrpc: "2.0",
+          id: safeId,
+          error: {
+            code: -32603,
+            message: `Internal error: ${err instanceof Error ? err.message : String(err)}`,
+          },
+        };
+      }
       if (resp) {
         io.stdout.write(`${safeJsonStringify(resp)}\n`);
       }
-      if (opts.report && parsed.method === "tools/call") {
+      if (opts.report && rpcMsg.method === "tools/call") {
         io.stderr.write(`${formatCodeModeReportLine(server.getSessionSpentMicroUsdc())}\n`);
       }
     }
   }
+  decoder.decode();
   return 0;
 }

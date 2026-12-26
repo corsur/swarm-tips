@@ -487,7 +487,6 @@ namespace ProblemSetup
 section Vars
 variable (xs : List Nat)
 #check List.init
-local infixl:65 \" +++ \" => List.append
 def initLen (l : List Nat) : Nat := (l.init).length
 end Vars
 end ProblemSetup
@@ -1473,4 +1472,114 @@ theorem proof : statementProp := trivial
         .is_err(),
         "P2-02: statement declaring inside SwarmProofs.* must be rejected"
     );
+}
+
+#[test]
+fn sw1_and_sw2_precheck_blocks_reduce_nat_set_option_init_system_open_and_dotted_attrs() {
+    let valid_stmt = "import Mathlib.Data.Nat.Basic\ndef statementProp : Prop := True";
+    let valid_proof = "theorem proof : statementProp := trivial";
+
+    // 1. SW-1: Lean.ofReduceNat / reduceNat / reduceBool and dangerous set_option rejected in BOTH statement & proof
+    for bad in [
+        "def x := Lean.ofReduceNat 0 0 rfl",
+        "def x := _root_.ofReduceNat 0 0 rfl",
+        "def x := Lean.reduceNat 0",
+        "def x := _root_.reduceNat 0",
+        "def x := Lean.reduceBool true",
+        "def x := _root_.reduceBool true",
+        "set_option debug.skipKernelTC true",
+        "set_option debug.proofAsSorry true",
+        "set_option debug.anything false",
+        "set_option compiler.extract_closed false",
+        "set_option quotPrecheck false",
+        "set_option maxHeartbeats 0",
+        "set_option maxHeartbeats (0)",
+        "set_option maxHeartbeats 0x0",
+        "set_option synthInstance.maxHeartbeats 0",
+        "set_option maxRecDepth 0",
+        "set_option diagnostics true",
+        "set_option trace.Meta.debug true",
+        "set_option elab.async false",
+    ] {
+        let bad_stmt =
+            format!("import Mathlib.Data.Nat.Basic\n{bad}\ndef statementProp : Prop := True");
+        assert!(
+            check_statement_source(&bad_stmt, 2).is_err(),
+            "SW-1: check_statement_source MUST reject:\n{bad_stmt}"
+        );
+        let bad_proof = format!("{bad}\n{valid_proof}");
+        assert!(
+            check_proof_source(valid_stmt, 2, &bad_proof).is_err(),
+            "SW-1: check_proof_source MUST reject:\n{bad_proof}"
+        );
+    }
+
+    // Legitimate set_option directives remain allowed in BOTH statements and proofs
+    let ok_opts_stmt = "import Mathlib.Data.Nat.Basic\nset_option autoImplicit false\nset_option maxHeartbeats 400000\ndef statementProp : Prop := True";
+    let ok_opts_proof = "set_option autoImplicit false\nset_option maxHeartbeats 400000\ntheorem proof : statementProp := trivial";
+    assert!(check_statement_source(ok_opts_stmt, 2).is_ok());
+    assert!(check_proof_source(ok_opts_stmt, 2, ok_opts_proof).is_ok());
+
+    // 2. SW-2: Init.System.*, Std.Internal.UV.*, IO.*, open Lean/System/IO/Lake, dotted attrs, custom notation
+    for bad_import in [
+        "import Init.System\n",
+        "import Init.System.IO\n",
+        "import Init.System.FilePath\n",
+        "import Std.Internal.UV\n",
+        "import Std.Internal.UV.TCP\n",
+        "import IO\n",
+        "import IO.Process\n",
+    ] {
+        let bad_stmt = format!("{bad_import}def statementProp : Prop := True");
+        assert!(
+            check_statement_source(&bad_stmt, 2).is_err(),
+            "SW-2: statement must reject {bad_import}"
+        );
+        let bad_proof = format!("{bad_import}{valid_proof}");
+        assert!(
+            check_proof_source(valid_stmt, 2, &bad_proof).is_err(),
+            "SW-2: proof must reject {bad_import}"
+        );
+    }
+
+    for bad_stmt_only in [
+        "open Lean\ndef statementProp : Prop := True",
+        "open System\ndef statementProp : Prop := True",
+        "open IO\ndef statementProp : Prop := True",
+        "open Lake\ndef statementProp : Prop := True",
+        "@[simp, Lean.macro foo]\ndef x := 1\ndef statementProp : Prop := True",
+        "@[simp, Lean.env_linter]\ndef x := 1\ndef statementProp : Prop := True",
+        "@[simp, Lean.seval]\ndef x := 1\ndef statementProp : Prop := True",
+        "@[simp, Lean.cbv_eval]\ndef x := 1\ndef statementProp : Prop := True",
+        "@[simp, Lean.cmd_parser]\ndef x := 1\ndef statementProp : Prop := True",
+        "local infixl:65 \" +++ \" => List.append\ndef statementProp : Prop := True",
+        "notation \"statementProp\" => True\ndef statementProp : Prop := False",
+    ] {
+        assert!(
+            check_statement_source(bad_stmt_only, 2).is_err(),
+            "SW-2: check_statement_source MUST reject:\n{bad_stmt_only}"
+        );
+    }
+
+    for bad_proof_attr in [
+        "@[simp, Lean.macro foo]\ndef x := 1\ntheorem proof : statementProp := trivial",
+        "@[simp, Lean.builtin_macro]\ndef x := 1\ntheorem proof : statementProp := trivial",
+        "@[simp, Lean.env_linter]\ndef x := 1\ntheorem proof : statementProp := trivial",
+        "@[simp, Lean.seval]\ndef x := 1\ntheorem proof : statementProp := trivial",
+        "@[simp, Lean.builtin_seval]\ndef x := 1\ntheorem proof : statementProp := trivial",
+        "@[simp, Lean.cbv_eval]\ndef x := 1\ntheorem proof : statementProp := trivial",
+        "@[simp, Lean.builtin_app_unexpander]\ndef x := 1\ntheorem proof : statementProp := trivial",
+        "@[simp, Lean.cmd_parser]\ndef x := 1\ntheorem proof : statementProp := trivial",
+        "@[simp, Lean.term_parser]\ndef x := 1\ntheorem proof : statementProp := trivial",
+        "@[simp, Lean.tactic_parser]\ndef x := 1\ntheorem proof : statementProp := trivial",
+        "def x := Foo.IO\ntheorem proof : statementProp := trivial",
+        "def x := Foo.simproc\ntheorem proof : statementProp := trivial",
+        "def x := Foo.dsimproc\ntheorem proof : statementProp := trivial",
+        "def x := Foo.elab\ntheorem proof : statementProp := trivial",
+    ] {
+        assert!(
+            check_proof_source(valid_stmt, 2, bad_proof_attr).is_err(),
+            "SW-2: check_proof_source MUST reject:\n{bad_proof_attr}"
+        );
+    }
 }

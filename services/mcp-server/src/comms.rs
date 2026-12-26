@@ -567,6 +567,8 @@ struct TestCommsStore {
     quotas: HashMap<String, LatentQuotaDoc>,
     capability_reads: usize,
     enabled_capabilities_scans: usize,
+    room_reads: usize,
+    latest_cursor_reads: usize,
 }
 
 pub struct CommsService {
@@ -3540,8 +3542,10 @@ impl CommsService {
     ) -> Result<Option<String>, CommsError> {
         #[cfg(test)]
         if self.db.is_none() {
-            let store = self.test_store.lock().unwrap_or_else(|p| p.into_inner());
+            let mut store = self.test_store.lock().unwrap_or_else(|p| p.into_inner());
+            store.latest_cursor_reads = store.latest_cursor_reads.saturating_add(1);
             let mut msgs = store.messages.get(room_id).cloned().unwrap_or_default();
+            drop(store);
             msgs.sort_by(|a, b| b.msg_id.cmp(&a.msg_id));
             return Ok(msgs
                 .into_iter()
@@ -3731,16 +3735,18 @@ impl CommsService {
         Ok(docs)
     }
 
+    #[cfg(test)]
+    pub fn test_room_and_cursor_read_counts(&self) -> (usize, usize) {
+        let store = self.test_store.lock().unwrap_or_else(|p| p.into_inner());
+        (store.room_reads, store.latest_cursor_reads)
+    }
+
     async fn load_room(&self, room_id: &str) -> Result<Option<CommsRoomDoc>, CommsError> {
         #[cfg(test)]
         if self.db.is_none() {
-            return Ok(self
-                .test_store
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .rooms
-                .get(room_id)
-                .cloned());
+            let mut store = self.test_store.lock().unwrap_or_else(|p| p.into_inner());
+            store.room_reads = store.room_reads.saturating_add(1);
+            return Ok(store.rooms.get(room_id).cloned());
         }
         let db = self.db.as_ref().expect("db configured");
         let doc: Option<CommsRoomDoc> = db

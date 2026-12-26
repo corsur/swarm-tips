@@ -1,9 +1,10 @@
 use crate::lexer::{
-    extract_imports, forbidden_token, forbidden_token_with_line, has_unclosed_delimiters,
-    import_allowed, is_allowed_open_directive_line, is_ident_continue_char,
-    is_valid_lean_decl_ident, module_matches_root, reserved_namespace_violation,
-    reserved_qualified_declaration_violation, scan_lean_comments_closed, strip_lean_comments,
-    PROOF_FORBIDDEN, PROOF_FORBIDDEN_TWO_STAGE, STATEMENT_FORBIDDEN,
+    extract_imports, forbidden_open_directive_with_line, forbidden_set_option_with_line,
+    forbidden_token, forbidden_token_with_line, has_unclosed_delimiters, import_allowed,
+    is_allowed_open_directive_line, is_ident_continue_char, is_valid_lean_decl_ident,
+    module_matches_root, reserved_namespace_violation, reserved_qualified_declaration_violation,
+    scan_lean_comments_closed, strip_lean_comments, PROOF_FORBIDDEN, PROOF_FORBIDDEN_TWO_STAGE,
+    STATEMENT_FORBIDDEN,
 };
 use crate::types::{
     check_proof_limits, compute_proof_metrics, parse_proof_limits, statement_allows_disproof,
@@ -80,14 +81,97 @@ fn validate_request_sources(
     if let Some(reason) = has_unclosed_delimiters(&req.proof) {
         return Err(ValidationReject::Fail(format!("proof has {reason}")));
     }
+
+    // Validate header/non-header imports BEFORE token scans so disallowed
+    // import paths such as `import System.IO` report the specific import
+    // allow-list error instead of tripping on dotted-token `IO`.
+    let (pre_stmt_imports, pre_stmt_body, pre_proof_imports, pre_proof_body) = match req.mode {
+        CheckMode::SelfContained => {
+            if forbidden_token(&req.statement, &["import"]).is_some() {
+                return Err(ValidationReject::StatementRejected(
+                    "statement contains `import` in self-contained mode — malformed LeanProof campaign".to_string(),
+                ));
+            }
+            let (proof_imports, proof_body) = extract_imports(&req.proof);
+            for module in &proof_imports {
+                if module != TARGET_STATEMENT_MODULE {
+                    return Err(ValidationReject::Fail(
+                        "proof contains `import` in self-contained mode".to_string(),
+                    ));
+                }
+            }
+            if forbidden_token(&proof_body, &["import"]).is_some() {
+                return Err(ValidationReject::Fail(
+                    "proof contains `import` in self-contained mode".to_string(),
+                ));
+            }
+            (Vec::new(), req.statement.clone(), Vec::new(), proof_body)
+        }
+        CheckMode::Mathlib
+        | CheckMode::Composable
+        | CheckMode::LakeProject
+        | CheckMode::ExportKernel => {
+            let (statement_imports, statement_body) = extract_imports(&req.statement);
+            for module in &statement_imports {
+                if !import_allowed(module, &req.import_allowlist) {
+                    return Err(ValidationReject::StatementRejected(format!(
+                        "statement imports `{module}`, not in the policy import allow-list — \
+                         malformed LeanProof campaign"
+                    )));
+                }
+            }
+            if forbidden_token(&statement_body, &["import"]).is_some() {
+                return Err(ValidationReject::StatementRejected(
+                    "statement contains non-header `import` — malformed LeanProof campaign"
+                        .to_string(),
+                ));
+            }
+
+            let (raw_proof_imports, proof_body) = extract_imports(&req.proof);
+            let mut proof_imports = Vec::with_capacity(raw_proof_imports.len());
+            for module in raw_proof_imports {
+                if module == TARGET_STATEMENT_MODULE {
+                    continue;
+                }
+                if !import_allowed(&module, &req.import_allowlist) {
+                    return Err(ValidationReject::Fail(format!(
+                        "proof imports `{module}`, not in the policy import allow-list"
+                    )));
+                }
+                proof_imports.push(module);
+            }
+            if forbidden_token(&proof_body, &["import"]).is_some() {
+                return Err(ValidationReject::Fail(
+                    "proof contains non-header `import`".to_string(),
+                ));
+            }
+            (statement_imports, statement_body, proof_imports, proof_body)
+        }
+    };
+
     if let Some(token) = forbidden_token(&req.statement, STATEMENT_FORBIDDEN) {
         return Err(ValidationReject::StatementRejected(format!(
             "statement contains forbidden token `{token}` — malformed LeanProof campaign"
         )));
     }
+    if let Some((opt, line_no)) = forbidden_set_option_with_line(&req.statement) {
+        return Err(ValidationReject::StatementRejected(format!(
+            "statement contains disallowed option `{opt}` on line {line_no} — malformed LeanProof campaign"
+        )));
+    }
+    if let Some((open_clause, line_no)) = forbidden_open_directive_with_line(&req.statement) {
+        return Err(ValidationReject::StatementRejected(format!(
+            "statement contains disallowed `{open_clause}` on line {line_no} — malformed LeanProof campaign"
+        )));
+    }
     if let Some((token, line_no)) = forbidden_token_with_line(&req.proof, proof_forbidden) {
         return Err(ValidationReject::Fail(format!(
             "proof contains forbidden token `{token}` on line {line_no} (policy rejects meta commands)"
+        )));
+    }
+    if let Some((opt, line_no)) = forbidden_set_option_with_line(&req.proof) {
+        return Err(ValidationReject::Fail(format!(
+            "proof contains disallowed option `{opt}` on line {line_no}"
         )));
     }
     if !statement_allows_disproof(&req.statement)
@@ -117,12 +201,12 @@ fn validate_request_sources(
 
     let cleaned_full_stmt = strip_lean_comments(&req.statement);
     let cleaned_full_proof = strip_lean_comments(&req.proof);
+    if let Some((bad_ns, line_no)) = reserved_namespace_violation(&cleaned_full_stmt) {
+        return Err(ValidationReject::StatementRejected(format!(
+            "statement contains reserved or invalid `namespace {bad_ns}` on line {line_no} — malformed LeanProof campaign"
+        )));
+    }
     if two_stage {
-        if let Some((bad_ns, line_no)) = reserved_namespace_violation(&cleaned_full_stmt) {
-            return Err(ValidationReject::StatementRejected(format!(
-                "statement contains reserved or invalid `namespace {bad_ns}` on line {line_no} — malformed LeanProof campaign"
-            )));
-        }
         if let Some((bad_ns, line_no)) = reserved_namespace_violation(&cleaned_full_proof) {
             return Err(ValidationReject::Fail(format!(
                 "proof contains reserved or invalid `namespace {bad_ns}` on line {line_no}"
@@ -150,108 +234,30 @@ fn validate_request_sources(
         )));
     }
 
-    match req.mode {
-        CheckMode::SelfContained => {
-            let cleaned_stmt = strip_lean_comments(&req.statement);
-            if find_declaration_signature(&cleaned_stmt, &req.statement_def).is_none() {
-                return Err(ValidationReject::StatementRejected(format!(
-                    "statement does not define `{}` — malformed LeanProof campaign",
-                    req.statement_def
-                )));
-            }
-            if forbidden_token(&req.statement, &["import"]).is_some() {
-                return Err(ValidationReject::StatementRejected(
-                    "statement contains `import` in self-contained mode — malformed LeanProof campaign".to_string(),
-                ));
-            }
-            let (proof_imports, proof_body) = extract_imports(&req.proof);
-            for module in &proof_imports {
-                if module != TARGET_STATEMENT_MODULE {
-                    return Err(ValidationReject::Fail(
-                        "proof contains `import` in self-contained mode".to_string(),
-                    ));
-                }
-            }
-            if forbidden_token(&proof_body, &["import"]).is_some() {
-                return Err(ValidationReject::Fail(
-                    "proof contains `import` in self-contained mode".to_string(),
-                ));
-            }
-            Ok(ValidatedSources {
-                statement_imports: Vec::new(),
-                statement_body: req.statement.clone(),
-                proof_imports: Vec::new(),
-                proof_body,
-            })
-        }
-        CheckMode::Mathlib
-        | CheckMode::Composable
-        | CheckMode::LakeProject
-        | CheckMode::ExportKernel => {
-            let (statement_imports, statement_body) = extract_imports(&req.statement);
-            for module in &statement_imports {
-                if !import_allowed(module, &req.import_allowlist) {
-                    return Err(ValidationReject::StatementRejected(format!(
-                        "statement imports `{module}`, not in the policy import allow-list — \
-                         malformed LeanProof campaign"
-                    )));
-                }
-            }
-            if forbidden_token(&statement_body, &["import"]).is_some() {
-                return Err(ValidationReject::StatementRejected(
-                    "statement contains non-header `import` — malformed LeanProof campaign"
-                        .to_string(),
-                ));
-            }
-            if let Some(token) = forbidden_token(&statement_body, STATEMENT_FORBIDDEN) {
-                return Err(ValidationReject::StatementRejected(format!(
-                    "statement contains forbidden token `{token}` — malformed LeanProof campaign"
-                )));
-            }
-            let cleaned_stmt_body = strip_lean_comments(&statement_body);
-            if find_declaration_signature(&cleaned_stmt_body, &req.statement_def).is_none() {
-                return Err(ValidationReject::StatementRejected(format!(
-                    "statement does not define `{}` — malformed LeanProof campaign",
-                    req.statement_def
-                )));
-            }
-
-            let (raw_proof_imports, proof_body) = extract_imports(&req.proof);
-            let mut proof_imports = Vec::with_capacity(raw_proof_imports.len());
-            for module in raw_proof_imports {
-                if module == TARGET_STATEMENT_MODULE {
-                    // `precheck_two_stage` prepends `import TargetStatement` unconditionally;
-                    // allowing it in solver `Solution.lean` keeps `swarm tasks init` workspaces
-                    // compatible with both local `lake build` and `/preflight` / `/submit`.
-                    continue;
-                }
-                if !import_allowed(&module, &req.import_allowlist) {
-                    return Err(ValidationReject::Fail(format!(
-                        "proof imports `{module}`, not in the policy import allow-list"
-                    )));
-                }
-                proof_imports.push(module);
-            }
-            if forbidden_token(&proof_body, &["import"]).is_some() {
-                return Err(ValidationReject::Fail(
-                    "proof contains non-header `import`".to_string(),
-                ));
-            }
-            if let Some((token, line_no)) = forbidden_token_with_line(&proof_body, proof_forbidden)
-            {
-                return Err(ValidationReject::Fail(format!(
-                    "proof contains forbidden token `{token}` on line {line_no} (policy rejects meta commands)"
-                )));
-            }
-
-            Ok(ValidatedSources {
-                statement_imports,
-                statement_body,
-                proof_imports,
-                proof_body,
-            })
-        }
+    if let Some(token) = forbidden_token(&pre_stmt_body, STATEMENT_FORBIDDEN) {
+        return Err(ValidationReject::StatementRejected(format!(
+            "statement contains forbidden token `{token}` — malformed LeanProof campaign"
+        )));
     }
+    let cleaned_stmt_body = strip_lean_comments(&pre_stmt_body);
+    if find_declaration_signature(&cleaned_stmt_body, &req.statement_def).is_none() {
+        return Err(ValidationReject::StatementRejected(format!(
+            "statement does not define `{}` — malformed LeanProof campaign",
+            req.statement_def
+        )));
+    }
+    if let Some((token, line_no)) = forbidden_token_with_line(&pre_proof_body, proof_forbidden) {
+        return Err(ValidationReject::Fail(format!(
+            "proof contains forbidden token `{token}` on line {line_no} (policy rejects meta commands)"
+        )));
+    }
+
+    Ok(ValidatedSources {
+        statement_imports: pre_stmt_imports,
+        statement_body: pre_stmt_body,
+        proof_imports: pre_proof_imports,
+        proof_body: pre_proof_body,
+    })
 }
 
 /// Pure pre-spawn gate. Runs the token scans + `statement_def` presence check,
@@ -608,6 +614,16 @@ pub fn validate_and_compose_target_statement(
             "statement contains forbidden token `{token}` — malformed LeanProof campaign"
         ));
     }
+    if let Some((opt, line_no)) = forbidden_set_option_with_line(statement) {
+        return Err(format!(
+            "statement contains disallowed option `{opt}` on line {line_no} — malformed LeanProof campaign"
+        ));
+    }
+    if let Some((open_clause, line_no)) = forbidden_open_directive_with_line(statement) {
+        return Err(format!(
+            "statement contains disallowed `{open_clause}` on line {line_no} — malformed LeanProof campaign"
+        ));
+    }
     let proof_limits = parse_proof_limits(statement)
         .map_err(|reason| format!("{reason} — malformed LeanProof campaign"))?;
 
@@ -720,6 +736,11 @@ pub fn validate_lake_project_lean_file(
     if let Some((token, line_no)) = forbidden_token_with_line(source, PROOF_FORBIDDEN_TWO_STAGE) {
         return Err(format!(
             "{rel_path}: proof contains forbidden token `{token}` on line {line_no} (policy rejects meta commands)"
+        ));
+    }
+    if let Some((opt, line_no)) = forbidden_set_option_with_line(source) {
+        return Err(format!(
+            "{rel_path}: proof contains disallowed option `{opt}` on line {line_no}"
         ));
     }
     let cleaned = strip_lean_comments(source);

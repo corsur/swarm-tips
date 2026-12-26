@@ -802,6 +802,13 @@ pub(crate) async fn execute_mcp_call_with_identity(
         ));
     };
 
+    // 3.2 Pre-lookup per-wallet and per-/24 IP-subnet rate limit (`GW-1`) enforced BEFORE
+    //     Step 3.5 Firestore `lookup_settled_replay` and Step 4 `shillbot-api` `get_mcp_vendor`
+    //     so rapid random `idempotency_key` / `vendor_id` probes cannot amplify backend reads.
+    mcp.code_mode_limiters()
+        .check_egress_prelookup(tier, wallet, ip_key)
+        .map_err(|e| (StatusCode::TOO_MANY_REQUESTS, e, 0))?;
+
     // 3.5 Pre-catalog read-only check for an already-settled durable replay (`#90-H3`).
     //     Runs BEFORE Step 4 vendor catalog / price checks so a `$0` settled replay still
     //     returns `200 OK` even if the vendor raised its price above `max_cost_micro_usdc`

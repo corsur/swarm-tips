@@ -306,4 +306,217 @@ describe("Unified x402 v2 payment parser, C9 fail-closed signer, and agent helpe
     expect(depositRes.payment_signed?.amountMicroUsdc).toBe(1_000_000n);
     expect(seenPaymentHeaders.filter((h) => h.sig !== null)).toHaveLength(2);
   });
+
+  it("X402-1: rejects wildcard 'svm'/'evm' and mixed Mainnet+Testnet ambiguity unless explicitly opted in, and never violates signer.chainId", async () => {
+    const kp = Keypair.fromSeed(Uint8Array.from({ length: 32 }, (_, i) => i + 77));
+    const solSigner = fromSolanaKeypair(kp);
+    const evmNoChainSigner = fromEvmPrivateKey(TEST_EVM_KEY);
+    const evmSepoliaSigner = fromEvmPrivateKey(TEST_EVM_KEY, { chainId: 84532 });
+
+    const mixedSolChallenge: X402PaymentRequired = {
+      x402Version: 2,
+      accepts: [
+        {
+          scheme: "exact",
+          network: X402_NETWORK_SOLANA_MAINNET,
+          amount: "50000",
+          asset: X402_USDC_ASSETS[X402_NETWORK_SOLANA_MAINNET],
+          payTo: PAY_TO_SOL,
+          extra: { feePayer: FEE_PAYER_SOL, decimals: 6 },
+        },
+        {
+          scheme: "exact",
+          network: "solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1",
+          amount: "50000",
+          asset: X402_USDC_ASSETS["solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1"],
+          payTo: PAY_TO_SOL,
+          extra: { feePayer: FEE_PAYER_SOL, decimals: 6 },
+        },
+      ],
+    };
+
+    const mixedEvmChallenge: X402PaymentRequired = {
+      x402Version: 2,
+      accepts: [
+        {
+          scheme: "exact",
+          network: X402_NETWORK_BASE_MAINNET,
+          amount: "50000",
+          asset: X402_USDC_ASSETS[X402_NETWORK_BASE_MAINNET],
+          payTo: PAY_TO_EVM,
+          maxTimeoutSeconds: 120,
+        },
+        {
+          scheme: "exact",
+          network: X402_NETWORK_BASE_SEPOLIA,
+          amount: "50000",
+          asset: X402_USDC_ASSETS[X402_NETWORK_BASE_SEPOLIA],
+          payTo: PAY_TO_EVM,
+          maxTimeoutSeconds: 120,
+        },
+      ],
+    };
+
+    // 1. Direct signX402Payment MUST reject wildcard "svm" and "evm" by default.
+    await expect(
+      signX402Payment({
+        paymentRequired: mixedSolChallenge,
+        signer: solSigner,
+        network: "svm",
+        maxAmountMicroUsdc: 100_000n,
+        recentBlockhash: BLOCKHASH,
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+
+    await expect(
+      signX402Payment({
+        paymentRequired: mixedEvmChallenge,
+        signer: evmNoChainSigner,
+        network: "evm",
+        maxAmountMicroUsdc: 100_000n,
+        nowSecs: 1_750_000_000,
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+
+    // 2. Omitted network on unbound signer with mixed Mainnet+Testnet accepts[] MUST fail closed.
+    await expect(
+      signX402Payment({
+        paymentRequired: mixedSolChallenge,
+        signer: solSigner,
+        maxAmountMicroUsdc: 100_000n,
+        recentBlockhash: BLOCKHASH,
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+
+    await expect(
+      signX402Payment({
+        paymentRequired: mixedEvmChallenge,
+        signer: evmNoChainSigner,
+        maxAmountMicroUsdc: 100_000n,
+        nowSecs: 1_750_000_000,
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+
+    // 3. selectX402Requirement also rejects mixed Mainnet+Testnet wildcard selection by default.
+    expect(() => selectX402Requirement(mixedSolChallenge, { network: "svm" })).toThrow(
+      SwarmClientError,
+    );
+    expect(() => selectX402Requirement(mixedEvmChallenge, { network: "evm" })).toThrow(
+      SwarmClientError,
+    );
+
+    // 4. Explicit canonical alias or CAIP-2 succeeds cleanly.
+    const explicitDevnet = await signX402Payment({
+      paymentRequired: mixedSolChallenge,
+      signer: solSigner,
+      network: "solana-devnet",
+      maxAmountMicroUsdc: 100_000n,
+      recentBlockhash: BLOCKHASH,
+    });
+    expect(explicitDevnet.network).toBe("solana:EtWTRABZaYq6iMfeYKouRu166VU2xqa1");
+
+    // 5. EVM signer with bound chainId (Sepolia) + allowWildcardCluster: true + network: "evm"
+    //    MUST bind to signer.chainId (Sepolia), NEVER Mainnet!
+    const boundWildcard = await signX402Payment({
+      paymentRequired: mixedEvmChallenge,
+      signer: evmSepoliaSigner,
+      network: "evm",
+      allowWildcardCluster: true,
+      maxAmountMicroUsdc: 100_000n,
+      nowSecs: 1_750_000_000,
+    });
+    expect(boundWildcard.network).toBe(X402_NETWORK_BASE_SEPOLIA);
+
+    // If only Mainnet is offered, Sepolia signer + network: "evm" + allowWildcardCluster: true MUST throw TRANSACTION_MISMATCH.
+    await expect(
+      signX402Payment({
+        paymentRequired: {
+          x402Version: 2,
+          accepts: [mixedEvmChallenge.accepts[0]!],
+        },
+        signer: evmSepoliaSigner,
+        network: "evm",
+        allowWildcardCluster: true,
+        maxAmountMicroUsdc: 100_000n,
+        nowSecs: 1_750_000_000,
+      }),
+    ).rejects.toMatchObject({ code: "TRANSACTION_MISMATCH" });
+  });
+
+  it("X402-2: clamps omitted maxTimeoutSeconds to maxTimeoutSecondsCap and rejects sub-second timeouts", async () => {
+    const evmSigner = fromEvmPrivateKey(TEST_EVM_KEY, { chainId: 8453 });
+    const nowSecs = 1_750_000_000;
+    const omittedTimeoutChallenge: X402PaymentRequired = {
+      x402Version: 2,
+      accepts: [
+        {
+          scheme: "exact",
+          network: X402_NETWORK_BASE_MAINNET,
+          amount: "50000",
+          asset: X402_USDC_ASSETS[X402_NETWORK_BASE_MAINNET],
+          payTo: PAY_TO_EVM,
+          // maxTimeoutSeconds intentionally omitted!
+        },
+      ],
+    };
+
+    const signed = await signX402Payment({
+      paymentRequired: omittedTimeoutChallenge,
+      signer: evmSigner,
+      maxAmountMicroUsdc: 100_000n,
+      maxTimeoutSecondsCap: 60,
+      nowSecs,
+    });
+    const decoded = decodeX402PaymentSignature(signed.paymentSignature);
+    const auth = (decoded.payload as { authorization: { validBefore: string } }).authorization;
+    expect(auth.validBefore).toBe(String(nowSecs + 60));
+
+    // Fractional sub-second timeout (0.5 floors to 0) MUST fail closed.
+    await expect(
+      signX402Payment({
+        paymentRequired: {
+          x402Version: 2,
+          accepts: [
+            {
+              ...omittedTimeoutChallenge.accepts[0]!,
+              maxTimeoutSeconds: 0.5,
+            },
+          ],
+        },
+        signer: evmSigner,
+        maxAmountMicroUsdc: 100_000n,
+        maxTimeoutSecondsCap: 60,
+        nowSecs,
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+  });
+
+  it("X402-3: rejects zero-amount 402 challenges before signing even under default 0n cap", async () => {
+    const signTypedDataSpy = vi.fn(async () => `0x${"11".repeat(65)}` as `0x${string}`);
+    const evmSigner = {
+      chain: "evm" as const,
+      address: "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" as `0x${string}`,
+      chainId: 8453,
+      signMessage: async () => `0x${"22".repeat(65)}` as `0x${string}`,
+      signTypedData: signTypedDataSpy,
+    };
+
+    const zeroChallenge = makeDualChallenge("0");
+    await expect(
+      signX402Payment({
+        paymentRequired: zeroChallenge,
+        signer: evmSigner,
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+
+    await expect(
+      signX402Payment({
+        paymentRequired: zeroChallenge,
+        signer: evmSigner,
+        maxAmountMicroUsdc: 1_000_000n,
+      }),
+    ).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
+
+    expect(signTypedDataSpy).not.toHaveBeenCalled();
+  });
 });

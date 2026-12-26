@@ -578,16 +578,23 @@ export class HttpClient {
 
     const token = init.token !== undefined ? init.token : await this.getToken?.();
     const { token: _token, _retried, ...fetchInit } = init;
-    const headers: Record<string, string> = {
-      ...(fetchInit.headers as Record<string, string> | undefined),
-    };
+    const headers: Record<string, string> = {};
+    if (fetchInit.headers !== undefined) {
+      const normalized = new Headers(fetchInit.headers);
+      normalized.forEach((value, key) => {
+        headers[key] = value;
+      });
+    }
     // A Content-Type header on a bodyless GET turns an otherwise simple
     // cross-origin read into a CORS preflight. Public browser reads should not
     // require OPTIONS for a body that does not exist.
-    if (fetchInit.body !== undefined && !headers["Content-Type"]) {
+    if (fetchInit.body !== undefined && !("content-type" in headers)) {
       headers["Content-Type"] = "application/json";
     }
-    if (token) headers.Authorization = `Bearer ${token}`;
+    if (token) {
+      delete headers["authorization"];
+      headers.Authorization = `Bearer ${token}`;
+    }
 
     const response = await safeFetch(
       fullUrl,

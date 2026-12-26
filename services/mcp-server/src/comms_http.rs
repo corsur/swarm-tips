@@ -43,7 +43,7 @@ use futures_util::{Future, SinkExt, Stream, StreamExt};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -89,6 +89,26 @@ pub const BLOB_DOWNLOAD_TIMEOUT_SECS: u64 = 30;
 
 /// Maximum server-side HTTP long-poll wait for `GET /v1/comms/rooms/{id}/messages?wait_ms=` (P0 #14).
 pub const MAX_LONG_POLL_WAIT_MS: u64 = 20_000;
+
+/// Hard concurrency cap on simultaneous `GET /v1/comms/rooms/{id}/messages?wait_ms>0`
+/// HTTP long-poll requests (`COMMS-1`). Strictly bounded below `combined-api`'s 64-permit
+/// `mcp_requests` semaphore so concurrent 20s long-polls can never starve other HTTP/MCP traffic.
+pub const MAX_COMMS_LONG_POLL_CONCURRENT: usize = 16;
+/// Max simultaneous active `GET /v1/comms/rooms/{id}/messages?wait_ms>0` long-poll
+/// requests per wallet (`COMMS-1`).
+pub const MAX_COMMS_LONG_POLL_PER_WALLET: usize = 2;
+/// Sliding-window per-wallet and per-`/24` IP-cluster rate limits on
+/// `GET /v1/comms/rooms/{id}/messages` (`COMMS-1`).
+pub const COMMS_ROOM_MESSAGES_RATE_WINDOW_SECS: u64 = 60;
+pub const MAX_COMMS_ROOM_MESSAGES_PER_WALLET_PER_MIN: usize = 120;
+pub const MAX_COMMS_ROOM_MESSAGES_PER_IP_CLUSTER_PER_MIN: usize = 240;
+
+/// Hard cap on distinct rooms a single `/v1/comms/ws` connection may subscribe to simultaneously (`COMMS-2`).
+pub const MAX_WS_SUBSCRIBED_ROOMS: usize = 32;
+/// Per-connection burst and sliding-window caps on WebSocket `subscribe` / `unsubscribe` commands (`COMMS-2`).
+pub const WS_CMD_BURST: usize = 10;
+pub const WS_CMD_MAX_PER_MIN: usize = 20;
+pub const WS_CMD_WINDOW_SECS: u64 = 60;
 
 /// WebSocket close code sent when a slow consumer overflows `PEER_CHANNEL_CAPACITY = 64` (P0 #7).
 pub const WS_CLOSE_SLOW_CONSUMER: u16 = 4008;
@@ -218,6 +238,150 @@ impl Drop for WsConnectionGuard {
     }
 }
 
+/// RAII guard tracking global (`<= 16`) and per-wallet (`<= 2`) active HTTP long-poll
+/// occupancy on `GET /v1/comms/rooms/{id}/messages?wait_ms>0` (`COMMS-1`).
+/// Dropping on normal completion, timeout, client disconnect, or panic always releases both slots.
+struct CommsLongPollGuard {
+    _global_permit: OwnedSemaphorePermit,
+    active_by_wallet: Arc<Mutex<HashMap<String, usize>>>,
+    wallet_key: String,
+}
+
+impl Drop for CommsLongPollGuard {
+    fn drop(&mut self) {
+        let mut g = self
+            .active_by_wallet
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if let Some(count) = g.get_mut(&self.wallet_key) {
+            if *count <= 1 {
+                g.remove(&self.wallet_key);
+            } else {
+                *count = count.saturating_sub(1);
+            }
+        }
+    }
+}
+
+/// Structured WebSocket error frame matching the canonical JSON error envelope while
+/// remaining wire-compatible with `HubFrame::Error` consumers (`type: "error"` + `message`).
+#[derive(Debug, Serialize)]
+struct WsStructuredErrorFrame<'a> {
+    #[serde(rename = "type")]
+    frame_type: &'static str,
+    error: &'a str,
+    message: String,
+    retryable: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_after_secs: Option<u64>,
+}
+
+/// Per-connection WebSocket `subscribe` / `unsubscribe` command rate limiter (`COMMS-2`):
+/// enforces BOTH an instantaneous token-bucket burst cap (default `10`) and a hard sliding
+/// window cap (default `20` commands / `60s`) with exact integer nanosecond refill math.
+struct WsCommandRateLimiter {
+    burst: usize,
+    max_per_window: usize,
+    window: Duration,
+    refill_interval: Duration,
+    tokens: usize,
+    last_refill: Instant,
+    recent: VecDeque<Instant>,
+}
+
+impl WsCommandRateLimiter {
+    fn new(burst: usize, max_per_window: usize, window: Duration) -> Self {
+        Self::new_at(burst, max_per_window, window, Instant::now())
+    }
+
+    fn new_at(burst: usize, max_per_window: usize, window: Duration, now: Instant) -> Self {
+        let max_per_window = max_per_window.max(1);
+        let burst = burst.clamp(1, max_per_window);
+        let refill_interval = window
+            .checked_div(u32::try_from(max_per_window).unwrap_or(u32::MAX))
+            .filter(|d| !d.is_zero())
+            .unwrap_or(Duration::from_millis(1));
+        Self {
+            burst,
+            max_per_window,
+            window,
+            refill_interval,
+            tokens: burst,
+            last_refill: now,
+            recent: VecDeque::with_capacity(max_per_window),
+        }
+    }
+
+    fn check(&mut self) -> Result<(), u64> {
+        self.check_at(Instant::now())
+    }
+
+    fn check_at(&mut self, now: Instant) -> Result<(), u64> {
+        while let Some(&oldest) = self.recent.front() {
+            if now.saturating_duration_since(oldest) >= self.window {
+                self.recent.pop_front();
+            } else {
+                break;
+            }
+        }
+        if self.recent.len() >= self.max_per_window {
+            let retry_after = self
+                .recent
+                .front()
+                .map(|&oldest| {
+                    let elapsed = now.saturating_duration_since(oldest);
+                    let remaining = self.window.saturating_sub(elapsed);
+                    let secs = remaining
+                        .as_secs()
+                        .saturating_add(u64::from(remaining.subsec_nanos() > 0));
+                    secs.max(1)
+                })
+                .unwrap_or(1);
+            return Err(retry_after);
+        }
+
+        if self.tokens < self.burst {
+            let elapsed = now.saturating_duration_since(self.last_refill);
+            let interval_ns = self.refill_interval.as_nanos();
+            if let Some(steps_u128) = elapsed.as_nanos().checked_div(interval_ns) {
+                let added = usize::try_from(steps_u128).unwrap_or(usize::MAX);
+                if added > 0 {
+                    self.tokens = self.tokens.saturating_add(added).min(self.burst);
+                    if self.tokens >= self.burst {
+                        self.last_refill = now;
+                    } else if let Ok(steps) = u32::try_from(added) {
+                        self.last_refill = self
+                            .refill_interval
+                            .checked_mul(steps)
+                            .and_then(|advance| self.last_refill.checked_add(advance))
+                            .unwrap_or(now);
+                    } else {
+                        self.last_refill = now;
+                    }
+                }
+            }
+        } else {
+            self.last_refill = now;
+        }
+
+        if self.tokens == 0 {
+            let elapsed = now.saturating_duration_since(self.last_refill);
+            let remaining = self.refill_interval.saturating_sub(elapsed);
+            let secs = remaining
+                .as_secs()
+                .saturating_add(u64::from(remaining.subsec_nanos() > 0));
+            return Err(secs.max(1));
+        }
+
+        if self.tokens == self.burst {
+            self.last_refill = now;
+        }
+        self.tokens = self.tokens.saturating_sub(1);
+        self.recent.push_back(now);
+        Ok(())
+    }
+}
+
 pub struct CommsHttpState {
     pub comms: Arc<CommsService>,
     pub inbox_session_binding: Arc<McpSessionBinding>,
@@ -234,6 +398,20 @@ pub struct CommsHttpState {
     max_ws_tickets_per_wallet_per_min: usize,
     /// In-memory single-use JTI replay guard used when Firestore is unavailable (tests/local dev).
     ws_ticket_replays: Mutex<HashMap<String, i64>>,
+    /// Dedicated HTTP long-poll concurrency semaphore (`MAX_COMMS_LONG_POLL_CONCURRENT = 16`, `COMMS-1`).
+    long_poll_sem: Arc<Semaphore>,
+    /// Active HTTP long-poll count per canonical wallet (`MAX_COMMS_LONG_POLL_PER_WALLET = 2`, `COMMS-1`).
+    long_poll_active_by_wallet: Arc<Mutex<HashMap<String, usize>>>,
+    max_long_poll_per_wallet: usize,
+    /// Sliding-window per-wallet and per-`/24` IP-cluster rate limiters on `GET /v1/comms/rooms/{id}/messages` (`COMMS-1`).
+    room_messages_wallet_limiter: crate::rate_limit::RateLimiter,
+    room_messages_ip_limiter: crate::rate_limit::RateLimiter,
+    max_room_messages_per_wallet_per_min: usize,
+    max_room_messages_per_ip_cluster_per_min: usize,
+    /// Per-socket WebSocket subscription and command-rate limits (`COMMS-2`).
+    max_ws_subscribed_rooms: usize,
+    ws_cmd_burst: usize,
+    ws_cmd_max_per_min: usize,
     playground_ip_submits: Mutex<HashMap<String, VecDeque<Instant>>>,
     max_playground_submits_per_ip_cluster: usize,
     playground_poll_sem: Arc<Semaphore>,
@@ -297,6 +475,7 @@ impl CommsHttpState {
         reputable_reserved_ws_connections: usize,
     ) -> Self {
         let ws_ticket_key = derive_ws_ticket_key(jwt_secret.as_deref());
+        let room_msg_window = Duration::from_secs(COMMS_ROOM_MESSAGES_RATE_WINDOW_SECS);
         Self {
             comms,
             inbox_session_binding,
@@ -310,6 +489,23 @@ impl CommsHttpState {
             ws_ticket_issuance: Mutex::new(HashMap::new()),
             max_ws_tickets_per_wallet_per_min: MAX_WS_TICKETS_PER_WALLET_PER_MIN,
             ws_ticket_replays: Mutex::new(HashMap::new()),
+            long_poll_sem: Arc::new(Semaphore::new(MAX_COMMS_LONG_POLL_CONCURRENT)),
+            long_poll_active_by_wallet: Arc::new(Mutex::new(HashMap::new())),
+            max_long_poll_per_wallet: MAX_COMMS_LONG_POLL_PER_WALLET,
+            room_messages_wallet_limiter: crate::rate_limit::RateLimiter::new(
+                MAX_COMMS_ROOM_MESSAGES_PER_WALLET_PER_MIN,
+                room_msg_window,
+            ),
+            room_messages_ip_limiter: crate::rate_limit::RateLimiter::new(
+                MAX_COMMS_ROOM_MESSAGES_PER_IP_CLUSTER_PER_MIN,
+                room_msg_window,
+            ),
+            max_room_messages_per_wallet_per_min: MAX_COMMS_ROOM_MESSAGES_PER_WALLET_PER_MIN,
+            max_room_messages_per_ip_cluster_per_min:
+                MAX_COMMS_ROOM_MESSAGES_PER_IP_CLUSTER_PER_MIN,
+            max_ws_subscribed_rooms: MAX_WS_SUBSCRIBED_ROOMS,
+            ws_cmd_burst: WS_CMD_BURST,
+            ws_cmd_max_per_min: WS_CMD_MAX_PER_MIN,
             playground_ip_submits: Mutex::new(HashMap::new()),
             max_playground_submits_per_ip_cluster: MAX_PLAYGROUND_SUBMITS_PER_IP_CLUSTER,
             playground_poll_sem: Arc::new(Semaphore::new(MAX_PLAYGROUND_CONCURRENT_POLLS)),
@@ -318,6 +514,83 @@ impl CommsHttpState {
             ws_ping_interval: Duration::from_secs(WS_SERVER_PING_INTERVAL_SECS),
             ws_idle_timeout: Duration::from_secs(WS_IDLE_TIMEOUT_SECS),
         }
+    }
+
+    /// Acquire both per-wallet (`<= 2`) and global (`<= 16`) non-blocking HTTP long-poll
+    /// slots for `GET /v1/comms/rooms/{id}/messages?wait_ms>0` (`COMMS-1`).
+    fn try_acquire_long_poll_guard(
+        &self,
+        wallet: &str,
+    ) -> Result<CommsLongPollGuard, (&'static str, String)> {
+        let wallet_key = inbox::canonical_identity_key(wallet);
+        let mut wallet_guard = self
+            .long_poll_active_by_wallet
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let active = wallet_guard.get(&wallet_key).copied().unwrap_or(0);
+        if active >= self.max_long_poll_per_wallet {
+            return Err((
+                "comms_long_poll_saturated",
+                format!(
+                    "wallet already has {active} active room message long-poll request(s) (max {} per wallet)",
+                    self.max_long_poll_per_wallet
+                ),
+            ));
+        }
+        let Ok(global_permit) = Arc::clone(&self.long_poll_sem).try_acquire_owned() else {
+            return Err((
+                "comms_long_poll_saturated",
+                format!(
+                    "comms room long-poll capacity ({MAX_COMMS_LONG_POLL_CONCURRENT}) reached; retry shortly or subscribe via WebSocket (/v1/comms/ws)"
+                ),
+            ));
+        };
+        wallet_guard.insert(wallet_key.clone(), active.saturating_add(1));
+        drop(wallet_guard);
+        Ok(CommsLongPollGuard {
+            _global_permit: global_permit,
+            active_by_wallet: Arc::clone(&self.long_poll_active_by_wallet),
+            wallet_key,
+        })
+    }
+
+    /// Enforce sliding-window per-wallet and per-`/24` IP-cluster rate limits on
+    /// `GET /v1/comms/rooms/{id}/messages` (`COMMS-1`).
+    fn check_room_messages_rate_limit(
+        &self,
+        wallet: &str,
+        headers: &HeaderMap,
+    ) -> Result<(), (u64, String)> {
+        let wallet_key = format!("comms_msgs_w:{}", inbox::canonical_identity_key(wallet));
+        let cluster = extract_ip_cluster(headers).unwrap_or_else(|| "ip:unknown".to_string());
+        let ip_key = format!("comms_msgs_ip:{cluster}");
+
+        let wallet_stamp = self
+            .room_messages_wallet_limiter
+            .check_stamped(&wallet_key)
+            .map_err(|retry_after| {
+                (
+                    retry_after,
+                    format!(
+                        "room messages wallet rate limit exceeded ({} requests / {}s)",
+                        self.max_room_messages_per_wallet_per_min,
+                        COMMS_ROOM_MESSAGES_RATE_WINDOW_SECS
+                    ),
+                )
+            })?;
+        if let Err(retry_after) = self.room_messages_ip_limiter.check(&ip_key) {
+            self.room_messages_wallet_limiter
+                .release_entry(&wallet_key, wallet_stamp);
+            return Err((
+                retry_after,
+                format!(
+                    "room messages IP cluster `{cluster}` rate limit exceeded ({} requests / {}s)",
+                    self.max_room_messages_per_ip_cluster_per_min,
+                    COMMS_ROOM_MESSAGES_RATE_WINDOW_SECS
+                ),
+            ));
+        }
+        Ok(())
     }
 
     fn try_acquire_ws_guard(
@@ -413,6 +686,22 @@ impl CommsHttpState {
     ) -> Self {
         self.playground_poll_sem = Arc::new(Semaphore::new(max_concurrent_polls.max(1)));
         self.max_playground_polls_per_ip_cluster = max_polls_per_ip_cluster.max(1);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_room_messages_rate_limits(
+        mut self,
+        max_per_wallet_per_min: usize,
+        max_per_ip_cluster_per_min: usize,
+    ) -> Self {
+        let window = Duration::from_secs(COMMS_ROOM_MESSAGES_RATE_WINDOW_SECS);
+        let w = max_per_wallet_per_min.max(1);
+        let ip = max_per_ip_cluster_per_min.max(1);
+        self.room_messages_wallet_limiter = crate::rate_limit::RateLimiter::new(w, window);
+        self.room_messages_ip_limiter = crate::rate_limit::RateLimiter::new(ip, window);
+        self.max_room_messages_per_wallet_per_min = w;
+        self.max_room_messages_per_ip_cluster_per_min = ip;
         self
     }
 
@@ -1398,6 +1687,28 @@ struct ListRoomMessagesQuery {
     wait_ms: Option<u64>,
 }
 
+fn comms_rate_limited_response(
+    code: &'static str,
+    message: String,
+    retry_after_secs: u64,
+    recovery: &'static str,
+) -> Response {
+    let mut resp = (
+        StatusCode::TOO_MANY_REQUESTS,
+        Json(serde_json::json!({
+            "error": code,
+            "message": message,
+            "retryable": true,
+            "recovery": recovery,
+        })),
+    )
+        .into_response();
+    if let Ok(val) = axum::http::HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, val);
+    }
+    resp
+}
+
 async fn list_room_messages_handler(
     State(state): State<Arc<CommsHttpState>>,
     headers: HeaderMap,
@@ -1408,8 +1719,35 @@ async fn list_room_messages_handler(
         Ok(w) => w,
         Err(e) => return comms_err_response(e),
     };
+    if let Err((retry_after_secs, message)) = state.check_room_messages_rate_limit(&me, &headers) {
+        return comms_rate_limited_response(
+            "rate_limited",
+            message,
+            retry_after_secs,
+            "Respect Retry-After and reduce GET /v1/comms/rooms/{id}/messages polling frequency, or connect via WebSocket (/v1/comms/ws).",
+        );
+    }
     let limit = q.limit.unwrap_or(50);
     let wait_ms = q.wait_ms.unwrap_or(0).min(MAX_LONG_POLL_WAIT_MS);
+
+    // COMMS-1: When wait_ms > 0, acquire bounded per-wallet (<= 2) + global (<= 16)
+    // long-poll permits BEFORE reading Firestore or sleeping up to 20s so concurrent
+    // long-polls can never starve combined-api's 64-permit mcp_requests semaphore.
+    let _long_poll_guard = if wait_ms > 0 {
+        match state.try_acquire_long_poll_guard(&me) {
+            Ok(guard) => Some(guard),
+            Err((code, message)) => {
+                return comms_rate_limited_response(
+                    code,
+                    message,
+                    5,
+                    "Close concurrent room long-polls, pass wait_ms=0 for an immediate poll, or subscribe via WebSocket (/v1/comms/ws).",
+                );
+            }
+        }
+    } else {
+        None
+    };
 
     // Register notify waiter BEFORE the initial read (`enable()` actually
     // inserts the waiter into Tokio's Notify queue; constructing `notified()`
@@ -1873,10 +2211,14 @@ async fn ws_upgrade_handler(
         if let Err(e) = state.comms.authorize_ws_subscribe(&me, explicit).await {
             return comms_err_response(e);
         }
-        if !initial_rooms.iter().any(|r| r == explicit) {
-            initial_rooms.push(explicit.to_string());
+        if let Some(pos) = initial_rooms.iter().position(|r| r == explicit) {
+            initial_rooms.remove(pos);
         }
+        initial_rooms.insert(0, explicit.to_string());
     }
+    let mut seen_initial = HashSet::with_capacity(initial_rooms.len());
+    initial_rooms.retain(|r| seen_initial.insert(r.clone()));
+    initial_rooms.truncate(state.max_ws_subscribed_rooms);
 
     if let Some(ref ticket_payload) = verified_ticket {
         if let Err(e) = state.burn_ws_ticket_jti(ticket_payload).await {
@@ -1886,6 +2228,12 @@ async fn ws_upgrade_handler(
 
     ws.max_message_size(MAX_TEXT_BYTES)
         .on_upgrade(move |socket| handle_comms_ws(socket, me, initial_rooms, state, ws_guard))
+}
+
+fn send_ws_json<T: Serialize>(ctrl_tx: &tokio::sync::mpsc::Sender<String>, frame: &T) {
+    if let Ok(text) = serde_json::to_string(frame) {
+        let _ = ctrl_tx.try_send(text);
+    }
 }
 
 async fn handle_comms_ws(
@@ -1900,24 +2248,42 @@ async fn handle_comms_ws(
         .hub()
         .connect(wallet.clone(), initial_rooms.clone());
 
+    // Local bounded control channel keeps initial `Subscribed` acks and per-command
+    // replies (`Subscribed`, `Pong`, structured `WsStructuredErrorFrame`) strictly FIFO
+    // without eating `PEER_CHANNEL_CAPACITY` broadcast slots.
+    let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::channel::<String>(64);
+
     // Emit initial Subscribed ack frames so clients know exact server-side
-    // sequence/cursor anchors for lossless gap recovery (P0 #7).
+    // sequence/cursor anchors for lossless gap recovery (P0 #7), and cache them in
+    // `subscribed_rooms` so idempotent re-subscribes skip Firestore (COMMS-2).
+    let mut subscribed_rooms: HashMap<String, (u64, Option<String>)> =
+        HashMap::with_capacity(initial_rooms.len());
     for room_id in &initial_rooms {
         let (latest_seq, latest_cursor) = state
             .comms
             .room_subscription_snapshot(&wallet, room_id)
             .await
             .unwrap_or((0, None));
-        let _ = tx.send(HubFrame::Subscribed {
-            room_id: room_id.clone(),
-            latest_seq,
-            latest_cursor,
-        });
+        subscribed_rooms.insert(room_id.clone(), (latest_seq, latest_cursor.clone()));
+        send_ws_json(
+            &ctrl_tx,
+            &HubFrame::Subscribed {
+                room_id: room_id.clone(),
+                latest_seq,
+                latest_cursor,
+            },
+        );
     }
 
     let (mut ws_sink, mut ws_stream) = socket.split();
     let ping_interval = state.ws_ping_interval;
     let idle_timeout = state.ws_idle_timeout;
+    let max_subscribed_rooms = state.max_ws_subscribed_rooms;
+    let mut cmd_limiter = WsCommandRateLimiter::new(
+        state.ws_cmd_burst,
+        state.ws_cmd_max_per_min,
+        Duration::from_secs(WS_CMD_WINDOW_SECS),
+    );
 
     let writer = async {
         let mut ping_ticker = tokio::time::interval(ping_interval);
@@ -1925,6 +2291,14 @@ async fn handle_comms_ws(
         ping_ticker.tick().await; // consume immediate initial tick
         loop {
             tokio::select! {
+                maybe_ctrl = ctrl_rx.recv() => {
+                    let Some(text) = maybe_ctrl else {
+                        break;
+                    };
+                    if ws_sink.send(WsMsg::Text(text.into())).await.is_err() {
+                        break;
+                    }
+                }
                 maybe_frame = rx.recv() => {
                     let Some(frame) = maybe_frame else {
                         break;
@@ -1962,16 +2336,72 @@ async fn handle_comms_ws(
             match next_msg {
                 WsMsg::Text(txt) => {
                     if txt.len() > MAX_TEXT_BYTES {
-                        let _ = tx.send(HubFrame::Error {
-                            message: "message exceeds 4096 bytes".into(),
-                        });
+                        send_ws_json(
+                            &ctrl_tx,
+                            &WsStructuredErrorFrame {
+                                frame_type: "error",
+                                error: "payload_too_large",
+                                message: "message exceeds 4096 bytes".into(),
+                                retryable: false,
+                                retry_after_secs: None,
+                            },
+                        );
                         continue;
                     }
                     match serde_json::from_str::<WsClientCmd>(txt.as_str()) {
                         Ok(WsClientCmd::Ping) => {
-                            let _ = tx.send(HubFrame::Pong);
+                            send_ws_json(&ctrl_tx, &HubFrame::Pong);
                         }
                         Ok(WsClientCmd::Subscribe { room_id }) => {
+                            // COMMS-2: Throttle subscribe/unsubscribe commands BEFORE touching Firestore.
+                            if let Err(retry_after_secs) = cmd_limiter.check() {
+                                send_ws_json(
+                                    &ctrl_tx,
+                                    &WsStructuredErrorFrame {
+                                        frame_type: "error",
+                                        error: "rate_limited",
+                                        message: format!(
+                                            "WebSocket subscribe/unsubscribe rate limit exceeded (burst {}, max {}/{}s)",
+                                            state.ws_cmd_burst,
+                                            state.ws_cmd_max_per_min,
+                                            WS_CMD_WINDOW_SECS
+                                        ),
+                                        retryable: true,
+                                        retry_after_secs: Some(retry_after_secs),
+                                    },
+                                );
+                                continue;
+                            }
+                            // COMMS-2: Short-circuit idempotent re-subscribe with zero Firestore reads.
+                            if let Some((latest_seq, latest_cursor)) =
+                                subscribed_rooms.get(&room_id).cloned()
+                            {
+                                send_ws_json(
+                                    &ctrl_tx,
+                                    &HubFrame::Subscribed {
+                                        room_id,
+                                        latest_seq,
+                                        latest_cursor,
+                                    },
+                                );
+                                continue;
+                            }
+                            // COMMS-2: Enforce per-connection subscribed-room cap BEFORE touching Firestore.
+                            if subscribed_rooms.len() >= max_subscribed_rooms {
+                                send_ws_json(
+                                    &ctrl_tx,
+                                    &WsStructuredErrorFrame {
+                                        frame_type: "error",
+                                        error: "ws_room_limit_exceeded",
+                                        message: format!(
+                                            "WebSocket connection already subscribed to {max_subscribed_rooms} rooms (max {max_subscribed_rooms}); unsubscribe from a room first"
+                                        ),
+                                        retryable: false,
+                                        retry_after_secs: None,
+                                    },
+                                );
+                                continue;
+                            }
                             match state.comms.authorize_ws_subscribe(&wallet, &room_id).await {
                                 Ok(()) => {
                                     state.comms.hub().subscribe_conn(&wallet, &tx, &room_id);
@@ -1980,26 +2410,67 @@ async fn handle_comms_ws(
                                         .room_subscription_snapshot(&wallet, &room_id)
                                         .await
                                         .unwrap_or((0, None));
-                                    let _ = tx.send(HubFrame::Subscribed {
-                                        room_id,
-                                        latest_seq,
-                                        latest_cursor,
-                                    });
+                                    subscribed_rooms.insert(
+                                        room_id.clone(),
+                                        (latest_seq, latest_cursor.clone()),
+                                    );
+                                    send_ws_json(
+                                        &ctrl_tx,
+                                        &HubFrame::Subscribed {
+                                            room_id,
+                                            latest_seq,
+                                            latest_cursor,
+                                        },
+                                    );
                                 }
                                 Err(e) => {
-                                    let _ = tx.send(HubFrame::Error {
-                                        message: e.to_string(),
-                                    });
+                                    send_ws_json(
+                                        &ctrl_tx,
+                                        &WsStructuredErrorFrame {
+                                            frame_type: "error",
+                                            error: e.reason(),
+                                            message: e.to_string(),
+                                            retryable: false,
+                                            retry_after_secs: None,
+                                        },
+                                    );
                                 }
                             }
                         }
                         Ok(WsClientCmd::Unsubscribe { room_id }) => {
+                            if let Err(retry_after_secs) = cmd_limiter.check() {
+                                send_ws_json(
+                                    &ctrl_tx,
+                                    &WsStructuredErrorFrame {
+                                        frame_type: "error",
+                                        error: "rate_limited",
+                                        message: format!(
+                                            "WebSocket subscribe/unsubscribe rate limit exceeded (burst {}, max {}/{}s)",
+                                            state.ws_cmd_burst,
+                                            state.ws_cmd_max_per_min,
+                                            WS_CMD_WINDOW_SECS
+                                        ),
+                                        retryable: true,
+                                        retry_after_secs: Some(retry_after_secs),
+                                    },
+                                );
+                                continue;
+                            }
+                            subscribed_rooms.remove(&room_id);
                             state.comms.hub().unsubscribe_conn(&wallet, &tx, &room_id);
                         }
                         Err(_) => {
-                            let _ = tx.send(HubFrame::Error {
-                                message: "expected {type: ping | subscribe | unsubscribe}".into(),
-                            });
+                            send_ws_json(
+                                &ctrl_tx,
+                                &WsStructuredErrorFrame {
+                                    frame_type: "error",
+                                    error: "invalid_request",
+                                    message: "expected {type: ping | subscribe | unsubscribe}"
+                                        .into(),
+                                    retryable: false,
+                                    retry_after_secs: None,
+                                },
+                            );
                         }
                     }
                 }
@@ -2015,7 +2486,7 @@ async fn handle_comms_ws(
         _ = reader => {},
     }
     state.comms.hub().disconnect_if_same(&wallet, &tx);
-    // `_ws_permit` drops here ONLY after socket teardown.
+    // `_ws_guard` drops here ONLY after socket teardown.
 }
 
 #[cfg(test)]
@@ -3912,5 +4383,651 @@ mod tests {
             .try_acquire_ws_guard("rep1", Some("v4:198.51.103.0/24".into()), true)
             .expect("reputable caller must use reserved lane when shared lane is full");
         drop((s1, s2, rep));
+    }
+
+    fn canonical_dm_room_id(pk_a: &str, pk_b: &str) -> String {
+        let a = inbox::mailbox_address(pk_a).unwrap();
+        let b = inbox::mailbox_address(pk_b).unwrap();
+        if a <= b {
+            format!("dm:{a}|{b}")
+        } else {
+            format!("dm:{b}|{a}")
+        }
+    }
+
+    #[tokio::test]
+    async fn comms1_room_long_poll_enforces_per_wallet_global_cap_and_releases_on_drop() {
+        assert_eq!(MAX_COMMS_LONG_POLL_CONCURRENT, 16);
+        assert_eq!(MAX_COMMS_LONG_POLL_PER_WALLET, 2);
+
+        let storage = Arc::new(swarm_comms::DisabledLatentBlobStorage);
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let comms = Arc::new(CommsService::new_for_test(inbox, hub, storage));
+        let state = Arc::new(CommsHttpState::new(
+            comms,
+            Arc::new(McpSessionBinding::new_in_memory_for_test()),
+            Arc::new(McpSessionBinding::new_in_memory_for_test()),
+            Some(TEST_JWT_SECRET.to_string()),
+        ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let router_state = Arc::clone(&state);
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, comms_router(router_state)).await;
+        });
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::new();
+
+        let peer_pk = solana_sdk::pubkey::Pubkey::new_from_array([200; 32]).to_string();
+        let wallet_a = solana_sdk::pubkey::Pubkey::new_from_array([201; 32]).to_string();
+        let jwt_a = mint_user_jwt(&wallet_a);
+        let dm_a = canonical_dm_room_id(&wallet_a, &peer_pk);
+
+        // 1. Single wallet cannot hold more than MAX_COMMS_LONG_POLL_PER_WALLET (2) concurrent long-polls.
+        let mut wallet_a_tasks = Vec::new();
+        for _ in 0..MAX_COMMS_LONG_POLL_PER_WALLET {
+            let client = http.clone();
+            let url = format!("{base}/v1/comms/rooms/{dm_a}/messages?wait_ms=10000");
+            let jwt = jwt_a.clone();
+            wallet_a_tasks.push(tokio::spawn(async move {
+                let _ = client.get(url).bearer_auth(&jwt).send().await;
+            }));
+        }
+        let mut acquired_two = false;
+        for _ in 0..80 {
+            if state.long_poll_sem.available_permits()
+                == MAX_COMMS_LONG_POLL_CONCURRENT.saturating_sub(2)
+            {
+                acquired_two = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(acquired_two, "both per-wallet long-poll slots must be held");
+
+        // 3rd concurrent long-poll for the same wallet returns 429 immediately without sleeping 10s!
+        let started = Instant::now();
+        let third_resp = http
+            .get(format!(
+                "{base}/v1/comms/rooms/{dm_a}/messages?wait_ms=10000"
+            ))
+            .bearer_auth(&jwt_a)
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "3rd long-poll must fail immediately, took {:?}",
+            started.elapsed()
+        );
+        assert_eq!(third_resp.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(third_resp.headers().contains_key(header::RETRY_AFTER));
+        let third_json: serde_json::Value = third_resp.json().await.unwrap();
+        assert_eq!(
+            third_json["error"].as_str(),
+            Some("comms_long_poll_saturated")
+        );
+        assert_eq!(third_json["retryable"].as_bool(), Some(true));
+
+        // Non-blocking poll (wait_ms=0) still succeeds even when long-poll slots for this wallet are full.
+        let imm_resp = http
+            .get(format!("{base}/v1/comms/rooms/{dm_a}/messages?wait_ms=0"))
+            .bearer_auth(&jwt_a)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(imm_resp.status(), StatusCode::OK);
+
+        // Cancelling/dropping one in-flight long-poll releases BOTH the global permit and per-wallet slot immediately.
+        wallet_a_tasks.pop().unwrap().abort();
+        let mut released_one = false;
+        for _ in 0..80 {
+            if state.long_poll_sem.available_permits()
+                == MAX_COMMS_LONG_POLL_CONCURRENT.saturating_sub(1)
+            {
+                released_one = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            released_one,
+            "aborted long-poll must release global & wallet slot"
+        );
+
+        let retry_ok = http
+            .get(format!("{base}/v1/comms/rooms/{dm_a}/messages?wait_ms=20"))
+            .bearer_auth(&jwt_a)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(retry_ok.status(), StatusCode::OK);
+
+        for t in wallet_a_tasks {
+            t.abort();
+        }
+        let mut all_freed = false;
+        for _ in 0..80 {
+            if state.long_poll_sem.available_permits() == MAX_COMMS_LONG_POLL_CONCURRENT
+                && state.long_poll_active_by_wallet.lock().unwrap().is_empty()
+            {
+                all_freed = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            all_freed,
+            "all permits and per-wallet counters must drain cleanly"
+        );
+
+        // 2. Across multiple wallets, no more than MAX_COMMS_LONG_POLL_CONCURRENT (16) concurrent
+        //    long-polls can hold slots simultaneously; 17th gets 429 immediately.
+        let mut global_tasks = Vec::new();
+        for idx in 1u8..=(MAX_COMMS_LONG_POLL_CONCURRENT as u8) {
+            let pk =
+                solana_sdk::pubkey::Pubkey::new_from_array([idx.wrapping_add(100); 32]).to_string();
+            let jwt = mint_user_jwt(&pk);
+            let dm = canonical_dm_room_id(&pk, &peer_pk);
+            let client = http.clone();
+            let url = format!("{base}/v1/comms/rooms/{dm}/messages?wait_ms=10000");
+            let xff = format!("198.51.{idx}.1, 35.191.0.1");
+            global_tasks.push(tokio::spawn(async move {
+                let _ = client
+                    .get(url)
+                    .bearer_auth(&jwt)
+                    .header("x-forwarded-for", xff)
+                    .send()
+                    .await;
+            }));
+        }
+        let mut saturated_global = false;
+        for _ in 0..100 {
+            if state.long_poll_sem.available_permits() == 0 {
+                saturated_global = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            saturated_global,
+            "all 16 global long-poll slots must be occupied"
+        );
+
+        let pk_17 = solana_sdk::pubkey::Pubkey::new_from_array([250; 32]).to_string();
+        let jwt_17 = mint_user_jwt(&pk_17);
+        let dm_17 = canonical_dm_room_id(&pk_17, &peer_pk);
+        let started_17 = Instant::now();
+        let resp_17 = http
+            .get(format!(
+                "{base}/v1/comms/rooms/{dm_17}/messages?wait_ms=10000"
+            ))
+            .bearer_auth(&jwt_17)
+            .header("x-forwarded-for", "203.0.113.17, 35.191.0.1")
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            started_17.elapsed() < Duration::from_secs(2),
+            "17th long-poll must return 429 immediately"
+        );
+        assert_eq!(resp_17.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(resp_17.headers().contains_key(header::RETRY_AFTER));
+        let json_17: serde_json::Value = resp_17.json().await.unwrap();
+        assert_eq!(json_17["error"].as_str(), Some("comms_long_poll_saturated"));
+        assert_eq!(json_17["retryable"].as_bool(), Some(true));
+
+        // Dropping/cancelling one long-poll frees a global slot immediately so wallet 17 succeeds.
+        global_tasks.pop().unwrap().abort();
+        let mut freed_global = false;
+        for _ in 0..80 {
+            if state.long_poll_sem.available_permits() == 1 {
+                freed_global = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            freed_global,
+            "dropping a long-poll must release global semaphore permit"
+        );
+
+        let resp_17_ok = http
+            .get(format!("{base}/v1/comms/rooms/{dm_17}/messages?wait_ms=20"))
+            .bearer_auth(&jwt_17)
+            .header("x-forwarded-for", "203.0.113.17, 35.191.0.1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_17_ok.status(), StatusCode::OK);
+
+        for t in global_tasks {
+            t.abort();
+        }
+        let mut fully_drained = false;
+        for _ in 0..100 {
+            if state.long_poll_sem.available_permits() == MAX_COMMS_LONG_POLL_CONCURRENT
+                && state.long_poll_active_by_wallet.lock().unwrap().is_empty()
+            {
+                fully_drained = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            fully_drained,
+            "all global permits and wallet counters must release on drop"
+        );
+    }
+
+    #[tokio::test]
+    async fn comms1_room_messages_handler_enforces_per_wallet_and_per_ip_rate_limits() {
+        assert_eq!(MAX_COMMS_ROOM_MESSAGES_PER_WALLET_PER_MIN, 120);
+        assert_eq!(MAX_COMMS_ROOM_MESSAGES_PER_IP_CLUSTER_PER_MIN, 240);
+
+        let storage = Arc::new(swarm_comms::DisabledLatentBlobStorage);
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let comms = Arc::new(CommsService::new_for_test(inbox, hub, storage));
+        let state = Arc::new(
+            CommsHttpState::new(
+                comms,
+                Arc::new(McpSessionBinding::new_in_memory_for_test()),
+                Arc::new(McpSessionBinding::new_in_memory_for_test()),
+                Some(TEST_JWT_SECRET.to_string()),
+            )
+            .with_room_messages_rate_limits(3, 5),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, comms_router(state)).await;
+        });
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::new();
+
+        let peer = solana_sdk::pubkey::Pubkey::new_from_array([180; 32]).to_string();
+        let wallet_a = solana_sdk::pubkey::Pubkey::new_from_array([181; 32]).to_string();
+        let wallet_b = solana_sdk::pubkey::Pubkey::new_from_array([182; 32]).to_string();
+        let jwt_a = mint_user_jwt(&wallet_a);
+        let jwt_b = mint_user_jwt(&wallet_b);
+        let dm_a = canonical_dm_room_id(&wallet_a, &peer);
+        let dm_b = canonical_dm_room_id(&wallet_b, &peer);
+
+        // Wallet A: 3 ok, 4th -> 429 rate_limited (per-wallet cap = 3).
+        for idx in 1..=3 {
+            let r = http
+                .get(format!("{base}/v1/comms/rooms/{dm_a}/messages"))
+                .bearer_auth(&jwt_a)
+                .header("x-forwarded-for", "198.51.120.1, 35.191.0.1")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "wallet_a poll #{idx}");
+        }
+        let a_4th = http
+            .get(format!("{base}/v1/comms/rooms/{dm_a}/messages"))
+            .bearer_auth(&jwt_a)
+            .header("x-forwarded-for", "198.51.120.1, 35.191.0.1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(a_4th.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(a_4th.headers().contains_key(header::RETRY_AFTER));
+        let a_json: serde_json::Value = a_4th.json().await.unwrap();
+        assert_eq!(a_json["error"].as_str(), Some("rate_limited"));
+        assert_eq!(a_json["retryable"].as_bool(), Some(true));
+
+        // Wallet B on SAME /24 subnet: 2 ok (IP total = 5), 3rd -> 429 rate_limited (per-/24 cap = 5).
+        for idx in 1..=2 {
+            let r = http
+                .get(format!("{base}/v1/comms/rooms/{dm_b}/messages"))
+                .bearer_auth(&jwt_b)
+                .header("x-forwarded-for", "198.51.120.2, 35.191.0.1")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK, "wallet_b poll #{idx}");
+        }
+        let b_ip_cap = http
+            .get(format!("{base}/v1/comms/rooms/{dm_b}/messages"))
+            .bearer_auth(&jwt_b)
+            .header("x-forwarded-for", "198.51.120.2, 35.191.0.1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(b_ip_cap.status(), StatusCode::TOO_MANY_REQUESTS);
+        let b_json: serde_json::Value = b_ip_cap.json().await.unwrap();
+        assert_eq!(b_json["error"].as_str(), Some("rate_limited"));
+
+        // Wallet B on a DIFFERENT /24 still has its 3rd wallet token (IP rejection did not consume it).
+        let b_other_ip = http
+            .get(format!("{base}/v1/comms/rooms/{dm_b}/messages"))
+            .bearer_auth(&jwt_b)
+            .header("x-forwarded-for", "198.51.121.2, 35.191.0.1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(b_other_ip.status(), StatusCode::OK);
+    }
+
+    #[test]
+    fn comms2_ws_command_rate_limiter_enforces_burst_refill_and_60s_ceiling() {
+        assert_eq!(WS_CMD_BURST, 10);
+        assert_eq!(WS_CMD_MAX_PER_MIN, 20);
+        assert_eq!(WS_CMD_WINDOW_SECS, 60);
+
+        let t0 = Instant::now();
+        let mut lim = WsCommandRateLimiter::new_at(
+            WS_CMD_BURST,
+            WS_CMD_MAX_PER_MIN,
+            Duration::from_secs(WS_CMD_WINDOW_SECS),
+            t0,
+        );
+
+        // Initial burst of 10 passes; 11th at t0 is immediately rejected.
+        for _ in 0..10 {
+            assert!(lim.check_at(t0).is_ok());
+        }
+        assert_eq!(lim.check_at(t0), Err(3));
+
+        // Refill 1 token every 3s up to the 20/60s sliding-window ceiling.
+        for step in 1u64..=10 {
+            let t = t0
+                .checked_add(Duration::from_secs(step.saturating_mul(3)))
+                .unwrap();
+            assert!(lim.check_at(t).is_ok(), "refilled token at step {step}");
+        }
+        // 20 commands consumed in the last 30s -> 21st at t0+33s is blocked by the 60s window!
+        let err_at_33 = lim.check_at(t0.checked_add(Duration::from_secs(33)).unwrap());
+        assert!(err_at_33.is_err());
+        assert!(err_at_33.unwrap_err() >= 27);
+
+        // At t0+60s the initial burst ages out of the 60s window and commands resume.
+        assert!(lim
+            .check_at(t0.checked_add(Duration::from_secs(60)).unwrap())
+            .is_ok());
+    }
+
+    #[tokio::test]
+    async fn comms2_ws_resubscribe_zero_reads_rate_limit_and_32_room_cap() {
+        assert_eq!(MAX_WS_SUBSCRIBED_ROOMS, 32);
+
+        let storage = Arc::new(swarm_comms::DisabledLatentBlobStorage);
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let comms = Arc::new(CommsService::new_for_test(inbox, hub, storage));
+        let state = Arc::new(CommsHttpState::new(
+            Arc::clone(&comms),
+            Arc::new(McpSessionBinding::new_in_memory_for_test()),
+            Arc::new(McpSessionBinding::new_in_memory_for_test()),
+            Some(TEST_JWT_SECRET.to_string()),
+        ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, comms_router(state)).await;
+        });
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::new();
+
+        async fn recv_json(stream: &mut game_api_client::ws::WsStream) -> serde_json::Value {
+            let msg = tokio::time::timeout(Duration::from_secs(2), stream.next())
+                .await
+                .expect("ws frame within 2s")
+                .expect("ws stream open")
+                .expect("ws frame ok");
+            let txt = msg.into_text().expect("text frame");
+            serde_json::from_str(&txt).expect("valid json frame")
+        }
+
+        async fn connect_ws(
+            http: &reqwest::Client,
+            base: &str,
+            addr: std::net::SocketAddr,
+            jwt: &str,
+        ) -> (game_api_client::ws::WsSink, game_api_client::ws::WsStream) {
+            let ticket_json: serde_json::Value = http
+                .post(format!("{base}/v1/comms/ws-ticket"))
+                .bearer_auth(jwt)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let ticket = ticket_json["ticket"].as_str().unwrap();
+            game_api_client::ws::WsConnection::connect_raw_url(&format!(
+                "ws://{addr}/v1/comms/ws?ticket={ticket}"
+            ))
+            .await
+            .unwrap()
+            .into_split()
+        }
+
+        // --- Part A: Idempotent re-subscribe triggers ZERO extra Firestore reads ---
+        let pk_a = solana_sdk::pubkey::Pubkey::new_from_array([151; 32]).to_string();
+        let pk_peer = solana_sdk::pubkey::Pubkey::new_from_array([152; 32]).to_string();
+        let jwt_a = mint_user_jwt(&pk_a);
+
+        let create_resp = http
+            .post(format!("{base}/v1/comms/rooms"))
+            .bearer_auth(&jwt_a)
+            .json(&serde_json::json!({
+                "room_slug": "comms2-resub-room",
+                "allowed_modalities": ["text"],
+                "members": [{ "wallet": pk_peer, "role": "worker" }]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(create_resp.status(), StatusCode::CREATED);
+        let swarm_room_id = create_resp.json::<serde_json::Value>().await.unwrap()["room_id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (mut sink_a, mut stream_a) = connect_ws(&http, &base, addr, &jwt_a).await;
+        let initial_ack = recv_json(&mut stream_a).await;
+        assert_eq!(initial_ack["type"].as_str(), Some("subscribed"));
+        assert_eq!(
+            initial_ack["room_id"].as_str(),
+            Some(swarm_room_id.as_str())
+        );
+
+        let reads_before_resub = comms.test_room_and_cursor_read_counts();
+        for _ in 0..5 {
+            sink_a
+                .send(game_api_client::ws::text_message(
+                    serde_json::json!({
+                        "type": "subscribe",
+                        "room_id": swarm_room_id,
+                    })
+                    .to_string(),
+                ))
+                .await
+                .unwrap();
+            let ack = recv_json(&mut stream_a).await;
+            assert_eq!(ack["type"].as_str(), Some("subscribed"));
+            assert_eq!(ack["room_id"].as_str(), Some(swarm_room_id.as_str()));
+        }
+        assert_eq!(
+            comms.test_room_and_cursor_read_counts(),
+            reads_before_resub,
+            "COMMS-2: idempotent re-subscribe MUST trigger zero extra room/cursor reads"
+        );
+        drop((sink_a, stream_a));
+
+        // --- Part B: Per-socket subscribe rate limit returns structured error frame with ZERO reads ---
+        let pk_b = solana_sdk::pubkey::Pubkey::new_from_array([153; 32]).to_string();
+        let jwt_b = mint_user_jwt(&pk_b);
+        let (mut sink_b, mut stream_b) = connect_ws(&http, &base, addr, &jwt_b).await;
+
+        for idx in 1u8..=(WS_CMD_BURST as u8) {
+            let other =
+                solana_sdk::pubkey::Pubkey::new_from_array([idx.wrapping_add(10); 32]).to_string();
+            let dm = canonical_dm_room_id(&pk_b, &other);
+            sink_b
+                .send(game_api_client::ws::text_message(
+                    serde_json::json!({ "type": "subscribe", "room_id": dm }).to_string(),
+                ))
+                .await
+                .unwrap();
+            let ack = recv_json(&mut stream_b).await;
+            assert_eq!(
+                ack["type"].as_str(),
+                Some("subscribed"),
+                "burst subscribe #{idx}"
+            );
+        }
+        let reads_at_burst_cap = comms.test_room_and_cursor_read_counts();
+
+        for idx in 11u8..=15u8 {
+            let other =
+                solana_sdk::pubkey::Pubkey::new_from_array([idx.wrapping_add(10); 32]).to_string();
+            let dm = canonical_dm_room_id(&pk_b, &other);
+            sink_b
+                .send(game_api_client::ws::text_message(
+                    serde_json::json!({ "type": "subscribe", "room_id": dm }).to_string(),
+                ))
+                .await
+                .unwrap();
+            let err_frame = recv_json(&mut stream_b).await;
+            assert_eq!(err_frame["type"].as_str(), Some("error"));
+            assert_eq!(err_frame["error"].as_str(), Some("rate_limited"));
+            assert_eq!(err_frame["retryable"].as_bool(), Some(true));
+            assert!(err_frame["retry_after_secs"].as_u64().is_some());
+        }
+        assert_eq!(
+            comms.test_room_and_cursor_read_counts(),
+            reads_at_burst_cap,
+            "COMMS-2: rate-limited subscribe frames MUST NOT query Firestore"
+        );
+        drop((sink_b, stream_b));
+
+        // --- Part C: Per-connection 32-room cap returns ws_room_limit_exceeded with ZERO reads ---
+        let pk_c = solana_sdk::pubkey::Pubkey::new_from_array([154; 32]).to_string();
+        let jwt_c = mint_user_jwt(&pk_c);
+        // Pre-populate 30 active swarm rooms for pk_c (10 owners x 3 rooms each).
+        for owner_idx in 0u8..10 {
+            let owner_pk =
+                solana_sdk::pubkey::Pubkey::new_from_array([owner_idx.wrapping_add(30); 32])
+                    .to_string();
+            let owner_jwt = mint_user_jwt(&owner_pk);
+            for room_idx in 0u8..3 {
+                let c_resp = http
+                    .post(format!("{base}/v1/comms/rooms"))
+                    .bearer_auth(&owner_jwt)
+                    .json(&serde_json::json!({
+                        "room_slug": format!("cap-room-{owner_idx}-{room_idx}"),
+                        "allowed_modalities": ["text"],
+                        "members": [
+                            { "wallet": owner_pk, "role": "coordinator" },
+                            { "wallet": pk_c, "role": "worker" }
+                        ]
+                    }))
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(c_resp.status(), StatusCode::CREATED);
+                let rid = c_resp.json::<serde_json::Value>().await.unwrap()["room_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string();
+                let j_resp = http
+                    .post(format!("{base}/v1/comms/rooms/{rid}/join"))
+                    .bearer_auth(&jwt_c)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(j_resp.status(), StatusCode::OK);
+            }
+        }
+
+        let (mut sink_c, mut stream_c) = connect_ws(&http, &base, addr, &jwt_c).await;
+        for idx in 0..30 {
+            let ack = recv_json(&mut stream_c).await;
+            assert_eq!(
+                ack["type"].as_str(),
+                Some("subscribed"),
+                "initial room #{idx}"
+            );
+        }
+
+        let dm_31 = canonical_dm_room_id(
+            &pk_c,
+            &solana_sdk::pubkey::Pubkey::new_from_array([211; 32]).to_string(),
+        );
+        let dm_32 = canonical_dm_room_id(
+            &pk_c,
+            &solana_sdk::pubkey::Pubkey::new_from_array([212; 32]).to_string(),
+        );
+        let dm_33 = canonical_dm_room_id(
+            &pk_c,
+            &solana_sdk::pubkey::Pubkey::new_from_array([213; 32]).to_string(),
+        );
+
+        for dm in [&dm_31, &dm_32] {
+            sink_c
+                .send(game_api_client::ws::text_message(
+                    serde_json::json!({ "type": "subscribe", "room_id": dm }).to_string(),
+                ))
+                .await
+                .unwrap();
+            let ack = recv_json(&mut stream_c).await;
+            assert_eq!(ack["type"].as_str(), Some("subscribed"));
+            assert_eq!(ack["room_id"].as_str(), Some(dm.as_str()));
+        }
+
+        let reads_at_32 = comms.test_room_and_cursor_read_counts();
+
+        // Idempotent re-subscribe at 32/32 still acks with 0 reads!
+        sink_c
+            .send(game_api_client::ws::text_message(
+                serde_json::json!({ "type": "subscribe", "room_id": dm_31 }).to_string(),
+            ))
+            .await
+            .unwrap();
+        let resub_31 = recv_json(&mut stream_c).await;
+        assert_eq!(resub_31["type"].as_str(), Some("subscribed"));
+        assert_eq!(resub_31["room_id"].as_str(), Some(dm_31.as_str()));
+        assert_eq!(comms.test_room_and_cursor_read_counts(), reads_at_32);
+
+        // 33rd distinct room MUST fail with structured `ws_room_limit_exceeded` and ZERO reads!
+        sink_c
+            .send(game_api_client::ws::text_message(
+                serde_json::json!({ "type": "subscribe", "room_id": dm_33 }).to_string(),
+            ))
+            .await
+            .unwrap();
+        let cap_err = recv_json(&mut stream_c).await;
+        assert_eq!(cap_err["type"].as_str(), Some("error"));
+        assert_eq!(cap_err["error"].as_str(), Some("ws_room_limit_exceeded"));
+        assert_eq!(cap_err["retryable"].as_bool(), Some(false));
+        assert_eq!(
+            comms.test_room_and_cursor_read_counts(),
+            reads_at_32,
+            "COMMS-2: 33rd subscribe rejected by 32-room cap MUST NOT query Firestore"
+        );
+
+        // Unsubscribing from one room frees a slot so dm_33 succeeds!
+        sink_c
+            .send(game_api_client::ws::text_message(
+                serde_json::json!({ "type": "unsubscribe", "room_id": dm_31 }).to_string(),
+            ))
+            .await
+            .unwrap();
+        sink_c
+            .send(game_api_client::ws::text_message(
+                serde_json::json!({ "type": "subscribe", "room_id": dm_33 }).to_string(),
+            ))
+            .await
+            .unwrap();
+        let ack_33 = recv_json(&mut stream_c).await;
+        assert_eq!(ack_33["type"].as_str(), Some("subscribed"));
+        assert_eq!(ack_33["room_id"].as_str(), Some(dm_33.as_str()));
     }
 }

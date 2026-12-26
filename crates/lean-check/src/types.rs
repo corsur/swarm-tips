@@ -26,8 +26,19 @@ pub const CHALLENGE_MODULE: &str = "Challenge";
 
 /// Built-in unsound / compiler-trust axioms that are unconditionally rejected
 /// in Stage B even if a caller misconfigures an allow-list.
-pub const ALWAYS_FORBIDDEN_AXIOMS: &[&str] =
-    &["sorryAx", "Lean.ofReduceBool", "Lean.trustCompiler"];
+pub const ALWAYS_FORBIDDEN_AXIOMS: &[&str] = &[
+    "sorryAx",
+    "Lean.ofReduceBool",
+    "ofReduceBool",
+    "Lean.ofReduceNat",
+    "ofReduceNat",
+    "Lean.reduceNat",
+    "reduceNat",
+    "Lean.reduceBool",
+    "reduceBool",
+    "Lean.trustCompiler",
+    "trustCompiler",
+];
 /// Opt-in marker in a campaign's `statement_lean` that permits disproof
 /// submissions (`theorem disproof : ¬ statementProp` or `theorem proof : ¬ statementProp`).
 /// Absent this marker, only positive proofs of `statementProp` are accepted.

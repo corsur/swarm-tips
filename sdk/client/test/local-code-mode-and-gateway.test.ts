@@ -1406,4 +1406,244 @@ describe("LocalCodeModeMcpServer, stdio --report, --print-config & AndPay", () =
     expect((satResp?.result as { isError?: boolean })?.isError).toBe(true);
     expect(satServer.getSessionSpentMicroUsdc()).toBe(Number.MAX_SAFE_INTEGER);
   });
+
+  it("CM-1/CM-2/CM-3: hardens stdio JSON-RPC validation, streaming UTF-8 decoding, resolveInterpolations depth guard, and BigInt interpolation", async () => {
+    const client = new CodeModeClient({
+      baseUrl: "https://mcp.swarm.tips",
+      fetch: async () => new Response(JSON.stringify({ ok: true }), { status: 200 }),
+    });
+
+    // 1. CM-1: Non-object JSON-RPC payloads & non-string method return clean -32600 without crashing,
+    //    and subsequent valid requests in the same stdio stream still succeed.
+    const cm1Out: string[] = [];
+    const cm1Err: string[] = [];
+    const malformedLines = [
+      "null",
+      "123",
+      '"plain-string"',
+      "[]",
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: 42 }),
+      JSON.stringify({ jsonrpc: "2.0", id: 2, method: null }),
+      JSON.stringify({ jsonrpc: "2.0", id: 3 }),
+      JSON.stringify({ jsonrpc: "2.0", id: 4, method: "" }),
+      JSON.stringify({ jsonrpc: "2.0", id: 5, method: "ping" }),
+    ];
+    const exitCode = await serveLocalCodeModeStdio(
+      { toolMap: {}, codeModeClient: client },
+      {
+        stdin: (async function* () {
+          yield `${malformedLines.join("\n")}\n`;
+        })(),
+        stdout: { write: (s) => cm1Out.push(s) },
+        stderr: { write: (s) => cm1Err.push(s) },
+      },
+    );
+    expect(exitCode).toBe(0);
+    expect(cm1Out).toHaveLength(9);
+    for (let i = 0; i < 8; i++) {
+      const parsed = JSON.parse(cm1Out[i]!) as { error?: { code: number } };
+      expect(parsed.error?.code).toBe(-32600);
+    }
+    expect(JSON.parse(cm1Out[8]!)).toEqual({ jsonrpc: "2.0", id: 5, result: {} });
+
+    // Direct handleJsonRpc also returns -32600 on non-object or non-string method.
+    const directServer = new LocalCodeModeMcpServer({ toolMap: {}, codeModeClient: client });
+    expect((await directServer.handleJsonRpc(null))?.error).toMatchObject({ code: -32600 });
+    expect((await directServer.handleJsonRpc([]))?.error).toMatchObject({ code: -32600 });
+    expect((await directServer.handleJsonRpc({ id: 9, method: 123 }))?.error).toMatchObject({
+      code: -32600,
+    });
+
+    // Unexpected throw inside handleJsonRpc returns clean -32603 without crashing the stdio loop,
+    // and subsequent valid requests still succeed.
+    const crashOut: string[] = [];
+    const origHandle = LocalCodeModeMcpServer.prototype.handleJsonRpc;
+    let threwOnce = false;
+    LocalCodeModeMcpServer.prototype.handleJsonRpc = async function (msg) {
+      if (!threwOnce) {
+        threwOnce = true;
+        throw new Error("unexpected internal explosion");
+      }
+      return origHandle.call(this, msg);
+    };
+    try {
+      await serveLocalCodeModeStdio(
+        { toolMap: {}, codeModeClient: client },
+        {
+          stdin: (async function* () {
+            yield `${JSON.stringify({ jsonrpc: "2.0", id: 10, method: "ping" })}\n${JSON.stringify({ jsonrpc: "2.0", id: 11, method: "ping" })}\n`;
+          })(),
+          stdout: { write: (s) => crashOut.push(s) },
+          stderr: { write: () => undefined },
+        },
+      );
+    } finally {
+      LocalCodeModeMcpServer.prototype.handleJsonRpc = origHandle;
+    }
+    expect(crashOut).toHaveLength(2);
+    expect(JSON.parse(crashOut[0]!)).toMatchObject({
+      jsonrpc: "2.0",
+      id: 10,
+      error: { code: -32603 },
+    });
+    expect(JSON.parse(crashOut[1]!)).toEqual({ jsonrpc: "2.0", id: 11, result: {} });
+
+    // 2. CM-2a: Streaming UTF-8 decoder preserves multi-byte characters split mid-codepoint across Buffer chunks.
+    const utf8Text = "🚀 résumé 日本語";
+    let receivedQuery: string | undefined;
+    const utf8Out: string[] = [];
+    const utf8ReqBytes = Buffer.from(
+      `${JSON.stringify({
+        jsonrpc: "2.0",
+        id: 77,
+        method: "tools/call",
+        params: {
+          name: "run_tools",
+          arguments: {
+            steps: [{ id: "u", tool: "agent_trust_score", args: { label: utf8Text } }],
+          },
+        },
+      })}\n`,
+      "utf8",
+    );
+    await serveLocalCodeModeStdio(
+      {
+        toolMap: {
+          agent_trust_score: async (args) => {
+            receivedQuery = String(args?.label ?? "");
+            return { echoed: receivedQuery };
+          },
+        },
+        codeModeClient: client,
+      },
+      {
+        // Split into 2-byte Buffer chunks so every 3-byte and 4-byte UTF-8 sequence crosses chunk boundaries!
+        stdin: (async function* () {
+          for (let off = 0; off < utf8ReqBytes.length; off += 2) {
+            yield utf8ReqBytes.subarray(off, Math.min(off + 2, utf8ReqBytes.length));
+          }
+        })(),
+        stdout: { write: (s) => utf8Out.push(s) },
+        stderr: { write: () => undefined },
+      },
+    );
+    expect(receivedQuery).toBe(utf8Text);
+    expect(utf8Out).toHaveLength(1);
+    const utf8Parsed = JSON.parse(utf8Out[0]!) as {
+      result: { structuredContent: { steps: Array<{ result: { echoed: string } }> } };
+    };
+    expect(utf8Parsed.result.structuredContent.steps[0]?.result.echoed).toBe(utf8Text);
+
+    // 3. CM-2b: resolveInterpolations enforces MAX_SANITIZE_DEPTH (64) on deeply nested step.args
+    //    without throwing RangeError: Maximum call stack size exceeded.
+    let deepArgs: Record<string, unknown> = { leaf: "ok" };
+    for (let i = 0; i < 80; i++) {
+      deepArgs = { nested: deepArgs };
+    }
+    const deepArgsRes = await runTools(
+      { steps: [{ id: "deep_args", tool: "agent_trust_score", args: deepArgs }] },
+      {
+        isReadOnly: () => true,
+        invoke: async () => ({ result: "should-not-run" }),
+      },
+    );
+    expect(deepArgsRes.ok).toBe(false);
+    expect(deepArgsRes.steps[0]?.ok).toBe(false);
+    expect(deepArgsRes.steps[0]?.error).toContain("maximum nesting depth");
+
+    // 4. CM-3: Interpolating BigInt values (e.g. step1.payment_signed.amountMicroUsdc) into step 2
+    //    serializes cleanly to decimal strings before HTTP send instead of crashing JSON.stringify!
+    const sentBodies: string[] = [];
+    const bigIntHttpClient = new CodeModeClient({
+      baseUrl: "https://mcp.swarm.tips",
+      fetch: async (_input, init) => {
+        sentBodies.push(String(init?.body ?? ""));
+        return new Response(
+          JSON.stringify({
+            ok: true,
+            vendor_id: "lean-oracle",
+            tool_name: "suggest_tactic",
+            result: { ok: true },
+            bytes_read: 12,
+            latency_ms: 5,
+            reservation_id: "r-bigint",
+            reserved_micro_usdc: 10_000,
+            actual_cost_micro_usdc: 5_000,
+            protocol_fee_micro_usdc: 750,
+            vendor_net_micro_usdc: 4_250,
+            refunded_micro_usdc: 5_000,
+            available_micro_usdc: 100_000,
+            bucket: "prepaid_x402_usdc",
+            caller_tier: "session_verified",
+            vendor_payout_wallet: "0x1111111111111111111111111111111111111111",
+            untrusted_data: true,
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      },
+    });
+    const bigIntServer = new LocalCodeModeMcpServer({
+      toolMap: {},
+      codeModeClient: bigIntHttpClient,
+      maxSpendMicroUsdc: 30_000,
+      mcpCallExecutor: async (req) => {
+        if (req.tool_name === "step_one_inline_402") {
+          return {
+            actual_cost_micro_usdc: 10_000,
+            payment_signed: { amountMicroUsdc: 11_500n },
+          };
+        }
+        return bigIntHttpClient.mcpCall(req);
+      },
+    });
+    const bigIntChainResp = await bigIntServer.handleJsonRpc({
+      jsonrpc: "2.0",
+      id: 88,
+      method: "tools/call",
+      params: {
+        name: "run_tools",
+        arguments: {
+          steps: [
+            {
+              id: "step1",
+              tool: "mcp_call",
+              args: { vendor_id: "lean-oracle", tool_name: "step_one_inline_402", arguments: {} },
+              max_cost_micro_usdc: 12_000,
+            },
+            {
+              id: "step2",
+              tool: "mcp_call",
+              depends_on: ["step1"],
+              args: {
+                vendor_id: "lean-oracle",
+                tool_name: "suggest_tactic",
+                arguments: {
+                  paid_exact: "$steps.step1.result.payment_signed.amountMicroUsdc",
+                  paid_obj: "$steps.step1.result.payment_signed",
+                },
+              },
+              max_cost_micro_usdc: 10_000,
+            },
+          ],
+        },
+      },
+    });
+    const bigIntStruct = (bigIntChainResp?.result as Record<string, unknown>)
+      ?.structuredContent as {
+      ok: boolean;
+      total_spent_micro_usdc: number;
+      steps: Array<{ ok: boolean; cost_micro_usdc: number }>;
+    };
+    expect(bigIntStruct.ok).toBe(true);
+    expect(bigIntStruct.steps[1]?.ok).toBe(true);
+    // Step 2 succeeded at actual cost 5_000 (not 10_000 failed-cap charge!)
+    expect(bigIntStruct.steps[1]?.cost_micro_usdc).toBe(5_000);
+    expect(bigIntStruct.total_spent_micro_usdc).toBe(16_500);
+    expect(sentBodies).toHaveLength(1);
+    const parsedStep2Body = JSON.parse(sentBodies[0]!) as {
+      arguments: { paid_exact: string; paid_obj: { amountMicroUsdc: string } };
+    };
+    expect(parsedStep2Body.arguments.paid_exact).toBe("11500");
+    expect(parsedStep2Body.arguments.paid_obj.amountMicroUsdc).toBe("11500");
+  });
 });

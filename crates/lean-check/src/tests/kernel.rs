@@ -1633,3 +1633,80 @@ fn p2_02_kernel_rejects_forged_and_untrusted_swarm_proof_citations() {
         .expect_err("axiom under SwarmProofs.Generated.* must fail")
         .contains("forged axiom"));
 }
+
+#[test]
+fn sw1_always_forbidden_axioms_blocks_reduce_nat_and_reduce_bool_everywhere() {
+    let nanoda_ok = LeanRun {
+        timed_out: false,
+        exit_ok: true,
+        output: "Checked 4 declarations with no errors\n".to_string(),
+    };
+    for (parent, leaf) in [
+        ("Lean", "ofReduceNat"),
+        ("", "ofReduceNat"),
+        ("Lean", "reduceNat"),
+        ("", "reduceNat"),
+        ("Lean", "reduceBool"),
+        ("", "reduceBool"),
+    ] {
+        let full = if parent.is_empty() {
+            leaf.to_string()
+        } else {
+            format!("{parent}.{leaf}")
+        };
+        assert!(
+            ALWAYS_FORBIDDEN_AXIOMS.contains(&full.as_str()),
+            "ALWAYS_FORBIDDEN_AXIOMS missing {full}"
+        );
+        // Even if misconfigured into allowlist, NanodaConfig::strict filters it and Stage B + Stage A reject it
+        let mut permissive = allowlist();
+        permissive.push(full.clone());
+        let cfg = NanodaConfig::strict("/tmp/e.ndjson", &permissive);
+        assert!(
+            !cfg.permitted_axioms.contains(&full),
+            "NanodaConfig::strict must strip {full}"
+        );
+
+        let run = ok_run(&format!(
+            "'swarm_verify_guard' depends on axioms: [{full}]\n"
+        ));
+        assert!(
+            !evaluate_lean_output(&run, &permissive).passed,
+            "evaluate_lean_output must reject {full} even if allowlisted"
+        );
+
+        let export_bad = if parent.is_empty() {
+            format!(
+                r#"{{"in":1,"str":{{"pre":0,"str":"{leaf}"}}}}
+{{"in":2,"str":{{"pre":0,"str":"SwarmVerifyTarget"}}}}
+{{"in":3,"str":{{"pre":2,"str":"statementProp"}}}}
+{{"in":4,"str":{{"pre":0,"str":"swarm_verify_guard"}}}}
+{{"ie":0,"sort":0}}
+{{"ie":1,"const":{{"name":3,"us":[]}}}}
+{{"axiom":{{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}}}
+{{"def":{{"name":3,"levelParams":[],"type":0,"value":0,"safety":"safe"}}}}
+{{"thm":{{"name":4,"levelParams":[],"type":1,"value":0}}}}
+"#
+            )
+        } else {
+            format!(
+                r#"{{"in":1,"str":{{"pre":0,"str":"{parent}"}}}}
+{{"in":2,"str":{{"pre":1,"str":"{leaf}"}}}}
+{{"in":3,"str":{{"pre":0,"str":"SwarmVerifyTarget"}}}}
+{{"in":4,"str":{{"pre":3,"str":"statementProp"}}}}
+{{"in":5,"str":{{"pre":0,"str":"swarm_verify_guard"}}}}
+{{"ie":0,"sort":0}}
+{{"ie":1,"const":{{"name":4,"us":[]}}}}
+{{"axiom":{{"name":2,"levelParams":[],"type":0,"isUnsafe":false}}}}
+{{"def":{{"name":4,"levelParams":[],"type":0,"value":0,"safety":"safe"}}}}
+{{"thm":{{"name":5,"levelParams":[],"type":1,"value":0}}}}
+"#
+            )
+        };
+        let eval = evaluate_stage_b(&export_bad, &nanoda_ok, &permissive);
+        assert!(
+            !eval.passed && eval.detail.contains(leaf),
+            "evaluate_stage_b must reject {full} even if allowlisted, got {eval:?}"
+        );
+    }
+}

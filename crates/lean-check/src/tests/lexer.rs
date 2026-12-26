@@ -874,3 +874,38 @@ fn lean1_validate_and_compose_target_statement_returns_parsed_proof_limits() {
     .expect("valid statement without limits");
     assert!(plain.proof_limits.is_empty());
 }
+
+#[test]
+fn sw2_import_checker_blocks_init_system_std_uv_and_io_under_mathlib_allowlist() {
+    let allow = vec!["Mathlib".to_string()];
+    for blocked in [
+        "Init.System",
+        "Init.System.IO",
+        "Init.System.FilePath",
+        "Std.Internal.UV",
+        "Std.Internal.UV.TCP",
+        "Std.Net.Addr",
+        "Std.Http.Client",
+        "IO",
+        "IO.Process",
+        "Lean",
+        "Lean.Elab",
+        "Lake",
+        "System",
+        "System.IO",
+    ] {
+        assert!(
+            !import_allowed(blocked, &allow),
+            "SW-2: import_allowed MUST reject `{blocked}`"
+        );
+        let src = format!("import {blocked}\ndef statementProp : Prop := True\n");
+        assert_eq!(
+            first_disallowed_import(&src, &allow),
+            Some(blocked.to_string()),
+            "SW-2: first_disallowed_import MUST report `{blocked}`"
+        );
+    }
+    // Safe Init.* and Std.* submodules remain allowed
+    assert!(import_allowed("Init.Data.List.Basic", &allow));
+    assert!(import_allowed("Std.Data.HashMap", &allow));
+}

@@ -21,7 +21,7 @@ use std::collections::BTreeMap;
 #[cfg(test)]
 use std::collections::HashMap;
 #[cfg(test)]
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -363,6 +363,7 @@ enum Backend {
     InMemory {
         docs: tokio::sync::Mutex<HashMap<String, McpCallIdempotencyDoc>>,
         fail_record_reservation: AtomicBool,
+        settled_lookup_calls: AtomicUsize,
     },
 }
 
@@ -392,7 +393,21 @@ impl McpCallIdempotencyStore {
             backend: Backend::InMemory {
                 docs: tokio::sync::Mutex::new(HashMap::new()),
                 fail_record_reservation: AtomicBool::new(false),
+                settled_lookup_calls: AtomicUsize::new(0),
             },
+        }
+    }
+
+    #[cfg(test)]
+    pub fn settled_lookup_count_for_test(&self) -> usize {
+        if let Backend::InMemory {
+            settled_lookup_calls,
+            ..
+        } = &self.backend
+        {
+            settled_lookup_calls.load(Ordering::SeqCst)
+        } else {
+            0
         }
     }
 
@@ -440,7 +455,14 @@ impl McpCallIdempotencyStore {
                 .await
                 .map_err(|e| format!("firestore idempotency settled lookup failed: {e}"))?,
             #[cfg(test)]
-            Backend::InMemory { docs, .. } => docs.lock().await.get(doc_id).cloned(),
+            Backend::InMemory {
+                docs,
+                settled_lookup_calls,
+                ..
+            } => {
+                settled_lookup_calls.fetch_add(1, Ordering::SeqCst);
+                docs.lock().await.get(doc_id).cloned()
+            }
         };
 
         let Some(doc) = existing else {
@@ -630,6 +652,7 @@ impl McpCallIdempotencyStore {
             Backend::InMemory {
                 docs,
                 fail_record_reservation,
+                ..
             } => {
                 if fail_record_reservation.load(Ordering::SeqCst) {
                     return Err("injected record_reservation store failure".to_string());

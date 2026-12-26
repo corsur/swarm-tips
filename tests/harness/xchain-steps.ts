@@ -478,11 +478,11 @@ export async function settleXclaim(
   assertLegalTransition(XCHAIN_GRAPH, before, after);
 }
 
-/** Worst-case claim-window multiplier across open + 4 supersedes + equivocation (SF1). */
-export const MAX_CLAIM_WINDOW_MULTIPLIER = 7;
+/** Worst-case claim-window multiplier across open + 4 supersedes + late-mirror rebuttal + dispute close (F-01/F-03). */
+export const MAX_CLAIM_WINDOW_MULTIPLIER = 8;
 
 /** Earliest unix time refund_xmatch_timeout accepts:
- *  match_deadline + 7*max_claim_window + 2*skew (strictly after). */
+ *  match_deadline + 8*max_claim_window + 2*skew (strictly after). */
 export async function refundTimeoutOpensAt(
   ctx: XchainCtx,
   m: LockedMatch
