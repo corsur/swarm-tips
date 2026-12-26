@@ -124,6 +124,14 @@
       "literature_checked": "2026-11-28",
       "nonvacuous_witness": "nonvacuous/bidir-brocard-factorial-squares.nonvacuous.lean"
     },
+    "bidir-phil-condorcet-sub-four-alpha-51": {
+      "status": "open-problem",
+      "statement_sha256": "da924719432b4b795a6ee8727b390d29689af95c62b4e7448126ef2b02d80545",
+      "open_problem_ref": "https://github.com/pras1712/condorcet-dimension-4",
+      "world_record": "Accord v2 Child 0 of bidir-phil-condorcet-winning-set-4: best known universal approximate Condorcet opposition bound for size-4 committees is 0.52753 (Charikar et al. 2025 / Song-Nguyen-Lin SODA 2026); lowering size-4 opposition strictly below 0.51 (or refuting via an election forcing >= 51% opposition on every 4-set) remains open as of Dec 2026.",
+      "literature_checked": "2026-12-26",
+      "nonvacuous_witness": "nonvacuous/bidir-phil-condorcet-sub-four-alpha-51.nonvacuous.lean"
+    },
     "bidir-phil-condorcet-winning-set-4": {
       "status": "open-problem",
       "statement_sha256": "0af152d5b078b27dec19a222bd271d0829903b5eef619c238a5cc1ad5212c79a",
@@ -219,6 +227,14 @@
         "signer_pubkey": "D7NEVxdG1tjLLKQNTfrzBbPQbq9R39qFNXX7NxY7tgxW",
         "signature": "2uCMazjMMx7aMP3BXJiYG9rb24upAU9jYbe3mf25KWkt5buGihaAFYEu6dQ9fQKZmLiLpsKGcuEawz8HWcJqWDDt"
       }
+    },
+    "bidir-phil-efx-sub-three-quarters": {
+      "status": "open-problem",
+      "statement_sha256": "0059f21ee2c8d008836787e6c1a52663273bda75fd2e29ea6ec6152f427e6188",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/Envy-free_item_allocation#EFX",
+      "world_record": "Accord v2 Child 0 of bidir-phil-efx-four-agents: best known universal complete approximate-EFX guarantee for n = 4 additive agents stands at 2/3-EFX (with general n at 0.618-EFX, Amanatidis-Markakis-Ntokos 2020, and exact 1-EFX only for m <= 9); universal complete (3/4)-EFX for n = 4 strictly positive additive agents remains open as of Dec 2026.",
+      "literature_checked": "2026-12-26",
+      "nonvacuous_witness": "nonvacuous/bidir-phil-efx-sub-three-quarters.nonvacuous.lean"
     },
     "bidir-phil-kuznetsov-topological-completeness": {
       "status": "open-problem",
@@ -316,6 +332,14 @@
         "signature": "3U4znz3J7ZaWZgpSrfm2mfhomJQuhZiH3V49mzFsgyX8KjoZo82u9XwCFJ1dwUXuVhGUnSYTnvUjXkxUghpZtiBf"
       }
     },
+    "bidir-phys-kochen-specker-3d-sub-le27": {
+      "status": "open-problem",
+      "statement_sha256": "9c6c4b8d6fb126930ce37818fc5a55fb166d0850252ed67547d6d655c5be99fd",
+      "open_problem_ref": "https://kochen-specker.info/",
+      "world_record": "Accord v2 Child 0 of bidir-phys-kochen-specker-3d-lt31: minimum 3D Kochen-Specker order is bounded in [25, 31] as of Dec 2026 (Conway-Kochen 31 upper bound; SAT+Lean lower bound >= 25, Li-Ganesh Nov 2026); ruling out or constructing any 3D KS system of order n <= 27 remains open.",
+      "literature_checked": "2026-12-26",
+      "nonvacuous_witness": "nonvacuous/bidir-phys-kochen-specker-3d-sub-le27.nonvacuous.lean"
+    },
     "bidir-phys-smale-6th-planar-6body": {
       "status": "open-problem",
       "statement_sha256": "e9ac095df87005b4510825e7575c7ae843f7c9c49deea9d1c1acf67f348b0656",
@@ -364,6 +388,14 @@
         "signature": "3bpcXQd4x32Xedv4uCU2tp7VornZCBAeRfYbUe6fpYoVwKUFdvuNjXNjooSy2ZPFs6p78FsuViJmh7Y9SKEgsEHt"
       }
     },
+    "bidir-phys-smale-6th-sub-five-equal-plus-one": {
+      "status": "open-problem",
+      "statement_sha256": "114b27ad2f8bf1d8e0ae26f9025ce3dd70d3649d79887ea935509cb4e9557f34",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/Smale%27s_problems#Problem_6",
+      "world_record": "Accord v2 Child 0 of bidir-phys-smale-6th-planar-6body: N = 6 planar central-configuration finiteness is proved only outside an exceptional algebraic hypersurface of masses (Oct 2026); unconditional finiteness along the 1-parameter symmetric five-equal-plus-one family m = (1,1,1,1,1,mu) for all mu > 0 remains open as of Dec 2026.",
+      "literature_checked": "2026-12-26",
+      "nonvacuous_witness": "nonvacuous/bidir-phys-smale-6th-sub-five-equal-plus-one.nonvacuous.lean"
+    },
     "bidir-phys-zauner-sic-povm": {
       "status": "open-problem",
       "statement_sha256": "f7da8544ea1e415e5412d6678f034a59a2e75ceb04ac36e6c2cd6f7665c1353c",
@@ -411,6 +443,14 @@
         "signer_pubkey": "D7NEVxdG1tjLLKQNTfrzBbPQbq9R39qFNXX7NxY7tgxW",
         "signature": "4hcvciCrGVvDjhXFMnBZva6E63WL8n68DQXpGBFMvKJjAGAC3onr5Eky9PkTbwWfwsX74XgnNptgmzhDa6ZqDhff"
       }
+    },
+    "bidir-phys-zauner-sub-infinitely-many": {
+      "status": "open-problem",
+      "statement_sha256": "77f7368e2d4c5724a26f3567030358ba95d0fd69d923d1a239f2bcfd09be6783",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/SIC-POVM#Zauner's_conjecture",
+      "world_record": "Accord v2 Child 0 of bidir-phys-zauner-sic-povm: exact or numerical SIC-POVMs are known only in finitely many dimensions (past d = 193 plus sparse higher dimensions), while infinite-family constructions via real-quadratic Stark units (Appleby-Flammia-Kopp) remain conditional; unconditional existence of SIC-POVMs in infinitely many dimensions remains open as of Dec 2026.",
+      "literature_checked": "2026-12-26",
+      "nonvacuous_witness": "nonvacuous/bidir-phys-zauner-sub-infinitely-many.nonvacuous.lean"
     },
     "bidir-software-fv-eigentrust-scc-sybil-bound": {
       "status": "novel-unpublished",
