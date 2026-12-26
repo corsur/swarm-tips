@@ -25,29 +25,29 @@ Canonical machine-readable allowlist: [`policies/bounty-scope.json`](../policies
 
 | Component ID | Paths | Networks | Approved | Audit Baseline |
 |---|---|---|---|---|
-| `shillbot-solana` | `programs/shillbot`, `crates/shillbot-core`, `crates/shillbot-chain`, `crates/protocol-math`, `crates/lean-check`, `crates/proof-registry` (excluding `crates/lean-check/src/spec_wall.rs`) | `solana:mainnet` | corsur (2026-12-10) | `6d828587` |
-| `coordination-game-solana` | `programs/coordination-game`, `crates/xchain-core`, `crates/game-chain` | `solana:mainnet` | corsur (2026-12-10) | `cac239fd` |
-| `coordination-game-evm` | `evm/src/CoordinationGameV4.sol`, `evm/src/CrossChainGame.sol`, `evm/src/SeasonPot.sol`, `evm/src/CertLib.sol`, `evm/src/VerifyLib.sol`, `evm/src/base` | `eip155:8453`, `eip155:1` | corsur (2026-12-10) | `cac239fd` |
-| `mcp-server-and-reputation` | `services/mcp-server`, `services/eigentrust`, `crates/api-transport`, `crates/chain-core`, `crates/chain-registry`, `crates/evm-chain`, `crates/game-api-client`, `crates/reputation-indexer`, `crates/safe-http-fetch`, `crates/shared` (excluding `services/mcp-server/src/code_mode.rs`, `services/mcp-server/src/code_mode_gateway.rs`, `services/mcp-server/src/code_mode_idempotency.rs`, `services/mcp-server/src/code_mode_matrix_tests.rs`, `services/mcp-server/src/comms.rs`, `services/mcp-server/src/comms_http.rs`, `services/mcp-server/src/comms_playground.rs`) | `solana:mainnet`, `eip155:8453`, `eip155:1` | corsur (2026-12-10) | `6d828587` |
-| `sdk-client` | `sdk/client` (excluding `sdk/client/src/codemode`, `sdk/client/src/vow`, `sdk/client/src/x402`) | `solana:mainnet`, `eip155:8453`, `eip155:1` | corsur (2026-12-10) | `6d828587` |
+| `shillbot-solana` | `programs/shillbot`, `crates/shillbot-core`, `crates/shillbot-chain`, `crates/protocol-math`, `crates/lean-check`, `crates/proof-registry` (excluding `crates/lean-check/src/spec_wall.rs`) | `solana:mainnet` | corsur (2026-12-26) | `928c72f3` |
+| `coordination-game-solana` | `programs/coordination-game`, `crates/xchain-core`, `crates/game-chain` | `solana:mainnet` | corsur (2026-12-26) | `928c72f3` |
+| `coordination-game-evm` | `evm/src/CoordinationGameV4.sol`, `evm/src/CrossChainGame.sol`, `evm/src/SeasonPot.sol`, `evm/src/CertLib.sol`, `evm/src/VerifyLib.sol`, `evm/src/base` | `eip155:8453`, `eip155:1` | corsur (2026-12-26) | `928c72f3` |
+| `mcp-server-and-reputation` | `services/mcp-server`, `services/eigentrust`, `crates/api-transport`, `crates/chain-core`, `crates/chain-registry`, `crates/evm-chain`, `crates/game-api-client`, `crates/reputation-indexer`, `crates/safe-http-fetch`, `crates/shared` (excluding `services/mcp-server/src/code_mode.rs`, `services/mcp-server/src/code_mode_gateway.rs`, `services/mcp-server/src/code_mode_idempotency.rs`, `services/mcp-server/src/code_mode_matrix_tests.rs`, `services/mcp-server/src/comms.rs`, `services/mcp-server/src/comms_http.rs`, `services/mcp-server/src/comms_playground.rs`) | `solana:mainnet`, `eip155:8453`, `eip155:1` | corsur (2026-12-26) | `928c72f3` |
+| `sdk-client` | `sdk/client` (excluding `sdk/client/src/codemode`, `sdk/client/src/vow`, `sdk/client/src/x402`) | `solana:mainnet`, `eip155:8453`, `eip155:1` | corsur (2026-12-26) | `928c72f3` |
+| `sdk-client-x402` | `sdk/client/src/x402` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-26) | `928c72f3` |
+| `sdk-client-codemode` | `sdk/client/src/codemode` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-26) | `928c72f3` |
+| `sdk-client-vow` | `sdk/client/src/vow` | `solana:mainnet` | corsur (2026-12-26) | `928c72f3` |
+| `mcp-code-mode-gateway` | `services/mcp-server/src/code_mode.rs`, `services/mcp-server/src/code_mode_gateway.rs`, `services/mcp-server/src/code_mode_idempotency.rs`, `services/mcp-server/src/code_mode_matrix_tests.rs` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-26) | `928c72f3` |
+| `mcp-comms-http` | `services/mcp-server/src/comms.rs`, `services/mcp-server/src/comms_http.rs`, `services/mcp-server/src/comms_playground.rs` | `solana:mainnet` | corsur (2026-12-26) | `928c72f3` |
+| `lean-check-spec-wall` | `crates/lean-check/src/spec_wall.rs` | `solana:mainnet` | corsur (2026-12-26) | `928c72f3` |
+| `extension-programs-solana` | `programs/extension-registry`, `programs/extension-credit`, `crates/extension-credit-core` | `solana:mainnet`, `solana:devnet` | corsur (2026-12-26) | `928c72f3` |
+| `mcp-code-sandbox` | `crates/mcp-code-sandbox` | `solana:mainnet` | corsur (2026-12-26) | `928c72f3` |
+| `mcp-external-egress` | `crates/mcp-external-egress` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-26) | `928c72f3` |
 
 ### Pre-Audit (Not Eligible for Cash SOL Bounties Yet)
 
 | Component ID | Paths | Notes |
 |---|---|---|
-| `sdk-client-x402` | `sdk/client/src/x402` | Split Dec 20-24 x402 client signing vertical (`sdk/client/src/x402`). Cash SOL bounties OFF until post-remediation blind adversarial audit completes and founder promotes to in_scope. |
-| `sdk-client-codemode` | `sdk/client/src/codemode` | Split Dec 20-24 Code Mode SDK vertical (`sdk/client/src/codemode`). Cash SOL bounties OFF until post-remediation blind adversarial audit completes and founder promotes to in_scope. |
-| `sdk-client-vow` | `sdk/client/src/vow` | Split Dec 20-24 VOW v2 verification vertical (`sdk/client/src/vow`). Cash SOL bounties OFF until post-remediation blind adversarial audit completes and founder promotes to in_scope. |
-| `mcp-code-mode-gateway` | `services/mcp-server/src/code_mode.rs`, `services/mcp-server/src/code_mode_gateway.rs`, `services/mcp-server/src/code_mode_idempotency.rs`, `services/mcp-server/src/code_mode_matrix_tests.rs` | Split Dec 20-24 MCP Code Mode & paid gateway vertical. Cash SOL bounties OFF until post-remediation blind adversarial audit completes and founder promotes to in_scope. |
-| `mcp-comms-http` | `services/mcp-server/src/comms.rs`, `services/mcp-server/src/comms_http.rs`, `services/mcp-server/src/comms_playground.rs` | Split Dec 20-24 Swarm Comms room & HTTP/WS vertical. Cash SOL bounties OFF until post-remediation blind adversarial audit completes and founder promotes to in_scope. |
-| `lean-check-spec-wall` | `crates/lean-check/src/spec_wall.rs` | Split Dec 20-24 SpecGuard wall (`crates/lean-check/src/spec_wall.rs`). Cash SOL bounties OFF until blind adversarial audit completes and founder promotes to in_scope. |
 | `shillbot-escrow-evm` | `evm/src/ShillbotEscrow.sol` | Testnet-only (Base Sepolia; None on Mainnets). Cash bounties OFF until pre-mainnet blind internal audit completes and founder promotes to in_scope. |
-| `extension-programs-solana` | `programs/extension-registry`, `programs/extension-credit`, `crates/extension-credit-core` | Deployed on Solana Mainnet and Devnet per Anchor.toml (H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j, Ec628D7GH3hwgnVf1gqrUh83qcZprYjmTzvtdHHEr7oh). Mainnet BPF deploys are restricted to workflow_dispatch and gated by scripts/check-mainnet-bounty-scope.sh; remains pre_audit (cash SOL bounties OFF) until explicit founder promotion to in_scope. |
 | `swarm-comms-neuralese` | `crates/swarm-comms` | Experimental latent tensor wire protocol. Cash bounties OFF until blind internal audit + founder promotion. |
 | `vow-verifier-py` | `sdk/vow-verifier-py` | Reference verifier; cash bounties OFF unless promoted by founder. |
 | `aeneas-cert` | `crates/aeneas-cert` | Pre-audit pure no_std dyadic-rational interval arithmetic and 1D IVT + Krawczyk root-enclosure certificate checker extracted via Charon+Aeneas to Lean 4. |
-| `mcp-code-sandbox` | `crates/mcp-code-sandbox` | Phase 3 Zero-IAM Wasmtime + pinned Zero-WASI QuickJS-NG WebSocket sandbox, WS RPC client, and 3+1 priority slot pool. Blind internal pre-bounty audit completed (PASS, 0 open findings, live E2E verified); cash SOL bounties remain OFF (pre_audit) until explicit founder promotion to in_scope. |
-| `mcp-external-egress` | `crates/mcp-external-egress` | Isolated SSRF-hardened external API egress proxy and stateless 3P Streamable HTTP MCP bridge (offline jsonschema input/output validation, single-frame SSE gate, 4-slot per-vendor bulkheads). Cash SOL bounties remain OFF (pre_audit) until blind internal audit of the 3P bridge completes and explicit founder promotion to in_scope. |
 
 ### Out of Scope (No Cash Bounties)
 

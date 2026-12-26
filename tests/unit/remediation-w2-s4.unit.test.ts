@@ -312,6 +312,8 @@ describe("Wave-2 S4 security remediation regressions", () => {
       for (const valid of [
         "2qqVk7kUqffnahiJpcQJCsSd8ErbEUgKTgCn1zYsw64P",
         "2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi",
+        "Ec628D7GH3hwgnVf1gqrUh83qcZprYjmTzvtdHHEr7oh",
+        "H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j",
         "V4_PROXY_BASE",
         "V4_PROXY_ETHEREUM",
         "XCHAIN_PROXY_BASE",
@@ -328,9 +330,6 @@ describe("Wave-2 S4 security remediation regressions", () => {
       }
 
       for (const malicious of [
-        // Pre-audit extension programs must stay excluded until promoted to in_scope
-        "H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j",
-        "Ec628D7GH3hwgnVf1gqrUh83qcZprYjmTzvtdHHEr7oh",
         // Un-allowlisted program IDs must remain excluded from mainnet auto-deploy
         "11111111111111111111111111111111",
         "UnAllowlistedProgramId1111111111111111111111",

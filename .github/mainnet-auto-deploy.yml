@@ -8,12 +8,13 @@
 #     AND `scripts/check-mainnet-bounty-scope.sh <component-id>` (requiring
 #     `status == "in_scope"` and `cash_bounty_eligible == true` in
 #     `policies/bounty-scope.json`).
-#   - `pre_audit` programs (`extension_credit`, `extension_registry`,
-#     `ShillbotEscrow.sol`) are excluded here until blind audit + founder
-#     promotion to `in_scope`.
+#   - `pre_audit` contracts (`ShillbotEscrow.sol`) are excluded here until blind
+#     audit + founder promotion to `in_scope`.
 solana:
   coordination_game: 2qqVk7kUqffnahiJpcQJCsSd8ErbEUgKTgCn1zYsw64P # coordination-game.yml (workflow_dispatch)
   shillbot: 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi # shillbot-program.yml (workflow_dispatch)
+  extension_credit: Ec628D7GH3hwgnVf1gqrUh83qcZprYjmTzvtdHHEr7oh # extension-credit-program.yml (workflow_dispatch; promoted in_scope 2026-12-26)
+  extension_registry: H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j # extension-registry-program.yml (workflow_dispatch; promoted in_scope 2026-12-26)
 evm:
   coordination_game_v4_base: V4_PROXY_BASE # eip155:8453, auto-upgrade-evm-testnet.yml upgrade-mainnet (workflow_dispatch)
   coordination_game_v4_ethereum: V4_PROXY_ETHEREUM # eip155:1, auto-upgrade-evm-testnet.yml upgrade-mainnet (workflow_dispatch)
