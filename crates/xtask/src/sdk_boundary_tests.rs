@@ -1324,8 +1324,8 @@ fn github_workflows_enforce_permissions_timeouts_and_mainnet_bounty_gates() {
         client_wf.contains("pull_request:")
             && client_wf.contains("\n  test-and-pack:")
             && client_wf.contains("\n  publish:")
-            && client_wf.contains("uv run pytest"),
-        "client-publish.yml must trigger on pull_request, split test-and-pack from publish, and run uv run pytest"
+            && client_wf.contains("uv run --extra dev pytest"),
+        "client-publish.yml must trigger on pull_request, split test-and-pack from publish, and run uv run --extra dev pytest"
     );
 
     let shillbot_wf =

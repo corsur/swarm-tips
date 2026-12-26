@@ -328,9 +328,7 @@ async function main(): Promise<void> {
           "init_xpool_shortfall did not create 25-byte XPoolShortfall PDA"
         );
       }
-      console.log(
-        `  initialized xpool_shortfall (${sfSig.slice(0, 16)}…)`
-      );
+      console.log(`  initialized xpool_shortfall (${sfSig.slice(0, 16)}…)`);
     }
   }
 }

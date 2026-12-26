@@ -701,10 +701,7 @@ describe("coordination-game lifecycle", () => {
   it("rejects finalize_tournament before end time", async () => {
     const dummyRoot = Array(32).fill(0);
     const [tournamentFinalizationPda] = PublicKey.findProgramAddressSync(
-      [
-        Buffer.from("tournament_finalization"),
-        tournamentId.toArrayLike(Buffer, "le", 8),
-      ],
+      [Buffer.from("tournament_finalization"), tournamentIdBuf(TOURNAMENT_ID)],
       program.programId
     );
     try {
