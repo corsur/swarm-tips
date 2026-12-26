@@ -531,22 +531,57 @@ describe("LocalCodeModeMcpServer, stdio --report, --print-config & AndPay", () =
     expect(cfg.mcpServers["swarm-tips-code"].args).toContain("--max-spend-usdc");
     expect(buildLocalCodeModePrintConfig({ report: true }).mcpServers).toBeTruthy();
 
-    // TTY preview cancels cleanly on "n" BEFORE calling deposit/signing
-    let depositHits = 0;
+    // TTY preview fetches the real 402 challenge first, displays exact bound (payTo, amount, asset, network),
+    // and cancels cleanly on "n" BEFORE signing or submitting PAYMENT-SIGNATURE (SDK-15).
+    let unpaidChallengeHits = 0;
+    let signedDepositHits = 0;
     const previewErr: string[] = [];
+    const treasury = "0x996200000000000000000000000000000000770d";
+    const baseUsdc = "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913";
+    const challengeB64 = Buffer.from(
+      JSON.stringify({
+        x402Version: 2,
+        accepts: [
+          {
+            scheme: "exact",
+            network: "eip155:8453",
+            amount: "250000",
+            asset: baseUsdc,
+            payTo: treasury,
+            maxTimeoutSeconds: 300,
+          },
+        ],
+      }),
+      "utf8",
+    ).toString("base64");
     const cancelCode = await runSwarmCli(
       ["credits", "prepaid-deposit", "--amount-usdc", "0.25", "--auto-pay", "--max-spend-usdc", "0.25"],
       {
-        env: { SWARM_EVM_PRIVATE_KEY: TEST_EVM_KEY },
+        env: { SWARM_EVM_PRIVATE_KEY: TEST_EVM_KEY, SWARM_AUTH_TOKEN: "test-jwt" },
         stdin: () => "n\n",
         stdout: { write: () => true, isTTY: true },
         stderr: { write: (s) => (previewErr.push(s), true) },
-        fetch: async (input) => {
-          if (String(input).includes("/prepaid/deposit")) depositHits += 1;
+        fetch: async (input, init) => {
+          const url = String(input);
+          if (url.includes("/prepaid/deposit")) {
+            const hdrs = new Headers(init?.headers);
+            if (hdrs.get("PAYMENT-SIGNATURE")) {
+              signedDepositHits += 1;
+              return new Response(JSON.stringify({ ok: true }), { status: 200 });
+            }
+            unpaidChallengeHits += 1;
+            return new Response(JSON.stringify({ error: "payment_required" }), {
+              status: 402,
+              headers: {
+                "content-type": "application/json",
+                "PAYMENT-REQUIRED": challengeB64,
+              },
+            });
+          }
           return new Response(
             JSON.stringify({
               enabled: true,
-              base_treasury_address: "0x996200000000000000000000000000000000770d",
+              base_treasury_address: treasury,
             }),
             { status: 200, headers: { "content-type": "application/json" } },
           );
@@ -554,8 +589,12 @@ describe("LocalCodeModeMcpServer, stdio --report, --print-config & AndPay", () =
       },
     );
     expect(cancelCode).toBe(1);
-    expect(depositHits).toBe(0);
+    expect(unpaidChallengeHits).toBe(1);
+    expect(signedDepositHits).toBe(0);
     expect(previewErr.join("")).toContain("Send $0.25 USDC");
+    expect(previewErr.join("")).toContain(treasury);
+    expect(previewErr.join("")).toContain(baseUsdc);
+    expect(previewErr.join("")).toContain("eip155:8453");
     expect(previewErr.join("")).toContain("$0 gas EIP-3009");
 
     // swarm vendor register <url> --dry-run parses single-frame SSE tools/list and calls ?dry_run=true

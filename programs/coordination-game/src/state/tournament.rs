@@ -32,6 +32,26 @@ impl Tournament {
     }
 }
 
+/// Companion PDA recording the exact unix timestamp when a `Tournament` was
+/// finalized (`CHAIN-10`). Anchors `sweep_unclaimed_to_next` to
+/// `max(src.end_time, finalized_at) + UNCLAIMED_GRACE_SECS` without resizing
+/// live 122-byte `Tournament` accounts.
+///
+/// Seeds: `["tournament_finalization", tournament_id.to_le_bytes()]`
+#[account]
+pub struct TournamentFinalization {
+    pub tournament_id: u64,
+    pub finalized_at: i64,
+    pub bump: u8,
+}
+
+impl TournamentFinalization {
+    pub const SPACE: usize = 8   // discriminator
+        + 8   // tournament_id
+        + 8   // finalized_at
+        + 1; // bump
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

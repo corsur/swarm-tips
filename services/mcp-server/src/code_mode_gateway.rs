@@ -28,6 +28,7 @@ use axum::Json;
 use base64::Engine as _;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use serde_json::value::RawValue;
 use std::sync::Arc;
 use std::time::Duration;
 use utoipa::ToSchema;
@@ -298,7 +299,10 @@ pub struct CodeMcpCallResponse {
     pub ok: bool,
     pub vendor_id: String,
     pub tool_name: String,
-    pub result: serde_json::Value,
+    /// Raw JSON bytes preserved verbatim from `mcp-external-egress` without float-expansion
+    /// re-serialization (`MCP-10`).
+    #[schema(value_type = Object)]
+    pub result: Box<RawValue>,
     pub bytes_read: usize,
     pub latency_ms: u64,
     pub reservation_id: String,
@@ -317,6 +321,13 @@ pub struct CodeMcpCallResponse {
     pub idempotent_replay: bool,
     /// Always `true`: third-party MCP responses are untrusted prompt-injection surface.
     pub untrusted_data: bool,
+}
+
+impl CodeMcpCallResponse {
+    #[cfg(test)]
+    pub(crate) fn result_as_value(&self) -> Result<serde_json::Value, serde_json::Error> {
+        serde_json::from_str(self.result.get())
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -365,7 +376,7 @@ fn default_rest_dispatch() -> String {
 struct EgressMcpUpstreamResponse {
     vendor_id: String,
     tool_name: String,
-    result: serde_json::Value,
+    result: Box<RawValue>,
     bytes_read: usize,
     actual_cost_micro_usdc: u64,
     protocol_fee_micro_usdc: u64,
@@ -877,9 +888,46 @@ pub(crate) async fn execute_mcp_call_with_identity(
         None
     };
 
-    // 4. Resolve registered 3P vendor tool spec from live 30s-cached catalog.
-    let vendors = fetch_cached_mcp_vendors(mcp).await;
-    let Some((vendor, tool)) = lookup_vendor_tool(&vendors, &vendor_id, &tool_name) else {
+    // 4. Resolve registered 3P vendor tool spec via point lookup `GET /v1/mcp/vendors/{vendor_id}`
+    //    (`MCP-1`), avoiding any runtime dependency on fetching the entire global vendor catalog.
+    //    Falls back to the cached catalog ONLY when an older backend/test double does not yet mount
+    //    the point-lookup route (`vendor_point_lookup_unsupported`).
+    let resolved_vendor_tool: Option<(McpVendorPublicEntry, McpVendorToolSpec)> =
+        match mcp.orchestrator().get_mcp_vendor(&vendor_id).await {
+            Ok(Some(vendor)) => {
+                if vendor.active {
+                    vendor
+                        .tools
+                        .iter()
+                        .find(|t| t.name == tool_name)
+                        .cloned()
+                        .map(|tool| (vendor, tool))
+                } else {
+                    None
+                }
+            }
+            Ok(None) => None,
+            Err(err) if err.code == "vendor_point_lookup_unsupported" => {
+                let vendors = fetch_cached_mcp_vendors(mcp).await;
+                lookup_vendor_tool(&vendors, &vendor_id, &tool_name)
+            }
+            Err(err) => {
+                let status = StatusCode::from_u16(err.status).unwrap_or(StatusCode::BAD_GATEWAY);
+                return Err((
+                    status,
+                    Box::new(CodeModeQuotaError::from_tier(
+                        tier,
+                        &err.code,
+                        err.message,
+                        err.retryable,
+                        0,
+                        err.retryable.then_some(2),
+                    )),
+                    0,
+                ));
+            }
+        };
+    let Some((vendor, tool)) = resolved_vendor_tool else {
         return Err((
             StatusCode::NOT_FOUND,
             Box::new(CodeModeQuotaError::with_recovery(
@@ -1624,6 +1672,58 @@ async fn run_detached_mcp_call_and_settlement(
         )
     };
 
+    // `MCP-10`: Enforce the 64 KiB serialized REST envelope cap BEFORE settling Prepaid USDC
+    // so an oversized 3P MCP vendor response is treated as a vendor fault ($0 buyer charge,
+    // 100% reservation refund) rather than billing the buyer and then failing with 502.
+    // Using `u64::MAX` for unsettled balance/refund fields bounds worst-case decimal width.
+    if matches!(channel, ExternalFetchChannel::Rest) {
+        let candidate = CodeMcpCallResponse {
+            ok: true,
+            vendor_id: upstream.vendor_id.clone(),
+            tool_name: upstream.tool_name.clone(),
+            result: upstream.result.clone(),
+            bytes_read: upstream.bytes_read,
+            latency_ms: upstream.latency_ms,
+            reservation_id: reservation_id.clone(),
+            reserved_micro_usdc: call_price,
+            actual_cost_micro_usdc: settle_cost,
+            protocol_fee_micro_usdc,
+            vendor_net_micro_usdc,
+            refunded_micro_usdc: u64::MAX,
+            available_micro_usdc: u64::MAX,
+            bucket: BUCKET_PREPAID_X402_USDC.to_string(),
+            caller_tier: quota_for_tier(tier).tier.to_string(),
+            vendor_payout_wallet: vendor_payout_wallet.clone(),
+            explorer_url: inline_explorer_url.clone(),
+            idempotent_replay: false,
+            untrusted_data: true,
+        };
+        let serialized_len = serde_json::to_vec(&candidate)
+            .map(|b| b.len())
+            .unwrap_or(usize::MAX);
+        if serialized_len > MAX_BATCH_RESPONSE_BYTES {
+            let refunded = refund_prepaid_with_retry(mcp, &shillbot_key, &reservation_id).await;
+            finalize_after_refund(mcp, &idem_claim, refunded.is_some()).await;
+            let mut qerr = CodeModeQuotaError::from_tier(
+                tier,
+                "egress_response_too_large",
+                "3P MCP response exceeded the 64 KiB REST cap; $0 charged.".to_string(),
+                false,
+                MAX_BATCH_RESPONSE_BYTES,
+                None,
+            );
+            qerr.vendor_payout_wallet = Some(vendor_payout_wallet);
+            attach_refund_proof(
+                &mut qerr,
+                is_inline_402,
+                call_price,
+                refunded,
+                inline_explorer_url.as_deref(),
+            );
+            return Err((StatusCode::BAD_GATEWAY, Box::new(qerr), 0));
+        }
+    }
+
     // Atomically settle exact price + record 3P vendor accrual (`vendor_net_micro_usdc` held 24h).
     let settlement = match settle_prepaid_with_retry(
         mcp,
@@ -1697,6 +1797,7 @@ async fn run_detached_mcp_call_and_settlement(
         }
     }
 
+    // Defense-in-depth post-settlement check (pre-settlement worst-case check guarantees this holds).
     if matches!(channel, ExternalFetchChannel::Rest) {
         let serialized_len = serde_json::to_vec(&response)
             .map(|b| b.len())

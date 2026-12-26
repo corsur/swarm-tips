@@ -64,6 +64,125 @@ export function validateAuthChallengeNonce(nonce: unknown, operation: string): s
   return nonce;
 }
 
+export interface ValidateAuthChallengeMessageOptions {
+  nonce: string;
+  wallet: string;
+  expectedHost: string;
+  chain: "solana" | "evm";
+}
+
+/**
+ * Validate a server-supplied SIWE (EIP-4361) or SIWS structured sign-in message
+ * before signing it: binds the exact 64-hex `nonce`, the expected API `host`/domain,
+ * URI host, and caller wallet address, preventing blind-signing injection.
+ */
+export function validateAuthChallengeMessage(
+  message: unknown,
+  opts: ValidateAuthChallengeMessageOptions,
+  operation: string,
+): string {
+  if (typeof message !== "string" || message.length === 0 || message.length > 2048) {
+    throw new SwarmClientError({
+      code: "INVALID_RESPONSE",
+      operation,
+      message: "Auth challenge message must be a non-empty string (<= 2048 chars)",
+    });
+  }
+  if (/[\x00-\x08\x0b-\x1f\x7f\r]/.test(message)) {
+    throw new SwarmClientError({
+      code: "INVALID_RESPONSE",
+      operation,
+      message: "Auth challenge message contains forbidden control characters",
+    });
+  }
+  if (message.includes("swarm-attr-v1:")) {
+    throw new SwarmClientError({
+      code: "INVALID_RESPONSE",
+      operation,
+      message: "Refusing to sign auth challenge containing attribution payload",
+    });
+  }
+
+  const lines = message.split("\n");
+  const expectedSuffix =
+    opts.chain === "evm"
+      ? " wants you to sign in with your Ethereum account:"
+      : " wants you to sign in with your Solana account:";
+  const headerLine = lines[0] ?? "";
+  if (!headerLine.endsWith(expectedSuffix)) {
+    throw new SwarmClientError({
+      code: "INVALID_RESPONSE",
+      operation,
+      message: `Auth challenge message header does not match canonical ${opts.chain === "evm" ? "SIWE" : "SIWS"} format`,
+    });
+  }
+  const messageDomain = headerLine.slice(0, -expectedSuffix.length).trim().toLowerCase();
+  const expectedHostLower = opts.expectedHost.trim().toLowerCase();
+  const expectedHostname = expectedHostLower.replace(/:\d+$/, "");
+  if (
+    !messageDomain ||
+    (messageDomain !== expectedHostLower && messageDomain !== expectedHostname)
+  ) {
+    throw new SwarmClientError({
+      code: "INVALID_RESPONSE",
+      operation,
+      message: `Auth challenge message domain "${messageDomain}" does not match expected host "${expectedHostLower}"`,
+    });
+  }
+
+  const addressLine = (lines[1] ?? "").trim();
+  const walletMatches =
+    opts.chain === "evm"
+      ? addressLine.toLowerCase() === opts.wallet.toLowerCase()
+      : addressLine === opts.wallet;
+  if (!walletMatches) {
+    throw new SwarmClientError({
+      code: "INVALID_RESPONSE",
+      operation,
+      message: `Auth challenge message address "${addressLine}" does not match signer wallet "${opts.wallet}"`,
+    });
+  }
+
+  const expectedNonceLine = `Nonce: ${opts.nonce}`;
+  if (!lines.some((line) => line === expectedNonceLine)) {
+    throw new SwarmClientError({
+      code: "INVALID_RESPONSE",
+      operation,
+      message: "Auth challenge message does not contain the exact bound Nonce line",
+    });
+  }
+
+  const uriLine = lines.find((line) => line.startsWith("URI: "));
+  if (!uriLine) {
+    throw new SwarmClientError({
+      code: "INVALID_RESPONSE",
+      operation,
+      message: "Auth challenge message is missing a URI line",
+    });
+  }
+  let parsedUri: URL;
+  try {
+    parsedUri = new URL(uriLine.slice(5).trim());
+  } catch {
+    throw new SwarmClientError({
+      code: "INVALID_RESPONSE",
+      operation,
+      message: "Auth challenge message URI is not a valid URL",
+    });
+  }
+  const uriHost = parsedUri.host.toLowerCase();
+  const uriHostname = parsedUri.hostname.toLowerCase();
+  if (uriHost !== expectedHostLower && uriHostname !== expectedHostname) {
+    throw new SwarmClientError({
+      code: "INVALID_RESPONSE",
+      operation,
+      message: `Auth challenge message URI host "${uriHost}" does not match expected host "${expectedHostLower}"`,
+    });
+  }
+
+  return message;
+}
+
 /**
  * Non-custodial JWT manager backed by `game-api` wallet challenges:
  * - Solana: `POST /auth/challenge` + `POST /auth/verify` (Ed25519 detached bs58)
@@ -81,6 +200,7 @@ export class WalletTokenManager {
   private cachedToken: string | null = null;
   private expiresAtMs = 0;
   private inFlight: Promise<string> | null = null;
+  private generation = 0;
 
   constructor(options: WalletTokenManagerOptions = {}) {
     this.signer = options.signer;
@@ -105,8 +225,10 @@ export class WalletTokenManager {
   }
 
   invalidate(): void {
+    this.generation += 1;
     this.cachedToken = null;
     this.expiresAtMs = 0;
+    this.inFlight = null;
   }
 
   /** Return an already-available bearer token (static or unexpired cached JWT)
@@ -163,19 +285,40 @@ export class WalletTokenManager {
       return this.inFlight;
     }
     const signer = this.signer;
-    this.inFlight = (async () => {
+    const authGen = this.generation;
+    const expectedHost = new URL(this.http.baseUrl).host.toLowerCase();
+    let flight: Promise<string> | undefined;
+    flight = (async () => {
       try {
         let token: string;
         if (signer.chain === "solana") {
-          const challenge = await this.http.post<{ nonce: string }>("/auth/challenge", {
-            wallet: signer.address,
-          });
+          const challenge = await this.http.post<{ nonce: string; message?: string | null }>(
+            "/auth/challenge",
+            {
+              wallet: signer.address,
+            },
+          );
           const nonce = validateAuthChallengeNonce(challenge?.nonce, "auth.challenge");
-          const sigBytes = await signer.signMessage(new TextEncoder().encode(nonce));
+          const structuredMessage =
+            challenge?.message !== undefined && challenge?.message !== null
+              ? validateAuthChallengeMessage(
+                  challenge.message,
+                  {
+                    nonce,
+                    wallet: signer.address,
+                    expectedHost,
+                    chain: "solana",
+                  },
+                  "auth.challenge",
+                )
+              : undefined;
+          const payloadToSign = structuredMessage ?? nonce;
+          const sigBytes = await signer.signMessage(new TextEncoder().encode(payloadToSign));
           const verified = await this.http.post<{ token: string }>("/auth/verify", {
             wallet: signer.address,
             nonce,
             signature: bs58.encode(sigBytes),
+            ...(structuredMessage !== undefined ? { message: structuredMessage } : {}),
           });
           if (!verified?.token) {
             throw new SwarmClientError({
@@ -186,15 +329,33 @@ export class WalletTokenManager {
           }
           token = verified.token;
         } else {
-          const challenge = await this.http.post<{ nonce: string }>("/auth/evm/challenge", {
-            wallet: signer.address,
-          });
+          const challenge = await this.http.post<{ nonce: string; message?: string | null }>(
+            "/auth/evm/challenge",
+            {
+              wallet: signer.address,
+            },
+          );
           const nonce = validateAuthChallengeNonce(challenge?.nonce, "auth.evmChallenge");
-          const signature = await signer.signMessage(nonce);
+          const structuredMessage =
+            challenge?.message !== undefined && challenge?.message !== null
+              ? validateAuthChallengeMessage(
+                  challenge.message,
+                  {
+                    nonce,
+                    wallet: signer.address,
+                    expectedHost,
+                    chain: "evm",
+                  },
+                  "auth.evmChallenge",
+                )
+              : undefined;
+          const payloadToSign = structuredMessage ?? nonce;
+          const signature = await signer.signMessage(payloadToSign);
           const verified = await this.http.post<{ token: string }>("/auth/evm/verify", {
             wallet: signer.address,
             nonce,
             signature,
+            ...(structuredMessage !== undefined ? { message: structuredMessage } : {}),
           });
           if (!verified?.token) {
             throw new SwarmClientError({
@@ -206,18 +367,23 @@ export class WalletTokenManager {
           token = verified.token;
         }
 
-        const claims = parseJwtClaims(token);
-        const nowMs = this.now();
-        this.cachedToken = token;
-        this.expiresAtMs =
-          typeof claims.exp === "number"
-            ? (claims.exp - 60) * 1_000
-            : nowMs + DEFAULT_OPAQUE_TTL_MS;
+        if (this.generation === authGen) {
+          const claims = parseJwtClaims(token);
+          const nowMs = this.now();
+          this.cachedToken = token;
+          this.expiresAtMs =
+            typeof claims.exp === "number"
+              ? (claims.exp - 60) * 1_000
+              : nowMs + DEFAULT_OPAQUE_TTL_MS;
+        }
         return token;
       } finally {
-        this.inFlight = null;
+        if (this.inFlight === flight) {
+          this.inFlight = null;
+        }
       }
     })();
-    return this.inFlight;
+    this.inFlight = flight;
+    return flight;
   }
 }

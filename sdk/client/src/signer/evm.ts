@@ -127,21 +127,31 @@ function eip712TypeHash(
   return keccak256Bytes(new TextEncoder().encode(eip712EncodeType(primaryType, types)));
 }
 
+const MAX_EIP712_RECURSION_DEPTH = 32;
+
 function eip712EncodeValue(
   type: string,
   value: unknown,
   types: Record<string, readonly EvmTypedDataField[]>,
   field: string,
+  depth = 0,
 ): Uint8Array {
+  if (depth > MAX_EIP712_RECURSION_DEPTH) {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation: "signer.signTypedData",
+      message: `EIP-712 typed data exceeded maximum nesting depth (${MAX_EIP712_RECURSION_DEPTH}) at field ${field}`,
+    });
+  }
   if (types[type]) {
-    if (!value || typeof value !== "object") {
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
       throw new SwarmClientError({
         code: "INVALID_ARGUMENT",
         operation: "signer.signTypedData",
         message: `Expected struct object for EIP-712 field ${field} (${type})`,
       });
     }
-    return eip712HashStruct(type, value as Record<string, unknown>, types);
+    return eip712HashStruct(type, value as Record<string, unknown>, types, depth + 1);
   }
   if (type === "string") {
     return keccak256Bytes(new TextEncoder().encode(String(value ?? "")));
@@ -154,6 +164,13 @@ function eip712EncodeValue(
     return keccak256Bytes(raw);
   }
   if (type === "bool") {
+    if (typeof value !== "boolean") {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "signer.signTypedData",
+        message: `Expected boolean for EIP-712 field ${field}, got ${typeof value}`,
+      });
+    }
     const out = new Uint8Array(32);
     out[31] = value ? 1 : 0;
     return out;
@@ -200,10 +217,19 @@ function eip712EncodeValue(
   if (intMatch) {
     const signed = !intMatch[1];
     const bits = intMatch[2] ? Number(intMatch[2]) : 256;
+    if (!Number.isInteger(bits) || bits < 8 || bits > 256 || bits % 8 !== 0) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "signer.signTypedData",
+        message: `Unsupported EIP-712 integer bit width in type "${type}" for field ${field} (expected 8..=256 multiple of 8)`,
+      });
+    }
     return encodeUint256BE(value, signed, bits, field);
   }
   if (type.endsWith("]")) {
-    const baseType = type.slice(0, type.lastIndexOf("["));
+    const bracketIdx = type.lastIndexOf("[");
+    const baseType = type.slice(0, bracketIdx);
+    const lengthSpec = type.slice(bracketIdx + 1, -1);
     if (!Array.isArray(value)) {
       throw new SwarmClientError({
         code: "INVALID_ARGUMENT",
@@ -211,8 +237,25 @@ function eip712EncodeValue(
         message: `Expected array for EIP-712 field ${field} (${type})`,
       });
     }
+    if (lengthSpec !== "") {
+      if (!/^[1-9]\d*$/.test(lengthSpec)) {
+        throw new SwarmClientError({
+          code: "INVALID_ARGUMENT",
+          operation: "signer.signTypedData",
+          message: `Invalid EIP-712 fixed array length in type "${type}" for field ${field}`,
+        });
+      }
+      const expectedLen = Number(lengthSpec);
+      if (!Number.isSafeInteger(expectedLen) || value.length !== expectedLen) {
+        throw new SwarmClientError({
+          code: "INVALID_ARGUMENT",
+          operation: "signer.signTypedData",
+          message: `Expected fixed array of length ${expectedLen} for EIP-712 field ${field} (${type}), got ${value.length}`,
+        });
+      }
+    }
     const encodedItems = value.map((item, idx) =>
-      eip712EncodeValue(baseType, item, types, `${field}[${idx}]`),
+      eip712EncodeValue(baseType, item, types, `${field}[${idx}]`, depth + 1),
     );
     return keccak256Bytes(Buffer.concat(encodedItems));
   }
@@ -227,7 +270,15 @@ function eip712HashStruct(
   primaryType: string,
   data: Record<string, unknown>,
   types: Record<string, readonly EvmTypedDataField[]>,
+  depth = 0,
 ): Uint8Array {
+  if (depth > MAX_EIP712_RECURSION_DEPTH) {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation: "signer.signTypedData",
+      message: `EIP-712 typed data exceeded maximum nesting depth (${MAX_EIP712_RECURSION_DEPTH}) at struct ${primaryType}`,
+    });
+  }
   const fields = types[primaryType];
   if (!fields) {
     throw new SwarmClientError({
@@ -238,7 +289,9 @@ function eip712HashStruct(
   }
   const chunks: Uint8Array[] = [eip712TypeHash(primaryType, types)];
   for (const f of fields) {
-    chunks.push(eip712EncodeValue(f.type, data[f.name], types, `${primaryType}.${f.name}`));
+    chunks.push(
+      eip712EncodeValue(f.type, data[f.name], types, `${primaryType}.${f.name}`, depth),
+    );
   }
   return keccak256Bytes(Buffer.concat(chunks));
 }
@@ -295,7 +348,17 @@ export interface EvmWalletClientLike {
   sendTransaction?: (args: any) => Promise<`0x${string}`>;
 }
 
-function normalizeSignerEvmChain(chain: string | number): string {
+function normalizeSignerEvmChain(chain: string | number | bigint): string {
+  if (typeof chain === "bigint") {
+    if (chain <= 0n || chain > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "signer.evm",
+        message: `Invalid EVM chainId: ${chain.toString()}`,
+      });
+    }
+    return `eip155:${chain.toString()}`;
+  }
   if (typeof chain === "number") {
     if (!Number.isSafeInteger(chain) || chain <= 0) {
       throw new SwarmClientError({
@@ -313,6 +376,22 @@ function normalizeSignerEvmChain(chain: string | number): string {
   if (trimmed === "ethereum") return "eip155:1";
   if (trimmed === "ethereum-sepolia" || trimmed === "sepolia") return "eip155:11155111";
   return trimmed;
+}
+
+function assertTypedDataChainMatchesSigner(
+  signerChainId: string | number | undefined,
+  domainChainId: number | bigint | undefined,
+): void {
+  if (signerChainId === undefined || domainChainId === undefined) return;
+  const signerCanonical = normalizeSignerEvmChain(signerChainId);
+  const domainCanonical = normalizeSignerEvmChain(domainChainId);
+  if (signerCanonical !== domainCanonical) {
+    throw new SwarmClientError({
+      code: "TRANSACTION_MISMATCH",
+      operation: "signer.signTypedData",
+      message: `EVM signer chain ${signerCanonical} differs from EIP-712 domain.chainId ${domainCanonical}`,
+    });
+  }
 }
 
 function parseCaip2NumericChainId(caip2: string): number {
@@ -381,6 +460,7 @@ export function fromEvmPrivateKey(
       return signDigestHex(digest, secretBytes);
     },
     async signTypedData(typedData: EvmTypedData): Promise<`0x${string}`> {
+      assertTypedDataChainMatchesSigner(opts.chainId, typedData.domain.chainId);
       const digest = hashEip712TypedData(typedData);
       return signDigestHex(digest, secretBytes);
     },
@@ -477,6 +557,7 @@ export function fromEvmWalletClient(walletClient: EvmWalletClientLike): EvmSwarm
     ...(walletClient.signTypedData
       ? {
           async signTypedData(typedData: EvmTypedData): Promise<`0x${string}`> {
+            assertTypedDataChainMatchesSigner(chainId, typedData.domain.chainId);
             return walletClient.signTypedData!({
               account: rawAccount ?? address,
               domain: typedData.domain,

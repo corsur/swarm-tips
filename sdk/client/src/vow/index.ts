@@ -96,12 +96,14 @@ export {
 export {
   SHILLBOT_SCORE_MAX,
   SHILLBOT_VOW_PROGRAM_ID,
+  decodeShillbotGlobalState,
   decodeShillbotTask,
   deriveShillbotGlobalStatePda,
   deriveShillbotTaskPda,
   resolveShillbotState,
   shillbotProtocol,
   shillbotValidStates,
+  type ShillbotGlobalState,
 } from "./decoders/shillbot.js";
 
 export type { ExtensionRecord } from "./decoders/extension.js";

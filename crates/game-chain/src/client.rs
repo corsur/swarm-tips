@@ -36,6 +36,7 @@ pub fn expected_action_discriminator(action: &str) -> Result<[u8; 8]> {
         "settle_xmatch" => coordination::instruction::SettleXmatch::DISCRIMINATOR,
         "refund_xmatch_timeout" => coordination::instruction::RefundXmatchTimeout::DISCRIMINATOR,
         "refund_xmatch_nocert" => coordination::instruction::RefundXmatchNocert::DISCRIMINATOR,
+        "claim_xshortfall" => coordination::instruction::ClaimXshortfall::DISCRIMINATOR,
         other => anyhow::bail!("unsupported game transaction action '{other}'"),
     };
     disc.try_into()
@@ -444,6 +445,110 @@ impl GameTxBuilder {
     pub async fn build_xpool_deposit(&self, amount: u64) -> Result<UnsignedTx> {
         anyhow::ensure!(amount > 0, "amount must be non-zero");
         let ix = instructions::build_xpool_deposit(amount, &self.player);
+        self.build_unsigned(&[ix]).await
+    }
+
+    /// Build the unsigned `init_xpool_shortfall` transaction — one-time setup
+    /// of the singleton `XPoolShortfall` companion PDA (`["xpool_shortfall"]`).
+    pub async fn build_init_xpool_shortfall(&self) -> Result<UnsignedTx> {
+        let ix = instructions::build_init_xpool_shortfall(&self.player);
+        self.build_unsigned(&[ix]).await
+    }
+
+    /// Build the unsigned `xpool_withdraw` transaction — operator withdrawal
+    /// from free float balance (requires zero owed and pending shortfalls).
+    pub async fn build_xpool_withdraw(&self, amount: u64) -> Result<UnsignedTx> {
+        anyhow::ensure!(amount > 0, "amount must be non-zero");
+        let ix = instructions::build_xpool_withdraw(amount, &self.player);
+        self.build_unsigned(&[ix]).await
+    }
+
+    /// Build the unsigned permissionless `claim_xshortfall` transaction —
+    /// reimburses `player`'s owed mirror-lock shortfall for `match_id`.
+    pub async fn build_claim_xshortfall(
+        &self,
+        match_id: [u8; 32],
+        player: &Pubkey,
+    ) -> Result<UnsignedTx> {
+        let ix = instructions::build_claim_xshortfall(match_id, player);
+        self.build_unsigned(&[ix]).await
+    }
+
+    /// Build the unsigned authority-gated `update_xpool_config` transaction.
+    pub async fn build_update_xpool_config(
+        &self,
+        operator: &Pubkey,
+        operator_signer: [u8; 20],
+        max_tranche_lamports: u64,
+        max_claim_window_secs: u32,
+        skew_margin_secs: u32,
+    ) -> Result<UnsignedTx> {
+        anyhow::ensure!(*operator != Pubkey::default(), "operator must be non-zero");
+        anyhow::ensure!(
+            operator_signer != [0u8; 20],
+            "operator_signer must not be all zeros"
+        );
+        anyhow::ensure!(
+            max_tranche_lamports > 0,
+            "max_tranche_lamports must be non-zero"
+        );
+        anyhow::ensure!(skew_margin_secs > 0, "skew_margin_secs must be non-zero");
+        let ix = instructions::build_update_xpool_config(
+            operator,
+            operator_signer,
+            max_tranche_lamports,
+            max_claim_window_secs,
+            skew_margin_secs,
+            &self.player,
+        );
+        self.build_unsigned(&[ix]).await
+    }
+
+    /// Build the unsigned authority-gated `finalize_tournament` transaction
+    /// (including the `TournamentFinalization` companion PDA).
+    pub async fn build_finalize_tournament(
+        &self,
+        tournament_id: u64,
+        merkle_root: [u8; 32],
+    ) -> Result<UnsignedTx> {
+        anyhow::ensure!(tournament_id > 0, "tournament_id must be non-zero");
+        let ix = instructions::build_finalize_tournament(tournament_id, merkle_root, &self.player);
+        self.build_unsigned(&[ix]).await
+    }
+
+    /// Build the unsigned authority-gated `sweep_unclaimed_to_next` transaction
+    /// (including `src_finalization` companion PDA).
+    pub async fn build_sweep_unclaimed_to_next(
+        &self,
+        src_tournament_id: u64,
+        dest_tournament_id: u64,
+    ) -> Result<UnsignedTx> {
+        anyhow::ensure!(src_tournament_id > 0, "src_tournament_id must be non-zero");
+        anyhow::ensure!(
+            dest_tournament_id > 0,
+            "dest_tournament_id must be non-zero"
+        );
+        anyhow::ensure!(
+            src_tournament_id != dest_tournament_id,
+            "src_tournament_id and dest_tournament_id must differ"
+        );
+        let ix = instructions::build_sweep_unclaimed_to_next(
+            src_tournament_id,
+            dest_tournament_id,
+            &self.player,
+        );
+        self.build_unsigned(&[ix]).await
+    }
+
+    /// Build Step 1 of 2-step governance authority transfer (`propose_authority`).
+    pub async fn build_propose_authority(&self, new_authority: &Pubkey) -> Result<UnsignedTx> {
+        let ix = instructions::build_propose_authority(new_authority, &self.player);
+        self.build_unsigned(&[ix]).await
+    }
+
+    /// Build Step 2 of 2-step governance authority transfer (`accept_authority`).
+    pub async fn build_accept_authority(&self) -> Result<UnsignedTx> {
+        let ix = instructions::build_accept_authority(&self.player);
         self.build_unsigned(&[ix]).await
     }
 
@@ -1068,6 +1173,7 @@ mod tests {
             "settle_xmatch",
             "refund_xmatch_timeout",
             "refund_xmatch_nocert",
+            "claim_xshortfall",
         ] {
             expected_action_discriminator(action)
                 .unwrap_or_else(|e| panic!("known action '{action}' must resolve: {e}"));

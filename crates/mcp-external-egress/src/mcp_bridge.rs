@@ -37,10 +37,424 @@ pub const MAX_3P_MCP_RESPONSE_BYTES: usize = 256 * 1024;
 pub const MAX_3P_MCP_REQUEST_BYTES: usize = 64 * 1024;
 /// Maximum compiled JSON Schema validators retained in the bounded in-memory LRU.
 pub const SCHEMA_CACHE_MAX_ENTRIES: usize = 256;
+/// Maximum JSON Schema AST nesting depth permitted before compilation (`MCP-4`).
+pub const MAX_SCHEMA_DEPTH: usize = 16;
+/// Maximum total JSON nodes permitted inside a single 3P tool schema (`MCP-4`).
+pub const MAX_SCHEMA_NODES: usize = 512;
+/// Maximum regex patterns (`pattern` + `patternProperties`) permitted per schema (`MCP-4`).
+pub const MAX_SCHEMA_REGEX_COUNT: usize = 16;
+/// Maximum byte length of any single regex pattern inside a schema (`MCP-4`).
+pub const MAX_SCHEMA_PATTERN_BYTES: usize = 256;
+/// Maximum bounded quantifier repeat count `{m,n}` permitted in schema regexes (`MCP-4`).
+pub const MAX_SCHEMA_REGEX_REPEAT: usize = 256;
+/// Maximum concurrent `spawn_blocking` schema compilation / validation jobs (`MCP-4`).
+pub const MAX_CONCURRENT_SCHEMA_CPU_TASKS: usize = 8;
+/// Maximum time a request waits for a `spawn_blocking` schema CPU permit (`MCP-4`).
+const SCHEMA_CPU_PERMIT_TIMEOUT: Duration = Duration::from_secs(2);
 /// Maximum distinct 3P vendor bulkheads retained in memory.
 pub const MAX_VENDOR_BULKHEADS: usize = 4_096;
 /// Maximum optional server-side vendor auth headers attached to an outbound 3P call.
 pub const MAX_3P_VENDOR_HEADERS: usize = 8;
+
+/// Maximum compiled regex NFA/DFA size budget (`256 KiB`) enforced via `regex::RegexBuilder`
+/// (`MCP-4`) to prevent stacked-quantifier NFA compilation blowups (`((((a{256}){256})...))`).
+const MAX_SCHEMA_REGEX_COMPILED_BYTES: usize = 256 * 1024;
+
+/// Validate that a JSON Schema regex pattern is strictly linear-time DFA/NFA safe (`MCP-4`).
+///
+/// `jsonschema 0.29` delegates `pattern` / `patternProperties` to `fancy_regex::Regex`, which
+/// runs on Rust's linear-time `regex` engine (`RegexImpl::Wrap`) whenever `!info.hard` and
+/// drops into a backtracking VM (`RegexImpl::Fancy`) ONLY when backtracking-dependent
+/// constructs are present (lookaround, backreferences, atomic groups, possessive quantifiers,
+/// `\K`, `\G`, `\b`/`\B`/`\<`/`\>`, conditionals) or when `(?#...)` comment injection splits
+/// syntax in `fancy_regex::optional_whitespace()`. Rejecting all backtracking-VM constructs,
+/// `(?#...)` comments, all digit backreferences (including `\01`), nested character-class
+/// desyncs, excessive `{m,n}` repeats, AND pre-compiling with `regex::RegexBuilder` under a
+/// strict 256 KiB NFA/DFA size cap guarantees linear-time execution with zero ReDoS.
+pub fn validate_linear_regex_pattern(pattern: &str) -> Result<(), String> {
+    if pattern.len() > MAX_SCHEMA_PATTERN_BYTES {
+        return Err(format!(
+            "regex pattern exceeds maximum length of {MAX_SCHEMA_PATTERN_BYTES} bytes"
+        ));
+    }
+    let bytes = pattern.as_bytes();
+    let mut i = 0usize;
+    let mut class_depth = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            let Some(&next) = bytes.get(i + 1) else {
+                return Err("regex pattern has trailing escape".to_string());
+            };
+            if class_depth == 0 {
+                // Reject ALL digit escapes `\0`..`\9` (fancy-regex parses leading-zero
+                // numbered backreferences such as `\01` as `Expr::Backref(1)`).
+                if next.is_ascii_digit() {
+                    return Err(
+                        "regex numeric escapes / backreferences are disallowed (linear-time regex policy)"
+                            .to_string(),
+                    );
+                }
+                if matches!(next, b'k' | b'g' | b'K' | b'G' | b'b' | b'B' | b'<' | b'>') {
+                    return Err(format!(
+                        "regex escape `\\{}` is disallowed (linear-time regex policy)",
+                        next as char
+                    ));
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if b == b'[' {
+            class_depth += 1;
+            i += 1;
+            // Match `fancy_regex::parse_class`: only at the outermost class (`class_depth == 1`)
+            // is a leading `^` negation or leading `]` treated as a literal rather than closing.
+            if class_depth == 1 {
+                if bytes.get(i) == Some(&b'^') {
+                    i += 1;
+                }
+                if bytes.get(i) == Some(&b']') {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b']' && class_depth > 0 {
+            class_depth -= 1;
+            i += 1;
+            continue;
+        }
+        if class_depth == 0 {
+            if b == b'(' && bytes.get(i + 1) == Some(&b'?') {
+                let tail = &pattern[i + 2..];
+                // Reject `(?#...)` comments unconditionally: `fancy_regex::optional_whitespace`
+                // strips comments even when `(?x)` is off, allowing `((?#)?=a)` / `a{(?#)999999}`
+                // / `(a+(?#)+)+` to bypass syntax scanners and enter the backtracking VM.
+                if tail.starts_with('#') {
+                    return Err(
+                        "regex inline comments `(?#...)` are disallowed (linear-time regex policy)"
+                            .to_string(),
+                    );
+                }
+                if tail.starts_with('=')
+                    || tail.starts_with('!')
+                    || tail.starts_with("<=")
+                    || tail.starts_with("<!")
+                {
+                    return Err(
+                        "regex lookaround assertions are disallowed (linear-time regex policy)"
+                            .to_string(),
+                    );
+                }
+                if tail.starts_with('>') {
+                    return Err(
+                        "regex atomic groups `(?>...)` are disallowed (linear-time regex policy)"
+                            .to_string(),
+                    );
+                }
+                if tail.starts_with('(') {
+                    return Err(
+                        "regex conditional expressions `(?(` are disallowed (linear-time regex policy)"
+                            .to_string(),
+                    );
+                }
+                if tail.starts_with("P=") {
+                    return Err(
+                        "regex named backreferences `(?P=...)` are disallowed (linear-time regex policy)"
+                            .to_string(),
+                    );
+                }
+                // Fail-closed whitelist on `(?` extensions: allow only non-capturing `(?:`,
+                // named capture `(?<name>` / `(?P<name>`, or strictly linear inline flags
+                // `(?[imsUuR-]+[:)]` (rejecting `(?x)` and any unknown/comment extension).
+                if !tail.starts_with(':') && !tail.starts_with('<') && !tail.starts_with("P<") {
+                    let mut closed = false;
+                    for fb in tail.bytes() {
+                        if fb == b':' || fb == b')' {
+                            closed = true;
+                            break;
+                        }
+                        if fb == b'x' {
+                            return Err(
+                                "regex ignore-whitespace flag `(?x)` is disallowed (linear-time regex policy)"
+                                    .to_string(),
+                            );
+                        }
+                        if !matches!(fb, b'i' | b'm' | b's' | b'U' | b'u' | b'R' | b'-') {
+                            return Err(
+                                "unsupported regex group extension `(?...)` (linear-time regex policy)"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                    if !closed {
+                        return Err(
+                            "unterminated regex inline flag group (linear-time regex policy)"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+            // Reject possessive quantifiers (`*+`, `++`, `?+`, `{m,n}+`), which `fancy-regex`
+            // compiles as backtracking `AtomicGroup` nodes.
+            if matches!(b, b'*' | b'+' | b'?') && bytes.get(i + 1) == Some(&b'+') {
+                return Err(
+                    "regex possessive quantifiers are disallowed (linear-time regex policy)"
+                        .to_string(),
+                );
+            }
+            if b == b'{' {
+                if let Some(close_rel) = pattern[i + 1..].find('}') {
+                    let inner = &pattern[i + 1..i + 1 + close_rel];
+                    let is_quantifier = !inner.is_empty()
+                        && inner
+                            .bytes()
+                            .all(|c| c.is_ascii_digit() || c == b',' || c == b' ');
+                    if is_quantifier {
+                        for part in inner.split(',') {
+                            let trimmed = part.trim();
+                            if !trimmed.is_empty() {
+                                let count = trimmed.parse::<usize>().map_err(|_| {
+                                    "regex quantifier repeat count overflow".to_string()
+                                })?;
+                                if count > MAX_SCHEMA_REGEX_REPEAT {
+                                    return Err(format!(
+                                        "regex quantifier repeat count {count} exceeds maximum {MAX_SCHEMA_REGEX_REPEAT}"
+                                    ));
+                                }
+                            }
+                        }
+                        let after_close = i + 1 + close_rel + 1;
+                        if bytes.get(after_close) == Some(&b'+') {
+                            return Err(
+                                "regex possessive quantifiers `{m,n}+` are disallowed (linear-time regex policy)"
+                                    .to_string(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    // Final mechanical guarantee: pattern MUST compile in Rust's strictly linear-time `regex`
+    // engine within a bounded 256 KiB NFA/DFA budget (rejects any exotic backtracking syntax
+    // and stacked quantifier NFA blowups such as `((((a{256}){256}){256}){256})`).
+    regex::RegexBuilder::new(pattern)
+        .size_limit(MAX_SCHEMA_REGEX_COMPILED_BYTES)
+        .dfa_size_limit(MAX_SCHEMA_REGEX_COMPILED_BYTES)
+        .build()
+        .map_err(|e| format!("regex pattern rejected by linear-time engine / size cap: {e}"))?;
+    Ok(())
+}
+
+fn escape_json_pointer_segment(seg: &str) -> String {
+    seg.replace('~', "~0").replace('/', "~1")
+}
+
+fn resolve_local_json_pointer<'a>(
+    root: &'a serde_json::Value,
+    pointer: &str,
+) -> Result<&'a serde_json::Value, String> {
+    let Some(rest) = pointer.strip_prefix('#') else {
+        return Err(format!(
+            "external JSON Schema $ref `{pointer}` is disabled in offline mode"
+        ));
+    };
+    if rest.is_empty() {
+        return Ok(root);
+    }
+    let Some(path) = rest.strip_prefix('/') else {
+        return Err(format!("invalid local JSON Schema $ref `{pointer}`"));
+    };
+    let mut cur = root;
+    for raw_seg in path.split('/') {
+        let seg = raw_seg.replace("~1", "/").replace("~0", "~");
+        match cur {
+            serde_json::Value::Object(map) => {
+                cur = map
+                    .get(&seg)
+                    .ok_or_else(|| format!("unresolvable local JSON Schema $ref `{pointer}`"))?;
+            }
+            serde_json::Value::Array(arr) => {
+                let idx = seg
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid array index in JSON Schema $ref `{pointer}`"))?;
+                cur = arr
+                    .get(idx)
+                    .ok_or_else(|| format!("unresolvable local JSON Schema $ref `{pointer}`"))?;
+            }
+            _ => {
+                return Err(format!("unresolvable local JSON Schema $ref `{pointer}`"));
+            }
+        }
+    }
+    Ok(cur)
+}
+
+fn is_same_or_descendant_pointer(ptr: &str, ancestor: &str) -> bool {
+    if ancestor == "#" {
+        return true;
+    }
+    ptr == ancestor
+        || ptr
+            .strip_prefix(ancestor)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn walk_schema_ast(
+    root: &serde_json::Value,
+    node: &serde_json::Value,
+    depth: usize,
+    pointer: &str,
+    nodes: &mut usize,
+    regex_count: &mut usize,
+    refs: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    if depth > MAX_SCHEMA_DEPTH {
+        return Err(format!(
+            "JSON schema exceeds maximum nesting depth of {MAX_SCHEMA_DEPTH}"
+        ));
+    }
+    *nodes = nodes.saturating_add(1);
+    if *nodes > MAX_SCHEMA_NODES {
+        return Err(format!(
+            "JSON schema exceeds maximum AST node budget of {MAX_SCHEMA_NODES}"
+        ));
+    }
+    match node {
+        serde_json::Value::Object(map) => {
+            if map.contains_key("$dynamicRef") || map.contains_key("$recursiveRef") {
+                return Err(
+                    "dynamic/recursive JSON Schema $ref keywords are disallowed".to_string()
+                );
+            }
+            if let Some(serde_json::Value::String(pat)) = map.get("pattern") {
+                *regex_count = regex_count.saturating_add(1);
+                if *regex_count > MAX_SCHEMA_REGEX_COUNT {
+                    return Err(format!(
+                        "JSON schema exceeds maximum regex count of {MAX_SCHEMA_REGEX_COUNT}"
+                    ));
+                }
+                validate_linear_regex_pattern(pat)?;
+            }
+            if let Some(serde_json::Value::Object(pp_map)) = map.get("patternProperties") {
+                for pat in pp_map.keys() {
+                    *regex_count = regex_count.saturating_add(1);
+                    if *regex_count > MAX_SCHEMA_REGEX_COUNT {
+                        return Err(format!(
+                            "JSON schema exceeds maximum regex count of {MAX_SCHEMA_REGEX_COUNT}"
+                        ));
+                    }
+                    validate_linear_regex_pattern(pat)?;
+                }
+            }
+            if let Some(serde_json::Value::String(ref_str)) = map.get("$ref") {
+                let _ = resolve_local_json_pointer(root, ref_str)?;
+                refs.push((pointer.to_string(), ref_str.clone()));
+            }
+            for (k, v) in map {
+                let child_ptr = format!("{pointer}/{}", escape_json_pointer_segment(k));
+                walk_schema_ast(root, v, depth + 1, &child_ptr, nodes, regex_count, refs)?;
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for (idx, item) in arr.iter().enumerate() {
+                let child_ptr = format!("{pointer}/{idx}");
+                walk_schema_ast(root, item, depth + 1, &child_ptr, nodes, regex_count, refs)?;
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Pre-compilation JSON Schema AST budget & acyclic local `$ref` validator (`MCP-4`):
+/// - Max nesting depth `16`
+/// - Max total JSON nodes `512`
+/// - Max regex patterns (`pattern` + `patternProperties`) `16`, each `<= 256` bytes and
+///   linear-time DFA/NFA safe
+/// - Disallows external `$ref`, `$dynamicRef`, `$recursiveRef`, and cyclic local `$ref`s
+pub fn validate_schema_ast_budget(schema: &serde_json::Value) -> Result<(), String> {
+    let mut nodes = 0usize;
+    let mut regex_count = 0usize;
+    let mut refs: Vec<(String, String)> = Vec::new();
+    walk_schema_ast(
+        schema,
+        schema,
+        0,
+        "#",
+        &mut nodes,
+        &mut regex_count,
+        &mut refs,
+    )?;
+
+    if refs.is_empty() {
+        return Ok(());
+    }
+
+    // 1. Reject direct self-references and ancestor references (including `$ref: "#"`).
+    for (src, dst) in &refs {
+        if is_same_or_descendant_pointer(src, dst) {
+            return Err(format!(
+                "cyclic local JSON Schema $ref detected (`{src}` -> `{dst}`)"
+            ));
+        }
+    }
+
+    // 2. Reject multi-hop cycles across local `$ref` targets via DFS over target pointers.
+    let mut targets: Vec<&str> = refs.iter().map(|(_, dst)| dst.as_str()).collect();
+    targets.sort_unstable();
+    targets.dedup();
+
+    let mut adj: HashMap<&str, Vec<&str>> = HashMap::with_capacity(targets.len());
+    for &t in &targets {
+        let mut out = Vec::new();
+        for (src, dst) in &refs {
+            if is_same_or_descendant_pointer(src, t) {
+                out.push(dst.as_str());
+            }
+        }
+        adj.insert(t, out);
+    }
+
+    fn dfs_cycle<'a>(
+        node: &'a str,
+        adj: &HashMap<&'a str, Vec<&'a str>>,
+        stack: &mut Vec<&'a str>,
+        done: &mut std::collections::HashSet<&'a str>,
+    ) -> Result<(), String> {
+        if done.contains(node) {
+            return Ok(());
+        }
+        stack.push(node);
+        if let Some(neighbors) = adj.get(node) {
+            for &next in neighbors {
+                if stack.iter().any(|&anc| {
+                    is_same_or_descendant_pointer(anc, next)
+                        || is_same_or_descendant_pointer(next, anc)
+                }) {
+                    return Err(format!(
+                        "cyclic local JSON Schema $ref detected (`{node}` -> `{next}`)"
+                    ));
+                }
+                dfs_cycle(next, adj, stack, done)?;
+            }
+        }
+        stack.pop();
+        done.insert(node);
+        Ok(())
+    }
+
+    let mut stack = Vec::new();
+    let mut done = std::collections::HashSet::new();
+    for &t in &targets {
+        dfs_cycle(t, &adj, &mut stack, &mut done)?;
+    }
+
+    Ok(())
+}
 
 /// Offline-only JSON Schema `$ref` retriever that refuses ALL external network/file loads.
 struct OfflineOnlyRetriever;
@@ -60,11 +474,13 @@ struct CachedSchemaEntry {
 }
 
 /// Bounded in-memory LRU cache of compiled offline-only `jsonschema::Validator` instances
-/// keyed by `sha256(schema_json)`.
+/// keyed by `sha256(schema_json)`, paired with a bounded CPU semaphore for `spawn_blocking`
+/// compilation and validation (`MCP-4`).
 #[derive(Debug)]
 pub(crate) struct SchemaValidatorCache {
     max_entries: usize,
     entries: std::sync::Mutex<HashMap<[u8; 32], CachedSchemaEntry>>,
+    cpu_permits: Arc<Semaphore>,
 }
 
 impl std::fmt::Debug for CachedSchemaEntry {
@@ -80,6 +496,7 @@ impl SchemaValidatorCache {
         Self {
             max_entries: max_entries.max(1),
             entries: std::sync::Mutex::new(HashMap::new()),
+            cpu_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_SCHEMA_CPU_TASKS)),
         }
     }
 
@@ -87,6 +504,8 @@ impl SchemaValidatorCache {
         &self,
         schema: &serde_json::Value,
     ) -> Result<Arc<Validator>, String> {
+        validate_schema_ast_budget(schema)?;
+
         let canonical = serde_json::to_vec(schema)
             .map_err(|e| format!("failed to serialize JSON schema: {e}"))?;
         let digest = Sha256::digest(&canonical);
@@ -126,6 +545,69 @@ impl SchemaValidatorCache {
             },
         );
         Ok(validator)
+    }
+
+    /// Compile (or fetch cached) JSON Schema validator inside a semaphore-bounded
+    /// `tokio::task::spawn_blocking` pool so CPU-bound schema compilation never blocks
+    /// Tokio async worker threads (`MCP-4`).
+    pub(crate) async fn get_or_compile_async(
+        self: &Arc<Self>,
+        schema: serde_json::Value,
+    ) -> Result<Arc<Validator>, String> {
+        validate_schema_ast_budget(&schema)?;
+        let canonical = serde_json::to_vec(&schema)
+            .map_err(|e| format!("failed to serialize JSON schema: {e}"))?;
+        let digest = Sha256::digest(&canonical);
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&digest);
+
+        let now = Instant::now();
+        {
+            let mut guard = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get_mut(&key) {
+                entry.last_accessed = now;
+                return Ok(Arc::clone(&entry.validator));
+            }
+        }
+
+        let permit = tokio::time::timeout(
+            SCHEMA_CPU_PERMIT_TIMEOUT,
+            Arc::clone(&self.cpu_permits).acquire_owned(),
+        )
+        .await
+        .map_err(|_| "schema validation worker pool busy".to_string())?
+        .map_err(|_| "schema validation worker pool closed".to_string())?;
+
+        let cache = Arc::clone(self);
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            cache.get_or_compile(&schema)
+        })
+        .await
+        .map_err(|e| format!("schema compilation task failed: {e}"))?
+    }
+
+    /// Validate a JSON instance against a compiled `Validator` inside the semaphore-bounded
+    /// `tokio::task::spawn_blocking` pool (`MCP-4`).
+    pub(crate) async fn validate_async(
+        self: &Arc<Self>,
+        validator: Arc<Validator>,
+        value: serde_json::Value,
+    ) -> Result<Option<String>, String> {
+        let permit = tokio::time::timeout(
+            SCHEMA_CPU_PERMIT_TIMEOUT,
+            Arc::clone(&self.cpu_permits).acquire_owned(),
+        )
+        .await
+        .map_err(|_| "schema validation worker pool busy".to_string())?
+        .map_err(|_| "schema validation worker pool closed".to_string())?;
+
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            summarize_schema_errors(&validator, &value)
+        })
+        .await
+        .map_err(|e| format!("schema validation task failed: {e}"))
     }
 }
 
@@ -711,9 +1193,14 @@ pub(crate) async fn egress_mcp_call_handler(
         }
     };
 
-    // 2. Compile & cache offline JSON Schemas and validate buyer `arguments` BEFORE dispatch.
+    // 2. Compile & cache offline JSON Schemas (AST-budgeted + linear-time regex + bounded
+    //    `spawn_blocking`) and validate buyer `arguments` BEFORE dispatch (`MCP-4`).
     //    Invalid buyer inputs return 400 with $0 charge and ZERO vendor circuit-breaker strikes.
-    let input_validator = match state.schema_cache.get_or_compile(&req.input_schema) {
+    let input_validator = match state
+        .schema_cache
+        .get_or_compile_async(req.input_schema.clone())
+        .await
+    {
         Ok(v) => v,
         Err(msg) => {
             return error_response_with_dispatch(
@@ -726,7 +1213,11 @@ pub(crate) async fn egress_mcp_call_handler(
             );
         }
     };
-    let output_validator = match state.schema_cache.get_or_compile(&req.output_schema) {
+    let output_validator = match state
+        .schema_cache
+        .get_or_compile_async(req.output_schema.clone())
+        .await
+    {
         Ok(v) => v,
         Err(msg) => {
             return error_response_with_dispatch(
@@ -739,15 +1230,32 @@ pub(crate) async fn egress_mcp_call_handler(
             );
         }
     };
-    if let Some(err_detail) = summarize_schema_errors(&input_validator, &req.arguments) {
-        return error_response_with_dispatch(
-            StatusCode::BAD_REQUEST,
-            "invalid_arguments",
-            format!("Input failed tool schema validation ({err_detail}). Charged $0.00."),
-            false,
-            false,
-            Some(0),
-        );
+    match state
+        .schema_cache
+        .validate_async(input_validator, req.arguments.clone())
+        .await
+    {
+        Ok(Some(err_detail)) => {
+            return error_response_with_dispatch(
+                StatusCode::BAD_REQUEST,
+                "invalid_arguments",
+                format!("Input failed tool schema validation ({err_detail}). Charged $0.00."),
+                false,
+                false,
+                Some(0),
+            );
+        }
+        Ok(None) => {}
+        Err(msg) => {
+            return error_response_with_dispatch(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "schema_validation_overloaded",
+                msg,
+                true,
+                false,
+                Some(0),
+            );
+        }
     }
 
     // 3. Validate SSRF-pinned endpoint policy (HTTPS-only, zero redirects, internal hosts denied).
@@ -1073,20 +1581,41 @@ pub(crate) async fn egress_mcp_call_handler(
         );
     }
 
-    // Validate `result.structuredContent` when present, else validate `result` directly.
-    let schema_target = result_val.get("structuredContent").unwrap_or(result_val);
-    if let Some(err_detail) = summarize_schema_errors(&output_validator, schema_target) {
-        state.vendor_circuit_breakers.record_failure(vendor_id);
-        return error_response_with_dispatch(
-            StatusCode::BAD_GATEWAY,
-            "output_schema_violation",
-            format!(
-                "3P MCP tool `{vendor_id}:{tool_name}` output failed output_schema validation ({err_detail}); $0 charged"
-            ),
-            false,
-            true,
-            Some(0),
-        );
+    // Validate `result.structuredContent` when present, else validate `result` directly
+    // inside the bounded `spawn_blocking` worker pool (`MCP-4`).
+    let schema_target = result_val
+        .get("structuredContent")
+        .unwrap_or(result_val)
+        .clone();
+    match state
+        .schema_cache
+        .validate_async(output_validator, schema_target)
+        .await
+    {
+        Ok(Some(err_detail)) => {
+            state.vendor_circuit_breakers.record_failure(vendor_id);
+            return error_response_with_dispatch(
+                StatusCode::BAD_GATEWAY,
+                "output_schema_violation",
+                format!(
+                    "3P MCP tool `{vendor_id}:{tool_name}` output failed output_schema validation ({err_detail}); $0 charged"
+                ),
+                false,
+                true,
+                Some(0),
+            );
+        }
+        Ok(None) => {}
+        Err(msg) => {
+            return error_response_with_dispatch(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "schema_validation_overloaded",
+                msg,
+                true,
+                true,
+                Some(0),
+            );
+        }
     }
 
     state.vendor_circuit_breakers.record_success(vendor_id);

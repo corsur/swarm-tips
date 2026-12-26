@@ -1,5 +1,12 @@
+import { SwarmClientError } from "../errors.js";
 import { PLATFORM_CONSTANTS } from "../generated/platform-constants.js";
-import { HttpClient, type HttpClientOptions } from "../http.js";
+import {
+  DEFAULT_MAX_ERROR_RESPONSE_BYTES,
+  DEFAULT_MAX_HTTP_RESPONSE_BYTES,
+  HttpClient,
+  readBoundedText,
+  type HttpClientOptions,
+} from "../http.js";
 import {
   parsePaymentRequiredHeader,
   type X402PaymentRequired,
@@ -158,7 +165,11 @@ export class ShortsClient {
       ...(opts.token !== undefined ? { token: opts.token } : {}),
     });
     if (res.status === 402) {
-      const text = await res.text().catch(() => "");
+      const text = await readBoundedText(
+        res,
+        DEFAULT_MAX_ERROR_RESPONSE_BYTES,
+        "POST /shorts/create-crypto",
+      ).catch(() => "");
       let parsed: Record<string, unknown> = {};
       if (text) {
         try {
@@ -193,13 +204,43 @@ export class ShortsClient {
     if (!res.ok) {
       throw await this.http.parseHttpError(res, "POST /shorts/create-crypto");
     }
-    const text = await res.text();
-    if (!text) return {};
-    try {
-      return JSON.parse(text) as CreateShortCryptoResponse;
-    } catch {
-      return {};
+    const text = await readBoundedText(
+      res,
+      DEFAULT_MAX_HTTP_RESPONSE_BYTES,
+      "POST /shorts/create-crypto",
+    );
+    if (!text.trim()) {
+      throw new SwarmClientError({
+        code: "INVALID_RESPONSE",
+        operation: "POST /shorts/create-crypto",
+        status: res.status,
+        retryable: false,
+        message: "Shorts response body was empty (expected JSON)",
+      });
     }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(text);
+    } catch (cause) {
+      throw new SwarmClientError({
+        code: "INVALID_RESPONSE",
+        operation: "POST /shorts/create-crypto",
+        status: res.status,
+        retryable: false,
+        message: "Shorts response was not valid JSON",
+        cause,
+      });
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new SwarmClientError({
+        code: "INVALID_RESPONSE",
+        operation: "POST /shorts/create-crypto",
+        status: res.status,
+        retryable: false,
+        message: "Shorts response JSON must be an object",
+      });
+    }
+    return parsed as CreateShortCryptoResponse;
   }
 
   /** Poll generation status for a short video session (`GET /shorts/:id`). */

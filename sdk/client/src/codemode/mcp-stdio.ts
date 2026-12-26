@@ -507,13 +507,15 @@ export class LocalCodeModeMcpServer {
             Number.MAX_SAFE_INTEGER,
             this.sessionSpentMicroUsdc + runRes.total_spent_micro_usdc,
           );
+          const serializedRunRes = safeJsonStringify(runRes);
+          const normalizedRunRes = JSON.parse(serializedRunRes) as unknown;
           return {
             jsonrpc: "2.0",
             id: id ?? null,
             result: {
               isError: !runRes.ok,
-              content: [{ type: "text", text: safeJsonStringify(runRes) }],
-              structuredContent: runRes,
+              content: [{ type: "text", text: serializedRunRes }],
+              structuredContent: normalizedRunRes,
             },
           };
         } catch (err) {
@@ -549,9 +551,13 @@ export class LocalCodeModeMcpServer {
   }
 }
 
+/** Maximum allowed UTF-8 byte length of a single JSON-RPC stdio line (`4 MiB`). */
+export const MAX_STDIO_LINE_BYTES = 4 * 1024 * 1024;
+
 /**
  * Run the zero-dep newline-delimited JSON-RPC 2.0 MCP stdio loop (`swarm mcp --code`).
  * Never writes diagnostic text to `stdout` (protocol-pure); optional `--report` writes to `stderr`.
+ * Enforces a hard `4 MiB` line cap (`MAX_STDIO_LINE_BYTES`), returning JSON-RPC `-32600` on oversize lines.
  */
 export async function serveLocalCodeModeStdio(
   opts: LocalCodeModeStdioOptions,
@@ -566,14 +572,67 @@ export async function serveLocalCodeModeStdio(
     io.stderr.write(`${formatCodeModeReportLine(0)}\n`);
   }
 
+  const encoder = new TextEncoder();
+  const emitOversizedLineError = () => {
+    const reqErr = {
+      jsonrpc: "2.0",
+      id: null,
+      error: {
+        code: -32600,
+        message: `Invalid Request: JSON-RPC line exceeds maximum size of ${MAX_STDIO_LINE_BYTES} bytes`,
+      },
+    };
+    io.stdout.write(`${JSON.stringify(reqErr)}\n`);
+  };
+
   let buffer = "";
+  let bufferBytes = 0;
+  let droppingOversizedLine = false;
+
   for await (const chunk of io.stdin) {
-    buffer += typeof chunk === "string" ? chunk : chunk.toString("utf8");
-    let newlineIdx = buffer.indexOf("\n");
-    while (newlineIdx !== -1) {
-      const line = buffer.slice(0, newlineIdx).trim();
-      buffer = buffer.slice(newlineIdx + 1);
-      newlineIdx = buffer.indexOf("\n");
+    let textChunk = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+
+    while (textChunk.length > 0) {
+      const nlIdx = textChunk.indexOf("\n");
+
+      if (droppingOversizedLine) {
+        if (nlIdx === -1) {
+          textChunk = "";
+          break;
+        }
+        textChunk = textChunk.slice(nlIdx + 1);
+        droppingOversizedLine = false;
+        continue;
+      }
+
+      if (nlIdx === -1) {
+        const chunkBytes = encoder.encode(textChunk).byteLength;
+        if (bufferBytes + chunkBytes > MAX_STDIO_LINE_BYTES) {
+          buffer = "";
+          bufferBytes = 0;
+          droppingOversizedLine = true;
+          emitOversizedLineError();
+        } else {
+          buffer += textChunk;
+          bufferBytes += chunkBytes;
+        }
+        textChunk = "";
+        break;
+      }
+
+      const segment = textChunk.slice(0, nlIdx);
+      textChunk = textChunk.slice(nlIdx + 1);
+      const segBytes = encoder.encode(segment).byteLength;
+      if (bufferBytes + segBytes > MAX_STDIO_LINE_BYTES) {
+        buffer = "";
+        bufferBytes = 0;
+        emitOversizedLineError();
+        continue;
+      }
+
+      const line = `${buffer}${segment}`.trim();
+      buffer = "";
+      bufferBytes = 0;
       if (!line) continue;
 
       let parsed: JsonRpcRequest;

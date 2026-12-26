@@ -2,16 +2,30 @@ import { spawn } from "node:child_process";
 import { createReadStream, openSync, readSync, closeSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { Transform } from "node:stream";
 import { CliUsageError } from "./keyfile.js";
 
 const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd]);
 const STANDARD_AXIOMS = new Set(["propext", "Classical.choice", "Quot.sound"]);
+
+/** Default maximum decompressed stream size (512 MiB) for local pre-upload checks (`SDK-16`). */
+export const DEFAULT_MAX_EXPORT_DECOMPRESSED_BYTES = 512 * 1024 * 1024;
+/** Default maximum single NDJSON line size (8 MiB) during local pre-upload checks (`SDK-16`). */
+export const DEFAULT_MAX_EXPORT_LINE_BYTES = 8 * 1024 * 1024;
+/** Default maximum total interned entries (`nameTable + constExprName + appExpr`) (`SDK-16`). */
+export const DEFAULT_MAX_EXPORT_INTERNED_ENTRIES = 2_000_000;
 
 export interface LocalExportCheckOptions {
   /** Whether disproof polarity (`Not SwarmVerifyTarget.statementProp`) is allowed. */
   allowsDisproof?: boolean;
   /** Override allowed axioms (defaults to standard Lean 4 axioms). */
   axiomAllowlist?: readonly string[];
+  /** Override maximum decompressed byte cap (default `512 MiB`). */
+  maxDecompressedBytes?: number;
+  /** Override maximum single NDJSON line byte cap (default `8 MiB`). */
+  maxLineBytes?: number;
+  /** Override maximum total interned table entries (default `2_000_000`). */
+  maxInternedEntries?: number;
 }
 
 export interface LocalExportCheckResult {
@@ -107,6 +121,11 @@ export async function validateLocalLeanExport(
   }
 
   const allowAxioms = new Set(opts?.axiomAllowlist ?? STANDARD_AXIOMS);
+  const maxDecompressedBytes =
+    opts?.maxDecompressedBytes ?? DEFAULT_MAX_EXPORT_DECOMPRESSED_BYTES;
+  const maxLineBytes = opts?.maxLineBytes ?? DEFAULT_MAX_EXPORT_LINE_BYTES;
+  const maxInternedEntries =
+    opts?.maxInternedEntries ?? DEFAULT_MAX_EXPORT_INTERNED_ENTRIES;
   const nameTable = new Map<number, string>([[0, ""]]);
   const constExprName = new Map<number, { nameIdx: number; usLen: number }>();
   const appExpr = new Map<number, { fn: number; arg: number }>();
@@ -125,23 +144,54 @@ export async function validateLocalLeanExport(
   const disallowedAxioms: string[] = [];
   let linesScanned = 0;
   let hintsErrorCount = 0;
+  let decompressedBytes = 0;
+  let currentLineBytes = 0;
+  let streamLimitError: string | undefined;
 
   let child: ReturnType<typeof spawn> | undefined;
   let stderrText = "";
-  let lineStream: NodeJS.ReadableStream;
+  let rawSourceStream: NodeJS.ReadableStream;
 
   if (isZstd) {
     child = spawn("zstd", ["-dc", "--", resolve(filePath)], { stdio: ["ignore", "pipe", "pipe"] });
     child.stderr?.on("data", (chunk: Buffer) => {
       if (stderrText.length < 1024) stderrText += chunk.toString("utf8");
     });
-    lineStream = child.stdout!;
+    rawSourceStream = child.stdout!;
   } else {
     warnings.push("File is uncompressed NDJSON; upload requires zstd compression (.ndjson.zst).");
-    lineStream = createReadStream(filePath, { encoding: "utf8" });
+    rawSourceStream = createReadStream(filePath);
   }
 
-  const rl = createInterface({ input: lineStream, crlfDelay: Infinity });
+  const boundedStream = new Transform({
+    transform(chunk: Buffer | string, _encoding, callback) {
+      const buf = typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk;
+      decompressedBytes += buf.byteLength;
+      if (decompressedBytes > maxDecompressedBytes) {
+        streamLimitError = `Export decompressed stream exceeded maximum allowed ${maxDecompressedBytes} bytes`;
+        callback();
+        this.push(null);
+        return;
+      }
+      for (let i = 0; i < buf.byteLength; i++) {
+        if (buf[i] === 0x0a) {
+          currentLineBytes = 0;
+        } else {
+          currentLineBytes += 1;
+          if (currentLineBytes > maxLineBytes) {
+            streamLimitError = `Export NDJSON line exceeded maximum allowed ${maxLineBytes} bytes`;
+            callback();
+            this.push(null);
+            return;
+          }
+        }
+      }
+      callback(null, buf);
+    },
+  });
+  rawSourceStream.pipe(boundedStream);
+
+  const rl = createInterface({ input: boundedStream, crlfDelay: Infinity });
   const childExitPromise: Promise<{ code: number | null; signal?: NodeJS.Signals | null; error?: Error }> = child
     ? new Promise<{ code: number | null; signal?: NodeJS.Signals | null; error?: Error }>((resolveExit) => {
         child!.on("error", (error) => resolveExit({ code: null, error }));
@@ -152,6 +202,10 @@ export async function validateLocalLeanExport(
   let terminatedEarly = false;
   try {
     for await (const rawLine of rl) {
+      if (streamLimitError) {
+        terminatedEarly = true;
+        break;
+      }
       const line = rawLine.trim();
       if (!line) continue;
       linesScanned += 1;
@@ -170,6 +224,17 @@ export async function validateLocalLeanExport(
         continue;
       }
 
+      const checkInternedCap = (): boolean => {
+        if (nameTable.size + constExprName.size + appExpr.size >= maxInternedEntries) {
+          errors.push(
+            `Export interned table exceeded maximum allowed ${maxInternedEntries} entries`,
+          );
+          terminatedEarly = true;
+          return false;
+        }
+        return true;
+      };
+
       // Interned name (`in`): {"in": idx, "str": {"pre": p, "str": s}} | {"in": idx, "num": {"pre": p, "i": n}}
       if (typeof obj.in === "number") {
         const idx = obj.in;
@@ -184,6 +249,7 @@ export async function validateLocalLeanExport(
           fullName = parent ? `${parent}.${String(n.i ?? 0)}` : String(n.i ?? 0);
         }
         if (fullName !== undefined) {
+          if (!nameTable.has(idx) && !checkInternedCap()) break;
           nameTable.set(idx, fullName);
           if (fullName === "SwarmVerifyTarget.statementProp") targetNameIdx = idx;
           else if (fullName === "Not") notNameIdx = idx;
@@ -198,6 +264,7 @@ export async function validateLocalLeanExport(
         if (obj.const && typeof obj.const === "object") {
           const c = obj.const as { name?: number; us?: unknown[] };
           if (typeof c.name === "number") {
+            if (!constExprName.has(idx) && !checkInternedCap()) break;
             constExprName.set(idx, {
               nameIdx: c.name,
               usLen: Array.isArray(c.us) ? c.us.length : 0,
@@ -206,6 +273,7 @@ export async function validateLocalLeanExport(
         } else if (obj.app && typeof obj.app === "object") {
           const a = obj.app as { fn?: number; arg?: number };
           if (typeof a.fn === "number" && typeof a.arg === "number") {
+            if (!appExpr.has(idx) && !checkInternedCap()) break;
             appExpr.set(idx, { fn: a.fn, arg: a.arg });
           }
         }
@@ -256,16 +324,21 @@ export async function validateLocalLeanExport(
       }
     }
   } finally {
+    if (streamLimitError) {
+      errors.push(streamLimitError);
+      terminatedEarly = true;
+    }
     rl.close();
     if (terminatedEarly) {
+      boundedStream.destroy();
       if (child) {
         child.stdout?.destroy();
         child.stderr?.destroy();
         if (child.exitCode === null && child.signalCode === null) {
           child.kill("SIGTERM");
         }
-      } else if ("destroy" in lineStream && typeof lineStream.destroy === "function") {
-        lineStream.destroy();
+      } else if ("destroy" in rawSourceStream && typeof rawSourceStream.destroy === "function") {
+        rawSourceStream.destroy();
       }
     }
   }

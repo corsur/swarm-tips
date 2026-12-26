@@ -125,6 +125,25 @@ pub struct ReputationBuild {
     pub iterations: usize,
 }
 
+/// Canonicalize a wallet identifier before self-edge rejection, `pre_trusted`
+/// lookup, and EigenTrust vertex construction (`MED-06`):
+/// - Bare EVM hex addresses (`0x...` / `0X...`) and CAIP-10 EVM addresses
+///   (`eip155:<chain>:0x...`) are lowercased so mixed-case EIP-55 variants
+///   (`0xAbCd...` vs `0xabcd...`) map to a single vertex and cannot bypass
+///   `from == to` self-dealing checks or split reputation.
+/// - Solana base58 addresses (bare or `solana:<genesis>:<pubkey>`) preserve
+///   exact case because base58 is case-sensitive.
+pub fn canonicalize_wallet(wallet: &str) -> String {
+    if wallet.starts_with("0x")
+        || wallet.starts_with("0X")
+        || (wallet.len() > 7 && wallet[..7].eq_ignore_ascii_case("eip155:"))
+    {
+        wallet.to_ascii_lowercase()
+    } else {
+        wallet.to_string()
+    }
+}
+
 /// Build per-agent reputation from settlement edge docs.
 ///
 /// - `docs`: the full `trust_edges` collection (small: one doc per
@@ -139,62 +158,87 @@ pub fn build_reputation(
     config: &EigenTrustConfig,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Result<ReputationBuild, EigenTrustError> {
-    // Dedupe by tx_sig (defensive; the Firestore doc id is the tx_sig) and
-    // drop self-dealing edges (from == to) so settling a task in one's own
-    // self-serve campaign cannot inflate EigenTrust or settlement counters.
+    let canonical_pre_trusted: HashSet<String> =
+        pre_trusted.iter().map(|w| canonicalize_wallet(w)).collect();
+
+    // Dedupe by tx_sig (defensive; the Firestore doc id is the tx_sig),
+    // canonicalize EVM addresses to lowercase (preserving Solana base58 case),
+    // and drop self-dealing edges (`from == to`) so settling a task in one's
+    // own self-serve campaign — including mixed-case EIP-55 self-edges —
+    // cannot inflate EigenTrust or settlement counters (`MED-06`).
+    struct SanitizedEdge<'a> {
+        doc: &'a TrustEdgeDoc,
+        from: String,
+        to: String,
+        weight: f64,
+    }
+
     let mut seen: HashSet<&str> = HashSet::with_capacity(docs.len());
-    let mut unique: Vec<&TrustEdgeDoc> = Vec::with_capacity(docs.len());
+    let mut sanitized: Vec<SanitizedEdge<'_>> = Vec::with_capacity(docs.len());
     let mut duplicate_edges_dropped = 0usize;
     for d in docs {
         if !seen.insert(d.tx_sig.as_str()) {
             duplicate_edges_dropped = duplicate_edges_dropped.saturating_add(1);
             continue;
         }
-        if d.from == d.to {
+        let from = canonicalize_wallet(&d.from);
+        let to = canonicalize_wallet(&d.to);
+        if from == to {
             continue;
         }
-        unique.push(d);
-    }
-
-    let edges: Vec<eigentrust::TrustEdge> = unique
-        .iter()
-        .map(|d| {
-            let max_w = if d.source == "bug_bounty" {
-                MAX_EDGE_WEIGHT
-            } else {
-                1.0
-            };
-            let w = if !pre_trusted.contains(&d.from) && pre_trusted.contains(&d.to) {
+        let max_w = if d.source == "bug_bounty" {
+            MAX_EDGE_WEIGHT
+        } else {
+            1.0
+        };
+        // Compute effective sanitized weight ONCE so EigenTrust and all
+        // secondary tie-breaker / telemetry counters agree unconditionally.
+        let weight =
+            if !canonical_pre_trusted.contains(&from) && canonical_pre_trusted.contains(&to) {
                 // Zero non-anchor return edges targeting pre-trusted anchors so
                 // untrusted peers cannot pump an anchor's stationary score above
                 // its pre-trust baseline (multi-anchor return-edge amplification),
                 // while keeping the sender wallet present in `result.scores` and
-                // preserving anchor-to-anchor edges (`pre_trusted.contains(&d.from)`).
+                // preserving anchor-to-anchor edges (`pre_trusted.contains(&from)`).
                 0.0
             } else if d.weight.is_finite() {
                 d.weight.clamp(0.0, max_w)
             } else {
                 0.0
             };
-            eigentrust::TrustEdge {
-                from: d.from.clone(),
-                to: d.to.clone(),
-                weight: w,
-            }
+        sanitized.push(SanitizedEdge {
+            doc: d,
+            from,
+            to,
+            weight,
+        });
+    }
+
+    let edges: Vec<eigentrust::TrustEdge> = sanitized
+        .iter()
+        .map(|s| eigentrust::TrustEdge {
+            from: s.from.clone(),
+            to: s.to.clone(),
+            weight: s.weight,
         })
         .collect();
 
-    let result = eigentrust::compute_eigentrust(&edges, pre_trusted, config)?;
+    let result = eigentrust::compute_eigentrust(&edges, &canonical_pre_trusted, config)?;
 
-    // Per-agent edge stats.
+    // Per-agent edge stats: skip zero/non-positive effective weights (lost
+    // challenges, NaN/Inf, negative, and zeroed non-anchor return edges)
+    // BEFORE incrementing any tie-breaker or activity counter (`MED-06`).
     let mut received: HashMap<&str, u32> = HashMap::new();
     let mut paid: HashMap<&str, u32> = HashMap::new();
     let mut bounties: HashMap<&str, u32> = HashMap::new();
     let mut counterparties: HashMap<&str, HashSet<&str>> = HashMap::new();
     let mut newest_edge: HashMap<&str, chrono::DateTime<chrono::Utc>> = HashMap::new();
-    for d in &unique {
-        if let Some(at) = d.settled_at {
-            for wallet in [d.from.as_str(), d.to.as_str()] {
+    for s in &sanitized {
+        if s.weight <= 0.0 || !s.weight.is_finite() {
+            continue;
+        }
+        if let Some(at) = s.doc.settled_at {
+            for wallet in [s.from.as_str(), s.to.as_str()] {
                 let entry = newest_edge.entry(wallet).or_insert(at);
                 if at > *entry {
                     *entry = at;
@@ -203,30 +247,35 @@ pub fn build_reputation(
         }
         // saturating: the rank computed below already uses checked arithmetic,
         // and a u32 overflow here would silently wrap a settlement count.
-        let r = received.entry(d.to.as_str()).or_default();
+        let r = received.entry(s.to.as_str()).or_default();
         *r = r.saturating_add(1);
-        let p = paid.entry(d.from.as_str()).or_default();
+        let p = paid.entry(s.from.as_str()).or_default();
         *p = p.saturating_add(1);
-        if d.source == "bug_bounty" {
-            let b = bounties.entry(d.to.as_str()).or_default();
+        if s.doc.source == "bug_bounty" {
+            let b = bounties.entry(s.to.as_str()).or_default();
             *b = b.saturating_add(1);
         }
         counterparties
-            .entry(d.to.as_str())
+            .entry(s.to.as_str())
             .or_default()
-            .insert(d.from.as_str());
+            .insert(s.from.as_str());
         counterparties
-            .entry(d.from.as_str())
+            .entry(s.from.as_str())
             .or_default()
-            .insert(d.to.as_str());
+            .insert(s.to.as_str());
     }
 
     let mut capped_scores = result.scores;
-    cap_at_entry_points(&mut capped_scores, &edges, pre_trusted, config.alpha);
+    cap_at_entry_points(
+        &mut capped_scores,
+        &edges,
+        &canonical_pre_trusted,
+        config.alpha,
+    );
 
     const SCORE_FLOOR: f64 = chain_registry::platform_constants::EIGENTRUST_SCORE_FLOOR;
     let direct_anchor_max =
-        direct_anchor_max_inflow(&capped_scores, &edges, pre_trusted, config.alpha);
+        direct_anchor_max_inflow(&capped_scores, &edges, &canonical_pre_trusted, config.alpha);
 
     // Deterministic graph-level tie-break salt so equal-score wallets cannot
     // pre-grind `"1111..."` vanity pubkey prefixes to win rank ties.
@@ -272,7 +321,7 @@ pub fn build_reputation(
     // anchors never steal `#1` on agent leaderboards while staying queryable.
     let (anchor_entries, worker_entries): (Vec<_>, Vec<_>) = scored
         .into_iter()
-        .partition(|(wallet, _)| pre_trusted.contains(wallet));
+        .partition(|(wallet, _)| canonical_pre_trusted.contains(wallet));
 
     let make_record = |wallet: String, score: f64, rank: u32, is_anchor: bool| AgentReputation {
         rank_normalized: if score <= SCORE_FLOOR || denom <= SCORE_FLOOR {
@@ -325,7 +374,7 @@ pub fn build_reputation(
     );
 
     Ok(ReputationBuild {
-        edge_count: unique.len(),
+        edge_count: sanitized.len(),
         duplicate_edges_dropped,
         converged: result.converged,
         iterations: result.iterations,
@@ -1071,12 +1120,22 @@ mod tests {
                             "{label}: rank_normalized out of [0, 1] for {}",
                             a.wallet
                         );
-                        // Settlement counters replay the deduped multiset.
+                        // Settlement counters replay the deduped positive-weight multiset (`MED-06`).
                         let mut seen: std::collections::HashSet<&str> =
                             std::collections::HashSet::new();
                         let (mut recv, mut paid) = (0u32, 0u32);
                         for d in &docs {
-                            if !seen.insert(&d.tx_sig) {
+                            if !seen.insert(&d.tx_sig) || d.from == d.to {
+                                continue;
+                            }
+                            let eff_w = if !pre_set.contains(&d.from) && pre_set.contains(&d.to) {
+                                0.0
+                            } else if d.weight.is_finite() {
+                                d.weight.clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            if eff_w <= 0.0 {
                                 continue;
                             }
                             if d.to == a.wallet {
@@ -1719,5 +1778,125 @@ mod tests {
         let aware =
             direct_delegate_aware_max_inflow(&scores, &edges, &pre_trusted, &delegates, 0.1);
         assert!((aware - 0.081).abs() < 1e-12);
+    }
+
+    #[test]
+    fn med06_mixed_case_evm_self_edge_rejected_and_addresses_canonicalized() {
+        let evm_anchor_mixed = "0xAbCdEf0123456789AbCdEf0123456789AbCdEf01";
+        let evm_anchor_lower = evm_anchor_mixed.to_ascii_lowercase();
+        let evm_worker_upper = "0xDEADbeef00000000000000000000000000000001";
+        let evm_worker_lower = evm_worker_upper.to_ascii_lowercase();
+        // Solana base58 addresses are case-sensitive and must remain untouched.
+        let sol_worker_a = "So11111111111111111111111111111111111111112";
+        let sol_worker_b = "so11111111111111111111111111111111111111112";
+
+        let docs = vec![
+            // Anchor pays EVM worker using uppercase/mixed-case address.
+            edge("e1", evm_anchor_mixed, evm_worker_upper, 0.8),
+            // Mixed-case EIP-55 self-dealing edge MUST be rejected!
+            edge("e_self_bare", evm_worker_upper, &evm_worker_lower, 1.0),
+            // CAIP-10 mixed-case EVM self-edge MUST also be rejected!
+            edge(
+                "e_self_caip",
+                &format!("eip155:8453:{evm_worker_upper}"),
+                &format!("eip155:8453:{evm_worker_lower}"),
+                1.0,
+            ),
+            // Second legitimate edge using lowercase addresses must merge into the same vertex.
+            edge("e2", &evm_anchor_lower, &evm_worker_lower, 0.6),
+            // Solana case-distinct addresses must NOT be merged.
+            edge("s1", &evm_anchor_lower, sol_worker_a, 0.5),
+            edge("s2", &evm_anchor_lower, sol_worker_b, 0.5),
+        ];
+
+        let build = build_reputation(
+            &docs,
+            &pre(&[evm_anchor_mixed]),
+            &EigenTrustConfig::default(),
+            chrono::Utc::now(),
+        )
+        .expect("build succeeds");
+
+        // Self-edges dropped: only e1, e2, s1, s2 remain.
+        assert_eq!(build.edge_count, 4);
+
+        let anchor = build
+            .agents
+            .iter()
+            .find(|a| a.wallet == evm_anchor_lower)
+            .expect("canonical lowercase EVM anchor present");
+        assert!(anchor.is_anchor);
+        assert_eq!(anchor.rank, 0);
+
+        let evm_worker = build
+            .agents
+            .iter()
+            .find(|a| a.wallet == evm_worker_lower)
+            .expect("canonical lowercase EVM worker present");
+        assert_eq!(evm_worker.settlements_received, 2);
+        assert_eq!(evm_worker.settlements_paid, 0);
+        assert_eq!(evm_worker.counterparty_count, 1);
+
+        // No duplicate mixed-case EVM vertex exists.
+        assert!(build.agents.iter().all(|a| a.wallet != evm_worker_upper));
+        assert!(build.agents.iter().all(|a| a.wallet != evm_anchor_mixed));
+        // Both Solana case-distinct vertices remain intact.
+        assert!(build.agents.iter().any(|a| a.wallet == sol_worker_a));
+        assert!(build.agents.iter().any(|a| a.wallet == sol_worker_b));
+    }
+
+    #[test]
+    fn med06_zero_nonfinite_and_return_edges_do_not_inflate_tie_breakers_or_counters() {
+        let t_real = chrono::DateTime::from_timestamp(1_000, 0).expect("valid ts");
+        let t_spam = chrono::DateTime::from_timestamp(9_000, 0).expect("valid ts");
+
+        let mut e_honest = edge("h1", "anchor", "honest", 0.5);
+        e_honest.settled_at = Some(t_real);
+        let mut e_spammer = edge("s0", "anchor", "spammer", 0.5);
+        e_spammer.settled_at = Some(t_real);
+
+        let mut docs = vec![e_honest, e_spammer];
+        // Spammer tries to pad counterparty_count, settlements_received,
+        // bug_bounties_received, and newest_edge_settled_at using 0.0, -1.0,
+        // NaN, +Inf, and non-anchor return edges to `anchor`.
+        for (i, w) in [0.0, -0.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY]
+            .into_iter()
+            .enumerate()
+        {
+            let mut spam = edge(&format!("z_{i}"), &format!("sybil_{i}"), "spammer", w);
+            spam.source = "bug_bounty".to_string();
+            spam.settled_at = Some(t_spam);
+            docs.push(spam);
+        }
+        let mut ret_edge = edge("ret_1", "spammer", "anchor", 1.0);
+        ret_edge.settled_at = Some(t_spam);
+        docs.push(ret_edge);
+
+        let build = build_reputation(
+            &docs,
+            &pre(&["anchor"]),
+            &EigenTrustConfig::default(),
+            chrono::Utc::now(),
+        )
+        .expect("build succeeds");
+
+        let spammer = build
+            .agents
+            .iter()
+            .find(|a| a.wallet == "spammer")
+            .expect("spammer present");
+        let honest = build
+            .agents
+            .iter()
+            .find(|a| a.wallet == "honest")
+            .expect("honest present");
+
+        assert_eq!(spammer.settlements_received, 1);
+        assert_eq!(spammer.settlements_paid, 0);
+        assert_eq!(spammer.bug_bounties_received, 0);
+        assert_eq!(spammer.counterparty_count, 1);
+        assert_eq!(spammer.newest_edge_settled_at, Some(t_real));
+        assert_eq!(honest.settlements_received, 1);
+        assert_eq!(honest.counterparty_count, 1);
     }
 }

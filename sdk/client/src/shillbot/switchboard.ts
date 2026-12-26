@@ -7,6 +7,13 @@ import type {
   VersionedTransaction,
 } from "@solana/web3.js";
 import {
+  DEFAULT_UNTRUSTED_MAX_BYTES,
+  DEFAULT_UNTRUSTED_TIMEOUT_MS,
+  readBoundedText,
+  safeFetch,
+  validateSafeExternalHttpsUrl,
+} from "../http.js";
+import {
   SECP256K1_PROGRAM_ID_STR,
   asSolanaPublicKey,
   createTransactionInstruction,
@@ -57,9 +64,17 @@ type SwitchboardConsensusResponse = {
 
 async function jsonResponse<T>(response: Response, description: string): Promise<T> {
   if (!response.ok) {
+    await response.body?.cancel?.().catch(() => undefined);
     throw new Error(`${description} failed with HTTP ${response.status}`);
   }
-  return (await response.json()) as T;
+  const text = await readBoundedText(response, DEFAULT_UNTRUSTED_MAX_BYTES, description);
+  try {
+    return JSON.parse(text) as T;
+  } catch (cause) {
+    throw new Error(
+      `${description} returned invalid JSON: ${cause instanceof Error ? cause.message : String(cause)}`,
+    );
+  }
 }
 
 async function loadSwitchboardPeerDeps() {
@@ -105,34 +120,50 @@ async function fetchConsensus(
     ).finish();
     return Buffer.from(encoded).toString("base64");
   };
+  const gatewaysUrl = validateSafeExternalHttpsUrl(
+    `${CROSSBAR_URL}/gateways?network=${encodeURIComponent(network)}`,
+    { operation: "switchboard.gateways", label: "Switchboard Crossbar URL" },
+  );
   const gateways = await jsonResponse<string[]>(
-    await fetch(`${CROSSBAR_URL}/gateways?network=${network}`),
+    await safeFetch(
+      gatewaysUrl,
+      { method: "GET" },
+      { operation: "switchboard.gateways", timeoutMs: DEFAULT_UNTRUSTED_TIMEOUT_MS },
+    ),
     "Switchboard gateway discovery"
   );
   const gateway = gateways[0];
-  if (!gateway) throw new Error(`no Switchboard gateways for ${network}`);
+  if (!gateway || typeof gateway !== "string") throw new Error(`no Switchboard gateways for ${network}`);
+  const validatedGateway = validateSafeExternalHttpsUrl(
+    `${gateway.replace(/\/$/, "")}/gateway/api/v1/fetch_signatures_consensus`,
+    { operation: "switchboard.fetchConsensus", label: "Switchboard gateway URL" },
+  );
   return jsonResponse<SwitchboardConsensusResponse>(
-    await fetch(`${gateway.replace(/\/$/, "")}/gateway/api/v1/fetch_signatures_consensus`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        api_version: SWITCHBOARD_GATEWAY_API_VERSION,
-        recent_hash: "",
-        signature_scheme: "Secp256k1",
-        hash_scheme: "Sha256",
-        feed_requests: [
-          {
-            jobs_b64_encoded: jobs.map(encodeOracleJob),
-            max_variance: Math.floor(maxVariance * 1e9),
-            min_responses: minResponses,
-          },
-        ],
-        num_oracles: 1,
-        use_timestamp: false,
-        use_ed25519: false,
-        variable_overrides: { TASK_ID: taskId },
-      }),
-    }),
+    await safeFetch(
+      validatedGateway,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          api_version: SWITCHBOARD_GATEWAY_API_VERSION,
+          recent_hash: "",
+          signature_scheme: "Secp256k1",
+          hash_scheme: "Sha256",
+          feed_requests: [
+            {
+              jobs_b64_encoded: jobs.map(encodeOracleJob),
+              max_variance: Math.floor(maxVariance * 1e9),
+              min_responses: minResponses,
+            },
+          ],
+          num_oracles: 1,
+          use_timestamp: false,
+          use_ed25519: false,
+          variable_overrides: { TASK_ID: taskId },
+        }),
+      },
+      { operation: "switchboard.fetchConsensus", timeoutMs: DEFAULT_UNTRUSTED_TIMEOUT_MS },
+    ),
     "Switchboard consensus request"
   );
 }
@@ -276,9 +307,18 @@ export async function buildSwitchboardCrankAndVerify(
     request.feed
   )) as SwitchboardFeedData;
   const feedHashHex = Buffer.from(feedData.feedHash).toString("hex");
-  const crossbar = (await fetch(
-    `https://crossbar.switchboard.xyz/fetch/${feedHashHex}`
-  ).then((response) => response.json())) as { jobs?: unknown[] };
+  const crossbarUrl = validateSafeExternalHttpsUrl(
+    `${CROSSBAR_URL}/fetch/${feedHashHex}`,
+    { operation: "switchboard.fetchFeedJobs", label: "Switchboard Crossbar URL" },
+  );
+  const crossbar = await jsonResponse<{ jobs?: unknown[] }>(
+    await safeFetch(
+      crossbarUrl,
+      { method: "GET" },
+      { operation: "switchboard.fetchFeedJobs", timeoutMs: DEFAULT_UNTRUSTED_TIMEOUT_MS },
+    ),
+    `Switchboard feed fetch (${feedHashHex})`,
+  );
   const jobs = crossbar.jobs ?? [];
   if (jobs.length === 0)
     throw new Error(`no Switchboard jobs for feed ${feedHashHex}`);

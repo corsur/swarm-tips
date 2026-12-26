@@ -12,7 +12,13 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import bs58 from "bs58";
 import { Buffer } from "buffer";
 import { sha256 } from "js-sha256";
-import type { FetchLike } from "../http.js";
+import {
+  DEFAULT_MAX_ERROR_RESPONSE_BYTES,
+  DEFAULT_MAX_HTTP_RESPONSE_BYTES,
+  type FetchLike,
+  readBoundedText,
+  safeFetch,
+} from "../http.js";
 import type { TransactionInspection, TransactionVersion } from "../shillbot/types.js";
 
 const PDA_MARKER = new TextEncoder().encode("ProgramDerivedAddress");
@@ -408,6 +414,16 @@ function decodeShortVecLen(
       throw new Error("Truncated compact-u16 length in Solana wire transaction");
     }
     const byte = bytes[pos++];
+    // Reject non-canonical compact-u16 encodings:
+    // - 2-byte form terminating with 0x00 (value < 128 must use 1 byte)
+    // - 3-byte form with continuation bit set (4+ bytes), terminating 0x00
+    //   (value < 16384 must use 1-2 bytes), or > 0x03 (value > 0xffff)
+    if (i === 1 && (byte & 0x80) === 0 && byte === 0) {
+      throw new Error("Non-canonical compact-u16 length in Solana wire transaction");
+    }
+    if (i === 2 && ((byte & 0x80) !== 0 || byte === 0 || byte > 0x03)) {
+      throw new Error("Non-canonical or out-of-range compact-u16 length in Solana wire transaction");
+    }
     value |= (byte & 0x7f) << shift;
     if ((byte & 0x80) === 0) {
       if (value > 0xffff) {
@@ -498,7 +514,7 @@ export interface ParsedWireSolanaTx {
 
 export function decodeWireSolanaTransaction(
   rawBytes: Uint8Array,
-  opts?: { loadedAddresses?: SolanaLoadedAddresses },
+  opts?: { loadedAddresses?: SolanaLoadedAddresses; allowUnresolvedLookups?: boolean },
 ): ParsedWireSolanaTx {
   if (rawBytes.length < 4) {
     throw new Error("Malformed Solana transaction: payload too short");
@@ -555,8 +571,25 @@ export function decodeWireSolanaTransaction(
   if (accountKeys.length === 0) {
     throw new Error("Solana wire transaction contains zero account keys");
   }
-  if (numRequiredSignatures > accountKeys.length) {
-    throw new Error("numRequiredSignatures exceeds account key count");
+  if (numRequiredSignatures < 1 || numRequiredSignatures > accountKeys.length) {
+    throw new Error(
+      `Invalid numRequiredSignatures (${numRequiredSignatures}) for ${accountKeys.length} static account key(s)`,
+    );
+  }
+  if (signatures.length !== numRequiredSignatures) {
+    throw new Error(
+      `Signature count (${signatures.length}) does not match numRequiredSignatures (${numRequiredSignatures})`,
+    );
+  }
+  if (numReadonlySignedAccounts >= numRequiredSignatures) {
+    throw new Error(
+      `numReadonlySignedAccounts (${numReadonlySignedAccounts}) must be less than numRequiredSignatures (${numRequiredSignatures})`,
+    );
+  }
+  if (numReadonlyUnsignedAccounts > accountKeys.length - numRequiredSignatures) {
+    throw new Error(
+      `numReadonlyUnsignedAccounts (${numReadonlyUnsignedAccounts}) exceeds unsigned static account count (${accountKeys.length - numRequiredSignatures})`,
+    );
   }
 
   if (pos + 32 > rawBytes.length) {
@@ -664,6 +697,11 @@ export function decodeWireSolanaTransaction(
     }
     resolvedAccountKeys = [...accountKeysBase58, ...loadedWritable, ...loadedReadonly];
   } else {
+    if (totalDynamicKeys > 0 && opts?.allowUnresolvedLookups !== true) {
+      throw new Error(
+        `Missing loadedAddresses for v0 address table lookups (expected ${totalLookupWritable} writable / ${totalLookupReadonly} readonly)`,
+      );
+    }
     resolvedAccountKeys = [...accountKeysBase58];
   }
 
@@ -715,7 +753,7 @@ export function inspectSolanaTransaction(
   opts?: { forbidAddressTableLookups?: boolean },
 ): TransactionInspection {
   const raw = Buffer.from(encoded, "base64");
-  const parsed = decodeWireSolanaTransaction(raw);
+  const parsed = decodeWireSolanaTransaction(raw, { allowUnresolvedLookups: true });
   if ((opts?.forbidAddressTableLookups ?? true) && parsed.addressTableLookupCount > 0) {
     throw new Error(
       "address lookup tables are not allowed in Shillbot lifecycle transactions",
@@ -1257,9 +1295,6 @@ export function createSolanaJsonRpcClient(
   const opts: SolanaJsonRpcClientOptions =
     typeof fetchOrOpts === "function" ? { fetch: fetchOrOpts } : (fetchOrOpts ?? {});
   const fetchImpl = opts.fetch;
-  const resolvedFetch: FetchLike = fetchImpl
-    ? (input, init) => fetchImpl(input, init)
-    : (input, init) => globalThis.fetch(input, init);
   const sleepImpl: (ms: number) => Promise<void> =
     opts.sleep ?? ((ms) => new Promise<void>((r) => globalThis.setTimeout(r, ms)));
   const randomImpl: () => number = opts.random ?? (() => Math.random());
@@ -1272,11 +1307,15 @@ export function createSolanaJsonRpcClient(
 
     for (let attempt = 0; attempt < MAX_RPC_ATTEMPTS; attempt++) {
       const targetEndpoint = activeEndpoint;
-      const res = await resolvedFetch(targetEndpoint, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Accept: "application/json" },
-        body: payload,
-      });
+      const res = await safeFetch(
+        targetEndpoint,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Accept: "application/json" },
+          body: payload,
+        },
+        { fetch: fetchImpl, operation: `solana.rpc.${method}` },
+      );
       if (!res.ok) {
         const isRetryable = RETRYABLE_RPC_HTTP_STATUSES.has(res.status);
         if (isRetryable && attempt + 1 < MAX_RPC_ATTEMPTS) {
@@ -1295,13 +1334,32 @@ export function createSolanaJsonRpcClient(
           }
           continue;
         }
-        const text = await res.text().catch(() => "");
+        const text = await readBoundedText(
+          res,
+          DEFAULT_MAX_ERROR_RESPONSE_BYTES,
+          `solana.rpc.${method}`,
+        ).catch(() => "");
         throw new Error(`Solana RPC ${method} HTTP ${res.status}: ${text.slice(0, 300)}`);
       }
-      const body = (await res.json()) as {
+      const rawText = await readBoundedText(
+        res,
+        DEFAULT_MAX_HTTP_RESPONSE_BYTES,
+        `solana.rpc.${method}`,
+      );
+      let body: {
         result?: T;
         error?: { code?: number; message?: string; data?: unknown };
       };
+      try {
+        body = JSON.parse(rawText) as {
+          result?: T;
+          error?: { code?: number; message?: string; data?: unknown };
+        };
+      } catch (cause) {
+        throw new Error(
+          `Solana RPC ${method} returned invalid JSON: ${cause instanceof Error ? cause.message : String(cause)}`,
+        );
+      }
       if (body.error) {
         throw new Error(
           `Solana RPC ${method} error (${body.error.code ?? "unknown"}): ${body.error.message ?? JSON.stringify(body.error)}`,

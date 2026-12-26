@@ -1,16 +1,21 @@
-# Contracts CI auto-deploys to MAINNET.
+# Contracts explicitly allowlisted for Mainnet deploys/upgrades.
 #
-# Pipeline for every entry: push to main -> tests (bankrun / local validator /
-# forge) -> devnet (or Base Sepolia) deploy -> mainnet deploy. All automatic.
-# A mainnet deploy job runs scripts/check-mainnet-allowlist.sh first and fails
-# if its contract is not listed here. To add a contract: add a line.
+# Security policy (G-02 / P1-39):
+#   - ALL Mainnet deploys/upgrades (Solana BPF & EVM UUPS) are restricted to
+#     manual `workflow_dispatch` on `refs/heads/main` (never auto-deployed on
+#     push to `main`).
+#   - Every Mainnet deploy job runs BOTH `scripts/check-mainnet-allowlist.sh`
+#     AND `scripts/check-mainnet-bounty-scope.sh <component-id>` (requiring
+#     `status == "in_scope"` and `cash_bounty_eligible == true` in
+#     `policies/bounty-scope.json`).
+#   - `pre_audit` programs (`extension_credit`, `extension_registry`,
+#     `ShillbotEscrow.sol`) are excluded here until blind audit + founder
+#     promotion to `in_scope`.
 solana:
-  coordination_game: 2qqVk7kUqffnahiJpcQJCsSd8ErbEUgKTgCn1zYsw64P # coordination-game.yml
-  shillbot: 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi # shillbot-program.yml
-  extension_credit: Ec628D7GH3hwgnVf1gqrUh83qcZprYjmTzvtdHHEr7oh # extension-credit-program.yml
-  extension_registry: H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j # extension-registry-program.yml
+  coordination_game: 2qqVk7kUqffnahiJpcQJCsSd8ErbEUgKTgCn1zYsw64P # coordination-game.yml (workflow_dispatch)
+  shillbot: 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi # shillbot-program.yml (workflow_dispatch)
 evm:
-  coordination_game_v4_base: V4_PROXY_BASE # eip155:8453, auto-upgrade-evm-testnet.yml upgrade-mainnet
-  coordination_game_v4_ethereum: V4_PROXY_ETHEREUM # eip155:1, auto-upgrade-evm-testnet.yml upgrade-mainnet
-  crosschain_game_base: XCHAIN_PROXY_BASE # eip155:8453, auto-upgrade-evm-testnet.yml upgrade-xchain-mainnet
-  crosschain_game_ethereum: XCHAIN_PROXY_ETHEREUM # eip155:1, auto-upgrade-evm-testnet.yml upgrade-xchain-mainnet
+  coordination_game_v4_base: V4_PROXY_BASE # eip155:8453, auto-upgrade-evm-testnet.yml upgrade-mainnet (workflow_dispatch)
+  coordination_game_v4_ethereum: V4_PROXY_ETHEREUM # eip155:1, auto-upgrade-evm-testnet.yml upgrade-mainnet (workflow_dispatch)
+  crosschain_game_base: XCHAIN_PROXY_BASE # eip155:8453, auto-upgrade-evm-testnet.yml upgrade-xchain-mainnet (workflow_dispatch)
+  crosschain_game_ethereum: XCHAIN_PROXY_ETHEREUM # eip155:1, auto-upgrade-evm-testnet.yml upgrade-xchain-mainnet (workflow_dispatch)

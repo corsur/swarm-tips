@@ -211,6 +211,10 @@ pub enum ShillbotError {
 
     #[msg("Agent is in cooldown after a score-0 reopened submission")]
     StrikeCooldownActive,
+
+    /// Appended at the END to preserve Anchor error code numbering (`CHAIN-10`).
+    #[msg("Authority transfer requires 2-step propose_authority + accept_authority")]
+    AuthorityTransferRequiresTwoStep,
 }
 
 impl From<CoreError> for ShillbotError {

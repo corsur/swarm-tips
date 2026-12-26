@@ -95,7 +95,7 @@ describe("Wave-3 W3-S3 Remediations", () => {
   });
 
   describe("[SE-07] .github/workflows/evm-ci.yml read-only Slither static analysis job", () => {
-    it("defines pinned read-only slither job with --fail-high and zero forbidden python invocations", () => {
+    it("defines pinned read-only slither job with --fail-medium and zero forbidden python invocations", () => {
       const wf = readRepoFile(".github/workflows/evm-ci.yml");
       expect(wf).toContain("\n  slither:\n");
       expect(wf).toContain("slither-analyzer==0.11.3");
@@ -104,7 +104,7 @@ describe("Wave-3 W3-S3 Remediations", () => {
       expect(wf).toContain("--exclude-informational");
       expect(wf).toContain("--exclude-low");
       expect(wf).toContain("--exclude-optimization");
-      expect(wf).toContain("--fail-high");
+      expect(wf).toContain("--fail-medium");
       expect(wf).toContain("--python 3.13");
       expect(scanWorkflowForForbiddenPython(wf)).toEqual([]);
     });

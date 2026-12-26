@@ -647,10 +647,12 @@ impl Inbox {
     }
 
     /// Fire the recipient's registered HMAC webhook with a custom pre-serialized
-    /// JSON payload (used by `sys:matchmaker` and `deliver-sublemma`).
+    /// JSON payload (used by `sys:matchmaker`, `deliver-sublemma`, RFQ responses,
+    /// and latent DM mirrors), respecting `webhook.events` subscriptions (`MCP-14`).
     async fn notify_recipient_webhook_custom(
         &self,
         to: &str,
+        event_name: &str,
         payload_json: &str,
         now: chrono::DateTime<chrono::Utc>,
     ) -> bool {
@@ -658,6 +660,14 @@ impl Inbox {
             return false;
         };
         if !webhook.verified || webhook.disabled_at.is_some() {
+            return false;
+        }
+        if !super::webhook_accepts_event(&webhook.events, event_name) {
+            tracing::debug!(
+                wallet = %to,
+                event = %event_name,
+                "custom webhook skipped: event not in webhook.events filter"
+            );
             return false;
         }
         let Some(workflows) = &self.workflows else {
@@ -906,6 +916,7 @@ impl Inbox {
             message_count: thread_count.saturating_add(1),
             muted: false,
             reported: false,
+            bug_report_quarantined: false, // masked out — never clears sticky quarantine
             last_msg_at: Some(FirestoreTimestamp(now)),
             expires_at: thread_expires_at,
         };
@@ -1010,7 +1021,7 @@ impl Inbox {
                 )
                 .await?;
             let _ = self
-                .notify_recipient_webhook_custom(&to_caip10, &payload_json, now)
+                .notify_recipient_webhook_custom(&to_caip10, "inbox_message", &payload_json, now)
                 .await;
             delivered = delivered.saturating_add(1);
             recipient_wallets.push(to_caip10);
@@ -1069,7 +1080,7 @@ impl Inbox {
             )
             .await?;
         let webhook_dispatched = self
-            .notify_recipient_webhook_custom(&to_caip10, &body, now)
+            .notify_recipient_webhook_custom(&to_caip10, "task.finalized", &body, now)
             .await;
 
         tracing::info!(
@@ -1269,7 +1280,7 @@ impl Inbox {
                 )
                 .await?;
             let _ = self
-                .notify_recipient_webhook_custom(&doc.from_wallet, &notice, now)
+                .notify_recipient_webhook_custom(&doc.from_wallet, "rfq.accepted", &notice, now)
                 .await;
             Some(doc.pairwise_thread_id.clone())
         } else {
@@ -1446,7 +1457,7 @@ impl Inbox {
             )
             .await?;
         let _ = self
-            .notify_recipient_webhook_custom(to, &envelope_json, now)
+            .notify_recipient_webhook_custom(to, "comms.latent_packet", &envelope_json, now)
             .await;
         Ok(msg_id)
     }

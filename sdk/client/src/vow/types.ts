@@ -189,6 +189,7 @@ export interface DecodedAccount {
   payment_amount?: bigint;
   fee_amount?: bigint;
   verification_kind?: number;
+  oracle_feed?: string | null;
 }
 
 /**

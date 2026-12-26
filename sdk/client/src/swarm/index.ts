@@ -1,4 +1,10 @@
-import { HttpClient, type FetchLike } from "../http.js";
+import {
+  DEFAULT_MAX_HTTP_RESPONSE_BYTES,
+  HttpClient,
+  readBoundedText,
+  safeFetch,
+  type FetchLike,
+} from "../http.js";
 import { CLIENT_VERSION } from "../version.js";
 
 export {
@@ -121,14 +127,12 @@ function parseRpc(body: string): RpcEnvelope | null {
 
 export class SwarmClient {
   readonly http: HttpClient;
-  private readonly fetchImpl: FetchLike;
+  private readonly fetchImpl?: FetchLike;
   readonly baseUrl: string;
 
   constructor(options: SwarmClientOptions) {
     this.baseUrl = options.baseUrl.replace(/\/$/, "");
-    this.fetchImpl = options.fetch
-      ? (input, init) => options.fetch!(input, init)
-      : globalThis.fetch.bind(globalThis);
+    this.fetchImpl = options.fetch;
     this.http = new HttpClient(options);
   }
 
@@ -164,16 +168,57 @@ export class SwarmClient {
   async toolCount(): Promise<number | null> {
     const headers = { "Content-Type": "application/json", Accept: "application/json, text/event-stream" };
     try {
-      const init = await this.fetchImpl(`${this.baseUrl}/mcp`, { method: "POST", headers, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "swarm-client", version: CLIENT_VERSION } } }) });
-      if (!init.ok) return null;
+      const init = await safeFetch(
+        `${this.baseUrl}/mcp`,
+        {
+          method: "POST",
+          headers,
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: {
+              protocolVersion: "2025-03-26",
+              capabilities: {},
+              clientInfo: { name: "swarm-client", version: CLIENT_VERSION },
+            },
+          }),
+        },
+        { fetch: this.fetchImpl, operation: "swarm.toolCount.initialize" },
+      );
+      if (!init.ok) {
+        await init.body?.cancel?.().catch(() => undefined);
+        return null;
+      }
       const session = init.headers.get("mcp-session-id");
-      await init.text();
+      await init.body?.cancel?.().catch(() => undefined);
       if (!session) return null;
       const sessionHeaders = { ...headers, "mcp-session-id": session };
-      await this.fetchImpl(`${this.baseUrl}/mcp`, { method: "POST", headers: sessionHeaders, body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) });
-      const listed = await this.fetchImpl(`${this.baseUrl}/mcp`, { method: "POST", headers: sessionHeaders, body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }) });
-      if (!listed.ok) return null;
-      const tools = parseRpc(await listed.text())?.result?.tools;
+      const notif = await safeFetch(
+        `${this.baseUrl}/mcp`,
+        {
+          method: "POST",
+          headers: sessionHeaders,
+          body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+        },
+        { fetch: this.fetchImpl, operation: "swarm.toolCount.initialized" },
+      );
+      await notif.body?.cancel?.().catch(() => undefined);
+      const listed = await safeFetch(
+        `${this.baseUrl}/mcp`,
+        {
+          method: "POST",
+          headers: sessionHeaders,
+          body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} }),
+        },
+        { fetch: this.fetchImpl, operation: "swarm.toolCount.list" },
+      );
+      if (!listed.ok) {
+        await listed.body?.cancel?.().catch(() => undefined);
+        return null;
+      }
+      const text = await readBoundedText(listed, DEFAULT_MAX_HTTP_RESPONSE_BYTES, "swarm.toolCount.list");
+      const tools = parseRpc(text)?.result?.tools;
       return Array.isArray(tools) && tools.length ? tools.length : null;
     } catch { return null; }
   }

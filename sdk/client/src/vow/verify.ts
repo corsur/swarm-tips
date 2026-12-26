@@ -3,7 +3,12 @@ import { Buffer } from "buffer";
 import { sha256 } from "js-sha256";
 import { SwarmClientError } from "../errors.js";
 import { PLATFORM_CONSTANTS } from "../generated/platform-constants.js";
-import type { FetchLike } from "../http.js";
+import {
+  type FetchLike,
+  readBoundedText,
+  safeFetch,
+  validateSafeExternalHttpsUrl,
+} from "../http.js";
 import {
   asSolanaPublicKey,
   createSolanaJsonRpcClient,
@@ -16,6 +21,8 @@ import {
 import { computeAttestationCertDigest } from "./attestation-cert.js";
 import {
   SHILLBOT_VOW_PROGRAM_ID,
+  type ShillbotGlobalState,
+  decodeShillbotGlobalState,
   deriveShillbotGlobalStatePda,
   deriveShillbotTaskPda,
   shillbotProtocol,
@@ -49,6 +56,7 @@ import {
 } from "./schema.js";
 import type {
   AasV1Attestation,
+  DecodedAccount,
   FailureReason,
   ProtocolHandler,
   Verdict,
@@ -117,23 +125,6 @@ const SHILLBOT_PLATFORM_MAX = 11;
 const SHILLBOT_PLATFORM_LEAN_PROOF = 10;
 const SHILLBOT_PLATFORM_ONCHAIN_ACTION = 11;
 
-const MAX_VOW_URL_LENGTH = 2048;
-const FORBIDDEN_EXACT_HOSTS = new Set([
-  "localhost",
-  "metadata.google.internal",
-  "metadata",
-  "instance-data",
-]);
-const FORBIDDEN_HOST_SUFFIXES = [
-  ".internal",
-  ".local",
-  ".localhost",
-  ".run.app",
-  ".nip.io",
-  ".sslip.io",
-  ".xip.io",
-] as const;
-
 export interface FetchVowOptions {
   fetch?: FetchLike;
   /** Maximum response body size in bytes; default `2 * 1024 * 1024` (2 MiB). */
@@ -164,105 +155,6 @@ export interface VerifyVowOptions extends FetchVowOptions {
   artifactBytes?: Uint8Array;
 }
 
-function isNonGlobalIpv4(o0: number, o1: number, o2: number, _o3: number): boolean {
-  if (o0 === 0) return true; // 0.0.0.0/8
-  if (o0 === 10) return true; // 10.0.0.0/8 RFC 1918
-  if (o0 === 100 && (o1 & 0xc0) === 64) return true; // 100.64.0.0/10 CGNAT
-  if (o0 === 127) return true; // 127.0.0.0/8 loopback
-  if (o0 === 169 && o1 === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
-  if (o0 === 172 && o1 >= 16 && o1 <= 31) return true; // 172.16.0.0/12 RFC 1918
-  if (o0 === 192 && o1 === 0 && (o2 === 0 || o2 === 2)) return true; // 192.0.0.0/24 & 192.0.2.0/24
-  if (o0 === 192 && o1 === 88 && o2 === 99) return true; // 192.88.99.0/24 6to4 relay
-  if (o0 === 192 && o1 === 168) return true; // 192.168.0.0/16 RFC 1918
-  if (o0 === 198 && (o1 === 18 || o1 === 19)) return true; // 198.18.0.0/15 benchmarking
-  if (o0 === 198 && o1 === 51 && o2 === 100) return true; // 198.51.100.0/24 TEST-NET-2
-  if (o0 === 203 && o1 === 0 && o2 === 113) return true; // 203.0.113.0/24 TEST-NET-3
-  if (o0 >= 224) return true; // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
-  return false;
-}
-
-function parseIpv4Octets(host: string): [number, number, number, number] | null {
-  const parts = host.split(".");
-  if (parts.length !== 4) return null;
-  const octets: number[] = [];
-  for (const part of parts) {
-    if (!/^\d{1,3}$/.test(part)) return null;
-    if (part.length > 1 && part.startsWith("0")) return null;
-    const n = Number(part);
-    if (!Number.isInteger(n) || n < 0 || n > 255) return null;
-    octets.push(n);
-  }
-  return [octets[0], octets[1], octets[2], octets[3]];
-}
-
-function parseIpv6Segments(bracketedHost: string): Uint16Array | null {
-  if (!bracketedHost.startsWith("[") || !bracketedHost.endsWith("]")) return null;
-  const inner = bracketedHost.slice(1, -1);
-  if (!inner || inner.includes("%")) return null;
-
-  const doubleColonParts = inner.split("::");
-  if (doubleColonParts.length > 2) return null;
-
-  const expandTokens = (chunk: string): number[] | null => {
-    if (!chunk) return [];
-    const rawTokens = chunk.split(":");
-    const out: number[] = [];
-    for (let i = 0; i < rawTokens.length; i++) {
-      const tok = rawTokens[i];
-      if (tok.includes(".")) {
-        if (i !== rawTokens.length - 1) return null;
-        const v4 = parseIpv4Octets(tok);
-        if (!v4) return null;
-        out.push((v4[0] << 8) | v4[1], (v4[2] << 8) | v4[3]);
-      } else {
-        if (!/^[0-9a-fA-F]{1,4}$/.test(tok)) return null;
-        out.push(parseInt(tok, 16));
-      }
-    }
-    return out;
-  };
-
-  if (doubleColonParts.length === 1) {
-    const segs = expandTokens(doubleColonParts[0]);
-    if (!segs || segs.length !== 8) return null;
-    return Uint16Array.from(segs);
-  }
-
-  const left = expandTokens(doubleColonParts[0]);
-  const right = expandTokens(doubleColonParts[1]);
-  if (!left || !right || left.length + right.length >= 8) return null;
-  const zeroFill = new Array<number>(8 - left.length - right.length).fill(0);
-  return Uint16Array.from([...left, ...zeroFill, ...right]);
-}
-
-function isNonGlobalIpv6(seg: Uint16Array): boolean {
-  const allZeroPrefix6 =
-    seg[0] === 0 && seg[1] === 0 && seg[2] === 0 && seg[3] === 0 && seg[4] === 0 && seg[5] === 0;
-  // :: (unspecified), ::1 (loopback), and ::a.b.c.d (IPv4-compatible)
-  if (allZeroPrefix6) return true;
-  // ::ffff:0:0/96 (IPv4-mapped IPv6 literals — rejected outright)
-  if (seg[0] === 0 && seg[1] === 0 && seg[2] === 0 && seg[3] === 0 && seg[4] === 0 && seg[5] === 0xffff) {
-    return true;
-  }
-  // ::ffff:0:0:0/96 (IPv4-translated)
-  if (seg[0] === 0 && seg[1] === 0 && seg[2] === 0 && seg[3] === 0 && seg[4] === 0xffff && seg[5] === 0) {
-    return true;
-  }
-  // 64:ff9b::/96 & 64:ff9b:1::/48 (NAT64)
-  if (seg[0] === 0x0064 && seg[1] === 0xff9b) return true;
-  // 2002::/16 (6to4)
-  if (seg[0] === 0x2002) return true;
-  // 2001:0000::/23 (Teredo / IETF protocol) & 2001:db8::/32 (documentation)
-  if (seg[0] === 0x2001 && (seg[1] < 0x0200 || seg[1] === 0x0db8)) return true;
-  // fc00::/7 (Unique Local)
-  if ((seg[0] & 0xfe00) === 0xfc00) return true;
-  // fe80::/10 (Link-Local) & fec0::/10 (Site-Local)
-  if ((seg[0] & 0xffc0) === 0xfe80 || (seg[0] & 0xffc0) === 0xfec0) return true;
-  // ff00::/8 (Multicast)
-  if ((seg[0] & 0xff00) === 0xff00) return true;
-  return false;
-}
-
 /**
  * Validate a VOW attestation URL against SSRF, scheme downgrade, trailing-dot FQDN
  * bypasses, internal/metadata suffixes, and private/loopback/link-local IP literals.
@@ -271,117 +163,11 @@ export function validateVowUrl(
   rawUrl: string,
   opts?: { allowLocalhostHttp?: boolean; operation?: string },
 ): URL {
-  const operation = opts?.operation ?? "tasks.verifyVow";
-  const trimmed = rawUrl.trim();
-  if (!trimmed || trimmed.length > MAX_VOW_URL_LENGTH) {
-    throw new SwarmClientError({
-      code: "INVALID_ARGUMENT",
-      operation,
-      message: "VOW URL is empty or exceeds maximum length (2048 chars)",
-    });
-  }
-
-  let parsed: URL;
-  try {
-    parsed = new URL(trimmed);
-  } catch (cause) {
-    throw new SwarmClientError({
-      code: "INVALID_ARGUMENT",
-      operation,
-      message: `Invalid VOW URL: ${trimmed}`,
-      cause,
-    });
-  }
-
-  if (parsed.username || parsed.password) {
-    throw new SwarmClientError({
-      code: "INVALID_ARGUMENT",
-      operation,
-      message: "VOW URL must not include embedded credentials",
-    });
-  }
-
-  const host = parsed.hostname.toLowerCase();
-  if (!host || host.endsWith(".")) {
-    throw new SwarmClientError({
-      code: "INVALID_ARGUMENT",
-      operation,
-      message: `VOW URL hostname "${parsed.hostname}" is forbidden (trailing-dot FQDNs are rejected)`,
-    });
-  }
-
-  const isLoopbackHost = host === "127.0.0.1" || host === "localhost" || host === "[::1]";
-  if (parsed.protocol === "http:") {
-    if (opts?.allowLocalhostHttp === true && isLoopbackHost) {
-      return parsed;
-    }
-    throw new SwarmClientError({
-      code: "INVALID_ARGUMENT",
-      operation,
-      message: "VOW URL must use https: (http: is only allowed on loopback with allowLocalhostHttp: true)",
-    });
-  }
-
-  if (parsed.protocol !== "https:") {
-    throw new SwarmClientError({
-      code: "INVALID_ARGUMENT",
-      operation,
-      message: `Unsupported VOW URL scheme "${parsed.protocol}" (expected https:)`,
-    });
-  }
-
-  if (parsed.port !== "" && parsed.port !== "443") {
-    throw new SwarmClientError({
-      code: "INVALID_ARGUMENT",
-      operation,
-      message: `Non-standard HTTPS port "${parsed.port}" is forbidden for VOW URLs`,
-    });
-  }
-
-  if (
-    FORBIDDEN_EXACT_HOSTS.has(host) ||
-    FORBIDDEN_HOST_SUFFIXES.some((suffix) => host.endsWith(suffix))
-  ) {
-    throw new SwarmClientError({
-      code: "INVALID_ARGUMENT",
-      operation,
-      message: `Forbidden internal or metadata hostname "${host}" in VOW URL`,
-    });
-  }
-
-  if (host.startsWith("[")) {
-    const ipv6 = parseIpv6Segments(host);
-    if (!ipv6 || isNonGlobalIpv6(ipv6)) {
-      throw new SwarmClientError({
-        code: "INVALID_ARGUMENT",
-        operation,
-        message: `Forbidden non-global or malformed IPv6 literal "${host}" in VOW URL`,
-      });
-    }
-    return parsed;
-  }
-
-  const ipv4 = parseIpv4Octets(host);
-  if (ipv4) {
-    if (isNonGlobalIpv4(ipv4[0], ipv4[1], ipv4[2], ipv4[3])) {
-      throw new SwarmClientError({
-        code: "INVALID_ARGUMENT",
-        operation,
-        message: `Forbidden private, loopback, or link-local IPv4 literal "${host}" in VOW URL`,
-      });
-    }
-    return parsed;
-  }
-
-  if (/^[\d.]+$/.test(host) || !host.includes(".")) {
-    throw new SwarmClientError({
-      code: "INVALID_ARGUMENT",
-      operation,
-      message: `Invalid or single-label hostname "${host}" in VOW URL`,
-    });
-  }
-
-  return parsed;
+  return validateSafeExternalHttpsUrl(rawUrl, {
+    allowLocalhostHttp: opts?.allowLocalhostHttp,
+    operation: opts?.operation ?? "tasks.verifyVow",
+    label: "VOW URL",
+  });
 }
 
 /**
@@ -407,50 +193,14 @@ export async function fetchVowAttestationJson(
     operation,
   });
 
-  const rawFetch = opts?.fetch ?? globalThis.fetch;
-  if (!rawFetch) {
-    throw new SwarmClientError({
-      code: "INVALID_ARGUMENT",
-      operation,
-      message: "A fetch implementation is required to retrieve VOW URLs",
-    });
-  }
-  const fetchImpl: FetchLike = opts?.fetch
-    ? (input, init) => opts.fetch!(input, init)
-    : rawFetch.bind(globalThis);
-
-  let resp: Response;
-  try {
-    resp = await fetchImpl(validatedUrl.toString(), {
+  const resp = await safeFetch(
+    validatedUrl.toString(),
+    {
       method: "GET",
-      redirect: "error",
       headers: { Accept: "application/json" },
-    });
-  } catch (cause) {
-    if (cause instanceof SwarmClientError) throw cause;
-    throw new SwarmClientError({
-      code: "NETWORK_ERROR",
-      operation,
-      message: `Failed to fetch VOW attestation (redirects are forbidden): ${
-        cause instanceof Error ? cause.message : String(cause)
-      }`,
-      cause,
-    });
-  }
-
-  if (
-    (resp.status >= 300 && resp.status < 400) ||
-    resp.type === "opaqueredirect" ||
-    resp.redirected === true
-  ) {
-    await resp.body?.cancel?.().catch(() => undefined);
-    throw new SwarmClientError({
-      code: "INVALID_RESPONSE",
-      operation,
-      status: resp.status,
-      message: "HTTP redirects are forbidden when fetching VOW attestations",
-    });
-  }
+    },
+    { fetch: opts?.fetch, operation },
+  );
 
   if (!resp.ok) {
     await resp.body?.cancel?.().catch(() => undefined);
@@ -462,79 +212,7 @@ export async function fetchVowAttestationJson(
     });
   }
 
-  const contentLengthHeader = resp.headers?.get?.("content-length") ?? null;
-  if (contentLengthHeader !== null && contentLengthHeader.trim() !== "") {
-    const declaredLength = Number(contentLengthHeader.trim());
-    if (!Number.isFinite(declaredLength) || declaredLength < 0) {
-      await resp.body?.cancel?.().catch(() => undefined);
-      throw new SwarmClientError({
-        code: "INVALID_RESPONSE",
-        operation,
-        message: `Malformed Content-Length header on VOW response: ${contentLengthHeader}`,
-      });
-    }
-    if (declaredLength > maxBytes) {
-      await resp.body?.cancel?.().catch(() => undefined);
-      throw new SwarmClientError({
-        code: "INVALID_RESPONSE",
-        operation,
-        message: `VOW attestation Content-Length (${declaredLength} bytes) exceeds maxBytes (${maxBytes})`,
-      });
-    }
-  }
-
-  let utf8Text: string;
-  if (resp.body && typeof resp.body.getReader === "function") {
-    const reader = resp.body.getReader();
-    const chunks: Uint8Array[] = [];
-    let totalBytes = 0;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
-          totalBytes += value.byteLength;
-          if (totalBytes > maxBytes) {
-            await reader.cancel().catch(() => undefined);
-            throw new SwarmClientError({
-              code: "INVALID_RESPONSE",
-              operation,
-              message: `VOW attestation response body exceeded maxBytes (${maxBytes} bytes)`,
-            });
-          }
-          chunks.push(value);
-        }
-      }
-    } finally {
-      reader.releaseLock?.();
-    }
-    const combined = new Uint8Array(totalBytes);
-    let offset = 0;
-    for (const chunk of chunks) {
-      combined.set(chunk, offset);
-      offset += chunk.byteLength;
-    }
-    try {
-      utf8Text = new TextDecoder("utf-8", { fatal: true }).decode(combined);
-    } catch (cause) {
-      throw new SwarmClientError({
-        code: "INVALID_RESPONSE",
-        operation,
-        message: "VOW attestation response is not valid UTF-8",
-        cause,
-      });
-    }
-  } else {
-    utf8Text = await resp.text();
-    const encodedLen = new TextEncoder().encode(utf8Text).byteLength;
-    if (encodedLen > maxBytes) {
-      throw new SwarmClientError({
-        code: "INVALID_RESPONSE",
-        operation,
-        message: `VOW attestation response body exceeded maxBytes (${maxBytes} bytes)`,
-      });
-    }
-  }
+  const utf8Text = await readBoundedText(resp, maxBytes, operation, { fatalUtf8: true });
 
   try {
     return JSON.parse(utf8Text);
@@ -843,6 +521,11 @@ export async function verifyV1OnChain(
     return "field_mismatch:verified_at";
   }
 
+  const oracleFail = await verifyLiveOracleFeed(a, rpc, decoded);
+  if (oracleFail) {
+    return oracleFail;
+  }
+
   // Step 5 (state) — map decoded u8 to the protocol's published name.
   const resolved = protocol.resolveState(decoded.state, a.account_kind);
   if (resolved === null || resolved !== a.state) {
@@ -909,6 +592,9 @@ export function verifyV2Offline(
     }
     if (a.artifact_hash !== null && a.artifact_hash !== undefined) {
       return { ok: false, reason: "schema_invalid:artifact_hash", mode };
+    }
+    if (a.attester !== null && a.attester !== undefined) {
+      return { ok: false, reason: "schema_invalid:attester", mode };
     }
   } else if (a.oracle_feed !== null) {
     // Per docs/specs/vow-v2.md §2.1, deterministic attested tasks (vk=1) MUST emit oracle_feed: null.
@@ -1111,13 +797,77 @@ async function verifyClusterGenesisHash(
   const maybeGetGenesisHash = (
     rpc as unknown as { getGenesisHash?: () => Promise<string> }
   ).getGenesisHash;
-  if (typeof maybeGetGenesisHash === "function") {
-    const genesisHash = await maybeGetGenesisHash.call(rpc);
+  if (typeof maybeGetGenesisHash !== "function") {
+    return "network_mismatch";
+  }
+  const genesisHash = await maybeGetGenesisHash.call(rpc);
+  if (
+    typeof genesisHash !== "string" ||
+    !allowedGenesisHashes.includes(genesisHash)
+  ) {
+    return "network_mismatch";
+  }
+  return null;
+}
+
+async function fetchVerifiedShillbotGlobalState(
+  rpc: VowRpcConnection,
+  programId: string,
+): Promise<ShillbotGlobalState | null> {
+  const gsPda = deriveShillbotGlobalStatePda(programId);
+  const gsAccount = await rpc.getAccountInfo(asSolanaPublicKey(gsPda));
+  if (gsAccount === null) {
+    return null;
+  }
+  const gsOwner =
+    typeof gsAccount.owner === "string"
+      ? gsAccount.owner
+      : gsAccount.owner.toBase58();
+  const gsData = new Uint8Array(gsAccount.data);
+  if (gsOwner !== programId || gsData.length < 194) {
+    return null;
+  }
+  if (!bytesEqual(gsData.slice(0, 8), anchorDiscriminator("GlobalState"))) {
+    return null;
+  }
+  try {
+    return decodeShillbotGlobalState(gsData.slice(8));
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Verify `oracle_feed` against decoded account or Shillbot on-chain `GlobalState`
+ * (mirrors Python `vow_verifier/verify.py::_verify_live_oracle_feed`).
+ */
+async function verifyLiveOracleFeed(
+  a: { oracle_feed: string | null; program_id: string; account_kind: string },
+  rpc: VowRpcConnection,
+  decoded: DecodedAccount,
+): Promise<FailureReason | null> {
+  const wireFeed = a.oracle_feed;
+  if (
+    decoded.oracle_feed !== undefined &&
+    decoded.oracle_feed !== null &&
+    decoded.oracle_feed !== wireFeed
+  ) {
+    return "field_mismatch:oracle_feed";
+  }
+  if (wireFeed === null) {
+    return null;
+  }
+  if (a.program_id === SHILLBOT_VOW_PROGRAM_ID && a.account_kind === "Task") {
+    const gs = await fetchVerifiedShillbotGlobalState(rpc, a.program_id);
+    if (gs === null) {
+      return "field_mismatch:oracle_feed";
+    }
     if (
-      typeof genesisHash !== "string" ||
-      !allowedGenesisHashes.includes(genesisHash)
+      wireFeed !== gs.switchboard_feed &&
+      wireFeed !== gs.oracle_authority &&
+      wireFeed !== gs.authority
     ) {
-      return "network_mismatch";
+      return "field_mismatch:oracle_feed";
     }
   }
   return null;
@@ -1216,6 +966,11 @@ async function verifyV2LivePda(
     return { reason: "field_mismatch:verified_at" };
   }
 
+  const oracleFail = await verifyLiveOracleFeed(a, rpc, decoded);
+  if (oracleFail) {
+    return { reason: oracleFail };
+  }
+
   const resolved = protocol.resolveState(decoded.state, a.account_kind);
   if (resolved === null || resolved !== a.state) {
     return { reason: "field_mismatch:state" };
@@ -1227,6 +982,7 @@ async function verifyV2LivePda(
   }
 
   // Optional verify_tx_signature cross-check when present and RPC exposes getTransaction.
+  let checkedVerifyTx = false;
   if (
     a.settlement.verify_tx_signature &&
     typeof rpc.getTransaction === "function"
@@ -1243,7 +999,41 @@ async function verifyV2LivePda(
     if (!verifyRes.ok) {
       return { reason: verifyRes.reason };
     }
+    const postVerifyBreak = scanTxRangeForLifecycleBreak(
+      fetched.tx,
+      a,
+      BigInt(a.task_id),
+      globalStatePda,
+      {
+        minTopLevel: verifyRes.verifyIxIndex,
+        maxTopLevelExclusive: fetched.tx.parsed.instructions.length,
+        skipTopLevelIndex: verifyRes.verifyIxIndex,
+      },
+    );
+    if (postVerifyBreak !== null) {
+      return { reason: postVerifyBreak };
+    }
     checks.verify_slot = fetched.tx.slot;
+    checkedVerifyTx = true;
+  }
+
+  // When a non-null attester claim is present on a live-PDA receipt and verify_tx was not
+  // verified, bind a.attester against on-chain Shillbot GlobalState (or fail closed).
+  if (a.attester !== undefined && a.attester !== null && !checkedVerifyTx) {
+    if (a.program_id === SHILLBOT_VOW_PROGRAM_ID && a.account_kind === "Task") {
+      const gs = await fetchVerifiedShillbotGlobalState(rpc, a.program_id);
+      if (
+        gs === null ||
+        (a.attester !== gs.oracle_authority && a.attester !== gs.authority)
+      ) {
+        return { reason: "field_mismatch:attester" };
+      }
+    } else {
+      return {
+        reason: "field_mismatch:attester",
+        hint: "Non-null attester on live-PDA attestation requires verify_tx_signature verification or on-chain Shillbot GlobalState match.",
+      };
+    }
   }
 
   return null;
@@ -1521,6 +1311,7 @@ function validateVerifyTransaction(
       ok: true;
       taskVerified: TaskVerifiedEvent;
       workSubmittedVerifiedAgent: boolean;
+      verifyIxIndex: number;
     }
   | { ok: false; reason: FailureReason } {
   const expectedIxKind =
@@ -1698,7 +1489,12 @@ function validateVerifyTransaction(
     workSubmittedVerifiedAgent = true;
   }
 
-  return { ok: true, taskVerified, workSubmittedVerifiedAgent };
+  return {
+    ok: true,
+    taskVerified,
+    workSubmittedVerifiedAgent,
+    verifyIxIndex: matchedIxIndex,
+  };
 }
 
 function validateFinalizeTransaction(
@@ -1708,7 +1504,7 @@ function validateFinalizeTransaction(
   taskVerified: TaskVerifiedEvent,
   workSubmittedVerifiedAgent: boolean,
   globalStatePda: string,
-): { ok: true } | { ok: false; reason: FailureReason } {
+): { ok: true; finalizeIxIndex: number } | { ok: false; reason: FailureReason } {
   if (!(verifySlot < tx.slot)) {
     return { ok: false, reason: "tx_order_invalid" };
   }
@@ -1718,6 +1514,7 @@ function validateFinalizeTransaction(
     return { ok: false, reason: "logs_truncated" };
   }
   const expectedTaskId = BigInt(a.task_id);
+  let matchedFinIxIndex = -1;
 
   if (a.settlement.state === "finalized") {
     const finIxIndex = tx.parsed.instructions.findIndex(
@@ -1731,6 +1528,7 @@ function validateFinalizeTransaction(
     if (finIxIndex < 0) {
       return { ok: false, reason: "instruction_not_found" };
     }
+    matchedFinIxIndex = finIxIndex;
     const finIx = tx.parsed.instructions[finIxIndex];
     if (finIx.accounts[1] !== globalStatePda) {
       return { ok: false, reason: "instruction_not_found" };
@@ -1806,6 +1604,7 @@ function validateFinalizeTransaction(
         : -1;
 
     if (rcIxIndex >= 0) {
+      matchedFinIxIndex = rcIxIndex;
       const rcIx = tx.parsed.instructions[rcIxIndex];
       const dec = decodeResolveChallengeInstruction(rcIx.data)!;
       if (dec.challenger_won) {
@@ -1854,6 +1653,7 @@ function validateFinalizeTransaction(
         return { ok: false, reason: "state_invalid" };
       }
     } else if (rcdIxIndex >= 0) {
+      matchedFinIxIndex = rcdIxIndex;
       const rcdIx = tx.parsed.instructions[rcdIxIndex];
       if (rcdIx.accounts[2] !== globalStatePda) {
         return { ok: false, reason: "instruction_not_found" };
@@ -1926,9 +1726,8 @@ function validateFinalizeTransaction(
     }
   }
 
-  return { ok: true };
+  return { ok: true, finalizeIxIndex: matchedFinIxIndex };
 }
-
 function txInvokesProgram(tx: NormalizedSolanaTx, programId: string): boolean {
   return (
     tx.parsed.instructions.some((ix) => ix.program_id === programId) ||
@@ -1969,7 +1768,7 @@ function validateCreateTransaction(
   tx: NormalizedSolanaTx,
   verifySlot: number,
   globalStatePda: string,
-): { ok: true } | { ok: false; reason: FailureReason } {
+): { ok: true; createIxIndex: number } | { ok: false; reason: FailureReason } {
   if (tx.slot > verifySlot) {
     return { ok: false, reason: "tx_order_invalid" };
   }
@@ -2059,7 +1858,7 @@ function validateCreateTransaction(
     return { ok: false, reason: "field_mismatch:platform" };
   }
 
-  return { ok: true };
+  return { ok: true, createIxIndex: matchedIxIndex };
 }
 
 function validateSubmitTransaction(
@@ -2068,7 +1867,7 @@ function validateSubmitTransaction(
   minSlot: number | null,
   maxSlot: number,
   globalStatePda: string,
-): { ok: true } | { ok: false; reason: FailureReason } {
+): { ok: true; submitIxIndex: number } | { ok: false; reason: FailureReason } {
   if (tx.slot > maxSlot || (minSlot !== null && tx.slot < minSlot)) {
     return { ok: false, reason: "tx_order_invalid" };
   }
@@ -2139,7 +1938,7 @@ function validateSubmitTransaction(
     return { ok: false, reason: "field_mismatch:content_id_hash" };
   }
 
-  return { ok: true };
+  return { ok: true, submitIxIndex: matchedIxIndex };
 }
 
 function instructionTargetsTaskPda(
@@ -2168,16 +1967,26 @@ function instructionTargetsTaskPda(
   }
 }
 
-function checkProgramTxForLifecycleBreak(
+function scanTxRangeForLifecycleBreak(
   tx: NormalizedSolanaTx,
   a: VowV2Attestation,
   expectedTaskId: bigint,
   globalStatePda: string,
-  ignoreCreateTask = false,
+  opts?: {
+    minTopLevel?: number;
+    maxTopLevelExclusive?: number;
+    skipTopLevelIndex?: number;
+    ignoreCreateTask?: boolean;
+  },
 ): FailureReason | null {
+  const minIdx = opts?.minTopLevel ?? 0;
+  const maxIdxExcl = opts?.maxTopLevelExclusive ?? tx.parsed.instructions.length;
+  const skipIdx = opts?.skipTopLevelIndex;
+  const ignoreCreateTask = opts?.ignoreCreateTask ?? false;
   const breakingTopLevelIndexes = new Set<number>();
 
-  for (let ixIdx = 0; ixIdx < tx.parsed.instructions.length; ixIdx++) {
+  for (let ixIdx = minIdx; ixIdx < maxIdxExcl && ixIdx < tx.parsed.instructions.length; ixIdx++) {
+    if (ixIdx === skipIdx) continue;
     const ix = tx.parsed.instructions[ixIdx];
     if (ix.program_id !== a.program_id) continue;
     const breaking = classifyLifecycleBreakingInstruction(ix.data);
@@ -2190,6 +1999,7 @@ function checkProgramTxForLifecycleBreak(
 
   if (tx.innerInstructionsByTopLevel !== null) {
     for (const [topLevelIdx, innerIxs] of tx.innerInstructionsByTopLevel.entries()) {
+      if (topLevelIdx < minIdx || topLevelIdx >= maxIdxExcl) continue;
       for (const innerIx of innerIxs) {
         if (innerIx.program_id !== a.program_id) continue;
         const breaking = classifyLifecycleBreakingInstruction(innerIx.data);
@@ -2214,6 +2024,8 @@ function checkProgramTxForLifecycleBreak(
   const hasInnerInstructions = tx.innerInstructionsByTopLevel !== null;
   for (const ev of midLogs.events) {
     if (ev.programId !== a.program_id) continue;
+    if (ev.topLevelIndex < minIdx || ev.topLevelIndex >= maxIdxExcl) continue;
+    if (ev.depth === 1 && ev.topLevelIndex === skipIdx) continue;
 
     const tc = decodeTaskCreatedEvent(ev.data);
     const tf = tc ? null : decodeTaskFinalizedEvent(ev.data);
@@ -2255,6 +2067,18 @@ function checkProgramTxForLifecycleBreak(
     }
   }
   return null;
+}
+
+function checkProgramTxForLifecycleBreak(
+  tx: NormalizedSolanaTx,
+  a: VowV2Attestation,
+  expectedTaskId: bigint,
+  globalStatePda: string,
+  ignoreCreateTask = false,
+): FailureReason | null {
+  return scanTxRangeForLifecycleBreak(tx, a, expectedTaskId, globalStatePda, {
+    ignoreCreateTask,
+  });
 }
 
 /**
@@ -2402,6 +2226,8 @@ async function verifyV2FinalizedTxAnchored(
   let workSubmittedVerifiedAgent = verifyRes.workSubmittedVerifiedAgent;
   let createVerified = false;
   let createSlot: number | null = null;
+  let resolvedCreateSig: string | null = null;
+  let resolvedCreateIxIndex = -1;
 
   // Support single-tx create+verify edge case if present.
   if (txHasCreateTaskForAccount(fetchedVerify.tx, a.program_id, a.account)) {
@@ -2409,15 +2235,49 @@ async function verifyV2FinalizedTxAnchored(
     if (!cr.ok) {
       return { reason: cr.reason };
     }
+    if (!(cr.createIxIndex < verifyRes.verifyIxIndex)) {
+      return { reason: "tx_order_invalid" };
+    }
+    // Scan verify_tx from createIxIndex onward (skipping top-level createIxIndex) to catch
+    // any bundled expire/recreate/finalize between create and verify or after verify.
+    const sameTxBreak = scanTxRangeForLifecycleBreak(
+      fetchedVerify.tx,
+      a,
+      expectedTaskId,
+      globalStatePda,
+      {
+        minTopLevel: cr.createIxIndex,
+        maxTopLevelExclusive: fetchedVerify.tx.parsed.instructions.length,
+        skipTopLevelIndex: cr.createIxIndex,
+      },
+    );
+    if (sameTxBreak !== null) {
+      return { reason: sameTxBreak };
+    }
     createVerified = true;
     createSlot = verifySlot;
+    resolvedCreateSig = verifySig;
+    resolvedCreateIxIndex = cr.createIxIndex;
     checks.create_slot = verifySlot;
+  } else {
+    // Separate create_tx & verify_tx: verify_tx MUST NOT bundle any lifecycle-breaking
+    // instruction (before OR after verifyIxIndex, top-level or CPI) targeting a.account.
+    const verifyTxBreak = scanTxRangeForLifecycleBreak(
+      fetchedVerify.tx,
+      a,
+      expectedTaskId,
+      globalStatePda,
+    );
+    if (verifyTxBreak !== null) {
+      return { reason: verifyTxBreak };
+    }
   }
 
   // 2. Anchor `a.platform` and `a.content_hash` via `create_tx` (`TaskCreated`) and,
   //    when `submit_work` was not bundled inside `verify_tx`, bind `a.agent` via
   //    `submit_tx` (`WorkSubmitted`) — closing P1-02 gaps (a) & (b).
   let explicitSubmitTx: NormalizedSolanaTx | null = null;
+  let explicitSubmitIxIndex = -1;
   if (submitSig !== null && submitSig !== verifySig) {
     const fetchedSubmit = await fetchTxOrPruned(rpc, submitSig, "finalized");
     if (!fetchedSubmit.ok) {
@@ -2434,6 +2294,7 @@ async function verifyV2FinalizedTxAnchored(
       return { reason: subRes.reason };
     }
     explicitSubmitTx = fetchedSubmit.tx;
+    explicitSubmitIxIndex = subRes.submitIxIndex;
     workSubmittedVerifiedAgent = true;
   }
 
@@ -2452,7 +2313,25 @@ async function verifyV2FinalizedTxAnchored(
       if (!createRes.ok) {
         return { reason: createRes.reason };
       }
+      // Scan create_tx after createIxIndex (plus inner CPIs at >= createIxIndex) to catch
+      // bundled `[create_task, expire_task, create_task]` or `[create_task, finalize_task]`.
+      const createTxBreak = scanTxRangeForLifecycleBreak(
+        fetchedCreate.tx,
+        a,
+        expectedTaskId,
+        globalStatePda,
+        {
+          minTopLevel: createRes.createIxIndex,
+          maxTopLevelExclusive: fetchedCreate.tx.parsed.instructions.length,
+          skipTopLevelIndex: createRes.createIxIndex,
+        },
+      );
+      if (createTxBreak !== null) {
+        return { reason: createTxBreak };
+      }
       createSlot = fetchedCreate.tx.slot;
+      resolvedCreateSig = createSig;
+      resolvedCreateIxIndex = createRes.createIxIndex;
       checks.create_slot = createSlot;
       if (explicitSubmitTx !== null && explicitSubmitTx.slot < createSlot) {
         return { reason: "tx_order_invalid" };
@@ -2527,7 +2406,27 @@ async function verifyV2FinalizedTxAnchored(
             if (!createRes.ok) {
               return { action: "fail", reason: createRes.reason };
             }
+            const createTxBreak = scanTxRangeForLifecycleBreak(
+              midTx,
+              a,
+              expectedTaskId,
+              globalStatePda,
+              {
+                minTopLevel: createRes.createIxIndex,
+                maxTopLevelExclusive: midTx.parsed.instructions.length,
+                skipTopLevelIndex: createRes.createIxIndex,
+              },
+            );
+            if (createTxBreak !== null) {
+              return { action: "fail", reason: createTxBreak };
+            }
+            if (submitSig !== null && sig === submitSig) {
+              seenExplicitSubmit = true;
+              checkedLatestSubmit = true;
+            }
             createSlot = midTx.slot;
+            resolvedCreateSig = sig;
+            resolvedCreateIxIndex = createRes.createIxIndex;
             checks.create_slot = createSlot;
             createVerified = true;
             return { action: "stop" };
@@ -2581,7 +2480,25 @@ async function verifyV2FinalizedTxAnchored(
     }
   }
 
-  // 3. Validate `finalize_tx` (finalized).
+  if (explicitSubmitTx !== null) {
+    if (submitSig === resolvedCreateSig) {
+      if (!(resolvedCreateIxIndex < explicitSubmitIxIndex)) {
+        return { reason: "tx_order_invalid" };
+      }
+    } else {
+      const submitTxBreak = scanTxRangeForLifecycleBreak(
+        explicitSubmitTx,
+        a,
+        expectedTaskId,
+        globalStatePda,
+      );
+      if (submitTxBreak !== null) {
+        return { reason: submitTxBreak };
+      }
+    }
+  }
+
+  // 3. Validate `finalize_tx` (finalized) and scan instructions/CPIs before `finalizeIxIndex`.
   const finalizeRes = validateFinalizeTransaction(
     a,
     fetchedFinalize.tx,
@@ -2592,6 +2509,20 @@ async function verifyV2FinalizedTxAnchored(
   );
   if (!finalizeRes.ok) {
     return { reason: finalizeRes.reason };
+  }
+  const finalizeTxBreak = scanTxRangeForLifecycleBreak(
+    fetchedFinalize.tx,
+    a,
+    expectedTaskId,
+    globalStatePda,
+    {
+      minTopLevel: 0,
+      maxTopLevelExclusive: finalizeRes.finalizeIxIndex + 1,
+      skipTopLevelIndex: finalizeRes.finalizeIxIndex,
+    },
+  );
+  if (finalizeTxBreak !== null) {
+    return { reason: finalizeTxBreak };
   }
   checks.finalize_slot = fetchedFinalize.tx.slot;
 

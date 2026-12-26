@@ -135,4 +135,14 @@ pub enum CoordinationError {
     /// variant must never be inserted above an existing one.
     #[msg("Tournament end_time must be in the future")]
     TournamentEndsInPast,
+
+    /// Appended at the END to preserve Anchor error discriminants (`CHAIN-2`, `CHAIN-10`).
+    #[msg("Outstanding mirror-lock shortfall blocks pool withdrawal")]
+    XShortfallOutstanding,
+    #[msg("No owed mirror-lock shortfall available to claim")]
+    XNothingToClaim,
+    #[msg("Authority transfer requires 2-step propose_authority + accept_authority")]
+    AuthorityTransferRequiresTwoStep,
+    #[msg("Key-separation or non-executable validation failed for protocol config")]
+    InvalidConfigSeparation,
 }

@@ -381,7 +381,25 @@ impl ServerHandler for SwarmTipsMcp {
                             "game_find_match" | "game_find_evm_match" | "xchain_find_match"
                         ) {
                             let req_parts = context.extensions.get::<http::request::Parts>();
-                            tools_game::enforce_mcp_staked_geo(req_parts)?;
+                            let pre_is_mainnet = if request.name.as_ref() == "game_find_match" {
+                                let net_arg = request
+                                    .arguments
+                                    .as_ref()
+                                    .and_then(|m| m.get("network"))
+                                    .and_then(|v| v.as_str());
+                                let parsed_net =
+                                    tools_shillbot::parse_network_arg(net_arg).ok().flatten();
+                                effective_network_is_mainnet(
+                                    parsed_net,
+                                    self.state.game_sessions.default_network(),
+                                )
+                            } else {
+                                // `xchain_find_match` and `game_find_evm_match` resolve their
+                                // chain (mainnet vs testnet) from the bound wallet inside the
+                                // tool handler, where Mainnet fail-closed geo runs immediately.
+                                false
+                            };
+                            tools_game::enforce_mcp_staked_geo(req_parts, pre_is_mainnet)?;
                             self.state
                                 .game_api
                                 .ensure_available()

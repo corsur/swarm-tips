@@ -14,21 +14,22 @@ use crate::errors::CoordinationError;
 use crate::events::{
     XClaimOpened, XClaimSuperseded, XEquivocationProven, XLocalEquivocationProven,
     XLockOperatorUpdated, XMatchCreated, XMatchRefunded, XMatchSettled, XMirrorLockClamped,
-    XPoolDailyCapUpdated, XPoolDeposited, XPoolWithdrawn, XTrancheLocked,
+    XPoolConfigUpdated, XPoolDailyCapUpdated, XPoolDeposited, XPoolWithdrawn, XShortfallClaimed,
+    XShortfallRecorded, XTrancheLocked,
 };
 use crate::instructions::utils::{
-    close_pda, is_intrinsically_uncreditable, resolve_credit_destination, transfer_lamports,
-    CreditDestination,
+    close_pda, is_forbidden_payout_pubkey, is_intrinsically_uncreditable,
+    resolve_credit_destination, transfer_lamports, CreditDestination,
 };
 use crate::state::{
-    GlobalConfig, PlayerProfile, Tournament, XChainMatch, XChainStatus, XLockOperator, XPayoutPool,
-    XPoolDailyWindow,
+    GlobalConfig, PlayerProfile, Tournament, XChainMatch, XChainStatus, XLockOperator,
+    XMatchShortfall, XPayoutPool, XPoolDailyWindow, XPoolShortfall,
 };
 use anchor_lang::prelude::*;
 
 /// Upper bound on `remaining_accounts` inspected during executable-player
-/// treasury fallback in `refund_xmatch_*` / `close_xmatch` (Anchor Rule 2).
-const MAX_XMATCH_FALLBACK_ACCOUNTS: usize = 4;
+/// treasury fallback and companion shortfall PDA resolution (Anchor Rule 2).
+const MAX_XMATCH_FALLBACK_ACCOUNTS: usize = 6;
 
 #[cfg(test)]
 const XKIND_TIMEOUT_P1_WINS: u8 = 6;
@@ -66,6 +67,12 @@ fn map_xchain_core_err(err: xchain_core::XChainCoreError) -> Error {
         xchain_core::XChainCoreError::InvalidGameState => {
             error!(CoordinationError::InvalidGameState)
         }
+        xchain_core::XChainCoreError::ShortfallOutstanding => {
+            error!(CoordinationError::XShortfallOutstanding)
+        }
+        xchain_core::XChainCoreError::NothingToClaim => {
+            error!(CoordinationError::XNothingToClaim)
+        }
     }
 }
 
@@ -81,8 +88,14 @@ pub fn initialize_xpool(
     max_claim_window_secs: u32,
     skew_margin_secs: u32,
 ) -> Result<()> {
-    require!(operator != Pubkey::default(), CoordinationError::XBadConfig);
-    require!(operator_signer != [0u8; 20], CoordinationError::XBadConfig);
+    validate_xpool_config_params(
+        operator,
+        operator_signer,
+        max_tranche_lamports,
+        max_claim_window_secs,
+        skew_margin_secs,
+        &[],
+    )?;
     let core_pool = xchain_core::plan_initialize_xpool(
         max_tranche_lamports,
         max_claim_window_secs,
@@ -95,6 +108,91 @@ pub fn initialize_xpool(
     pool.apply_core(core_pool);
     pool.bump = ctx.bumps.pool;
     require!(pool.locked_lamports == 0, CoordinationError::XBadConfig);
+    Ok(())
+}
+
+/// Authority-gated rotation of `XPayoutPool` operator, secp256k1 `operator_signer`,
+/// and tranche/window/skew parameters (`CHAIN-6`). Preserves live `free_lamports`
+/// and `locked_lamports` accounting untouched.
+pub fn update_xpool_config(
+    ctx: Context<UpdateXPoolConfig>,
+    operator: Pubkey,
+    operator_signer: [u8; 20],
+    max_tranche_lamports: u64,
+    max_claim_window_secs: u32,
+    skew_margin_secs: u32,
+) -> Result<()> {
+    require!(max_tranche_lamports > 0, CoordinationError::XBadConfig);
+    validate_xpool_config_params(
+        operator,
+        operator_signer,
+        max_tranche_lamports,
+        max_claim_window_secs,
+        skew_margin_secs,
+        ctx.remaining_accounts,
+    )?;
+    let pool = &mut ctx.accounts.pool;
+    pool.operator = operator;
+    pool.operator_signer = operator_signer;
+    pool.max_tranche_lamports = max_tranche_lamports;
+    pool.max_claim_window_secs = max_claim_window_secs;
+    pool.skew_margin_secs = skew_margin_secs;
+    emit!(XPoolConfigUpdated {
+        operator,
+        operator_signer,
+        max_tranche_lamports,
+        max_claim_window_secs,
+        skew_margin_secs,
+    });
+    Ok(())
+}
+
+pub(crate) fn validate_xpool_config_params(
+    operator: Pubkey,
+    operator_signer: [u8; 20],
+    max_tranche_lamports: u64,
+    max_claim_window_secs: u32,
+    skew_margin_secs: u32,
+    remaining_accounts: &[AccountInfo],
+) -> Result<()> {
+    require!(
+        operator != Pubkey::default() && !is_forbidden_payout_pubkey(&operator),
+        CoordinationError::XBadConfig
+    );
+    require!(operator_signer != [0u8; 20], CoordinationError::XBadConfig);
+    for info in remaining_accounts.iter().take(MAX_XMATCH_FALLBACK_ACCOUNTS) {
+        if info.key() == operator {
+            require!(!info.executable, CoordinationError::XBadConfig);
+        }
+    }
+    let _ = xchain_core::plan_initialize_xpool(
+        max_tranche_lamports,
+        max_claim_window_secs,
+        skew_margin_secs,
+    )
+    .map_err(map_xchain_core_err)?;
+    Ok(())
+}
+
+/// Initializes the singleton `XPoolShortfall` companion PDA (`[b"xpool_shortfall"]`)
+/// without resizing live 93-byte `XPayoutPool` accounts (`CHAIN-2`).
+pub fn init_xpool_shortfall(ctx: Context<InitXPoolShortfall>) -> Result<()> {
+    let sf = &mut ctx.accounts.pool_shortfall;
+    sf.total_shortfall_lamports = 0;
+    sf.total_pending_shortfall_lamports = 0;
+    sf.bump = ctx.bumps.pool_shortfall;
+    Ok(())
+}
+
+/// Optional explicit pre-initialization of a match's `XMatchShortfall` companion
+/// PDA (`[b"xmatch_shortfall", match_id]`) before a clamped `lock_xtranche` (`CHAIN-2`).
+pub fn init_xmatch_shortfall(ctx: Context<InitXMatchShortfall>) -> Result<()> {
+    let msf = &mut ctx.accounts.match_shortfall;
+    msf.match_id = ctx.accounts.xmatch.match_id;
+    msf.player = ctx.accounts.xmatch.player;
+    msf.pending_shortfall_lamports = 0;
+    msf.owed_shortfall_lamports = 0;
+    msf.bump = ctx.bumps.match_shortfall;
     Ok(())
 }
 
@@ -122,6 +220,10 @@ pub fn xpool_deposit(ctx: Context<XPoolDeposit>, amount: u64) -> Result<()> {
 }
 
 pub fn xpool_withdraw(ctx: Context<XPoolWithdraw>, amount: u64) -> Result<()> {
+    // CHAIN-2: Owed and pending mirror-lock player shortfalls are strictly senior
+    // and unconditionally block operator float withdrawal until cleared.
+    xchain_core::check_pool_withdraw_shortfall_clear(ctx.accounts.pool_shortfall.to_core())
+        .map_err(map_xchain_core_err)?;
     let pool_ai = ctx.accounts.pool.to_account_info();
     let pool_rent_floor = Rent::get()?.minimum_balance(pool_ai.data_len());
     let next_pool = xchain_core::plan_pool_withdraw(
@@ -135,6 +237,67 @@ pub fn xpool_withdraw(ctx: Context<XPoolWithdraw>, amount: u64) -> Result<()> {
     transfer_lamports(&pool_ai, &ctx.accounts.operator.to_account_info(), amount)?;
     emit!(XPoolWithdrawn { amount });
     Ok(())
+}
+
+/// Permissionless reimbursement of a winning player's recorded mirror-lock
+/// shortfall from `XPayoutPool.free_lamports` (`CHAIN-2`, 100% EVM `claimShortfall`
+/// parity). Supports partial claims when `pool.free_lamports < owed` so players
+/// never deadlock, and supports executable-player treasury fallback via
+/// `[global_config, treasury]` in `remaining_accounts`.
+pub fn claim_xshortfall(ctx: Context<ClaimXShortfall>) -> Result<()> {
+    let rent = Rent::get()?;
+    let pool_ai = ctx.accounts.pool.to_account_info();
+    let pool_rent_floor = rent.minimum_balance(pool_ai.data_len());
+    let plan = xchain_core::plan_claim_xshortfall(
+        ctx.accounts.pool.to_core(),
+        ctx.accounts.pool_shortfall.to_core(),
+        ctx.accounts.match_shortfall.to_core(),
+        pool_ai.lamports(),
+        pool_rent_floor,
+    )
+    .map_err(map_xchain_core_err)?;
+    let player_ai = ctx.accounts.player.to_account_info();
+    let dest = resolve_xmatch_player_or_remaining_treasury(
+        &player_ai,
+        ctx.remaining_accounts,
+        plan.paid_lamports,
+        rent.minimum_balance(0),
+    )?;
+
+    // Effects (CEI).
+    ctx.accounts.pool.apply_core(plan.pool);
+    ctx.accounts.pool_shortfall.apply_core(plan.pool_shortfall);
+    ctx.accounts
+        .match_shortfall
+        .apply_core(plan.match_shortfall);
+
+    // Interactions.
+    match dest {
+        XMatchPlayerDest::Player => transfer_lamports(&pool_ai, &player_ai, plan.paid_lamports)?,
+        XMatchPlayerDest::RemainingTreasury(idx) => {
+            transfer_lamports(&pool_ai, &ctx.remaining_accounts[idx], plan.paid_lamports)?;
+        }
+    }
+    emit!(XShortfallClaimed {
+        match_id: ctx.accounts.match_shortfall.match_id,
+        player: ctx.accounts.match_shortfall.player,
+        amount: plan.paid_lamports,
+    });
+    Ok(())
+}
+
+/// Reclaim `XMatchShortfall` PDA rent back to `pool.operator` once both
+/// `pending_shortfall_lamports == 0` and `owed_shortfall_lamports == 0` (`CHAIN-2`).
+pub fn close_xmatch_shortfall(ctx: Context<CloseXMatchShortfall>) -> Result<()> {
+    let msf = &ctx.accounts.match_shortfall;
+    require!(
+        msf.pending_shortfall_lamports == 0 && msf.owed_shortfall_lamports == 0,
+        CoordinationError::XShortfallOutstanding
+    );
+    close_pda(
+        &ctx.accounts.match_shortfall.to_account_info(),
+        &ctx.accounts.operator.to_account_info(),
+    )
 }
 
 pub fn initialize_xpool_daily_window(
@@ -345,8 +508,8 @@ pub fn create_xmatch(
 /// tranche is not yet on-chain (`m.tranche_lamports` is 0 until THIS call sets
 /// it), so it cannot be rebuilt — the caller supplies it and the operator sig
 /// binds it.
-pub fn lock_xtranche(
-    ctx: Context<LockXTranche>,
+pub fn lock_xtranche<'info>(
+    ctx: Context<'_, '_, '_, 'info, LockXTranche<'info>>,
     cert: MatchLiveCertArg,
     operator_sig: [u8; 65],
 ) -> Result<()> {
@@ -370,9 +533,20 @@ pub fn lock_xtranche(
         now,
         is_operator,
     )?;
-    let plan = xchain_core::plan_lock_tranche(
+    let pool_core = ctx.accounts.pool.to_core();
+    let pool_sf_core = ctx.accounts.pool_shortfall.to_core();
+    // CHAIN-2 / EVM CHAIN-3 parity: owed player shortfalls (`total_shortfall_lamports`)
+    // are strictly senior to new tranche locks.
+    let avail_for_lock =
+        xchain_core::available_pool_free_for_lock(pool_core, pool_sf_core, is_operator)
+            .map_err(map_xchain_core_err)?;
+    let virtual_pool = xchain_core::CoreXPool {
+        free_lamports: avail_for_lock,
+        ..pool_core
+    };
+    let mut plan = xchain_core::plan_lock_tranche(
         ctx.accounts.xmatch.to_core(),
-        ctx.accounts.pool.to_core(),
+        virtual_pool,
         Some(ctx.accounts.daily_window.to_core()),
         tranche_lamports,
         cert.claim_window_secs,
@@ -382,7 +556,30 @@ pub fn lock_xtranche(
         is_operator,
     )
     .map_err(map_xchain_core_err)?;
+    // Restore actual pool free balance (`original_free - locked_tranche`) preserving the
+    // senior `total_shortfall_lamports` reserve for waiting shortfall claimants.
+    plan.pool.free_lamports = pool_core
+        .free_lamports
+        .checked_sub(plan.xmatch.tranche_lamports)
+        .ok_or(CoordinationError::ArithmeticOverflow)?;
     let live_digest = cert.digest();
+
+    if plan.xmatch.tranche_lamports < tranche_lamports {
+        let (next_pool_sf, next_match_sf, _) = xchain_core::plan_accrue_pending_shortfall(
+            pool_sf_core,
+            tranche_lamports,
+            plan.xmatch.tranche_lamports,
+        )
+        .map_err(map_xchain_core_err)?;
+        record_clamped_match_shortfall(
+            ctx.remaining_accounts,
+            &ctx.accounts.cranker.to_account_info(),
+            ctx.accounts.xmatch.match_id,
+            ctx.accounts.xmatch.player,
+            next_match_sf,
+        )?;
+        ctx.accounts.pool_shortfall.apply_core(next_pool_sf);
+    }
 
     ctx.accounts.pool.apply_core(plan.pool);
     if let Some(next_daily_window) = plan.daily_window {
@@ -402,6 +599,188 @@ pub fn lock_xtranche(
         match_id: m.match_id,
         tranche_lamports: m.tranche_lamports,
     });
+    Ok(())
+}
+
+/// Initializes (via rent-safe System CPI if uninitialized) or updates the canonical
+/// `XMatchShortfall` companion PDA (`[b"xmatch_shortfall", match_id]`) on a clamped
+/// operator mirror-lock (`CHAIN-2`).
+fn record_clamped_match_shortfall<'info>(
+    remaining_accounts: &[AccountInfo<'info>],
+    payer: &AccountInfo<'info>,
+    match_id: [u8; 32],
+    player: Pubkey,
+    next_match_sf: xchain_core::CoreXMatchShortfall,
+) -> Result<()> {
+    let (expected_msf, msf_bump) =
+        Pubkey::find_program_address(&[b"xmatch_shortfall", match_id.as_ref()], &crate::ID);
+    let msf_ai = remaining_accounts
+        .iter()
+        .take(MAX_XMATCH_FALLBACK_ACCOUNTS)
+        .find(|info| info.key() == expected_msf)
+        .ok_or_else(|| error!(CoordinationError::XBadConfig))?;
+    require!(msf_ai.is_writable, CoordinationError::XBadConfig);
+
+    if msf_ai.owner == &anchor_lang::system_program::ID && msf_ai.data_is_empty() {
+        let sys_ai = remaining_accounts
+            .iter()
+            .take(MAX_XMATCH_FALLBACK_ACCOUNTS)
+            .find(|info| info.key() == anchor_lang::system_program::ID)
+            .ok_or_else(|| error!(CoordinationError::XBadConfig))?;
+        let rent_lamports = Rent::get()?.minimum_balance(XMatchShortfall::SPACE);
+        let needed = rent_lamports.saturating_sub(msf_ai.lamports());
+        if needed > 0 {
+            anchor_lang::system_program::transfer(
+                CpiContext::new(
+                    sys_ai.clone(),
+                    anchor_lang::system_program::Transfer {
+                        from: payer.clone(),
+                        to: msf_ai.clone(),
+                    },
+                ),
+                needed,
+            )?;
+        }
+        let signer_seeds: &[&[&[u8]]] = &[&[b"xmatch_shortfall", match_id.as_ref(), &[msf_bump]]];
+        anchor_lang::system_program::allocate(
+            CpiContext::new_with_signer(
+                sys_ai.clone(),
+                anchor_lang::system_program::Allocate {
+                    account_to_allocate: msf_ai.clone(),
+                },
+                signer_seeds,
+            ),
+            u64::try_from(XMatchShortfall::SPACE)
+                .map_err(|_| error!(CoordinationError::ArithmeticOverflow))?,
+        )?;
+        anchor_lang::system_program::assign(
+            CpiContext::new_with_signer(
+                sys_ai.clone(),
+                anchor_lang::system_program::Assign {
+                    account_to_assign: msf_ai.clone(),
+                },
+                signer_seeds,
+            ),
+            &crate::ID,
+        )?;
+    } else if msf_ai.owner == &crate::ID {
+        let existing = XMatchShortfall::try_deserialize(&mut &msf_ai.try_borrow_data()?[..])
+            .map_err(|_| error!(CoordinationError::XBadConfig))?;
+        require!(
+            existing.match_id == match_id
+                && existing.player == player
+                && existing.pending_shortfall_lamports == 0
+                && existing.owed_shortfall_lamports == 0,
+            CoordinationError::XBadConfig
+        );
+    } else {
+        return err!(CoordinationError::XBadConfig);
+    }
+
+    let state = XMatchShortfall {
+        match_id,
+        player,
+        pending_shortfall_lamports: next_match_sf.pending_shortfall_lamports,
+        owed_shortfall_lamports: next_match_sf.owed_shortfall_lamports,
+        bump: msf_bump,
+    };
+    let mut data = msf_ai.try_borrow_mut_data()?;
+    state.try_serialize(&mut &mut data[..])?;
+    Ok(())
+}
+
+/// Resolves and updates `[XPoolShortfall, XMatchShortfall]` in `remaining_accounts`
+/// when settling a clamped match (`xmatch.is_mirror_lock_clamped()`), promoting
+/// pending shortfall into owed shortfall on `WinAll` and releasing it otherwise (`CHAIN-2`).
+pub(crate) fn settle_clamped_match_shortfall(
+    remaining_accounts: &[AccountInfo],
+    match_id: [u8; 32],
+    player: Pubkey,
+    outcome: xchain_core::XOutcomeCore,
+    local_is_p1: bool,
+) -> Result<u64> {
+    let (expected_psf, _) = Pubkey::find_program_address(&[b"xpool_shortfall"], &crate::ID);
+    let (expected_msf, _) =
+        Pubkey::find_program_address(&[b"xmatch_shortfall", match_id.as_ref()], &crate::ID);
+    let psf_ai = remaining_accounts
+        .iter()
+        .take(MAX_XMATCH_FALLBACK_ACCOUNTS)
+        .find(|info| info.key() == expected_psf && info.owner == &crate::ID && info.is_writable)
+        .ok_or_else(|| error!(CoordinationError::XBadConfig))?;
+    let msf_ai = remaining_accounts
+        .iter()
+        .take(MAX_XMATCH_FALLBACK_ACCOUNTS)
+        .find(|info| info.key() == expected_msf && info.owner == &crate::ID && info.is_writable)
+        .ok_or_else(|| error!(CoordinationError::XBadConfig))?;
+
+    let mut psf = XPoolShortfall::try_deserialize(&mut &psf_ai.try_borrow_data()?[..])
+        .map_err(|_| error!(CoordinationError::XBadConfig))?;
+    let mut msf = XMatchShortfall::try_deserialize(&mut &msf_ai.try_borrow_data()?[..])
+        .map_err(|_| error!(CoordinationError::XBadConfig))?;
+    require!(
+        msf.match_id == match_id && msf.player == player,
+        CoordinationError::XCertMismatch
+    );
+
+    let (next_psf, next_msf, newly_owed) =
+        xchain_core::plan_settle_shortfall(psf.to_core(), msf.to_core(), outcome, local_is_p1)
+            .map_err(map_xchain_core_err)?;
+    psf.apply_core(next_psf);
+    msf.apply_core(next_msf);
+
+    {
+        let mut psf_data = psf_ai.try_borrow_mut_data()?;
+        psf.try_serialize(&mut &mut psf_data[..])?;
+    }
+    {
+        let mut msf_data = msf_ai.try_borrow_mut_data()?;
+        msf.try_serialize(&mut &mut msf_data[..])?;
+    }
+    Ok(newly_owed)
+}
+
+/// Clears a clamped match's pending shortfall on `refund_xmatch_timeout` (`CHAIN-2`).
+pub(crate) fn clear_clamped_match_shortfall(
+    remaining_accounts: &[AccountInfo],
+    match_id: [u8; 32],
+    player: Pubkey,
+) -> Result<()> {
+    let (expected_psf, _) = Pubkey::find_program_address(&[b"xpool_shortfall"], &crate::ID);
+    let (expected_msf, _) =
+        Pubkey::find_program_address(&[b"xmatch_shortfall", match_id.as_ref()], &crate::ID);
+    let psf_ai = remaining_accounts
+        .iter()
+        .take(MAX_XMATCH_FALLBACK_ACCOUNTS)
+        .find(|info| info.key() == expected_psf && info.owner == &crate::ID && info.is_writable)
+        .ok_or_else(|| error!(CoordinationError::XBadConfig))?;
+    let msf_ai = remaining_accounts
+        .iter()
+        .take(MAX_XMATCH_FALLBACK_ACCOUNTS)
+        .find(|info| info.key() == expected_msf && info.owner == &crate::ID && info.is_writable)
+        .ok_or_else(|| error!(CoordinationError::XBadConfig))?;
+
+    let mut psf = XPoolShortfall::try_deserialize(&mut &psf_ai.try_borrow_data()?[..])
+        .map_err(|_| error!(CoordinationError::XBadConfig))?;
+    let mut msf = XMatchShortfall::try_deserialize(&mut &msf_ai.try_borrow_data()?[..])
+        .map_err(|_| error!(CoordinationError::XBadConfig))?;
+    require!(
+        msf.match_id == match_id && msf.player == player,
+        CoordinationError::XCertMismatch
+    );
+
+    let (next_psf, next_msf) =
+        xchain_core::plan_clear_pending_shortfall(psf.to_core(), msf.to_core());
+    psf.apply_core(next_psf);
+    msf.apply_core(next_msf);
+
+    {
+        let mut psf_data = psf_ai.try_borrow_mut_data()?;
+        psf.try_serialize(&mut &mut psf_data[..])?;
+    }
+    {
+        let mut msf_data = msf_ai.try_borrow_mut_data()?;
+        msf.try_serialize(&mut &mut msf_data[..])?;
+    }
     Ok(())
 }
 
@@ -511,7 +890,11 @@ pub fn settle_xmatch(
             || xchain_core::is_xleg_lose_all(outcome_core, local_is_p1),
         CoordinationError::XInvalidStatus
     );
-    if xchain_core::is_xleg_win_all(outcome_core, local_is_p1) {
+    // CHAIN-1: Gate ALL non-`LoseAll` terminal certs (`WinAll`, `KeepStake`,
+    // `HalfBack`, `ForfeitToTreasury`) to `now <= dispute_close_deadline(D, W)`
+    // (`D + 6*W`); only local `LoseAll` (100% pool reimbursement) remains allowed
+    // past `D + 6*W`.
+    if !xchain_core::is_xleg_lose_all(outcome_core, local_is_p1) {
         let dispute_end = xchain_core::dispute_close_deadline(
             ctx.accounts.xmatch.match_deadline,
             ctx.accounts.xmatch.claim_window_secs,
@@ -546,6 +929,20 @@ pub fn settle_xmatch(
     )
     .map_err(map_xchain_core_err)?;
 
+    // CHAIN-2: For clamped mirror-locks, atomically release pending shortfall and
+    // promote it to owed shortfall on `WinAll` before moving lamports (CEI).
+    let newly_owed_shortfall = if ctx.accounts.xmatch.is_mirror_lock_clamped() {
+        settle_clamped_match_shortfall(
+            ctx.remaining_accounts,
+            ctx.accounts.xmatch.match_id,
+            ctx.accounts.xmatch.player,
+            plan.outcome,
+            local_is_p1,
+        )?
+    } else {
+        0
+    };
+
     // Effects.
     ctx.accounts.xmatch.apply_core(plan.xmatch);
     ctx.accounts.xmatch.match_live_digest = live_digest;
@@ -555,6 +952,13 @@ pub fn settle_xmatch(
         ctx.accounts.xmatch.tournament_id,
         ctx.bumps.player_profile,
     );
+    if newly_owed_shortfall > 0 {
+        emit!(XShortfallRecorded {
+            match_id: ctx.accounts.xmatch.match_id,
+            player: ctx.accounts.xmatch.player,
+            shortfall_lamports: newly_owed_shortfall,
+        });
+    }
 
     // Interactions.
     apply_settlement_transfers(
@@ -896,6 +1300,18 @@ pub fn settle_xclaim(ctx: Context<SettleXClaim>) -> Result<()> {
     )
     .map_err(map_xchain_core_err)?;
 
+    let newly_owed_shortfall = if ctx.accounts.xmatch.is_mirror_lock_clamped() {
+        settle_clamped_match_shortfall(
+            ctx.remaining_accounts,
+            ctx.accounts.xmatch.match_id,
+            ctx.accounts.xmatch.player,
+            plan.outcome,
+            ctx.accounts.xmatch.is_p1(),
+        )?
+    } else {
+        0
+    };
+
     // Effects.
     ctx.accounts.xmatch.apply_core(plan.xmatch);
     ctx.accounts.pool.apply_core(plan.pool);
@@ -904,6 +1320,13 @@ pub fn settle_xclaim(ctx: Context<SettleXClaim>) -> Result<()> {
         ctx.accounts.xmatch.tournament_id,
         ctx.bumps.player_profile,
     );
+    if newly_owed_shortfall > 0 {
+        emit!(XShortfallRecorded {
+            match_id: ctx.accounts.xmatch.match_id,
+            player: ctx.accounts.xmatch.player,
+            shortfall_lamports: newly_owed_shortfall,
+        });
+    }
 
     // Interactions.
     apply_settlement_transfers(
@@ -959,22 +1382,21 @@ pub(crate) fn resolve_xmatch_player_or_remaining_treasury(
         remaining_accounts.len() >= 2 && remaining_accounts.len() <= MAX_XMATCH_FALLBACK_ACCOUNTS,
         CoordinationError::InvalidTreasury
     );
-    let global_info = &remaining_accounts[0];
     let (expected_global, _) = Pubkey::find_program_address(&[b"global_config"], &crate::ID);
-    require!(
-        global_info.owner == &crate::ID && global_info.key() == expected_global,
-        CoordinationError::InvalidTreasury
-    );
+    let global_info = remaining_accounts
+        .iter()
+        .take(MAX_XMATCH_FALLBACK_ACCOUNTS)
+        .find(|info| info.owner == &crate::ID && info.key() == expected_global)
+        .ok_or_else(|| error!(CoordinationError::InvalidTreasury))?;
     let global = GlobalConfig::try_deserialize(&mut &global_info.try_borrow_data()?[..])
         .map_err(|_| error!(CoordinationError::InvalidTreasury))?;
-    let treasury_info = &remaining_accounts[1];
-    require!(
-        treasury_info.key() == global.treasury
-            && treasury_info.is_writable
-            && !treasury_info.executable,
-        CoordinationError::InvalidTreasury
-    );
-    Ok(XMatchPlayerDest::RemainingTreasury(1))
+    let (treasury_idx, _) = remaining_accounts
+        .iter()
+        .take(MAX_XMATCH_FALLBACK_ACCOUNTS)
+        .enumerate()
+        .find(|(_, info)| info.key() == global.treasury && info.is_writable && !info.executable)
+        .ok_or_else(|| error!(CoordinationError::InvalidTreasury))?;
+    Ok(XMatchPlayerDest::RemainingTreasury(treasury_idx))
 }
 
 pub fn refund_xmatch_nocert(ctx: Context<RefundXMatch>) -> Result<()> {
@@ -1000,6 +1422,13 @@ pub fn refund_xmatch_nocert(ctx: Context<RefundXMatch>) -> Result<()> {
         plan.to_player,
         rent.minimum_balance(0),
     )?;
+    if ctx.accounts.xmatch.is_mirror_lock_clamped() {
+        clear_clamped_match_shortfall(
+            ctx.remaining_accounts,
+            ctx.accounts.xmatch.match_id,
+            ctx.accounts.xmatch.player,
+        )?;
+    }
     ctx.accounts.xmatch.apply_core(plan.xmatch);
     match dest {
         XMatchPlayerDest::Player => transfer_lamports(&xmatch_ai, &player_ai, plan.to_player)?,
@@ -1065,6 +1494,13 @@ pub fn refund_xmatch_timeout(ctx: Context<RefundXMatchTimeout>) -> Result<()> {
         plan.to_player,
         rent.minimum_balance(0),
     )?;
+    if ctx.accounts.xmatch.is_mirror_lock_clamped() {
+        clear_clamped_match_shortfall(
+            ctx.remaining_accounts,
+            ctx.accounts.xmatch.match_id,
+            ctx.accounts.xmatch.player,
+        )?;
+    }
     ctx.accounts.xmatch.apply_core(plan.xmatch);
     ctx.accounts.pool.apply_core(plan.pool);
     match dest {
@@ -1304,6 +1740,66 @@ pub struct XPoolDeposit<'info> {
 }
 
 #[derive(Accounts)]
+pub struct UpdateXPoolConfig<'info> {
+    #[account(mut, seeds = [b"xpool"], bump = pool.bump)]
+    pub pool: Account<'info, XPayoutPool>,
+    #[account(
+        seeds = [b"global_config"],
+        bump = global_config.bump,
+        constraint = global_config.authority == authority.key() @ CoordinationError::NotAuthority,
+    )]
+    pub global_config: Account<'info, GlobalConfig>,
+    pub authority: Signer<'info>,
+}
+
+#[derive(Accounts)]
+pub struct InitXPoolShortfall<'info> {
+    #[account(seeds = [b"xpool"], bump = pool.bump)]
+    pub pool: Account<'info, XPayoutPool>,
+    #[account(
+        init,
+        payer = authority,
+        space = XPoolShortfall::SPACE,
+        seeds = [b"xpool_shortfall"],
+        bump,
+    )]
+    pub pool_shortfall: Account<'info, XPoolShortfall>,
+    #[account(
+        seeds = [b"global_config"],
+        bump = global_config.bump,
+        constraint = global_config.authority == authority.key() @ CoordinationError::XBadConfig,
+    )]
+    pub global_config: Account<'info, GlobalConfig>,
+    #[account(mut)]
+    pub authority: Signer<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct InitXMatchShortfall<'info> {
+    #[account(
+        seeds = [b"xmatch", xmatch.match_id.as_ref()],
+        bump = xmatch.bump,
+        constraint = xmatch.status == XChainStatus::Funded
+            || (xmatch.is_mirror_lock_clamped()
+                && matches!(xmatch.status, XChainStatus::Locked | XChainStatus::Claiming))
+            @ CoordinationError::XInvalidStatus,
+    )]
+    pub xmatch: Account<'info, XChainMatch>,
+    #[account(
+        init,
+        payer = payer,
+        space = XMatchShortfall::SPACE,
+        seeds = [b"xmatch_shortfall", xmatch.match_id.as_ref()],
+        bump,
+    )]
+    pub match_shortfall: Account<'info, XMatchShortfall>,
+    #[account(mut)]
+    pub payer: Signer<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
 pub struct XPoolWithdraw<'info> {
     #[account(
         mut,
@@ -1314,6 +1810,57 @@ pub struct XPoolWithdraw<'info> {
     pub pool: Account<'info, XPayoutPool>,
     #[account(mut)]
     pub operator: Signer<'info>,
+    /// Trailing companion PDA (preserves indices 0..1 for zero-downtime upgrade safety).
+    #[account(
+        seeds = [b"xpool_shortfall"],
+        bump = pool_shortfall.bump,
+    )]
+    pub pool_shortfall: Account<'info, XPoolShortfall>,
+}
+
+#[derive(Accounts)]
+pub struct ClaimXShortfall<'info> {
+    #[account(mut, seeds = [b"xpool"], bump = pool.bump)]
+    pub pool: Account<'info, XPayoutPool>,
+    #[account(
+        mut,
+        seeds = [b"xpool_shortfall"],
+        bump = pool_shortfall.bump,
+    )]
+    pub pool_shortfall: Account<'info, XPoolShortfall>,
+    #[account(
+        mut,
+        seeds = [b"xmatch_shortfall", match_shortfall.match_id.as_ref()],
+        bump = match_shortfall.bump,
+    )]
+    pub match_shortfall: Account<'info, XMatchShortfall>,
+    /// CHECK: Validated against `match_shortfall.player`. Emits `writable: true`
+    /// in the IDL while omitting `ConstraintMut` in sBPF so an executable player
+    /// can route shortfall reimbursement to `[global_config, treasury]` (`CHAIN-2`).
+    #[cfg_attr(
+        feature = "idl-build",
+        account(mut, constraint = player.key() == match_shortfall.player @ CoordinationError::XCertMismatch)
+    )]
+    #[cfg_attr(
+        not(feature = "idl-build"),
+        account(constraint = player.key() == match_shortfall.player @ CoordinationError::XCertMismatch)
+    )]
+    pub player: UncheckedAccount<'info>,
+}
+
+#[derive(Accounts)]
+pub struct CloseXMatchShortfall<'info> {
+    #[account(
+        mut,
+        seeds = [b"xmatch_shortfall", match_shortfall.match_id.as_ref()],
+        bump = match_shortfall.bump,
+    )]
+    pub match_shortfall: Account<'info, XMatchShortfall>,
+    #[account(seeds = [b"xpool"], bump = pool.bump)]
+    pub pool: Account<'info, XPayoutPool>,
+    /// CHECK: Rent recipient validated against `pool.operator`.
+    #[account(mut, constraint = operator.key() == pool.operator @ CoordinationError::XBadConfig)]
+    pub operator: UncheckedAccount<'info>,
 }
 
 #[derive(Accounts)]
@@ -1415,8 +1962,17 @@ pub struct LockXTranche<'info> {
     )]
     pub daily_window: Account<'info, XPoolDailyWindow>,
     /// Permissionless fee payer — authorization is the operator signature on the
-    /// cert, not this account. The caller pays the tx fee (gas external).
+    /// cert, not this account. Writable so a clamped operator mirror-lock can
+    /// initialize `XMatchShortfall` via System CPI if not pre-created.
+    #[account(mut)]
     pub cranker: Signer<'info>,
+    /// Trailing companion PDA (preserves indices 0..3 for zero-downtime upgrade safety).
+    #[account(
+        mut,
+        seeds = [b"xpool_shortfall"],
+        bump = pool_shortfall.bump,
+    )]
+    pub pool_shortfall: Account<'info, XPoolShortfall>,
 }
 
 #[derive(Accounts)]
@@ -2837,6 +3393,16 @@ mod chain_tag_tests {
         ));
 
         // Critical isolation check: hot_lock_op MUST NEVER pass XPoolWithdraw::try_accounts!
+        let (psf_pda, psf_bump) = Pubkey::find_program_address(&[b"xpool_shortfall"], &crate::ID);
+        let psf_state = crate::state::XPoolShortfall {
+            total_shortfall_lamports: 0,
+            total_pending_shortfall_lamports: 0,
+            bump: psf_bump,
+        };
+        let mut psf_data = Vec::new();
+        psf_state.try_serialize(&mut psf_data).unwrap();
+        let mut psf_lamports = 2_000_000u64;
+
         let pool_state = XPayoutPool {
             operator: cold_operator,
             operator_signer: [7u8; 20],
@@ -2865,6 +3431,16 @@ mod chain_tag_tests {
                 0,
             ),
             AccountInfo::new(
+                &psf_pda,
+                false,
+                false,
+                &mut psf_lamports,
+                &mut psf_data,
+                &prog_owner,
+                false,
+                0,
+            ),
+            AccountInfo::new(
                 &hot_lock_op,
                 true,
                 true,
@@ -2883,5 +3459,158 @@ mod chain_tag_tests {
                 .is_err(),
             "hot lock_operator MUST NEVER be authorized for xpool_withdraw"
         );
+    }
+
+    #[test]
+    fn chain2_and_chain6_shortfall_pda_helpers_and_update_xpool_config_validation() {
+        use super::{
+            clear_clamped_match_shortfall, settle_clamped_match_shortfall,
+            validate_xpool_config_params,
+        };
+        use crate::state::{XMatchShortfall, XPoolShortfall};
+        use anchor_lang::{prelude::AccountInfo, AccountDeserialize, AccountSerialize};
+
+        assert_eq!(XPayoutPool::SPACE, 93);
+        assert_eq!(XChainMatch::SPACE, 211);
+        assert_eq!(XPoolShortfall::SPACE, 25);
+        assert_eq!(XMatchShortfall::SPACE, 89);
+
+        // CHAIN-6: validate_xpool_config_params rejects zero/forbidden operator, zero signer, bad window.
+        let valid_op = Pubkey::new_unique();
+        assert!(validate_xpool_config_params(
+            Pubkey::default(),
+            [1u8; 20],
+            50_000_000,
+            3_600,
+            900,
+            &[]
+        )
+        .is_err());
+        assert!(
+            validate_xpool_config_params(crate::ID, [1u8; 20], 50_000_000, 3_600, 900, &[])
+                .is_err()
+        );
+        assert!(
+            validate_xpool_config_params(valid_op, [0u8; 20], 50_000_000, 3_600, 900, &[]).is_err()
+        );
+        assert!(
+            validate_xpool_config_params(valid_op, [1u8; 20], 50_000_000, 1_800, 900, &[]).is_err()
+        );
+        assert!(
+            validate_xpool_config_params(valid_op, [1u8; 20], 50_000_000, 3_600, 900, &[]).is_ok()
+        );
+
+        // CHAIN-2: settle_clamped_match_shortfall promotes pending -> owed on WinAll,
+        // and rejects missing shortfall PDAs!
+        let match_id = [0x99u8; 32];
+        let player = Pubkey::new_unique();
+        let (psf_pda, psf_bump) = Pubkey::find_program_address(&[b"xpool_shortfall"], &crate::ID);
+        let (msf_pda, msf_bump) =
+            Pubkey::find_program_address(&[b"xmatch_shortfall", match_id.as_ref()], &crate::ID);
+
+        assert!(settle_clamped_match_shortfall(
+            &[],
+            match_id,
+            player,
+            xchain_core::XOutcomeCore::HeteroP1Wins,
+            true
+        )
+        .is_err());
+
+        let psf_init = XPoolShortfall {
+            total_shortfall_lamports: 0,
+            total_pending_shortfall_lamports: 25_000_000,
+            bump: psf_bump,
+        };
+        let msf_init = XMatchShortfall {
+            match_id,
+            player,
+            pending_shortfall_lamports: 25_000_000,
+            owed_shortfall_lamports: 0,
+            bump: msf_bump,
+        };
+        let mut psf_buf = vec![0u8; XPoolShortfall::SPACE];
+        psf_init.try_serialize(&mut &mut psf_buf[..]).unwrap();
+        let mut msf_buf = vec![0u8; XMatchShortfall::SPACE];
+        msf_init.try_serialize(&mut &mut msf_buf[..]).unwrap();
+        let mut psf_l = 2_000_000u64;
+        let mut msf_l = 2_000_000u64;
+        let prog_owner = crate::ID;
+        let newly_owed = {
+            let rem = vec![
+                AccountInfo::new(
+                    &psf_pda,
+                    false,
+                    true,
+                    &mut psf_l,
+                    &mut psf_buf,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &msf_pda,
+                    false,
+                    true,
+                    &mut msf_l,
+                    &mut msf_buf,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+            ];
+            settle_clamped_match_shortfall(
+                &rem,
+                match_id,
+                player,
+                xchain_core::XOutcomeCore::HeteroP1Wins,
+                true,
+            )
+            .unwrap()
+        };
+        assert_eq!(newly_owed, 25_000_000);
+        let psf_after = XPoolShortfall::try_deserialize(&mut &psf_buf[..]).unwrap();
+        let msf_after = XMatchShortfall::try_deserialize(&mut &msf_buf[..]).unwrap();
+        assert_eq!(psf_after.total_pending_shortfall_lamports, 0);
+        assert_eq!(psf_after.total_shortfall_lamports, 25_000_000);
+        assert_eq!(msf_after.pending_shortfall_lamports, 0);
+        assert_eq!(msf_after.owed_shortfall_lamports, 25_000_000);
+
+        // Timeout clear releases pending without adding to owed.
+        let mut psf_buf2 = vec![0u8; XPoolShortfall::SPACE];
+        psf_init.try_serialize(&mut &mut psf_buf2[..]).unwrap();
+        let mut msf_buf2 = vec![0u8; XMatchShortfall::SPACE];
+        msf_init.try_serialize(&mut &mut msf_buf2[..]).unwrap();
+        {
+            let rem = vec![
+                AccountInfo::new(
+                    &psf_pda,
+                    false,
+                    true,
+                    &mut psf_l,
+                    &mut psf_buf2,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &msf_pda,
+                    false,
+                    true,
+                    &mut msf_l,
+                    &mut msf_buf2,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+            ];
+            clear_clamped_match_shortfall(&rem, match_id, player).unwrap();
+        }
+        let psf_to = XPoolShortfall::try_deserialize(&mut &psf_buf2[..]).unwrap();
+        let msf_to = XMatchShortfall::try_deserialize(&mut &msf_buf2[..]).unwrap();
+        assert_eq!(psf_to.total_pending_shortfall_lamports, 0);
+        assert_eq!(psf_to.total_shortfall_lamports, 0);
+        assert_eq!(msf_to.pending_shortfall_lamports, 0);
+        assert_eq!(msf_to.owed_shortfall_lamports, 0);
     }
 }

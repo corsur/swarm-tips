@@ -46,14 +46,20 @@ concurrency:
   group: mcp-server-${{ github.ref }}
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   sandbox-and-isolation:
     name: Code Sandbox & Zero-Wasmtime Guard
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - name: Verify zero wasmtime in mcp-server normal deps
         run: |
@@ -74,12 +80,15 @@ jobs:
 
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 35
     needs: [sandbox-and-isolation]
     permissions:
       contents: read
       id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Authenticate to GCP
         if: github.ref == 'refs/heads/main'

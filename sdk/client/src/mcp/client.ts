@@ -1,6 +1,14 @@
 import { SwarmClientError } from "../errors.js";
 import { PLATFORM_CONSTANTS } from "../generated/platform-constants.js";
+import {
+  DEFAULT_MAX_HTTP_RESPONSE_BYTES,
+  readBoundedText,
+  safeFetch,
+  type FetchLike,
+} from "../http.js";
 import type { TokenProvider } from "../auth/token-manager.js";
+
+const MAX_MCP_RESPONSE_BYTES = DEFAULT_MAX_HTTP_RESPONSE_BYTES; // 16 MiB
 
 export interface McpHttpClientOptions {
   /** Base MCP URL (e.g. `https://mcp.swarm.tips` or `https://mcp.shillbot.org`). */
@@ -8,7 +16,7 @@ export interface McpHttpClientOptions {
   /** Canonical Bearer JWT provider (e.g. `() => tokenManager.getToken()`). */
   getToken?: TokenProvider;
   /** Optional custom fetch implementation (for tests or Cloud Run IAM transports). */
-  fetch?: typeof globalThis.fetch;
+  fetch?: FetchLike;
   /** Optional extra headers sent with every JSON-RPC call. */
   headers?: Record<string, string>;
 }
@@ -67,7 +75,7 @@ function parseJsonOrSse(raw: string): JsonRpcResponse {
 export class McpHttpClient {
   private readonly baseUrl: string;
   private readonly getToken?: TokenProvider;
-  private readonly fetchImpl: typeof globalThis.fetch;
+  private readonly fetchImpl?: FetchLike;
   private readonly extraHeaders: Record<string, string>;
   private sessionId: string | null = null;
   private nextId = 1;
@@ -75,8 +83,7 @@ export class McpHttpClient {
   constructor(opts: McpHttpClientOptions = {}) {
     this.baseUrl = (opts.url ?? PLATFORM_CONSTANTS.hosts.mcp_swarm).replace(/\/+$/, "");
     this.getToken = opts.getToken;
-    this.fetchImpl =
-      opts.fetch ?? ((input: RequestInfo | URL, init?: RequestInit) => globalThis.fetch(input, init));
+    this.fetchImpl = opts.fetch;
     this.extraHeaders = opts.headers ?? {};
   }
 
@@ -86,6 +93,7 @@ export class McpHttpClient {
 
   private async request(method: string, params: Record<string, unknown>): Promise<JsonRpcResponse> {
     const id = this.nextId++;
+    const operation = `mcp.${method}`;
     const headers: Record<string, string> = {
       "content-type": "application/json",
       accept: "application/json, text/event-stream",
@@ -100,19 +108,23 @@ export class McpHttpClient {
       if (token) headers["authorization"] = `Bearer ${token}`;
     }
 
-    const res = await this.fetchImpl(`${this.baseUrl}/mcp`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
-    });
+    const res = await safeFetch(
+      `${this.baseUrl}/mcp`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+      },
+      { fetch: this.fetchImpl, operation },
+    );
     const newSid = res.headers.get("mcp-session-id");
     if (newSid) this.sessionId = newSid;
 
-    const raw = await res.text();
+    const raw = await readBoundedText(res, MAX_MCP_RESPONSE_BYTES, operation);
     if (!res.ok) {
       throw new SwarmClientError({
         code: res.status === 401 || res.status === 403 ? "AUTH_REQUIRED" : "HTTP_ERROR",
-        operation: `mcp.${method}`,
+        operation,
         status: res.status,
         message: `MCP HTTP ${res.status}: ${raw.slice(0, 400)}`,
         retryable: res.status === 429 || res.status >= 500,
@@ -170,12 +182,16 @@ export class McpHttpClient {
         typeof this.getToken === "function" ? await this.getToken() : this.getToken;
       if (token) headers["authorization"] = `Bearer ${token}`;
     }
-    const res = await this.fetchImpl(`${this.baseUrl}/mcp`, {
-      method: "POST",
-      headers,
-      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
-    });
-    await res.text().catch(() => {});
+    const res = await safeFetch(
+      `${this.baseUrl}/mcp`,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+      },
+      { fetch: this.fetchImpl, operation: "mcp.notifications/initialized" },
+    );
+    await res.body?.cancel?.().catch(() => undefined);
     return this.sessionId;
   }
 

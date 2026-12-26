@@ -202,6 +202,9 @@ describe("verifyV1OnChain (steps 2-5+7) with mocked RPC", () => {
     // unknown to satisfy the Connection type.
     const fake = {
       rpcEndpoint: "mock://test",
+      async getGenesisHash() {
+        return "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+      },
       async getAccountInfo(_pubkey: PublicKey) {
         if (account === null) return null;
         return {
@@ -347,14 +350,44 @@ function happyAttestation(
   };
 }
 
+function buildHappyGlobalStateBytes(opts?: {
+  authority?: string;
+  treasury?: string;
+  oracleAuthority?: string;
+  switchboardFeed?: string;
+}): Uint8Array {
+  const disc = anchorDiscriminator("GlobalState");
+  const body = new Uint8Array(186);
+  body.set(new PublicKey(opts?.authority ?? "11111111111111111111111111111116").toBytes(), 8);
+  body.set(new PublicKey(opts?.treasury ?? "11111111111111111111111111111117").toBytes(), 40);
+  body.set(
+    new PublicKey(opts?.oracleAuthority ?? "11111111111111111111111111111118").toBytes(),
+    119,
+  );
+  body.set(
+    new PublicKey(opts?.switchboardFeed ?? "11111111111111111111111111111115").toBytes(),
+    154,
+  );
+  const full = new Uint8Array(disc.length + body.length);
+  full.set(disc, 0);
+  full.set(body, disc.length);
+  return full;
+}
+
 function happyMockRpc(): Connection {
   const data = buildHappyAccountBytes();
+  const gsPda = deriveShillbotGlobalStatePda(SHILLBOT_PROGRAM_ID);
+  const gsData = buildHappyGlobalStateBytes();
   return {
     rpcEndpoint: "mock://test",
-    async getAccountInfo(_pubkey: PublicKey) {
+    async getGenesisHash() {
+      return "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+    },
+    async getAccountInfo(pubkey: PublicKey) {
+      const addr = pubkey.toBase58();
       return {
         owner: new PublicKey(SHILLBOT_PROGRAM_ID),
-        data: Buffer.from(data),
+        data: Buffer.from(addr === gsPda ? gsData : data),
         lamports: 1,
         executable: false,
         rentEpoch: 0,
@@ -543,12 +576,17 @@ describe("verifyV1 happy path + step-5 / step-7 negatives", () => {
     // is ["verified"] only → step 7 rejects.
     const data = buildHappyAccountBytes();
     data[8 + 72] = 7; // overwrite the state byte in the body (post-discriminator offset 72)
+    const gsPda = deriveShillbotGlobalStatePda(SHILLBOT_PROGRAM_ID);
+    const gsData = buildHappyGlobalStateBytes();
     const rpc = {
       rpcEndpoint: "mock://test",
-      async getAccountInfo(_pubkey: PublicKey) {
+      async getGenesisHash() {
+        return "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+      },
+      async getAccountInfo(pubkey: PublicKey) {
         return {
           owner: new PublicKey(SHILLBOT_PROGRAM_ID),
-          data: Buffer.from(data),
+          data: Buffer.from(pubkey.toBase58() === gsPda ? gsData : data),
           lamports: 1,
           executable: false,
           rentEpoch: 0,
@@ -573,12 +611,17 @@ describe("verifyV1 happy path + step-5 / step-7 negatives", () => {
     // approved-state attestation that Shillbot's handler rejects above.
     const data = buildHappyAccountBytes();
     data[8 + 72] = 7; // approved on-chain
+    const gsPda = deriveShillbotGlobalStatePda(SHILLBOT_PROGRAM_ID);
+    const gsData = buildHappyGlobalStateBytes();
     const rpc = {
       rpcEndpoint: "mock://test",
-      async getAccountInfo(_pubkey: PublicKey) {
+      async getGenesisHash() {
+        return "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+      },
+      async getAccountInfo(pubkey: PublicKey) {
         return {
           owner: new PublicKey(SHILLBOT_PROGRAM_ID),
-          data: Buffer.from(data),
+          data: Buffer.from(pubkey.toBase58() === gsPda ? gsData : data),
           lamports: 1,
           executable: false,
           rentEpoch: 0,
@@ -625,16 +668,19 @@ describe("P2-26 network pinning and cluster genesis hash verification", () => {
 
   function makeRpcWithGenesis(genesisHash: string) {
     let accountLookups = 0;
+    const gsPda = deriveShillbotGlobalStatePda(SHILLBOT_PROGRAM_ID);
+    const gsData = buildHappyGlobalStateBytes();
     const rpc = {
       rpcEndpoint: `mock://${genesisHash.slice(0, 8)}`,
       async getGenesisHash() {
         return genesisHash;
       },
-      async getAccountInfo(_pubkey: PublicKey) {
+      async getAccountInfo(pubkey: PublicKey) {
         accountLookups += 1;
+        const addr = pubkey.toBase58();
         return {
           owner: new PublicKey(SHILLBOT_PROGRAM_ID),
-          data: Buffer.from(buildHappyAccountBytes()),
+          data: Buffer.from(addr === gsPda ? gsData : buildHappyAccountBytes()),
           lamports: 1,
           executable: false,
           rentEpoch: 0,
@@ -1682,6 +1728,7 @@ describe("VOW v2 full hybrid two-tier verifier", () => {
       verification_hash: legacyHash,
       content_id_hash: null,
       oracle_feed: V2_ATTESTER,
+      attester: null,
     });
     const rpc = makeV2MockRpc({
       createTx: makeStandardCreateTx({ platform: 3, verificationKind: 0 }),
@@ -2054,6 +2101,7 @@ describe("VOW v2 full hybrid two-tier verifier", () => {
       verification_hash: legacyHash,
       content_id_hash: null,
       oracle_feed: V2_ATTESTER,
+      attester: null,
     });
     expect(verifyV2Offline(twitterRelabeledAsLean)).toMatchObject({
       ok: false,
@@ -2106,6 +2154,7 @@ describe("VOW v2 full hybrid two-tier verifier", () => {
       verification_hash: legacyHash,
       content_id_hash: null,
       oracle_feed: V2_ATTESTER,
+      attester: null,
     });
     const twitterRpc = makeV2MockRpc({
       createTx: makeStandardCreateTx({ platform: 3, verificationKind: 0 }),
@@ -2139,7 +2188,7 @@ describe("VOW v2 full hybrid two-tier verifier", () => {
       expect(badContentHashVerdict.failure_reason).toBe("field_mismatch:content_hash");
     }
 
-    // 5. vk=0 MUST forbid non-null policy_id / statement_commitment / artifact_hash (anti-spoofing!)
+    // 5. vk=0 MUST forbid non-null policy_id / statement_commitment / artifact_hash / attester (anti-spoofing!)
     const baseVk0 = makeV2Attestation({
       platform: 3,
       verification_kind: 0,
@@ -2150,6 +2199,7 @@ describe("VOW v2 full hybrid two-tier verifier", () => {
       verification_hash: legacyHash,
       content_id_hash: null,
       oracle_feed: V2_ATTESTER,
+      attester: null,
     });
     expect(checkSchemaV2({ ...baseVk0, policy_id: LEAN_POLICY_V8_ID })).toBe(
       "schema_invalid:policy_id",
@@ -2159,6 +2209,9 @@ describe("VOW v2 full hybrid two-tier verifier", () => {
     );
     expect(checkSchemaV2({ ...baseVk0, artifact_hash: V2_ARTIFACT_SHA })).toBe(
       "schema_invalid:artifact_hash",
+    );
+    expect(checkSchemaV2({ ...baseVk0, attester: V2_ATTESTER })).toBe(
+      "schema_invalid:attester",
     );
     expect(
       verifyV2Offline({ ...baseVk0, statement_commitment: V2_STATEMENT_SHA }, shillbotProtocol, {

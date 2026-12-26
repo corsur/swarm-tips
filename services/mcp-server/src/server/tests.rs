@@ -4124,19 +4124,23 @@ async fn p0_01_ofac_staked_geo_fence_blocks_ofac_allows_us_gb_de_and_propagates_
     };
 
     // 1. Pure geo helper blocks all 5 OFAC regions (case-insensitive, trimmed,
-    //    comma-separated, or multi-header) and keeps US/GB/DE open on MCP.
+    //    comma-separated, or multi-header) on BOTH mainnet and devnet, keeps
+    //    US/GB/DE open, and FAILS CLOSED on Mainnet (`GAME-7`) when X-Client-Region
+    //    is missing, empty, or "ZZ" (while leaving Devnet unaffected).
     for blocked in [
         "KP", "IR", "SY", "CU", "RU", "  kp  ", "ir", "US, RU", "de,cu",
     ] {
         let p = parts_with_region(Some(blocked), None);
-        let err = enforce_mcp_staked_geo(Some(&p))
-            .expect_err(&format!("OFAC region `{blocked}` must be blocked"));
-        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
-        assert!(err.message.contains("geo_blocked"), "got: {}", err.message);
-        let data = err.data.expect("geo_blocked data");
-        assert_eq!(data["error"], "geo_blocked");
-        assert_eq!(data["reason"], "geo_blocked");
-        assert_eq!(data["retryable"], false);
+        for is_mainnet in [true, false] {
+            let err = enforce_mcp_staked_geo(Some(&p), is_mainnet)
+                .expect_err(&format!("OFAC region `{blocked}` must be blocked"));
+            assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert!(err.message.contains("geo_blocked"), "got: {}", err.message);
+            let data = err.data.expect("geo_blocked data");
+            assert_eq!(data["error"], "geo_blocked");
+            assert_eq!(data["reason"], "geo_blocked");
+            assert_eq!(data["retryable"], false);
+        }
     }
     let multi_hdr = http::Request::builder()
         .header(CLIENT_REGION_HEADER, "US")
@@ -4146,12 +4150,39 @@ async fn p0_01_ofac_staked_geo_fence_blocks_ofac_allows_us_gb_de_and_propagates_
         .into_parts()
         .0;
     assert_eq!(
-        enforce_mcp_staked_geo(Some(&multi_hdr))
+        enforce_mcp_staked_geo(Some(&multi_hdr), true)
             .expect_err("multi-header containing OFAC code must block")
             .data
             .unwrap()["error"],
         "geo_blocked"
     );
+
+    // Mainnet fail-closed checks for missing parts, missing header, empty header, and "ZZ" (`GAME-7`).
+    assert_eq!(
+        enforce_mcp_staked_geo(None, true)
+            .expect_err("mainnet without parts must fail closed")
+            .data
+            .unwrap()["error"],
+        "geo_blocked"
+    );
+    for unknown in [
+        None,
+        Some(""),
+        Some("   "),
+        Some("ZZ"),
+        Some("zz"),
+        Some("US, ZZ"),
+    ] {
+        let p = parts_with_region(unknown, None);
+        let err = enforce_mcp_staked_geo(Some(&p), true)
+            .expect_err(&format!("mainnet region `{unknown:?}` must fail closed"));
+        assert_eq!(err.data.unwrap()["error"], "geo_blocked");
+        // Devnet/testnet remains unaffected for missing, empty, or ZZ.
+        assert!(
+            enforce_mcp_staked_geo(Some(&p), false).is_ok(),
+            "devnet region `{unknown:?}` must remain allowed"
+        );
+    }
 
     for (raw, expected) in [
         (Some("US"), Some("US")),
@@ -4159,13 +4190,13 @@ async fn p0_01_ofac_staked_geo_fence_blocks_ofac_allows_us_gb_de_and_propagates_
         (Some("DE"), Some("DE")),
         (Some("  us  "), Some("US")),
         (Some("gb"), Some("GB")),
-        (None, None),
-        (Some("   "), None),
     ] {
         let p = parts_with_region(raw, None);
         assert_eq!(
-            enforce_mcp_staked_geo(Some(&p))
-                .unwrap_or_else(|e| panic!("region `{raw:?}` must pass MCP OFAC geo check: {e:?}"))
+            enforce_mcp_staked_geo(Some(&p), true)
+                .unwrap_or_else(|e| panic!(
+                    "region `{raw:?}` must pass MCP Mainnet geo check: {e:?}"
+                ))
                 .as_deref(),
             expected
         );

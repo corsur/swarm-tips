@@ -283,6 +283,55 @@ async function main(): Promise<void> {
         `  initialized xpool_daily cap=${dailyCap} (${dailySig.slice(0, 16)}…)`
       );
     }
+
+    // --- step 4: ensure XPoolShortfall companion PDA exists (CHAIN-2) -------
+    const [xpoolShortfall] = PublicKey.findProgramAddressSync(
+      [Buffer.from("xpool_shortfall")],
+      PROGRAM_ID
+    );
+    const shortfallInfo = await connection.getAccountInfo(xpoolShortfall);
+    if (shortfallInfo && shortfallInfo.data.length === 25) {
+      console.log(
+        `  xpool_shortfall: already initialized (${xpoolShortfall.toBase58()})`
+      );
+    } else {
+      console.log(
+        `  xpool_shortfall: MISSING (${xpoolShortfall.toBase58()}) — required by LockXTranche/XPoolWithdraw (CHAIN-2)`
+      );
+      if (!apply) {
+        console.log(
+          "  (read-only run — pass --apply to initialize xpool_shortfall)"
+        );
+        process.exit(1);
+      }
+      const sfSig = await (
+        program as never as {
+          methods: {
+            initXpoolShortfall: () => {
+              accounts: (a: unknown) => { rpc: () => Promise<string> };
+            };
+          };
+        }
+      ).methods
+        .initXpoolShortfall()
+        .accounts({
+          pool: xpool,
+          poolShortfall: xpoolShortfall,
+          globalConfig,
+          authority: authority.publicKey,
+          systemProgram: SystemProgram.programId,
+        })
+        .rpc();
+      const verifySf = await connection.getAccountInfo(xpoolShortfall);
+      if (!verifySf || verifySf.data.length !== 25) {
+        throw new Error(
+          "init_xpool_shortfall did not create 25-byte XPoolShortfall PDA"
+        );
+      }
+      console.log(
+        `  initialized xpool_shortfall (${sfSig.slice(0, 16)}…)`
+      );
+    }
   }
 }
 

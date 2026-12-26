@@ -700,13 +700,22 @@ describe("coordination-game lifecycle", () => {
 
   it("rejects finalize_tournament before end time", async () => {
     const dummyRoot = Array(32).fill(0);
+    const [tournamentFinalizationPda] = PublicKey.findProgramAddressSync(
+      [
+        Buffer.from("tournament_finalization"),
+        tournamentId.toArrayLike(Buffer, "le", 8),
+      ],
+      program.programId
+    );
     try {
       await program.methods
         .finalizeTournament(dummyRoot as any)
         .accountsPartial({
           tournament: tournamentPda,
+          tournamentFinalization: tournamentFinalizationPda,
           globalConfig: globalConfigPda,
           authority: provider.wallet.publicKey,
+          systemProgram: SystemProgram.programId,
         })
         .rpc();
       assert.fail("Expected TournamentNotEnded error");
@@ -754,13 +763,22 @@ describe("coordination-game lifecycle", () => {
     // Wait for tournament window to close
     await new Promise((r) => setTimeout(r, 10000));
 
+    const [shortFinalizationPda] = PublicKey.findProgramAddressSync(
+      [
+        Buffer.from("tournament_finalization"),
+        shortId.toArrayLike(Buffer, "le", 8),
+      ],
+      program.programId
+    );
     const emptyRoot = Array(32).fill(0);
     await program.methods
       .finalizeTournament(emptyRoot as any)
       .accountsPartial({
         tournament: shortTournamentPda,
+        tournamentFinalization: shortFinalizationPda,
         globalConfig: globalConfigPda,
         authority: provider.wallet.publicKey,
+        systemProgram: SystemProgram.programId,
       })
       .rpc();
 

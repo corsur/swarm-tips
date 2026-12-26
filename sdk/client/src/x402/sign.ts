@@ -8,6 +8,7 @@ import type {
   SwarmSigner,
 } from "../signer/types.js";
 import {
+  DEFAULT_SOLANA_PUBKEY_STR,
   SPL_TOKEN_PROGRAM_ID_STR,
   WireSolanaTransaction,
   asSolanaPublicKey,
@@ -27,13 +28,14 @@ import {
   X402_NETWORK_BASE_SEPOLIA,
   X402_NETWORK_SOLANA_DEVNET,
   X402_NETWORK_SOLANA_MAINNET,
+  X402_USDC_ASSETS,
   encodeX402PaymentSignature,
   getRequirementAmountMicroUsdc,
   isX402EvmNetwork,
-  isX402SolanaNetwork,
   normalizeX402Network,
   parsePaymentRequiredHeader,
   selectX402Requirement,
+  type X402CanonicalNetwork,
   type X402EvmAuthorization,
   type X402PaymentPayload,
   type X402PaymentRequired,
@@ -48,9 +50,11 @@ const DEFAULT_SOLANA_RPC_BY_CAIP2: Readonly<Record<string, string>> = {
 const DEFAULT_SOLANA_CU_LIMIT = 200_000;
 const DEFAULT_SOLANA_CU_PRICE_MICROLAMPORTS = 1n;
 const MAX_SOLANA_CU_PRICE_MICROLAMPORTS = 5_000_000n;
-const DEFAULT_USDC_DECIMALS = 6;
+const CANONICAL_USDC_DECIMALS = 6;
 const DEFAULT_EIP3009_CLOCK_SKEW_SECS = 600;
 const DEFAULT_MAX_TIMEOUT_SECS = 300;
+/** Hard upper bound (10 minutes) on server-requested EIP-3009 `maxTimeoutSeconds` (`SDK-3`). */
+export const MAX_EIP3009_TIMEOUT_SECS = 600;
 
 export interface SignX402PaymentOptions {
   /** Base64 `PAYMENT-REQUIRED` header string or pre-parsed `X402PaymentRequired` challenge. */
@@ -87,6 +91,16 @@ export interface SignX402PaymentOptions {
   validAfter?: number;
   /** Optional custom `validBefore` unix seconds override for EVM EIP-3009. */
   validBefore?: number;
+  /**
+   * Optional explicit opt-in asset allowlist (contract address or SPL mint) overriding
+   * the default canonical `X402_USDC_ASSETS[canonicalNetwork]` pin (`GHSA-m9q3-fhvp-qvc5` / `SDK-1`).
+   */
+  allowedAssets?: readonly string[];
+  /**
+   * Optional maximum allowed EIP-3009 `maxTimeoutSeconds` in seconds (defaults to
+   * `MAX_EIP3009_TIMEOUT_SECS = 600`; rejects larger or non-finite server timeouts).
+   */
+  maxTimeoutSecondsCap?: number;
   /** Optional operation label for structured `SwarmClientError`. */
   operation?: string;
 }
@@ -118,19 +132,6 @@ function randomBytes32Hex(): `0x${string}` {
   return `0x${Buffer.from(bytes).toString("hex")}`;
 }
 
-function parseEvmChainId(caip2: string, operation: string): number {
-  const match = /^eip155:(\d+)$/.exec(caip2);
-  const parsed = match ? Number(match[1]) : Number.NaN;
-  if (!Number.isSafeInteger(parsed) || parsed <= 0) {
-    throw new SwarmClientError({
-      code: "INVALID_RESPONSE",
-      operation,
-      message: `Unsupported EVM CAIP-2 network in x402 requirement: ${caip2}`,
-    });
-  }
-  return parsed;
-}
-
 function isEvmAddress(value: string): value is `0x${string}` {
   return /^0x[0-9a-fA-F]{40}$/.test(value);
 }
@@ -138,6 +139,7 @@ function isEvmAddress(value: string): value is `0x${string}` {
 async function signBaseEip3009Payment(
   paymentRequired: X402PaymentRequired,
   requirement: X402PaymentRequirement,
+  canonicalNetwork: typeof X402_NETWORK_BASE_MAINNET | typeof X402_NETWORK_BASE_SEPOLIA,
   amountMicroUsdc: bigint,
   signer: EvmSwarmSigner,
   opts: SignX402PaymentOptions,
@@ -151,8 +153,18 @@ async function signBaseEip3009Payment(
         "EVM signer does not support EIP-712 signTypedData (required for x402 Base EIP-3009 USDC authorization)",
     });
   }
-  const canonicalNetwork = normalizeX402Network(requirement.network);
-  const chainId = parseEvmChainId(canonicalNetwork, operation);
+  const defaults = X402_EIP3009_DOMAIN_DEFAULTS[canonicalNetwork];
+  const chainId = defaults.chainId;
+  if (signer.chainId !== undefined) {
+    const signerCanonical = normalizeX402Network(String(signer.chainId));
+    if (signerCanonical !== canonicalNetwork) {
+      throw new SwarmClientError({
+        code: "TRANSACTION_MISMATCH",
+        operation,
+        message: `EVM signer chain ${signerCanonical} differs from x402 requirement network ${canonicalNetwork}`,
+      });
+    }
+  }
   if (!isEvmAddress(requirement.asset)) {
     throw new SwarmClientError({
       code: "INVALID_RESPONSE",
@@ -175,40 +187,91 @@ async function signBaseEip3009Payment(
     });
   }
 
-  const defaults =
-    canonicalNetwork === X402_NETWORK_BASE_MAINNET
-      ? X402_EIP3009_DOMAIN_DEFAULTS[X402_NETWORK_BASE_MAINNET]
-      : canonicalNetwork === X402_NETWORK_BASE_SEPOLIA
-      ? X402_EIP3009_DOMAIN_DEFAULTS[X402_NETWORK_BASE_SEPOLIA]
-      : undefined;
+  // Always derive EIP-712 domain parameters from canonical Circle USDC defaults,
+  // and fail closed if server-supplied extra.name / extra.version disagrees (`SDK-1`).
+  if (requirement.extra?.name !== undefined) {
+    if (
+      typeof requirement.extra.name !== "string" ||
+      requirement.extra.name.trim() !== defaults.name
+    ) {
+      throw new SwarmClientError({
+        code: "INVALID_RESPONSE",
+        operation,
+        message: `x402 EVM requirement extra.name "${String(requirement.extra.name)}" disagrees with canonical USDC EIP-712 domain name "${defaults.name}" for ${canonicalNetwork}`,
+      });
+    }
+  }
+  if (requirement.extra?.version !== undefined) {
+    if (
+      typeof requirement.extra.version !== "string" ||
+      requirement.extra.version.trim() !== defaults.version
+    ) {
+      throw new SwarmClientError({
+        code: "INVALID_RESPONSE",
+        operation,
+        message: `x402 EVM requirement extra.version "${String(requirement.extra.version)}" disagrees with canonical USDC EIP-712 domain version "${defaults.version}" for ${canonicalNetwork}`,
+      });
+    }
+  }
+  const domainName = defaults.name;
+  const domainVersion = defaults.version;
 
-  const domainName =
-    typeof requirement.extra?.name === "string" && requirement.extra.name.trim()
-      ? requirement.extra.name.trim()
-      : defaults?.name;
-  const domainVersion =
-    typeof requirement.extra?.version === "string" && requirement.extra.version.trim()
-      ? requirement.extra.version.trim()
-      : defaults?.version ?? "2";
-  if (!domainName) {
+  const maxTimeoutCap = opts.maxTimeoutSecondsCap ?? MAX_EIP3009_TIMEOUT_SECS;
+  if (!Number.isSafeInteger(maxTimeoutCap) || maxTimeoutCap <= 0) {
     throw new SwarmClientError({
-      code: "INVALID_RESPONSE",
+      code: "INVALID_ARGUMENT",
       operation,
-      message: `x402 EVM requirement for ${canonicalNetwork} is missing EIP-712 domain extra.name`,
+      message: `maxTimeoutSecondsCap must be a positive safe integer, got ${String(maxTimeoutCap)}`,
     });
+  }
+  if (requirement.maxTimeoutSeconds !== undefined) {
+    if (
+      typeof requirement.maxTimeoutSeconds !== "number" ||
+      !Number.isFinite(requirement.maxTimeoutSeconds) ||
+      requirement.maxTimeoutSeconds <= 0 ||
+      requirement.maxTimeoutSeconds > maxTimeoutCap
+    ) {
+      throw new SwarmClientError({
+        code: "INVALID_RESPONSE",
+        operation,
+        message: `x402 requirement maxTimeoutSeconds (${String(requirement.maxTimeoutSeconds)}) is invalid or exceeds cap (${maxTimeoutCap}s)`,
+      });
+    }
   }
 
   const nowSecs = opts.nowSecs ?? Math.floor(Date.now() / 1000);
+  if (typeof nowSecs !== "number" || !Number.isSafeInteger(nowSecs) || nowSecs < 0) {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation,
+      message: `nowSecs must be a non-negative safe integer, got ${String(nowSecs)}`,
+    });
+  }
   const timeoutSecs =
-    typeof requirement.maxTimeoutSeconds === "number" &&
-    Number.isFinite(requirement.maxTimeoutSeconds) &&
-    requirement.maxTimeoutSeconds > 0
+    requirement.maxTimeoutSeconds !== undefined
       ? Math.floor(requirement.maxTimeoutSeconds)
       : DEFAULT_MAX_TIMEOUT_SECS;
-  const validAfter = String(
-    opts.validAfter ?? Math.max(0, nowSecs - DEFAULT_EIP3009_CLOCK_SKEW_SECS),
-  );
-  const validBefore = String(opts.validBefore ?? nowSecs + timeoutSecs);
+  const validAfterNum =
+    opts.validAfter ?? Math.max(0, nowSecs - DEFAULT_EIP3009_CLOCK_SKEW_SECS);
+  const validBeforeNum = opts.validBefore ?? nowSecs + timeoutSecs;
+  if (
+    typeof validAfterNum !== "number" ||
+    !Number.isSafeInteger(validAfterNum) ||
+    validAfterNum < 0 ||
+    typeof validBeforeNum !== "number" ||
+    !Number.isSafeInteger(validBeforeNum) ||
+    validBeforeNum < 0 ||
+    validBeforeNum <= validAfterNum ||
+    validBeforeNum <= nowSecs
+  ) {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation,
+      message: `Invalid EIP-3009 validity window (validAfter=${String(validAfterNum)}, validBefore=${String(validBeforeNum)}, nowSecs=${nowSecs})`,
+    });
+  }
+  const validAfter = String(validAfterNum);
+  const validBefore = String(validBeforeNum);
   const nonce: `0x${string}` = opts.nonce ?? randomBytes32Hex();
   if (!/^0x[0-9a-fA-F]{64}$/.test(nonce)) {
     throw new SwarmClientError({
@@ -278,12 +341,12 @@ async function signBaseEip3009Payment(
 async function signSolanaTransferCheckedPayment(
   paymentRequired: X402PaymentRequired,
   requirement: X402PaymentRequirement,
+  canonicalNetwork: typeof X402_NETWORK_SOLANA_MAINNET | typeof X402_NETWORK_SOLANA_DEVNET,
   amountMicroUsdc: bigint,
   signer: SolanaSwarmSigner,
   opts: SignX402PaymentOptions,
   operation: string,
 ): Promise<SignedX402Payment> {
-  const canonicalNetwork = normalizeX402Network(requirement.network);
   const feePayer = requirement.extra?.feePayer;
   if (typeof feePayer !== "string" || !isValidCanonicalSolanaPubkey(feePayer)) {
     throw new SwarmClientError({
@@ -314,6 +377,20 @@ async function signSolanaTransferCheckedPayment(
       message: `Invalid Solana signer address: ${signer.address}`,
     });
   }
+  if (feePayer === signer.address) {
+    throw new SwarmClientError({
+      code: "INVALID_RESPONSE",
+      operation,
+      message: "Refusing to sign x402 Solana payment where facilitator extra.feePayer equals signer address",
+    });
+  }
+  if (requirement.payTo === DEFAULT_SOLANA_PUBKEY_STR || requirement.payTo === signer.address) {
+    throw new SwarmClientError({
+      code: "INVALID_RESPONSE",
+      operation,
+      message: "Refusing to sign x402 Solana payment to default/zero or self payTo address",
+    });
+  }
 
   const cuLimit = opts.computeUnitLimit ?? DEFAULT_SOLANA_CU_LIMIT;
   if (!Number.isInteger(cuLimit) || cuLimit < 1 || cuLimit > 1_400_000) {
@@ -333,15 +410,33 @@ async function signSolanaTransferCheckedPayment(
     });
   }
 
-  const decimals =
-    typeof requirement.extra?.decimals === "number" &&
-    Number.isInteger(requirement.extra.decimals) &&
-    requirement.extra.decimals >= 0 &&
-    requirement.extra.decimals <= 18
-      ? requirement.extra.decimals
-      : DEFAULT_USDC_DECIMALS;
+  if (
+    requirement.extra?.decimals !== undefined &&
+    requirement.extra.decimals !== CANONICAL_USDC_DECIMALS
+  ) {
+    throw new SwarmClientError({
+      code: "INVALID_RESPONSE",
+      operation,
+      message: `x402 Solana USDC requirement extra.decimals (${String(requirement.extra.decimals)}) must equal ${CANONICAL_USDC_DECIMALS}`,
+    });
+  }
+  const decimals = CANONICAL_USDC_DECIMALS;
 
-  const tokenProgramId = opts.tokenProgramId ?? SPL_TOKEN_PROGRAM_ID_STR;
+  const isCanonicalUsdcMint = requirement.asset === X402_USDC_ASSETS[canonicalNetwork];
+  if (
+    isCanonicalUsdcMint &&
+    opts.tokenProgramId !== undefined &&
+    opts.tokenProgramId !== SPL_TOKEN_PROGRAM_ID_STR
+  ) {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation,
+      message: `Canonical Solana USDC requires classic SPL Token program ${SPL_TOKEN_PROGRAM_ID_STR}`,
+    });
+  }
+  const tokenProgramId = isCanonicalUsdcMint
+    ? SPL_TOKEN_PROGRAM_ID_STR
+    : (opts.tokenProgramId ?? SPL_TOKEN_PROGRAM_ID_STR);
   const sourceAta = associatedTokenAddress(
     requirement.asset,
     signer.address,
@@ -461,8 +556,8 @@ export async function signX402Payment(
     (options.signer.chain === "evm"
       ? options.signer.chainId !== undefined
         ? normalizeX402Network(String(options.signer.chainId))
-        : "evm"
-      : "solana");
+        : X402_NETWORK_BASE_MAINNET
+      : X402_NETWORK_SOLANA_MAINNET);
 
   const requirement = selectX402Requirement(
     decoded,
@@ -484,7 +579,40 @@ export async function signX402Payment(
     });
   }
 
-  if (isX402EvmNetwork(requirement.network)) {
+  const canonicalNetwork = normalizeX402Network(requirement.network);
+  if (!Object.prototype.hasOwnProperty.call(X402_USDC_ASSETS, canonicalNetwork)) {
+    throw new SwarmClientError({
+      code: "INVALID_RESPONSE",
+      operation,
+      message: `Unsupported x402 payment network "${requirement.network}" (not in canonical X402_USDC_ASSETS)`,
+    });
+  }
+  const typedNetwork = canonicalNetwork as X402CanonicalNetwork;
+  const canonicalAsset = X402_USDC_ASSETS[typedNetwork];
+  const explicitAllowedAssets = options.allowedAssets;
+  const isEvm = isX402EvmNetwork(typedNetwork);
+  const assetAllowed =
+    explicitAllowedAssets && explicitAllowedAssets.length > 0
+      ? isEvm
+        ? explicitAllowedAssets.some(
+            (a) => a.toLowerCase() === requirement.asset.toLowerCase(),
+          )
+        : explicitAllowedAssets.some((a) => a === requirement.asset)
+      : isEvm
+        ? requirement.asset.toLowerCase() === canonicalAsset.toLowerCase()
+        : requirement.asset === canonicalAsset;
+  if (!assetAllowed) {
+    throw new SwarmClientError({
+      code: "TRANSACTION_MISMATCH",
+      operation,
+      message: `Refusing to sign x402 payment for non-canonical asset "${requirement.asset}" on ${typedNetwork} (expected ${canonicalAsset})`,
+    });
+  }
+
+  if (
+    typedNetwork === X402_NETWORK_BASE_MAINNET ||
+    typedNetwork === X402_NETWORK_BASE_SEPOLIA
+  ) {
     if (options.signer.chain !== "evm") {
       throw new SwarmClientError({
         code: "INVALID_ARGUMENT",
@@ -495,6 +623,7 @@ export async function signX402Payment(
     return signBaseEip3009Payment(
       decoded,
       requirement,
+      typedNetwork,
       amountMicroUsdc,
       options.signer,
       options,
@@ -502,7 +631,10 @@ export async function signX402Payment(
     );
   }
 
-  if (isX402SolanaNetwork(requirement.network)) {
+  if (
+    typedNetwork === X402_NETWORK_SOLANA_MAINNET ||
+    typedNetwork === X402_NETWORK_SOLANA_DEVNET
+  ) {
     if (options.signer.chain !== "solana") {
       throw new SwarmClientError({
         code: "INVALID_ARGUMENT",
@@ -513,6 +645,7 @@ export async function signX402Payment(
     return signSolanaTransferCheckedPayment(
       decoded,
       requirement,
+      typedNetwork,
       amountMicroUsdc,
       options.signer,
       options,

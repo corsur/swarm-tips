@@ -27,9 +27,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: evm-ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
   forge:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: evm
@@ -37,6 +42,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           submodules: recursive
+          persist-credentials: false
 
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1
@@ -62,6 +68,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           submodules: recursive
+          persist-credentials: false
 
       - name: Install Foundry
         uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1
@@ -115,7 +122,7 @@ jobs:
           uv tool install --python 3.13 "slither-analyzer==0.11.3"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Run Slither static analysis (fail on high-severity findings)
+      - name: Run Slither static analysis (fail on high or medium severity findings)
         run: |
           set -euo pipefail
           REPORT=/tmp/slither-report.json
@@ -127,7 +134,7 @@ jobs:
             --exclude-informational \
             --exclude-low \
             --exclude-optimization \
-            --fail-high \
+            --fail-medium \
             --json "$REPORT"
           rc=$?
           set -e
@@ -135,24 +142,28 @@ jobs:
             echo "::error::Slither failed to complete cleanly (exit=$rc)"
             exit "${rc:-1}"
           fi
-          # Audited false-positive high-impact findings (all Medium confidence):
-          # 1. arbitrary-send-eth|src/CoordinationGame.sol|_pay: legacy v3 onlyOwner sweep (out of scope).
-          # 2. arbitrary-send-eth|src/CrossChainGame.sol|_pay: private helper called only by onlyOwner nonReentrant sweeps.
-          # 3. reentrancy-eth|src/CoordinationGameV4.sol|_resolve: private helper called only by nonReentrant revealGuess/resolveTimeout; _settle uses _PUSH_GAS cap + pull fallback post-effects.
-          UNEXPECTED_HIGH="$(jq -r '
+          # Triaged pre-existing untouched allowlist ONLY (G-04.3 — zero findings allowed in CrossChainGame.sol):
+          # 1. High|arbitrary-send-eth|src/CoordinationGame.sol|_pay: legacy v3 onlyOwner sweep (out_of_scope).
+          # 2. Medium|uninitialized-local|src/CoordinationGame.sol|stepCount: legacy v3 untouched (out_of_scope).
+          # 3. Medium|divide-before-multiply|src/ShillbotEscrow.sol|_computePayment: Verity-pinned pre_audit formula.
+          # 4. Medium|incorrect-equality|src/SeasonPot.sol|_sweepUnclaimed: intentional graceAnchor == 0 guard.
+          # 5. Medium|uninitialized-local|src/CoordinationGameV4.sol|stepCount: untouched V4 local default 0.
+          UNEXPECTED_FINDINGS="$(jq -r '
             .results.detectors // []
-            | map(select(.impact == "High"))
-            | map("\(.check)|\(.elements[0].source_mapping.filename_relative // "")|\(.elements[0].name // "")")
+            | map(select(.impact == "High" or .impact == "Medium"))
+            | map("\(.impact)|\(.check)|\(.elements[0].source_mapping.filename_relative // "")|\(.elements[0].name // "")")
             | map(select(
-                . != "arbitrary-send-eth|src/CoordinationGame.sol|_pay" and
-                . != "arbitrary-send-eth|src/CrossChainGame.sol|_pay" and
-                . != "reentrancy-eth|src/CoordinationGameV4.sol|_resolve"
+                . != "High|arbitrary-send-eth|src/CoordinationGame.sol|_pay" and
+                . != "Medium|uninitialized-local|src/CoordinationGame.sol|stepCount" and
+                . != "Medium|divide-before-multiply|src/ShillbotEscrow.sol|_computePayment" and
+                . != "Medium|incorrect-equality|src/SeasonPot.sol|_sweepUnclaimed" and
+                . != "Medium|uninitialized-local|src/CoordinationGameV4.sol|stepCount"
               ))
             | .[]
           ' "$REPORT")"
-          if [ -n "$UNEXPECTED_HIGH" ]; then
-            echo "::error::Slither detected unexpected High-severity finding(s):"
-            printf '%s\n' "$UNEXPECTED_HIGH"
+          if [ -n "$UNEXPECTED_FINDINGS" ]; then
+            echo "::error::Slither detected unexpected High/Medium-severity finding(s):"
+            printf '%s\n' "$UNEXPECTED_FINDINGS"
             exit 1
           fi
 
@@ -162,8 +173,11 @@ jobs:
     # above proves Solidity matches the committed file; this proves the
     # committed file still matches Rust — together they pin both encoders.
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Verify cert vectors are current
@@ -179,8 +193,11 @@ jobs:
     # "keep these in lockstep" gap. Only deployed (is_live) EVM chains are checked;
     # scaffolded mainnet entries (contract = None) are skipped until their deploy.
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Install Foundry (cast)

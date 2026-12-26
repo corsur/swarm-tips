@@ -1504,6 +1504,7 @@ export interface BountyScopeComponent {
   eigentrust_scope?: string;
   networks?: string[];
   paths: string[];
+  excluded_paths?: string[];
   notes?: string;
 }
 
@@ -1603,6 +1604,11 @@ function findComponentsByPath(
   if (!norm) return [];
   const matches: BountyScopeComponent[] = [];
   for (const comp of components) {
+    const excluded = (comp.excluded_paths ?? []).some((exclPath) => {
+      const normExcl = normalizeRepoPath(exclPath);
+      return norm === normExcl || norm.startsWith(`${normExcl}/`);
+    });
+    if (excluded) continue;
     for (const compPath of comp.paths) {
       const normComp = normalizeRepoPath(compPath);
       if (

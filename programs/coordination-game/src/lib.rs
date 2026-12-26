@@ -47,6 +47,14 @@ pub mod coordination_game {
         )
     }
 
+    pub fn propose_authority(ctx: Context<ProposeAuthority>, new_authority: Pubkey) -> Result<()> {
+        instructions::update_config::propose_authority(ctx, new_authority)
+    }
+
+    pub fn accept_authority(ctx: Context<AcceptAuthority>) -> Result<()> {
+        instructions::update_config::accept_authority(ctx)
+    }
+
     /// One-shot realloc of the singleton GlobalConfig to carry `stake_lamports`.
     /// Run once per network; idempotent thereafter.
     pub fn migrate_global_config(ctx: Context<MigrateGlobalConfig>) -> Result<()> {
@@ -200,12 +208,46 @@ pub mod coordination_game {
         )
     }
 
+    pub fn update_xpool_config(
+        ctx: Context<UpdateXPoolConfig>,
+        operator: Pubkey,
+        operator_signer: [u8; 20],
+        max_tranche_lamports: u64,
+        max_claim_window_secs: u32,
+        skew_margin_secs: u32,
+    ) -> Result<()> {
+        instructions::xchain::update_xpool_config(
+            ctx,
+            operator,
+            operator_signer,
+            max_tranche_lamports,
+            max_claim_window_secs,
+            skew_margin_secs,
+        )
+    }
+
+    pub fn init_xpool_shortfall(ctx: Context<InitXPoolShortfall>) -> Result<()> {
+        instructions::xchain::init_xpool_shortfall(ctx)
+    }
+
+    pub fn init_xmatch_shortfall(ctx: Context<InitXMatchShortfall>) -> Result<()> {
+        instructions::xchain::init_xmatch_shortfall(ctx)
+    }
+
     pub fn xpool_deposit(ctx: Context<XPoolDeposit>, amount: u64) -> Result<()> {
         instructions::xchain::xpool_deposit(ctx, amount)
     }
 
     pub fn xpool_withdraw(ctx: Context<XPoolWithdraw>, amount: u64) -> Result<()> {
         instructions::xchain::xpool_withdraw(ctx, amount)
+    }
+
+    pub fn claim_xshortfall(ctx: Context<ClaimXShortfall>) -> Result<()> {
+        instructions::xchain::claim_xshortfall(ctx)
+    }
+
+    pub fn close_xmatch_shortfall(ctx: Context<CloseXMatchShortfall>) -> Result<()> {
+        instructions::xchain::close_xmatch_shortfall(ctx)
     }
 
     pub fn initialize_xpool_daily_window(
@@ -234,8 +276,8 @@ pub mod coordination_game {
         instructions::xchain::create_xmatch(ctx, match_id, args)
     }
 
-    pub fn lock_xtranche(
-        ctx: Context<LockXTranche>,
+    pub fn lock_xtranche<'info>(
+        ctx: Context<'_, '_, '_, 'info, LockXTranche<'info>>,
         cert: cert::MatchLiveCertArg,
         operator_sig: [u8; 65],
     ) -> Result<()> {

@@ -52,6 +52,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          persist-credentials: false
       # Diff against the last fully successful push run (scripts/deploy-base-sha.sh).
       - name: Diff base
         id: base
@@ -72,6 +73,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
@@ -148,6 +151,8 @@ jobs:
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
@@ -213,16 +218,16 @@ jobs:
         run: rm -rf ~/.config/solana target/deploy/extension_registry-keypair.json
 
   deploy-mainnet:
-    # Automatic on push after devnet succeeds (allowlisted), plus dispatch on main.
-    # Premium RPC from GCP Secret Manager; fails loud, never the public RPC.
+    # G-02 / P1-39: Manual `workflow_dispatch` (target=mainnet) ONLY on
+    # `refs/heads/main`, gated on `needs: test`, `.github/mainnet-auto-deploy.yml`,
+    # and `scripts/check-mainnet-bounty-scope.sh extension-programs-solana`
+    # (blocked while `pre_audit` until blind audit + founder promotion to `in_scope`).
     if: >-
       always() &&
       github.ref == 'refs/heads/main' &&
       needs.test.result == 'success' &&
-      ((github.event_name == 'push' &&
-        needs.changes.outputs.program == 'true' &&
-        needs.deploy-devnet.result == 'success') ||
-       (github.event_name == 'workflow_dispatch' && inputs.target == 'mainnet'))
+      github.event_name == 'workflow_dispatch' &&
+      inputs.target == 'mainnet'
     environment: mainnet
     needs: [test, changes, deploy-devnet]
     runs-on: ubuntu-latest
@@ -235,9 +240,15 @@ jobs:
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - name: Mainnet allowlist guard
         run: bash scripts/check-mainnet-allowlist.sh H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Mainnet bounty-scope gate
+        run: bash scripts/check-mainnet-bounty-scope.sh extension-programs-solana
 
       - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:

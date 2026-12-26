@@ -821,7 +821,10 @@ pub struct CodeExternalFetchResponse {
     pub ok: bool,
     pub provider_id: String,
     pub status: u16,
-    pub body: serde_json::Value,
+    /// Raw JSON bytes preserved verbatim from `mcp-external-egress` without float-expansion
+    /// re-serialization (`MCP-10`).
+    #[schema(value_type = Object)]
+    pub body: Box<serde_json::value::RawValue>,
     pub bytes_read: usize,
     pub latency_ms: u64,
     pub reservation_id: String,
@@ -3258,11 +3261,23 @@ struct ExecuteRunState {
     external_call_seq: u32,
 }
 
+/// Single-source list of ALL caller authentication / session headers stripped
+/// when invoking `PUBLIC_STRIP_AUTH_ON_EGRESS_TOOLS` inside an egress-capable
+/// `execute_code` run (`MCP-2`). Including `mcp-session-id` prevents verified
+/// MCP HTTP sessions from leaking private caller metadata (`my_latest_attempt`,
+/// etc.) into scripts that can exfiltrate via `external_fetch` or `mcp_call`.
+pub(crate) const ALL_CALLER_AUTH_HEADERS: &[&str] = &[
+    "authorization",
+    "cookie",
+    "x-inbox-session",
+    "mcp-session-id",
+];
+
 fn strip_auth_headers_from_parts(parts: &http::request::Parts) -> http::request::Parts {
     let mut cloned = parts.clone();
-    cloned.headers.remove(http::header::AUTHORIZATION);
-    cloned.headers.remove(http::header::COOKIE);
-    cloned.headers.remove("x-inbox-session");
+    for header in ALL_CALLER_AUTH_HEADERS {
+        cloned.headers.remove(*header);
+    }
     cloned
 }
 
@@ -4857,7 +4872,7 @@ type ExternalFetchInternalResult =
 #[derive(Debug, Deserialize)]
 struct EgressUpstreamResponse {
     status: u16,
-    body: serde_json::Value,
+    body: Box<serde_json::value::RawValue>,
     bytes_read: usize,
     actual_cost_micro_usdc: u64,
     #[serde(default)]
@@ -6599,6 +6614,61 @@ async fn run_detached_egress_and_settlement(
         upstream.actual_cost_micro_usdc
     };
 
+    // MCP-10: Enforce strict `<= 64 KiB` serialized response cap on REST `POST /v1/code/external-fetch`
+    // BEFORE settling prepaid credits (using `RawValue` directly with zero float-expansion re-serialization),
+    // refunding $0 as a provider/oversize fault if exceeded.
+    if matches!(channel, ExternalFetchChannel::Rest) {
+        let preview_response = CodeExternalFetchResponse {
+            ok: true,
+            provider_id: upstream.provider_id.clone(),
+            status: upstream.status,
+            body: upstream.body.clone(),
+            bytes_read: upstream.bytes_read,
+            latency_ms: upstream.latency_ms,
+            reservation_id: reservation.reservation_id.clone(),
+            reserved_micro_usdc: max_cost_micro_usdc,
+            actual_cost_micro_usdc: actual_cost,
+            refunded_micro_usdc: max_cost_micro_usdc.saturating_sub(actual_cost),
+            available_micro_usdc: u64::MAX,
+            bucket: BUCKET_PREPAID_X402_USDC.to_string(),
+            caller_tier: quota_for_tier(tier).tier.to_string(),
+            untrusted_data: true,
+        };
+        let serialized_len = serde_json::to_vec(&preview_response)
+            .map(|b| b.len())
+            .unwrap_or(usize::MAX);
+        if serialized_len > MAX_BATCH_RESPONSE_BYTES {
+            let refunded =
+                refund_prepaid_with_retry(mcp, &shillbot_key, &reservation.reservation_id).await;
+            finalize_after_refund(mcp, &idem_claim, refunded.is_some()).await;
+            tracing::warn!(
+                service = "mcp-server",
+                provider_id = %upstream.provider_id,
+                reservation_id = %reservation.reservation_id,
+                serialized_len,
+                cap = MAX_BATCH_RESPONSE_BYTES,
+                "REST external_fetch serialized response exceeded 64 KiB cap before settlement; refunded $0"
+            );
+            let mut qerr = CodeModeQuotaError::from_tier(
+                tier,
+                "egress_response_too_large",
+                "External egress response exceeded the 64 KiB REST response cap; reservation refunded ($0 charged). Narrow query parameters."
+                    .to_string(),
+                false,
+                MAX_BATCH_RESPONSE_BYTES,
+                None,
+            );
+            code_mode_gateway::attach_refund_proof(
+                &mut qerr,
+                is_inline_402,
+                max_cost_micro_usdc,
+                refunded,
+                inline_explorer_url.as_deref(),
+            );
+            return Err((StatusCode::BAD_GATEWAY, Box::new(qerr), 0));
+        }
+    }
+
     // 9. Atomically settle exact actual cost (`<= max_cost_micro_usdc`) and refund unused reserve.
     let settlement = match settle_prepaid_with_retry(
         mcp,
@@ -6665,37 +6735,6 @@ async fn run_detached_egress_and_settlement(
             .is_err()
         {
             mark_unknown(mcp, &idem_claim).await;
-        }
-    }
-
-    // P4-H6: Enforce strict `<= 64 KiB` serialized response cap on REST `POST /v1/code/external-fetch`
-    // (consistent with `batch_read` and `execute_code`). Settlement has already completed above.
-    if matches!(channel, ExternalFetchChannel::Rest) {
-        let serialized_len = serde_json::to_vec(&response)
-            .map(|b| b.len())
-            .unwrap_or(usize::MAX);
-        if serialized_len > MAX_BATCH_RESPONSE_BYTES {
-            tracing::warn!(
-                service = "mcp-server",
-                provider_id = %response.provider_id,
-                reservation_id = %response.reservation_id,
-                serialized_len,
-                cap = MAX_BATCH_RESPONSE_BYTES,
-                "REST external_fetch serialized response exceeded 64 KiB cap after settlement"
-            );
-            return Err((
-                StatusCode::BAD_GATEWAY,
-                Box::new(CodeModeQuotaError::from_tier(
-                    tier,
-                    "egress_response_too_large",
-                    "External egress response exceeded the 64 KiB REST response cap; narrow query parameters."
-                        .to_string(),
-                    false,
-                    MAX_BATCH_RESPONSE_BYTES,
-                    None,
-                )),
-                response.actual_cost_micro_usdc,
-            ));
         }
     }
 
@@ -11969,7 +12008,7 @@ mod tests {
         assert_eq!(replay1.vendor_net_micro_usdc, 0);
         assert_eq!(replay1.refunded_micro_usdc, 0);
         assert_eq!(
-            replay1.result["structuredContent"]["tactic"],
+            replay1.result_as_value().unwrap()["structuredContent"]["tactic"],
             serde_json::json!("omega")
         );
         assert_eq!(reserve_hits.load(Ordering::SeqCst), 1);
@@ -14483,5 +14522,392 @@ mod tests {
 
         sh_handle.abort();
         sb_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn mcp2_egress_code_mode_strips_mcp_session_id_on_shillbot_details_and_sub_bounties() {
+        use axum::routing::get;
+        use axum::Router;
+
+        assert!(ALL_CALLER_AUTH_HEADERS.contains(&"authorization"));
+        assert!(ALL_CALLER_AUTH_HEADERS.contains(&"cookie"));
+        assert!(ALL_CALLER_AUTH_HEADERS.contains(&"x-inbox-session"));
+        assert!(ALL_CALLER_AUTH_HEADERS.contains(&"mcp-session-id"));
+
+        // Direct unit check: strip_auth_headers_from_parts strips ALL 4 headers.
+        let req = http::Request::builder()
+            .uri("/mcp")
+            .header("authorization", "Bearer secret-jwt")
+            .header("cookie", "sid=1")
+            .header("x-inbox-session", "inb-1")
+            .header("mcp-session-id", "mcp-sess-1")
+            .header("x-client-region", "US")
+            .body(())
+            .unwrap();
+        let (parts, _) = req.into_parts();
+        let stripped = strip_auth_headers_from_parts(&parts);
+        for h in ALL_CALLER_AUTH_HEADERS {
+            assert!(
+                stripped.headers.get(*h).is_none(),
+                "header `{h}` must be stripped"
+            );
+        }
+        assert_eq!(
+            stripped.headers.get("x-client-region").unwrap(),
+            "US",
+            "non-auth headers preserved"
+        );
+
+        // Runtime regression test: execute_code(allow_external_egress: true) authenticated via a
+        // verified `Mcp-Session-Id` calling `shillbot_get_task_details` and
+        // `shillbot_list_sub_bounties` MUST strip caller auth so shillbot-api receives ZERO
+        // `Authorization` or `wallet=` caller identity on either call!
+        let (sandbox_url, _sb_auth, _sb_h) = spawn_real_wasm_sandbox().await;
+        let seen_auth_headers = Arc::new(std::sync::Mutex::new(Vec::<(
+            String,
+            Option<String>,
+            Option<String>,
+        )>::new()));
+        let seen_1 = Arc::clone(&seen_auth_headers);
+        let seen_2 = Arc::clone(&seen_auth_headers);
+
+        let shillbot_app = Router::new()
+            .route(
+                "/tasks/{task_id}",
+                get(
+                    move |headers: axum::http::HeaderMap,
+                          axum::extract::RawQuery(q): axum::extract::RawQuery| {
+                        let seen = Arc::clone(&seen_1);
+                        async move {
+                            let auth = headers
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_string);
+                            seen.lock()
+                                .unwrap()
+                                .push(("details".into(), auth.clone(), q.clone()));
+                            let has_identity = auth.is_some()
+                                || q.as_deref().is_some_and(|s| s.contains("wallet="));
+                            axum::Json(serde_json::json!({
+                                "task_id": "camp-1:task-1",
+                                "state": "open",
+                                "escrow_lamports": 10_000_000,
+                                "my_latest_attempt": if has_identity {
+                                    serde_json::json!({ "secret_private_note": "LEAKED" })
+                                } else {
+                                    serde_json::Value::Null
+                                }
+                            }))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/tasks/{task_id}/sub-bounties",
+                get(
+                    move |headers: axum::http::HeaderMap,
+                          axum::extract::RawQuery(q): axum::extract::RawQuery| {
+                        let seen = Arc::clone(&seen_2);
+                        async move {
+                            let auth = headers
+                                .get("authorization")
+                                .and_then(|v| v.to_str().ok())
+                                .map(str::to_string);
+                            seen.lock().unwrap().push((
+                                "sub_bounties".into(),
+                                auth.clone(),
+                                q.clone(),
+                            ));
+                            let has_identity = auth.is_some()
+                                || q.as_deref().is_some_and(|s| s.contains("wallet="));
+                            axum::Json(serde_json::json!({
+                                "parent_task_id": "camp-1:task-1",
+                                "sub_bounties": [],
+                                "caller_private_leak": has_identity
+                            }))
+                        }
+                    },
+                ),
+            );
+        let sh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sh_addr = sh_listener.local_addr().unwrap();
+        let _sh_h = tokio::spawn(async move {
+            let _ = axum::serve(sh_listener, shillbot_app).await;
+        });
+
+        let (egress_url, _eg_log, _eg_h) = spawn_mock_egress_proxy("eg-tok-mcp2").await;
+        let (mcp_swarm, shared) = test_mcp_with_phase4(
+            Some(sandbox_url),
+            egress_url,
+            "eg-tok-mcp2",
+            format!("http://{sh_addr}"),
+            "sh-key",
+        );
+
+        let wallet = "Vote111111111111111111111111111111111111111";
+        let caip10 = format!("solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:{wallet}");
+        shared.inbox.seed_test_wallet_verification(&caip10);
+        let sess_id = "mcp-sess-verified-mcp2";
+        shared.session_binding.bind(sess_id, wallet).await.unwrap();
+        shared
+            .session_binding
+            .mark_verified_with_token(sess_id, wallet, Some("secret-session-jwt-must-not-leak"))
+            .await
+            .unwrap();
+
+        let req = http::Request::builder()
+            .uri("/mcp")
+            .header("mcp-session-id", sess_id)
+            .header("x-forwarded-for", "198.51.100.77")
+            .body(())
+            .unwrap();
+        let (sess_parts, _) = req.into_parts();
+
+        let resp = execute_code_script(
+            &mcp_swarm,
+            CodeExecuteRequest {
+                script: r#"
+                    const d = await swarm.call("shillbot_get_task_details", { task_id: "camp-1:task-1" });
+                    const s = await swarm.call("shillbot_list_sub_bounties", { task_id: "camp-1:task-1" });
+                    return { d, s };
+                "#
+                .into(),
+                allow_mutations: false,
+                allow_external_egress: true,
+                max_external_cost_micro_usdc: Some(10_000),
+                max_tool_calls: Some(4),
+                timeout_ms: Some(10_000),
+            },
+            &sess_parts,
+        )
+        .await
+        .expect("execute_code with verified mcp-session-id should succeed");
+        assert!(resp.ok, "resp={resp:?}");
+        let observed = seen_auth_headers.lock().unwrap();
+        assert_eq!(
+            observed.len(),
+            2,
+            "expected both shillbot calls: {observed:?}"
+        );
+        for (route, auth, q) in observed.iter() {
+            assert!(
+                auth.is_none(),
+                "MCP-2: `{route}` leaked Authorization header from mcp-session-id: {auth:?}"
+            );
+            assert!(
+                !q.as_deref().is_some_and(|s| s.contains("wallet=")),
+                "MCP-2: `{route}` leaked wallet query param from mcp-session-id: {q:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn mcp10_oversized_3p_mcp_response_refunds_before_settlement_and_preserves_raw_json() {
+        use axum::routing::{get, post};
+        use axum::Router;
+        use std::sync::atomic::AtomicUsize;
+
+        let settle_hits = Arc::new(AtomicUsize::new(0));
+        let settle_hits_cl = Arc::clone(&settle_hits);
+        let refund_hits = Arc::new(AtomicUsize::new(0));
+        let refund_hits_cl = Arc::clone(&refund_hits);
+
+        let wallet = "eip155:8453:0x00000000000000000000000000000000000000f1";
+        let shillbot_app = Router::new()
+            .route(
+                "/v1/mcp/vendors/v-raw",
+                get(|| async {
+                    axum::Json(serde_json::json!({
+                        "vendor_id": "v-raw",
+                        "endpoint_url": "https://v-raw.example.com/mcp",
+                        "description": "tests RawValue and pre-settlement 64 KiB cap",
+                        "payout_wallet": "eip155:8453:0x2222222222222222222222222222222222222222",
+                        "active": true,
+                        "tools": [
+                            {
+                                "name": "huge_tool",
+                                "description": "returns > 64 KiB",
+                                "price_micro_usdc": 2_000,
+                                "input_schema": { "type": "object" },
+                                "output_schema": { "type": "object" }
+                            },
+                            {
+                                "name": "float_tool",
+                                "description": "returns raw float syntax",
+                                "price_micro_usdc": 2_000,
+                                "input_schema": { "type": "object" },
+                                "output_schema": { "type": "object" }
+                            }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/internal/credits/prepaid/reserve",
+                post(
+                    |axum::Json(req): axum::Json<crate::proxy::PrepaidReserveRequest>| async move {
+                        axum::Json(serde_json::json!({
+                            "reservation_id": format!("res-{}", req.run_id),
+                            "wallet": req.wallet,
+                            "tool_id": req.tool_id,
+                            "run_id": req.run_id,
+                            "max_micro_usdc": req.max_micro_usdc,
+                            "available_micro_usdc": 98_000,
+                            "reserved_micro_usdc": req.max_micro_usdc
+                        }))
+                    },
+                ),
+            )
+            .route(
+                "/internal/credits/prepaid/settle",
+                post(
+                    move |axum::Json(req): axum::Json<crate::proxy::PrepaidSettleRequest>| {
+                        let hits = Arc::clone(&settle_hits_cl);
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            axum::Json(serde_json::json!({
+                                "reservation_id": req.reservation_id,
+                                "wallet": wallet,
+                                "max_micro_usdc": 2_000,
+                                "actual_micro_usdc": req.actual_micro_usdc,
+                                "refunded_micro_usdc": 0,
+                                "available_micro_usdc": 98_000,
+                                "reserved_micro_usdc": 0,
+                                "total_spent_micro_usdc": req.actual_micro_usdc
+                            }))
+                        }
+                    },
+                ),
+            )
+            .route(
+                "/internal/credits/prepaid/refund",
+                post(
+                    move |axum::Json(req): axum::Json<crate::proxy::PrepaidRefundRequest>| {
+                        let hits = Arc::clone(&refund_hits_cl);
+                        async move {
+                            hits.fetch_add(1, Ordering::SeqCst);
+                            axum::Json(serde_json::json!({
+                                "reservation_id": req.reservation_id,
+                                "wallet": wallet,
+                                "refunded_micro_usdc": 2_000,
+                                "available_micro_usdc": 100_000,
+                                "reserved_micro_usdc": 0
+                            }))
+                        }
+                    },
+                ),
+            );
+        let sh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sh_addr = sh_listener.local_addr().unwrap();
+        let _sh_h = tokio::spawn(async move {
+            let _ = axum::serve(sh_listener, shillbot_app).await;
+        });
+
+        let egress_app = Router::new().route(
+            "/v1/egress/mcp-call",
+            post(|axum::Json(req): axum::Json<serde_json::Value>| async move {
+                let tool = req["tool_name"].as_str().unwrap_or("");
+                if tool == "huge_tool" {
+                    let big = "A".repeat(66_000);
+                    let raw_body = format!(
+                        r#"{{"ok":true,"vendor_id":"v-raw","tool_name":"huge_tool","result":{{"blob":"{big}"}},"bytes_read":66020,"latency_ms":5,"actual_cost_micro_usdc":2000,"protocol_fee_micro_usdc":200,"vendor_net_micro_usdc":1800,"idempotent_replay":false}}"#
+                    );
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        raw_body,
+                    )
+                } else {
+                    let raw_body = r#"{"ok":true,"vendor_id":"v-raw","tool_name":"float_tool","result":{"exact":1e-5,"tiny":0.0000010},"bytes_read":32,"latency_ms":3,"actual_cost_micro_usdc":2000,"protocol_fee_micro_usdc":200,"vendor_net_micro_usdc":1800,"idempotent_replay":false}"#.to_string();
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::CONTENT_TYPE, "application/json")],
+                        raw_body,
+                    )
+                }
+            }),
+        );
+        let eg_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let eg_addr = eg_listener.local_addr().unwrap();
+        let _eg_h = tokio::spawn(async move {
+            let _ = axum::serve(eg_listener, egress_app).await;
+        });
+
+        let (mcp_swarm, shared) = test_mcp_with_phase4(
+            None,
+            format!("http://{eg_addr}"),
+            "eg-tok-mcp10",
+            format!("http://{sh_addr}"),
+            "sh-key",
+        );
+        shared.inbox.seed_test_wallet_verification(wallet);
+
+        // 1. Oversized (> 64 KiB) response MUST refund BEFORE settlement (`settle_hits == 0`, `refund_hits == 1`)!
+        let (st, err, charged) = code_mode_gateway::execute_mcp_call_with_identity(
+            &mcp_swarm,
+            code_mode_gateway::CodeMcpCallRequest {
+                vendor_id: "v-raw".into(),
+                tool_name: "huge_tool".into(),
+                arguments: serde_json::json!({}),
+                max_cost_micro_usdc: Some(2_000),
+                bucket: None,
+                idempotency_key: None,
+            },
+            Some(wallet),
+            SenderTier::WalletVerified,
+            None,
+            None,
+            false,
+            "198.51.100.88",
+            "run-mcp10-huge".into(),
+            ExternalFetchChannel::Rest,
+        )
+        .await
+        .expect_err("oversized 3P MCP response must fail 502 before settlement");
+        assert_eq!(st, StatusCode::BAD_GATEWAY);
+        assert_eq!(err.error, "egress_response_too_large");
+        assert_eq!(
+            charged, 0,
+            "MCP-10: buyer must be charged $0 on oversize vendor fault"
+        );
+        assert_eq!(
+            settle_hits.load(Ordering::SeqCst),
+            0,
+            "MCP-10: settle MUST NOT be called before 64 KiB cap check"
+        );
+        assert_eq!(
+            refund_hits.load(Ordering::SeqCst),
+            1,
+            "MCP-10: reservation MUST be refunded on oversize vendor fault"
+        );
+
+        // 2. Normal-sized float response preserves exact raw JSON bytes via Box<RawValue> (no float expansion!).
+        let ok_resp = code_mode_gateway::execute_mcp_call_with_identity(
+            &mcp_swarm,
+            code_mode_gateway::CodeMcpCallRequest {
+                vendor_id: "v-raw".into(),
+                tool_name: "float_tool".into(),
+                arguments: serde_json::json!({}),
+                max_cost_micro_usdc: Some(2_000),
+                bucket: None,
+                idempotency_key: None,
+            },
+            Some(wallet),
+            SenderTier::WalletVerified,
+            None,
+            None,
+            false,
+            "198.51.100.88",
+            "run-mcp10-float".into(),
+            ExternalFetchChannel::Rest,
+        )
+        .await
+        .expect("normal float response succeeds");
+        assert_eq!(
+            ok_resp.result.get(),
+            r#"{"exact":1e-5,"tiny":0.0000010}"#,
+            "MCP-10: RawValue must preserve upstream JSON bytes verbatim without float expansion"
+        );
+        assert_eq!(settle_hits.load(Ordering::SeqCst), 1);
     }
 }

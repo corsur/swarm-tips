@@ -31,6 +31,12 @@ fn network_query_suffix(network: Option<&str>) -> String {
 }
 
 const MAX_ERROR_BODY_BYTES: usize = 65_536;
+/// Fail-closed maximum response size for `GET /v1/mcp/vendors` catalog pages (2 MiB, `MCP-1`).
+const MAX_VENDOR_CATALOG_BYTES: usize = 2 * 1024 * 1024;
+/// Fail-closed maximum response size for single-vendor point lookup `GET /v1/mcp/vendors/{id}` (`MCP-1`).
+const MAX_VENDOR_ENTRY_BYTES: usize = 256 * 1024;
+/// Maximum pages walked when collecting the full 3P vendor catalog.
+const MAX_VENDOR_CATALOG_PAGES: usize = 20;
 
 /// Classify an upstream HTTP client error embedded in an orchestrator or
 /// game-api error message (`"status 404 Not Found: ..."`, `"status 403: ..."`,
@@ -1935,9 +1941,122 @@ impl OrchestratorProxy {
         })
     }
 
-    /// Fetch active registered 3P Streamable HTTP MCP vendors (`GET /v1/mcp/vendors`).
-    pub async fn list_mcp_vendors(&self) -> Result<McpVendorListResponse, PrepaidApiError> {
-        let url = format!("{}/v1/mcp/vendors", self.base_url);
+    /// Point-lookup a single registered 3P Streamable HTTP MCP vendor
+    /// (`GET /v1/mcp/vendors/{vendor_id}`) with a fail-closed bounded reader (`MCP-1`).
+    ///
+    /// Returns:
+    /// - `Ok(Some(vendor))` on HTTP 200.
+    /// - `Ok(None)` when the backend explicitly reports vendor not found (`404` with JSON `error`).
+    /// - `Err(PrepaidApiError { code: "vendor_point_lookup_unsupported", .. })` when an older
+    ///   upstream or legacy test mock does not mount the point-lookup route (`404` without JSON
+    ///   error, `405`, or `501`).
+    pub async fn get_mcp_vendor(
+        &self,
+        vendor_id: &str,
+    ) -> Result<Option<McpVendorPublicEntry>, PrepaidApiError> {
+        let trimmed = vendor_id.trim();
+        if trimmed.is_empty() {
+            return Ok(None);
+        }
+        let encoded = urlencoding::encode(trimmed);
+        let url = format!("{}/v1/mcp/vendors/{encoded}", self.base_url);
+        let response = self
+            .client
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| PrepaidApiError {
+                status: 502,
+                code: "mcp_vendor_unreachable".to_string(),
+                message: format!("3P MCP vendor lookup unreachable: {e}"),
+                retryable: true,
+            })?;
+        let status = response.status();
+        let bytes = crate::read_response_bytes_capped(response, MAX_VENDOR_ENTRY_BYTES)
+            .await
+            .map_err(|e| PrepaidApiError {
+                status: 502,
+                code: "mcp_vendor_response_too_large".to_string(),
+                message: format!("3P MCP vendor lookup exceeded fail-closed byte cap: {e}"),
+                retryable: false,
+            })?;
+        if status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+            || status == reqwest::StatusCode::NOT_IMPLEMENTED
+        {
+            return Err(PrepaidApiError {
+                status: status.as_u16(),
+                code: "vendor_point_lookup_unsupported".to_string(),
+                message: "3P MCP vendor point-lookup endpoint not supported upstream.".to_string(),
+                retryable: false,
+            });
+        }
+        if status == reqwest::StatusCode::NOT_FOUND {
+            let has_structured_error = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|v| {
+                    v.get("error")
+                        .and_then(|e| e.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|_| true)
+                })
+                .unwrap_or(false);
+            if has_structured_error {
+                return Ok(None);
+            }
+            return Err(PrepaidApiError {
+                status: 404,
+                code: "vendor_point_lookup_unsupported".to_string(),
+                message: "3P MCP vendor point-lookup route not found upstream.".to_string(),
+                retryable: false,
+            });
+        }
+        if !status.is_success() {
+            return Err(PrepaidApiError {
+                status: status.as_u16(),
+                code: "mcp_vendor_unavailable".to_string(),
+                message: "Unable to load 3P MCP vendor metadata.".to_string(),
+                retryable: status.is_server_error() || status.as_u16() == 429,
+            });
+        }
+        if let Ok(entry) = serde_json::from_slice::<McpVendorPublicEntry>(&bytes) {
+            return Ok(Some(entry));
+        }
+        if let Ok(wrapper) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+            if let Some(vendor_val) = wrapper.get("vendor") {
+                if let Ok(entry) =
+                    serde_json::from_value::<McpVendorPublicEntry>(vendor_val.clone())
+                {
+                    return Ok(Some(entry));
+                }
+            }
+        }
+        Err(PrepaidApiError {
+            status: 502,
+            code: "mcp_vendor_invalid_response".to_string(),
+            message: "3P MCP vendor lookup response was invalid JSON.".to_string(),
+            retryable: false,
+        })
+    }
+
+    /// Fetch a single page of active registered 3P Streamable HTTP MCP vendors
+    /// (`GET /v1/mcp/vendors`) using a fail-closed 2 MiB bounded reader (`MCP-1`).
+    pub async fn list_mcp_vendors_page(
+        &self,
+        cursor: Option<&str>,
+        limit: Option<u32>,
+    ) -> Result<McpVendorListResponse, PrepaidApiError> {
+        let mut url = format!("{}/v1/mcp/vendors", self.base_url);
+        let mut query_parts: Vec<String> = Vec::new();
+        if let Some(c) = cursor.map(str::trim).filter(|s| !s.is_empty()) {
+            query_parts.push(format!("cursor={}", urlencoding::encode(c)));
+        }
+        if let Some(l) = limit.filter(|&v| v > 0) {
+            query_parts.push(format!("limit={l}"));
+        }
+        if !query_parts.is_empty() {
+            url.push('?');
+            url.push_str(&query_parts.join("&"));
+        }
         let response = self
             .client
             .get(&url)
@@ -1950,13 +2069,15 @@ impl OrchestratorProxy {
                 retryable: true,
             })?;
         let status = response.status();
-        let body = api_transport::read_bounded_text(response, MAX_ERROR_BODY_BYTES)
+        let bytes = crate::read_response_bytes_capped(response, MAX_VENDOR_CATALOG_BYTES)
             .await
-            .map_err(|_| PrepaidApiError {
+            .map_err(|e| PrepaidApiError {
                 status: 502,
-                code: "mcp_vendors_read_error".to_string(),
-                message: "3P MCP vendor catalog response unreadable.".to_string(),
-                retryable: true,
+                code: "mcp_vendors_response_too_large".to_string(),
+                message: format!(
+                    "3P MCP vendor catalog exceeded fail-closed {MAX_VENDOR_CATALOG_BYTES}-byte cap: {e}"
+                ),
+                retryable: false,
             })?;
         if !status.is_success() {
             return Err(PrepaidApiError {
@@ -1966,11 +2087,48 @@ impl OrchestratorProxy {
                 retryable: status.is_server_error() || status.as_u16() == 429,
             });
         }
-        serde_json::from_str(&body).map_err(|_| PrepaidApiError {
+        serde_json::from_slice(&bytes).map_err(|_| PrepaidApiError {
             status: 502,
             code: "mcp_vendors_invalid_response".to_string(),
             message: "3P MCP vendor catalog response was invalid JSON.".to_string(),
             retryable: false,
+        })
+    }
+
+    /// Fetch active registered 3P Streamable HTTP MCP vendors (`GET /v1/mcp/vendors`),
+    /// following optional cursor pagination across bounded pages (`MCP-1`).
+    pub async fn list_mcp_vendors(&self) -> Result<McpVendorListResponse, PrepaidApiError> {
+        let mut vendors: Vec<McpVendorPublicEntry> = Vec::new();
+        let mut seen_ids: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut cursor: Option<String> = None;
+        let mut last_next_cursor: Option<String> = None;
+
+        for _ in 0..MAX_VENDOR_CATALOG_PAGES {
+            let page = self.list_mcp_vendors_page(cursor.as_deref(), None).await?;
+            for v in page.vendors {
+                if seen_ids.insert(v.vendor_id.clone()) {
+                    vendors.push(v);
+                }
+            }
+            match page
+                .next_cursor
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            {
+                Some(next) if cursor.as_deref() != Some(next.as_str()) => {
+                    last_next_cursor = Some(next.clone());
+                    cursor = Some(next);
+                }
+                _ => {
+                    last_next_cursor = None;
+                    break;
+                }
+            }
+        }
+
+        Ok(McpVendorListResponse {
+            vendors,
+            next_cursor: last_next_cursor,
         })
     }
 
@@ -2288,6 +2446,8 @@ pub struct McpVendorPublicEntry {
 pub struct McpVendorListResponse {
     #[serde(default)]
     pub vendors: Vec<McpVendorPublicEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
 }
 
 /// Response DTO matching `shillbot-api`'s `SettlementReceipt`.

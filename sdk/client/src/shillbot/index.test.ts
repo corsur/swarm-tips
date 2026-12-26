@@ -296,7 +296,7 @@ describe("transaction construction", () => {
     const built = buildTransaction(verifyRequest);
     expect(() =>
       verifyIntent(built.unsigned_tx, built.transaction_intent)
-    ).toThrow("unexpected Shillbot companion");
+    ).toThrow(/Unknown Shillbot instruction discriminator|unexpected Shillbot companion/i);
     expect(request.action).toBe("claim");
   });
 
@@ -681,7 +681,7 @@ describe("transaction construction", () => {
     ).toThrow(/Unexpected program|forbidden on mainnet/i);
     expect(() =>
       verifyIntent(mainnetInjected.unsigned_tx, mainnetInjected.transaction_intent)
-    ).toThrow(/unexpected companion program|only permitted on devnet/i);
+    ).toThrow(/Unexpected program|forbidden on mainnet|unexpected companion program|only permitted on devnet/i);
 
     // 3. Switchboard injection on verify_task_attested (even on devnet, standalone and with set_payout_to!) MUST reject!
     const attestedWithSb = serialize([

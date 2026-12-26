@@ -6,6 +6,19 @@ export { SwarmClientError, TransactionMismatchError } from "./errors.js";
 export type { SwarmClientErrorCode, SwarmClientErrorOptions } from "./errors.js";
 
 export {
+  DEFAULT_MAX_ERROR_RESPONSE_BYTES,
+  DEFAULT_MAX_HTTP_RESPONSE_BYTES,
+  DEFAULT_UNTRUSTED_MAX_BYTES,
+  DEFAULT_UNTRUSTED_TIMEOUT_MS,
+  readBoundedBytes,
+  readBoundedText,
+  safeFetch,
+  validateSafeExternalHttpsUrl,
+  type SafeFetchOptions,
+  type ValidateExternalUrlOptions,
+} from "./http.js";
+
+export {
   DEFAULT_MAX_NETWORK_FEE_WEI,
   MIN_SELF_PAID_SOLANA_BALANCE_LAMPORTS,
   ONBOARD_ADVANCE_LAMPORTS,
@@ -22,10 +35,13 @@ export {
   type SwarmNetwork,
   type TaskLifecycleStep,
   type X402AutoPayOptions,
+  type X402ChallengePreview,
 } from "./agent.js";
 
 export {
   WalletTokenManager,
+  validateAuthChallengeMessage,
+  validateAuthChallengeNonce,
   type TokenProvider,
   type WalletTokenManagerOptions,
 } from "./auth/token-manager.js";
@@ -315,6 +331,7 @@ export {
 } from "./shorts/index.js";
 
 export {
+  MAX_EIP3009_TIMEOUT_SECS,
   X402_EIP3009_DOMAIN_DEFAULTS,
   X402_NETWORK_BASE_MAINNET,
   X402_NETWORK_BASE_SEPOLIA,

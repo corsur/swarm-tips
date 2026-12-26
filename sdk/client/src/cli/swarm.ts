@@ -874,9 +874,26 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
 
     // Fast zero-network MCP IDE config snippet (`swarm mcp --code --print-config`)
     if (cmd === "mcp" && Boolean(flags.get("--print-config"))) {
+      const rawPrintMaxSpend = getStringFlag(flags, "--max-spend-usdc");
+      if (rawPrintMaxSpend !== undefined) {
+        const { parseUsdcToMicroUsdc } = await import("../x402/parse.js");
+        let parsedPrintSpend: bigint;
+        try {
+          parsedPrintSpend = parseUsdcToMicroUsdc(rawPrintMaxSpend);
+        } catch (err) {
+          throw new CliUsageError(
+            `Invalid --max-spend-usdc "${rawPrintMaxSpend}": ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+        if (parsedPrintSpend > BigInt(Number.MAX_SAFE_INTEGER)) {
+          throw new CliUsageError(
+            `Invalid --max-spend-usdc "${rawPrintMaxSpend}": exceeds maximum safe micro-USDC value (${Number.MAX_SAFE_INTEGER})`,
+          );
+        }
+      }
       const { buildLocalCodeModePrintConfig } = await import("../codemode/mcp-stdio.js");
       const snippet = buildLocalCodeModePrintConfig({
-        maxSpendUsdc: getStringFlag(flags, "--max-spend-usdc"),
+        maxSpendUsdc: rawPrintMaxSpend,
         allowMutations: Boolean(flags.get("--allow-mutations")),
         report: Boolean(flags.get("--report")),
       });
@@ -1077,7 +1094,12 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
 
     // Zero-existing-wallet ephemeral worker bootstrap & Claude Code setup
     if ((cmd === "auth" && sub === "init") || cmd === "claude") {
-      const { SolanaPublicKey } = await import("../solana/primitives.js");
+      const [{ SolanaPublicKey }, { readSecureKeypairFile, writeSecureKeypairFile }, { fromSolanaSecretKey }] =
+        await Promise.all([
+          import("../solana/primitives.js"),
+          import("./keyfile.js"),
+          import("../signer/solana.js"),
+        ]);
       const rawPayout = getStringFlag(flags, "--payout");
       let payoutPubkey: string | undefined;
       if (rawPayout !== undefined) {
@@ -1105,39 +1127,44 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         created: boolean;
       } => {
         if (existsSync(keypairPath) && !force) {
-          const parsed = JSON.parse(readFileSync(keypairPath, "utf8")) as unknown;
-          if (!Array.isArray(parsed) || parsed.length !== 64) {
+          const rawExisting = readSecureKeypairFile(keypairPath);
+          try {
+            const existingSigner = fromSolanaSecretKey(rawExisting);
+            return {
+              keypairPath,
+              wallet: existingSigner.address,
+              created: false,
+            };
+          } catch {
             throw new CliUsageError(
-              `Existing file at ${keypairPath} is not a 64-byte Solana keypair JSON array. Pass --force to overwrite.`,
+              `Existing file at ${keypairPath} is not a valid 64-byte Solana keypair. Pass --force to overwrite.`,
             );
           }
-          const pubBytes = Uint8Array.from((parsed as number[]).slice(32, 64));
-          return {
-            keypairPath,
-            wallet: new SolanaPublicKey(pubBytes).toBase58(),
-            created: false,
-          };
         }
         const { publicKey, privateKey } = generateKeyPairSync("ed25519");
         const pkcs8Der = privateKey.export({ format: "der", type: "pkcs8" }) as Buffer;
         const spkiDer = publicKey.export({ format: "der", type: "spki" }) as Buffer;
-        const seed32 = pkcs8Der.subarray(pkcs8Der.length - 32);
-        const pub32 = spkiDer.subarray(spkiDer.length - 32);
         const keypair64 = new Uint8Array(64);
-        keypair64.set(seed32, 0);
-        keypair64.set(pub32, 32);
-        mkdirSync(dirname(keypairPath), { recursive: true, mode: 0o700 });
-        writeFileSync(keypairPath, `${JSON.stringify(Array.from(keypair64))}\n`, {
-          mode: 0o600,
-        });
+        let walletAddr: string;
         try {
-          chmodSync(keypairPath, 0o600);
-        } catch {
-          // Best-effort on non-POSIX filesystems
+          const seed32 = pkcs8Der.subarray(pkcs8Der.length - 32);
+          const pub32 = spkiDer.subarray(spkiDer.length - 32);
+          keypair64.set(seed32, 0);
+          keypair64.set(pub32, 32);
+          walletAddr = new SolanaPublicKey(pub32).toBase58();
+          const payloadBuf = Buffer.from(`${JSON.stringify(Array.from(keypair64))}\n`, "utf8");
+          try {
+            writeSecureKeypairFile(keypairPath, payloadBuf, { force });
+          } finally {
+            payloadBuf.fill(0);
+          }
+        } finally {
+          pkcs8Der.fill(0);
+          keypair64.fill(0);
         }
         return {
           keypairPath,
-          wallet: new SolanaPublicKey(pub32).toBase58(),
+          wallet: walletAddr,
           created: true,
         };
       };
@@ -1319,6 +1346,11 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
           `Invalid --max-spend-usdc "${rawMaxSpendUsdc}": ${err instanceof Error ? err.message : String(err)}`,
         );
       }
+      if (maxX402SpendMicroUsdc > BigInt(Number.MAX_SAFE_INTEGER)) {
+        throw new CliUsageError(
+          `Invalid --max-spend-usdc "${rawMaxSpendUsdc}": exceeds maximum safe micro-USDC value (${Number.MAX_SAFE_INTEGER})`,
+        );
+      }
     }
 
     const [{ loadSignerFromCliOrEnv }, { SwarmAgent }] = await Promise.all([
@@ -1365,6 +1397,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
       const allowMutations = Boolean(flags.get("--allow-mutations"));
       const maxSpendMicro = maxX402SpendMicroUsdc !== undefined ? Number(maxX402SpendMicroUsdc) : 0;
       const toolMap = agent.codemode.createToolMap({
+        surface,
         allowMutations,
         allowSpend: false,
       });
@@ -1430,26 +1463,45 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
     if (cmd === "vendor") {
       if (sub === "register") {
         const endpointUrl = rest[0]?.trim();
-        if (!endpointUrl || !/^https?:\/\//i.test(endpointUrl)) {
+        if (!endpointUrl) {
           throw new CliUsageError(
             "Usage: swarm vendor register <https-url> [--vendor-id <id>] [--payout-wallet <addr>] [--price-micro-usdc N] [--dry-run] [--sample-args '<json>'] [--description <text>] [--json]",
           );
         }
-        const fetchFn = io.fetch ?? globalThis.fetch;
-        const toolsResp = await fetchFn(endpointUrl, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Accept: "application/json, text/event-stream",
-          },
-          body: JSON.stringify({
-            jsonrpc: "2.0",
-            id: "1",
-            method: "tools/list",
-            params: {},
-          }),
+        const {
+          DEFAULT_UNTRUSTED_MAX_BYTES,
+          DEFAULT_UNTRUSTED_TIMEOUT_MS,
+          readBoundedText,
+          safeFetch,
+          validateSafeExternalHttpsUrl,
+        } = await import("../http.js");
+        const validatedEndpoint = validateSafeExternalHttpsUrl(endpointUrl, {
+          operation: "vendor.register.toolsList",
+          label: "Vendor MCP endpoint URL",
         });
+        const toolsResp = await safeFetch(
+          validatedEndpoint.toString(),
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Accept: "application/json, text/event-stream",
+            },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: "1",
+              method: "tools/list",
+              params: {},
+            }),
+          },
+          {
+            fetch: io.fetch,
+            operation: "vendor.register.toolsList",
+            timeoutMs: DEFAULT_UNTRUSTED_TIMEOUT_MS,
+          },
+        );
         if (!toolsResp.ok) {
+          await toolsResp.body?.cancel?.().catch(() => undefined);
           throw new SwarmClientError({
             code: "HTTP_ERROR",
             operation: "vendor.register.toolsList",
@@ -1457,7 +1509,11 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
             message: `Vendor endpoint returned HTTP ${toolsResp.status} on tools/list`,
           });
         }
-        const rawText = await toolsResp.text();
+        const rawText = await readBoundedText(
+          toolsResp,
+          DEFAULT_UNTRUSTED_MAX_BYTES,
+          "vendor.register.toolsList",
+        );
         const ct = (toolsResp.headers.get("content-type") ?? "").toLowerCase();
         let rpcPayloadText = rawText;
         if (ct.includes("text/event-stream")) {
@@ -3172,41 +3228,50 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
             : {}),
         };
         const skipPrompt = Boolean(flags.get("--yes")) || Boolean(flags.get("-y"));
-        if (autoPay && !skipPrompt && !jsonMode && stdout.isTTY !== false) {
-          const previewAmt = ((amountMicroUsdc ?? 250_000) / 1_000_000).toFixed(2);
-          const capUsd = (Number(maxX402SpendMicroUsdc ?? 0n) / 1_000_000).toFixed(2);
-          let payToLabel = "Swarm Tips Treasury";
-          try {
-            const info = await agent.credits.prepaidInfo();
-            const addr =
-              (info as unknown as Record<string, unknown>).base_treasury_address ??
-              (info as unknown as Record<string, unknown>).treasury_address;
-            if (typeof addr === "string" && addr.length > 10) {
-              payToLabel = `${addr.slice(0, 6)}...${addr.slice(-4)}`;
-            }
-          } catch {
-            // Non-fatal preview enrichment
-          }
-          const chainLabel = usdcChain || (signer?.chain === "evm" ? "Base" : "Solana");
-          const gasLabel =
-            chainLabel.toLowerCase().includes("base") || chainLabel.startsWith("eip155:")
-              ? "$0 gas EIP-3009"
-              : "SPL transfer";
-          stderr.write(
-            `Send $${previewAmt} USDC on ${chainLabel} -> ${payToLabel} (${gasLabel}) | Cap $${capUsd} [y/N] `,
-          );
-          const answer = (await readStdinText(io)).trim().toLowerCase();
-          if (answer !== "y" && answer !== "yes") {
-            stderr.write("Cancelled before signing.\n");
+        const interactiveConfirm = autoPay && !skipPrompt && !jsonMode && stdout.isTTY !== false;
+        let res;
+        try {
+          res = autoPay
+            ? await agent.credits.prepaidDepositAndPay(depositReq, {
+                ...(usdcChain ? { network: usdcChain } : {}),
+                maxAmountMicroUsdc: maxX402SpendMicroUsdc,
+                ...(interactiveConfirm
+                  ? {
+                      onChallenge: async (preview) => {
+                        const amtUsd = (Number(preview.amountMicroUsdc) / 1_000_000)
+                          .toFixed(6)
+                          .replace(/0+$/, "")
+                          .replace(/\.$/, ".00");
+                        const formattedAmt =
+                          amtUsd.includes(".") && amtUsd.split(".")[1]!.length < 2
+                            ? `${amtUsd}0`
+                            : amtUsd;
+                        const capUsd = (
+                          Number(maxX402SpendMicroUsdc ?? 0n) / 1_000_000
+                        ).toFixed(2);
+                        const gasLabel = preview.network.startsWith("eip155:")
+                          ? "$0 gas EIP-3009"
+                          : "SPL transfer";
+                        stderr.write(
+                          `Send $${formattedAmt} USDC (${preview.amountMicroUsdc} micro-USDC) | asset ${preview.asset} | network ${preview.network} -> payTo ${preview.payTo} (${gasLabel}) | Cap $${capUsd} [y/N] `,
+                        );
+                        const answer = (await readStdinText(io)).trim().toLowerCase();
+                        if (answer !== "y" && answer !== "yes") {
+                          stderr.write("Cancelled before signing.\n");
+                          return false;
+                        }
+                        return true;
+                      },
+                    }
+                  : {}),
+              })
+            : await agent.credits.prepaidDeposit(depositReq, paymentSignature);
+        } catch (err) {
+          if (err instanceof SwarmClientError && err.errorCode === "payment_cancelled") {
             return 1;
           }
+          throw err;
         }
-        const res = autoPay
-          ? await agent.credits.prepaidDepositAndPay(depositReq, {
-              ...(usdcChain ? { network: usdcChain } : {}),
-              maxAmountMicroUsdc: maxX402SpendMicroUsdc,
-            })
-          : await agent.credits.prepaidDeposit(depositReq, paymentSignature);
         writeOutput(stdout, jsonMode, res);
         return 0;
       }

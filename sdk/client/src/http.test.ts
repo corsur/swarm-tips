@@ -13,6 +13,7 @@ describe("HttpClient browser-safe headers", () => {
       method: "GET",
       token: undefined,
       headers: {},
+      redirect: "error",
     });
   });
 

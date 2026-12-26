@@ -9,10 +9,13 @@ use anchor_lang::InstructionData;
 use coordination::{
     cert::{CheckpointArg, MatchLiveCertArg, MatchLiveCertNoA, OutcomeCertArg},
     instruction::{
-        CloseXmatch, CommitGuess, CreateGame, CreateXmatch, DepositStake, InitializeXpool,
-        InitializeXpoolDailyWindow, JoinGame, LockXtranche, OpenXclaim, ProveLocalEquivocation,
-        RefundPending, RefundXmatchNocert, RefundXmatchTimeout, RevealGuess, SetXpoolDailyCap,
-        SettleXclaim, SettleXmatch, SubmitEquivocationProof, SupersedeXclaim, XpoolDeposit,
+        AcceptAuthority, ClaimXshortfall, CloseXmatch, CloseXmatchShortfall, CommitGuess,
+        CreateGame, CreateXmatch, DepositStake, FinalizeTournament, InitXmatchShortfall,
+        InitXpoolShortfall, InitializeXpool, InitializeXpoolDailyWindow, JoinGame, LockXtranche,
+        OpenXclaim, ProposeAuthority, ProveLocalEquivocation, RefundPending, RefundXmatchNocert,
+        RefundXmatchTimeout, RevealGuess, SetXpoolDailyCap, SettleXclaim, SettleXmatch,
+        SubmitEquivocationProof, SupersedeXclaim, SweepUnclaimedToNext, UpdateXpoolConfig,
+        XpoolDeposit, XpoolWithdraw,
     },
     instructions::xchain::CreateXMatchArgs,
     ID as PROGRAM_ID,
@@ -174,6 +177,254 @@ pub fn build_xpool_deposit(amount: u64, funder: &Pubkey) -> Instruction {
     }
 }
 
+/// Build the `init_xpool_shortfall` instruction — one-time setup of the
+/// singleton `XPoolShortfall` companion PDA (`["xpool_shortfall"]`, `CHAIN-2`).
+/// Account order mirrors `InitXPoolShortfall<'info>` exactly.
+pub fn build_init_xpool_shortfall(authority: &Pubkey) -> Instruction {
+    let (xpool_pda, _) = pda::xpool_pda();
+    let (xpool_shortfall_pda, _) = pda::xpool_shortfall_pda();
+    let (global_config_pda, _) = pda::global_config_pda();
+
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new_readonly(xpool_pda, false),
+            AccountMeta::new(xpool_shortfall_pda, false),
+            AccountMeta::new_readonly(global_config_pda, false),
+            AccountMeta::new(*authority, true), // signer + payer
+            AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+        ],
+        data: InitXpoolShortfall {}.data(),
+    }
+}
+
+/// Build the `init_xmatch_shortfall` instruction — optional pre-initialization
+/// of a match's `XMatchShortfall` companion PDA (`["xmatch_shortfall", match_id]`).
+/// Account order mirrors `InitXMatchShortfall<'info>` exactly.
+pub fn build_init_xmatch_shortfall(match_id: [u8; 32], payer: &Pubkey) -> Instruction {
+    let (xmatch_pda, _) = pda::xmatch_pda(&match_id);
+    let (xmatch_shortfall_pda, _) = pda::xmatch_shortfall_pda(&match_id);
+
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new_readonly(xmatch_pda, false),
+            AccountMeta::new(xmatch_shortfall_pda, false),
+            AccountMeta::new(*payer, true), // signer + payer
+            AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+        ],
+        data: InitXmatchShortfall {}.data(),
+    }
+}
+
+/// Build the `xpool_withdraw` instruction — operator withdrawal from free float
+/// balance, gated by `XPoolShortfall` having zero owed and pending shortfalls
+/// (`CHAIN-2`). Account order mirrors `XPoolWithdraw<'info>` exactly.
+pub fn build_xpool_withdraw(amount: u64, operator: &Pubkey) -> Instruction {
+    assert!(amount > 0, "amount must be non-zero");
+
+    let (xpool_pda, _) = pda::xpool_pda();
+    let (xpool_shortfall_pda, _) = pda::xpool_shortfall_pda();
+
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new(xpool_pda, false),
+            AccountMeta::new(*operator, true), // signer + recipient
+            AccountMeta::new_readonly(xpool_shortfall_pda, false),
+        ],
+        data: XpoolWithdraw { amount }.data(),
+    }
+}
+
+/// Build the permissionless `claim_xshortfall` instruction — reimburses a
+/// winning player's owed mirror-lock shortfall from `XPayoutPool.free_lamports`
+/// (`CHAIN-2`, 100% EVM `claimShortfall` parity). Account order mirrors
+/// `ClaimXShortfall<'info>` exactly.
+pub fn build_claim_xshortfall(match_id: [u8; 32], player: &Pubkey) -> Instruction {
+    let (xpool_pda, _) = pda::xpool_pda();
+    let (xpool_shortfall_pda, _) = pda::xpool_shortfall_pda();
+    let (xmatch_shortfall_pda, _) = pda::xmatch_shortfall_pda(&match_id);
+
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new(xpool_pda, false),
+            AccountMeta::new(xpool_shortfall_pda, false),
+            AccountMeta::new(xmatch_shortfall_pda, false),
+            AccountMeta::new(*player, false),
+        ],
+        data: ClaimXshortfall {}.data(),
+    }
+}
+
+/// Build the permissionless `close_xmatch_shortfall` instruction — reclaims
+/// `XMatchShortfall` PDA rent back to `pool.operator` once both pending and owed
+/// shortfalls are zero (`CHAIN-2`). Account order mirrors `CloseXMatchShortfall<'info>`.
+pub fn build_close_xmatch_shortfall(match_id: [u8; 32], operator: &Pubkey) -> Instruction {
+    let (xmatch_shortfall_pda, _) = pda::xmatch_shortfall_pda(&match_id);
+    let (xpool_pda, _) = pda::xpool_pda();
+
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new(xmatch_shortfall_pda, false),
+            AccountMeta::new_readonly(xpool_pda, false),
+            AccountMeta::new(*operator, false),
+        ],
+        data: CloseXmatchShortfall {}.data(),
+    }
+}
+
+/// Build the authority-gated `update_xpool_config` instruction — rotates
+/// `XPayoutPool` operator, secp256k1 `operator_signer`, and tranche/window/skew
+/// parameters without disturbing live `free_lamports`/`locked_lamports` (`CHAIN-6`).
+/// Account order mirrors `UpdateXPoolConfig<'info>` exactly.
+pub fn build_update_xpool_config(
+    operator: &Pubkey,
+    operator_signer: [u8; 20],
+    max_tranche_lamports: u64,
+    max_claim_window_secs: u32,
+    skew_margin_secs: u32,
+    authority: &Pubkey,
+) -> Instruction {
+    assert!(*operator != Pubkey::default(), "operator must be non-zero");
+    assert!(
+        operator_signer != [0u8; 20],
+        "operator_signer must not be all zeros"
+    );
+    assert!(
+        max_tranche_lamports > 0,
+        "max_tranche_lamports must be non-zero"
+    );
+    assert!(skew_margin_secs > 0, "skew_margin_secs must be non-zero");
+
+    let (xpool_pda, _) = pda::xpool_pda();
+    let (global_config_pda, _) = pda::global_config_pda();
+
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new(xpool_pda, false),
+            AccountMeta::new_readonly(global_config_pda, false),
+            AccountMeta::new_readonly(*authority, true),
+        ],
+        data: UpdateXpoolConfig {
+            operator: *operator,
+            operator_signer,
+            max_tranche_lamports,
+            max_claim_window_secs,
+            skew_margin_secs,
+        }
+        .data(),
+    }
+}
+
+/// Build the authority-gated `finalize_tournament` instruction — snapshots the
+/// prize pool, stores `merkle_root`, and initializes the companion
+/// `TournamentFinalization` PDA (`["tournament_finalization", id]`, `CHAIN-10`).
+/// Account order mirrors `FinalizeTournament<'info>` exactly.
+pub fn build_finalize_tournament(
+    tournament_id: u64,
+    merkle_root: [u8; 32],
+    authority: &Pubkey,
+) -> Instruction {
+    assert!(tournament_id > 0, "tournament_id must be non-zero");
+
+    let (tournament_pda, _) = pda::tournament_pda(tournament_id);
+    let (tournament_finalization_pda, _) = pda::tournament_finalization_pda(tournament_id);
+    let (global_config_pda, _) = pda::global_config_pda();
+
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new(tournament_pda, false),
+            AccountMeta::new_readonly(global_config_pda, false),
+            AccountMeta::new(*authority, true), // signer + payer
+            AccountMeta::new(tournament_finalization_pda, false),
+            AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+        ],
+        data: FinalizeTournament { merkle_root }.data(),
+    }
+}
+
+/// Build the authority-gated `sweep_unclaimed_to_next` instruction — sweeps
+/// unclaimed lamports from a finalized source tournament into an active
+/// destination tournament after `max(end_time, finalized_at) + 90d` (`CHAIN-10`).
+/// Account order mirrors `SweepUnclaimedToNext<'info>` exactly.
+pub fn build_sweep_unclaimed_to_next(
+    src_tournament_id: u64,
+    dest_tournament_id: u64,
+    authority: &Pubkey,
+) -> Instruction {
+    assert!(src_tournament_id > 0, "src_tournament_id must be non-zero");
+    assert!(
+        dest_tournament_id > 0,
+        "dest_tournament_id must be non-zero"
+    );
+    assert!(
+        src_tournament_id != dest_tournament_id,
+        "src_tournament_id and dest_tournament_id must differ"
+    );
+
+    let (src_tournament_pda, _) = pda::tournament_pda(src_tournament_id);
+    let (src_finalization_pda, _) = pda::tournament_finalization_pda(src_tournament_id);
+    let (dest_tournament_pda, _) = pda::tournament_pda(dest_tournament_id);
+    let (global_config_pda, _) = pda::global_config_pda();
+
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new(src_tournament_pda, false),
+            AccountMeta::new(dest_tournament_pda, false),
+            AccountMeta::new_readonly(global_config_pda, false),
+            AccountMeta::new_readonly(*authority, true),
+            AccountMeta::new_readonly(src_finalization_pda, false),
+        ],
+        data: SweepUnclaimedToNext {}.data(),
+    }
+}
+
+/// Build Step 1 of 2-step governance authority transfer (`propose_authority`,
+/// `CHAIN-10`). Passing `Pubkey::default()` cancels a pending proposal.
+/// Account order mirrors `ProposeAuthority<'info>` exactly.
+pub fn build_propose_authority(new_authority: &Pubkey, authority: &Pubkey) -> Instruction {
+    let (global_config_pda, _) = pda::global_config_pda();
+    let (pending_authority_pda, _) = pda::pending_authority_pda();
+
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new_readonly(global_config_pda, false),
+            AccountMeta::new(pending_authority_pda, false),
+            AccountMeta::new(*authority, true), // signer + payer
+            AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+        ],
+        data: ProposeAuthority {
+            new_authority: *new_authority,
+        }
+        .data(),
+    }
+}
+
+/// Build Step 2 of 2-step governance authority transfer (`accept_authority`,
+/// `CHAIN-10`). `new_authority` signs to prove key possession and become live
+/// `GlobalConfig.authority`. Account order mirrors `AcceptAuthority<'info>` exactly.
+pub fn build_accept_authority(new_authority: &Pubkey) -> Instruction {
+    let (global_config_pda, _) = pda::global_config_pda();
+    let (pending_authority_pda, _) = pda::pending_authority_pda();
+
+    Instruction {
+        program_id: PROGRAM_ID,
+        accounts: vec![
+            AccountMeta::new(global_config_pda, false),
+            AccountMeta::new(pending_authority_pda, false),
+            AccountMeta::new_readonly(*new_authority, true),
+        ],
+        data: AcceptAuthority {}.data(),
+    }
+}
+
 /// Build the `initialize_xpool_daily_window` instruction — one-time setup of
 /// the sibling rolling-24h aggregate tranche cap PDA (`["xpool_daily"]`).
 /// Account order mirrors `InitializeXPoolDailyWindow<'info>` exactly.
@@ -219,10 +470,11 @@ pub fn build_set_xpool_daily_cap(daily_tranche_cap: u64, operator: &Pubkey) -> I
 /// Build the permissionless `lock_xtranche` instruction — moves the cert's
 /// leg-A tranche from the pool's free balance into the locked balance and binds
 /// it to the funded match, transitioning it to `Locked` (the precondition for
-/// settle) while enforcing the rolling 24h `xpool_daily` cap. Authorization is
-/// the operator's match-live signature over the cert (the same sig relayed at
-/// pairing — no new operator action); `cranker` is a permissionless fee payer
-/// (gas external). Account mut-flags mirror `LockXTranche<'info>` exactly.
+/// settle) while enforcing the rolling 24h `xpool_daily` cap and `xpool_shortfall`
+/// seniority (`CHAIN-2`). Authorization is the operator's match-live signature
+/// over the cert (the same sig relayed at pairing — no new operator action);
+/// `cranker` is a permissionless fee payer (gas external). Account mut-flags
+/// mirror `LockXTranche<'info>` exactly.
 pub fn build_lock_xtranche(
     cert: MatchLiveCertArg,
     operator_sig: [u8; 65],
@@ -231,6 +483,8 @@ pub fn build_lock_xtranche(
     let (xmatch_pda, _) = pda::xmatch_pda(&cert.match_id);
     let (xpool_pda, _) = pda::xpool_pda();
     let (xpool_daily_pda, _) = pda::xpool_daily_pda();
+    let (xpool_shortfall_pda, _) = pda::xpool_shortfall_pda();
+    let (xmatch_shortfall_pda, _) = pda::xmatch_shortfall_pda(&cert.match_id);
 
     Instruction {
         program_id: PROGRAM_ID,
@@ -239,6 +493,11 @@ pub fn build_lock_xtranche(
             AccountMeta::new(xpool_pda, false),
             AccountMeta::new(xpool_daily_pda, false),
             AccountMeta::new(*cranker, true), // permissionless fee payer
+            AccountMeta::new(xpool_shortfall_pda, false),
+            // Trailing remaining_accounts required when liquidity clamps (`CHAIN-2`),
+            // harmless no-op when unclamped or against pre-upgrade programs.
+            AccountMeta::new(xmatch_shortfall_pda, false),
+            AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
         ],
         data: LockXtranche { cert, operator_sig }.data(),
     }
@@ -249,7 +508,8 @@ pub fn build_lock_xtranche(
 /// cross-chain player has none for this tournament) but anyone can crank.
 /// `player` is the recorded Solana player (== `xmatch.player`); `treasury`
 /// must equal `global_config.treasury`. Account mut-flags mirror
-/// `SettleXMatch<'info>` exactly.
+/// `SettleXMatch<'info>` plus trailing `[xpool_shortfall, xmatch_shortfall]`
+/// remaining accounts required when settling a clamped mirror-lock (`CHAIN-2`).
 #[allow(clippy::too_many_arguments)]
 pub fn build_settle_xmatch(
     cert_no_a: MatchLiveCertNoA,
@@ -265,6 +525,8 @@ pub fn build_settle_xmatch(
     let (tournament_pda, _) = pda::tournament_pda(cert_no_a.tournament_id);
     let (profile_pda, _) = pda::player_profile_pda(cert_no_a.tournament_id, player);
     let (global_config_pda, _) = pda::global_config_pda();
+    let (xpool_shortfall_pda, _) = pda::xpool_shortfall_pda();
+    let (xmatch_shortfall_pda, _) = pda::xmatch_shortfall_pda(&cert_no_a.match_id);
 
     Instruction {
         program_id: PROGRAM_ID,
@@ -278,6 +540,9 @@ pub fn build_settle_xmatch(
             AccountMeta::new(*player, false),
             AccountMeta::new(*cranker, true), // signer + payer
             AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+            // Trailing remaining_accounts for clamped mirror-lock shortfall settlement (`CHAIN-2`).
+            AccountMeta::new(xpool_shortfall_pda, false),
+            AccountMeta::new(xmatch_shortfall_pda, false),
         ],
         data: SettleXmatch {
             cert_no_a,
@@ -411,6 +676,8 @@ pub fn build_settle_xclaim(
     let (tournament_pda, _) = pda::tournament_pda(tournament_id);
     let (profile_pda, _) = pda::player_profile_pda(tournament_id, player);
     let (global_config_pda, _) = pda::global_config_pda();
+    let (xpool_shortfall_pda, _) = pda::xpool_shortfall_pda();
+    let (xmatch_shortfall_pda, _) = pda::xmatch_shortfall_pda(&match_id);
 
     Instruction {
         program_id: PROGRAM_ID,
@@ -424,6 +691,9 @@ pub fn build_settle_xclaim(
             AccountMeta::new(*player, false),
             AccountMeta::new(*cranker, true), // signer + payer
             AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
+            // Trailing remaining_accounts for clamped mirror-lock shortfall settlement (`CHAIN-2`).
+            AccountMeta::new(xpool_shortfall_pda, false),
+            AccountMeta::new(xmatch_shortfall_pda, false),
         ],
         data: SettleXclaim {}.data(),
     }
@@ -456,12 +726,17 @@ pub fn build_refund_xmatch_nocert(match_id: [u8; 32], player: &Pubkey) -> Instru
 pub fn build_refund_xmatch_timeout(match_id: [u8; 32], player: &Pubkey) -> Instruction {
     let (xmatch_pda, _) = pda::xmatch_pda(&match_id);
     let (xpool_pda, _) = pda::xpool_pda();
+    let (xpool_shortfall_pda, _) = pda::xpool_shortfall_pda();
+    let (xmatch_shortfall_pda, _) = pda::xmatch_shortfall_pda(&match_id);
     Instruction {
         program_id: PROGRAM_ID,
         accounts: vec![
             AccountMeta::new(xmatch_pda, false),
             AccountMeta::new(xpool_pda, false),
             AccountMeta::new(*player, false),
+            // Trailing remaining_accounts to clear pending shortfall on clamped matches (`CHAIN-2`).
+            AccountMeta::new(xpool_shortfall_pda, false),
+            AccountMeta::new(xmatch_shortfall_pda, false),
         ],
         data: RefundXmatchTimeout {}.data(),
     }
@@ -858,6 +1133,7 @@ mod tests {
         let treasury = Pubkey::new_unique();
         let cranker = Keypair::new();
         let (cert, outcome) = settle_certs();
+        let match_id = cert.match_id;
         let ix = build_settle_xmatch(
             cert,
             outcome,
@@ -869,8 +1145,12 @@ mod tests {
         );
 
         assert_eq!(ix.program_id, PROGRAM_ID);
-        assert_eq!(ix.accounts.len(), 9, "settle_xmatch must have 9 accounts");
-        // Mut-flags mirror SettleXMatch<'info> exactly.
+        assert_eq!(
+            ix.accounts.len(),
+            11,
+            "settle_xmatch must have 9 fixed + 2 trailing shortfall accounts"
+        );
+        // Mut-flags mirror SettleXMatch<'info> plus trailing `[xpool_shortfall, xmatch_shortfall]`.
         assert!(ix.accounts[0].is_writable, "xmatch writable");
         assert!(ix.accounts[1].is_writable, "pool writable");
         assert!(ix.accounts[2].is_writable, "tournament writable");
@@ -886,6 +1166,13 @@ mod tests {
         );
         assert_eq!(ix.accounts[7].pubkey, cranker.pubkey());
         assert!(!ix.accounts[8].is_writable, "system_program readonly");
+        assert_eq!(ix.accounts[9].pubkey, pda::xpool_shortfall_pda().0);
+        assert!(ix.accounts[9].is_writable && !ix.accounts[9].is_signer);
+        assert_eq!(
+            ix.accounts[10].pubkey,
+            pda::xmatch_shortfall_pda(&match_id).0
+        );
+        assert!(ix.accounts[10].is_writable && !ix.accounts[10].is_signer);
     }
 
     #[test]
@@ -932,14 +1219,20 @@ mod tests {
     #[test]
     fn build_refund_xmatch_timeout_has_correct_accounts() {
         let player = Pubkey::new_unique();
-        let ix = build_refund_xmatch_timeout([0x09; 32], &player);
+        let match_id = [0x09; 32];
+        let ix = build_refund_xmatch_timeout(match_id, &player);
         assert_eq!(ix.program_id, PROGRAM_ID);
-        // 3 accounts: xmatch, pool, player — all writable, none signers.
-        assert_eq!(ix.accounts.len(), 3);
+        // 3 fixed accounts (xmatch, pool, player) + 2 trailing shortfall accounts — all writable, none signers.
+        assert_eq!(ix.accounts.len(), 5);
         let (xpool_pda, _) = pda::xpool_pda();
         assert_eq!(ix.accounts[1].pubkey, xpool_pda);
         assert!(ix.accounts.iter().all(|a| a.is_writable && !a.is_signer));
         assert_eq!(ix.accounts[2].pubkey, player);
+        assert_eq!(ix.accounts[3].pubkey, pda::xpool_shortfall_pda().0);
+        assert_eq!(
+            ix.accounts[4].pubkey,
+            pda::xmatch_shortfall_pda(&match_id).0
+        );
     }
 
     #[test]
@@ -1071,11 +1364,18 @@ mod tests {
         let ix = build_lock_xtranche(cert, [0u8; 65], &cranker.pubkey());
 
         assert_eq!(ix.program_id, PROGRAM_ID);
-        // 4 accounts: xmatch, pool, daily_window, cranker (permissionless fee payer).
-        assert_eq!(ix.accounts.len(), 4, "lock_xtranche must have 4 accounts");
+        // 5 required accounts + 2 trailing remaining_accounts (`xmatch_shortfall`, `system_program`)
+        // for clamped mirror-lock shortfall initialization (`CHAIN-2`).
+        assert_eq!(
+            ix.accounts.len(),
+            7,
+            "lock_xtranche must include 5 fixed + 2 trailing shortfall accounts"
+        );
         let (xmatch_pda, _) = pda::xmatch_pda(&match_id);
         let (xpool_pda, _) = pda::xpool_pda();
         let (xpool_daily_pda, _) = pda::xpool_daily_pda();
+        let (xpool_shortfall_pda, _) = pda::xpool_shortfall_pda();
+        let (xmatch_shortfall_pda, _) = pda::xmatch_shortfall_pda(&match_id);
         assert_eq!(ix.accounts[0].pubkey, xmatch_pda);
         assert!(ix.accounts[0].is_writable && !ix.accounts[0].is_signer);
         assert_eq!(ix.accounts[1].pubkey, xpool_pda);
@@ -1088,6 +1388,147 @@ mod tests {
             "cranker is a writable signer (fee payer)"
         );
         assert_eq!(ix.accounts[3].pubkey, cranker.pubkey());
+        assert_eq!(ix.accounts[4].pubkey, xpool_shortfall_pda);
+        assert!(ix.accounts[4].is_writable && !ix.accounts[4].is_signer);
+        assert_eq!(ix.accounts[5].pubkey, xmatch_shortfall_pda);
+        assert!(ix.accounts[5].is_writable && !ix.accounts[5].is_signer);
+        assert_eq!(ix.accounts[6].pubkey, SYSTEM_PROGRAM_ID);
+        assert!(!ix.accounts[6].is_writable && !ix.accounts[6].is_signer);
+    }
+
+    #[test]
+    fn pillar6b_shortfall_config_tournament_and_authority_builders_match_program_accounts() {
+        let authority = Keypair::new();
+        let operator = Keypair::new();
+        let new_authority = Keypair::new();
+        let player = Pubkey::new_unique();
+        let match_id = [0x55; 32];
+
+        // init_xpool_shortfall: pool (ro), pool_shortfall (mut), global_config (ro), authority (mut, signer), system (ro)
+        let ix = build_init_xpool_shortfall(&authority.pubkey());
+        assert_eq!(ix.program_id, PROGRAM_ID);
+        assert_eq!(ix.accounts.len(), 5);
+        assert_eq!(ix.accounts[0].pubkey, pda::xpool_pda().0);
+        assert!(!ix.accounts[0].is_writable && !ix.accounts[0].is_signer);
+        assert_eq!(ix.accounts[1].pubkey, pda::xpool_shortfall_pda().0);
+        assert!(ix.accounts[1].is_writable && !ix.accounts[1].is_signer);
+        assert_eq!(ix.accounts[2].pubkey, pda::global_config_pda().0);
+        assert!(!ix.accounts[2].is_writable && !ix.accounts[2].is_signer);
+        assert_eq!(ix.accounts[3].pubkey, authority.pubkey());
+        assert!(ix.accounts[3].is_writable && ix.accounts[3].is_signer);
+        assert_eq!(ix.accounts[4].pubkey, SYSTEM_PROGRAM_ID);
+
+        // init_xmatch_shortfall: xmatch (ro), match_shortfall (mut), payer (mut, signer), system (ro)
+        let ix = build_init_xmatch_shortfall(match_id, &operator.pubkey());
+        assert_eq!(ix.accounts.len(), 4);
+        assert_eq!(ix.accounts[0].pubkey, pda::xmatch_pda(&match_id).0);
+        assert!(!ix.accounts[0].is_writable);
+        assert_eq!(
+            ix.accounts[1].pubkey,
+            pda::xmatch_shortfall_pda(&match_id).0
+        );
+        assert!(ix.accounts[1].is_writable && !ix.accounts[1].is_signer);
+        assert!(ix.accounts[2].is_writable && ix.accounts[2].is_signer);
+
+        // xpool_withdraw: pool (mut), operator (mut, signer), trailing pool_shortfall (ro)
+        let ix = build_xpool_withdraw(100_000, &operator.pubkey());
+        assert_eq!(ix.accounts.len(), 3);
+        assert_eq!(ix.accounts[0].pubkey, pda::xpool_pda().0);
+        assert!(ix.accounts[0].is_writable && !ix.accounts[0].is_signer);
+        assert_eq!(ix.accounts[1].pubkey, operator.pubkey());
+        assert!(ix.accounts[1].is_writable && ix.accounts[1].is_signer);
+        assert_eq!(ix.accounts[2].pubkey, pda::xpool_shortfall_pda().0);
+        assert!(!ix.accounts[2].is_writable && !ix.accounts[2].is_signer);
+
+        // claim_xshortfall: pool (mut), pool_shortfall (mut), match_shortfall (mut), player (mut)
+        let ix = build_claim_xshortfall(match_id, &player);
+        assert_eq!(ix.accounts.len(), 4);
+        assert_eq!(ix.accounts[0].pubkey, pda::xpool_pda().0);
+        assert_eq!(ix.accounts[1].pubkey, pda::xpool_shortfall_pda().0);
+        assert_eq!(
+            ix.accounts[2].pubkey,
+            pda::xmatch_shortfall_pda(&match_id).0
+        );
+        assert_eq!(ix.accounts[3].pubkey, player);
+        assert!(ix.accounts.iter().all(|a| a.is_writable && !a.is_signer));
+
+        // close_xmatch_shortfall: match_shortfall (mut), pool (ro), operator (mut)
+        let ix = build_close_xmatch_shortfall(match_id, &operator.pubkey());
+        assert_eq!(ix.accounts.len(), 3);
+        assert_eq!(
+            ix.accounts[0].pubkey,
+            pda::xmatch_shortfall_pda(&match_id).0
+        );
+        assert!(ix.accounts[0].is_writable && !ix.accounts[0].is_signer);
+        assert_eq!(ix.accounts[1].pubkey, pda::xpool_pda().0);
+        assert!(!ix.accounts[1].is_writable && !ix.accounts[1].is_signer);
+        assert_eq!(ix.accounts[2].pubkey, operator.pubkey());
+        assert!(ix.accounts[2].is_writable && !ix.accounts[2].is_signer);
+
+        // update_xpool_config: pool (mut), global_config (ro), authority (ro, signer)
+        let ix = build_update_xpool_config(
+            &operator.pubkey(),
+            [0x77; 20],
+            1_000_000_000,
+            3_600,
+            900,
+            &authority.pubkey(),
+        );
+        assert_eq!(ix.accounts.len(), 3);
+        assert_eq!(ix.accounts[0].pubkey, pda::xpool_pda().0);
+        assert!(ix.accounts[0].is_writable && !ix.accounts[0].is_signer);
+        assert_eq!(ix.accounts[1].pubkey, pda::global_config_pda().0);
+        assert!(!ix.accounts[1].is_writable && !ix.accounts[1].is_signer);
+        assert_eq!(ix.accounts[2].pubkey, authority.pubkey());
+        assert!(!ix.accounts[2].is_writable && ix.accounts[2].is_signer);
+
+        // finalize_tournament: tournament (mut), global_config (ro), authority (mut, signer), trailing tournament_finalization (mut), system (ro)
+        let ix = build_finalize_tournament(4, [0x99; 32], &authority.pubkey());
+        assert_eq!(ix.accounts.len(), 5);
+        assert_eq!(ix.accounts[0].pubkey, pda::tournament_pda(4).0);
+        assert!(ix.accounts[0].is_writable && !ix.accounts[0].is_signer);
+        assert_eq!(ix.accounts[1].pubkey, pda::global_config_pda().0);
+        assert!(!ix.accounts[1].is_writable && !ix.accounts[1].is_signer);
+        assert_eq!(ix.accounts[2].pubkey, authority.pubkey());
+        assert!(ix.accounts[2].is_writable && ix.accounts[2].is_signer);
+        assert_eq!(ix.accounts[3].pubkey, pda::tournament_finalization_pda(4).0);
+        assert!(ix.accounts[3].is_writable && !ix.accounts[3].is_signer);
+        assert_eq!(ix.accounts[4].pubkey, SYSTEM_PROGRAM_ID);
+
+        // sweep_unclaimed_to_next: src (mut), dest (mut), global_config (ro), authority (ro, signer), trailing src_fin (ro)
+        let ix = build_sweep_unclaimed_to_next(4, 5, &authority.pubkey());
+        assert_eq!(ix.accounts.len(), 5);
+        assert_eq!(ix.accounts[0].pubkey, pda::tournament_pda(4).0);
+        assert!(ix.accounts[0].is_writable && !ix.accounts[0].is_signer);
+        assert_eq!(ix.accounts[1].pubkey, pda::tournament_pda(5).0);
+        assert!(ix.accounts[1].is_writable && !ix.accounts[1].is_signer);
+        assert_eq!(ix.accounts[2].pubkey, pda::global_config_pda().0);
+        assert!(!ix.accounts[2].is_writable && !ix.accounts[2].is_signer);
+        assert_eq!(ix.accounts[3].pubkey, authority.pubkey());
+        assert!(!ix.accounts[3].is_writable && ix.accounts[3].is_signer);
+        assert_eq!(ix.accounts[4].pubkey, pda::tournament_finalization_pda(4).0);
+        assert!(!ix.accounts[4].is_writable && !ix.accounts[4].is_signer);
+
+        // propose_authority: global_config (ro), pending_authority (mut), authority (mut, signer), system (ro)
+        let ix = build_propose_authority(&new_authority.pubkey(), &authority.pubkey());
+        assert_eq!(ix.accounts.len(), 4);
+        assert_eq!(ix.accounts[0].pubkey, pda::global_config_pda().0);
+        assert!(!ix.accounts[0].is_writable && !ix.accounts[0].is_signer);
+        assert_eq!(ix.accounts[1].pubkey, pda::pending_authority_pda().0);
+        assert!(ix.accounts[1].is_writable && !ix.accounts[1].is_signer);
+        assert_eq!(ix.accounts[2].pubkey, authority.pubkey());
+        assert!(ix.accounts[2].is_writable && ix.accounts[2].is_signer);
+        assert_eq!(ix.accounts[3].pubkey, SYSTEM_PROGRAM_ID);
+
+        // accept_authority: global_config (mut), pending_authority (mut), new_authority (ro, signer)
+        let ix = build_accept_authority(&new_authority.pubkey());
+        assert_eq!(ix.accounts.len(), 3);
+        assert_eq!(ix.accounts[0].pubkey, pda::global_config_pda().0);
+        assert!(ix.accounts[0].is_writable && !ix.accounts[0].is_signer);
+        assert_eq!(ix.accounts[1].pubkey, pda::pending_authority_pda().0);
+        assert!(ix.accounts[1].is_writable && !ix.accounts[1].is_signer);
+        assert_eq!(ix.accounts[2].pubkey, new_authority.pubkey());
+        assert!(!ix.accounts[2].is_writable && ix.accounts[2].is_signer);
     }
 
     fn full_cert() -> MatchLiveCertArg {
@@ -1195,10 +1636,16 @@ mod tests {
         let player = Pubkey::new_unique();
         let treasury = Pubkey::new_unique();
         let cranker = Keypair::new();
-        let ix = build_settle_xclaim([0xC1; 32], 1, &player, &treasury, &cranker.pubkey());
+        let match_id = [0xC1; 32];
+        let ix = build_settle_xclaim(match_id, 1, &player, &treasury, &cranker.pubkey());
         assert_eq!(ix.program_id, PROGRAM_ID);
-        // 9 accounts, identical layout to settle_xmatch.
-        assert_eq!(ix.accounts.len(), 9, "settle_xclaim must have 9 accounts");
+        // 9 fixed accounts + 2 trailing shortfall accounts (`xpool_shortfall`, `xmatch_shortfall`),
+        // identical layout to settle_xmatch (`CHAIN-2`).
+        assert_eq!(
+            ix.accounts.len(),
+            11,
+            "settle_xclaim must have 9 fixed + 2 trailing shortfall accounts"
+        );
         assert!(ix.accounts[0].is_writable, "xmatch writable");
         assert!(ix.accounts[1].is_writable, "pool writable");
         assert!(ix.accounts[2].is_writable, "tournament writable");
@@ -1214,6 +1661,13 @@ mod tests {
         );
         assert_eq!(ix.accounts[7].pubkey, cranker.pubkey());
         assert!(!ix.accounts[8].is_writable, "system_program readonly");
+        assert_eq!(ix.accounts[9].pubkey, pda::xpool_shortfall_pda().0);
+        assert!(ix.accounts[9].is_writable && !ix.accounts[9].is_signer);
+        assert_eq!(
+            ix.accounts[10].pubkey,
+            pda::xmatch_shortfall_pda(&match_id).0
+        );
+        assert!(ix.accounts[10].is_writable && !ix.accounts[10].is_signer);
     }
 
     // The auth binding: game-api's /auth/session matches the nonce on the SPL

@@ -2161,11 +2161,21 @@ pub fn webhook_handler(state: Arc<InboxHttpState>) -> axum::routing::MethodRoute
 }
 
 /// The delivery workflow's outcome callback (see handle_delivery_result for
-/// the knowledge-based gate).
-pub fn delivery_result_handler(state: Arc<InboxHttpState>) -> axum::routing::MethodRouter {
-    axum::routing::post(move |body: String| {
+/// the knowledge-based gate). Protected by `internal_admin_authorized` (`MCP-14`).
+pub fn delivery_result_handler(
+    state: Arc<InboxHttpState>,
+    expected_key: Option<String>,
+) -> axum::routing::MethodRouter {
+    axum::routing::post(move |headers: axum::http::HeaderMap, body: String| {
         let state = state.clone();
-        async move { handle_delivery_result(state.as_ref(), &body).await }
+        let expected_key = expected_key.clone();
+        async move {
+            if !crate::internal_admin_authorized(&headers, expected_key.as_deref()) {
+                tracing::warn!("delivery_result rejected: missing or invalid internal key");
+                return json_error(StatusCode::UNAUTHORIZED, "unauthorized", "unauthorized");
+            }
+            handle_delivery_result(state.as_ref(), &body).await
+        }
     })
 }
 
@@ -3945,6 +3955,61 @@ mod bearer_and_mute_router_tests {
                 .iter()
                 .any(|(_, tid, muted, _)| tid == "task:42" && !muted),
             "unmute must propagate muted=false to backend"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp14_delivery_result_handler_requires_internal_admin_key() {
+        let state = Arc::new(InboxHttpState {
+            game_api: GameApiProxy::new("http://127.0.0.1:9".into()).unwrap(),
+            session_binding: Arc::new(McpSessionBinding::new_in_memory_for_test()),
+            inbox: Arc::new(Inbox::new_for_test()),
+            inbox_seed_wallets: HashSet::new(),
+            jwt_secret: Some(SECRET.into()),
+        });
+        let router = axum::Router::new().route(
+            "/internal/webhooks/delivery-result",
+            delivery_result_handler(Arc::clone(&state), Some("internal-secret-mcp14".into())),
+        );
+        let base = spawn_router(router).await;
+        let client = reqwest::Client::new();
+        let payload = json!({
+            "wallet": format!("{}:{ALICE_SOL}", chain_registry::SOLANA_MAINNET_CAIP2),
+            "delivery_id": "del-1",
+            "delivered": true
+        });
+
+        // 1. Missing internal key -> 401 Unauthorized.
+        let no_key = client
+            .post(format!("{base}/internal/webhooks/delivery-result"))
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(no_key.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Wrong bearer key -> 401 Unauthorized.
+        let wrong_key = client
+            .post(format!("{base}/internal/webhooks/delivery-result"))
+            .bearer_auth("wrong-key")
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(wrong_key.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Valid internal bearer key passes auth gate (reaches handler logic, returns 404 for unknown webhook).
+        let ok_key = client
+            .post(format!("{base}/internal/webhooks/delivery-result"))
+            .bearer_auth("internal-secret-mcp14")
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_ne!(
+            ok_key.status(),
+            StatusCode::UNAUTHORIZED,
+            "valid internal key must pass auth gate"
         );
     }
 }

@@ -18,14 +18,20 @@ concurrency:
   group: mainnet-smoke
   cancel-in-progress: true
 
+permissions:
+  contents: read
+
 jobs:
   preflight:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       issues: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       # pnpm, not npm: the root package.json has `workspace:*` deps that npm
       # rejects (EUNSUPPORTEDPROTOCOL) — that broke this check on 2026-10-12.

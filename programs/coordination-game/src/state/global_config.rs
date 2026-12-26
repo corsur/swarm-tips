@@ -46,6 +46,23 @@ impl GlobalConfig {
     pub const LEGACY_SPACE: usize = Self::SPACE - 8;
 }
 
+/// Companion PDA for 2-step governance authority transfer (`CHAIN-10`).
+/// Stored separately so live 115-byte `GlobalConfig` accounts need zero resize.
+///
+/// Seeds: `["pending_authority"]`
+#[account]
+pub struct PendingAuthority {
+    /// Proposed next governance authority (`Pubkey::default()` when no transfer is pending).
+    pub pending_authority: Pubkey,
+    pub bump: u8,
+}
+
+impl PendingAuthority {
+    pub const SPACE: usize = 8   // discriminator
+        + 32   // pending_authority
+        + 1; // bump
+}
+
 #[cfg(test)]
 mod layout_tests {
     use super::*;

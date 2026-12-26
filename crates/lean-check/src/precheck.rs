@@ -608,7 +608,7 @@ pub fn validate_and_compose_target_statement(
             "statement contains forbidden token `{token}` — malformed LeanProof campaign"
         ));
     }
-    let _ = parse_proof_limits(statement)
+    let proof_limits = parse_proof_limits(statement)
         .map_err(|reason| format!("{reason} — malformed LeanProof campaign"))?;
 
     let cleaned_full = strip_lean_comments(statement);
@@ -701,6 +701,7 @@ pub fn validate_and_compose_target_statement(
         statement_imports,
         statement_open_lines,
         allows_disproof: statement_allows_disproof(statement),
+        proof_limits,
     })
 }
 

@@ -19,6 +19,7 @@ axum = "0.8"
 http = "1"
 jsonschema = { version = "0.29", default-features = false }
 jsonwebtoken = { version = "10", features = ["aws_lc_rs"] }
+regex = "1"
 reqwest = { workspace = true }
 safe-http-fetch = { workspace = true }
 serde = { workspace = true }
