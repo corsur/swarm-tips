@@ -569,7 +569,8 @@ fn ci_security_and_hygiene_audit_invariants() {
         "research/wide-but-shallow/data/frequencies.csv must stay deleted per platform terms (S25-P1-01)"
     );
 
-    // 7. F-P1-76: extension-programs-solana must stay pre_audit / cash_bounty_eligible=false.
+    // 7. F-P1-76: extension-programs-solana promoted to in_scope after blind audit (2026-12-26)
+    // must carry complete audit metadata and document its Anchor.toml Mainnet deployment.
     let scope_raw =
         std::fs::read_to_string(root.join("policies/bounty-scope.json")).expect("read scope");
     let scope: serde_json::Value = serde_json::from_str(&scope_raw).expect("parse scope");
@@ -579,12 +580,19 @@ fn ci_security_and_hygiene_audit_invariants() {
         .iter()
         .find(|c| c["id"].as_str() == Some("extension-programs-solana"))
         .expect("extension-programs-solana component");
-    assert_eq!(ext["status"].as_str(), Some("pre_audit"));
-    assert_eq!(ext["cash_bounty_eligible"].as_bool(), Some(false));
+    assert_eq!(ext["status"].as_str(), Some("in_scope"));
+    assert_eq!(ext["cash_bounty_eligible"].as_bool(), Some(true));
+    assert_eq!(ext["approved_by"].as_str(), Some("corsur"));
+    assert!(
+        ext["audit_commit"]
+            .as_str()
+            .is_some_and(|s| s.len() == 40),
+        "promoted extension-programs-solana must pin a full 40-char audit_commit"
+    );
     let notes = ext["notes"].as_str().expect("notes string");
     assert!(
-        notes.contains("Anchor.toml") && notes.contains("pre_audit"),
-        "extension-programs-solana notes must document Anchor.toml Mainnet deployment vs pre_audit freeze"
+        notes.contains("Anchor.toml") && notes.contains("in_scope"),
+        "extension-programs-solana notes must document Anchor.toml Mainnet deployment and in_scope promotion"
     );
 }
 
