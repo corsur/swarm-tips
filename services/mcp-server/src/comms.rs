@@ -20,15 +20,15 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration as StdDuration, Instant};
 use swarm_comms::{
     canonical_dm_room_id, intersect_shared_codecs, is_valid_guest_principal,
-    validate_client_msg_id, validate_codec_id, validate_dtype, validate_exact_refs,
+    validate_client_msg_id, validate_codec_id, validate_exact_refs,
     validate_peer_direct_uri_with_options, validate_room_id,
     validate_safetensors_prefix_with_options, validate_seat_alias, validate_sha256_hex,
-    validate_shape, validate_source_family, BlobError, BlobStream, CommsModality, CommsPayload,
-    HubDeliveryStats, HubFrame, LatentAcceptPolicy, LatentBlobStorage, LatentCapabilitiesDoc,
-    LatentCodecSpec, LatentPacketEnvelope, LatentProvenance, LatentTransport, MemberRole,
-    PublicLatentPeerView, RealtimeHub, RoomAccessGate, RoomKind, RoomMember, RoomMessage,
-    RoomPolicy, MAX_LATENT_PACKET_BYTES, MAX_ROOM_MEMBERS, MIN_LATENT_PACKET_BYTES,
-    SAFETENSORS_HEADER_MAX_BYTES,
+    validate_shape_for_dtype, validate_source_family, BlobError, BlobStream, CommsModality,
+    CommsPayload, HubDeliveryStats, HubFrame, LatentAcceptPolicy, LatentBlobStorage,
+    LatentCapabilitiesDoc, LatentCodecSpec, LatentPacketEnvelope, LatentProvenance,
+    LatentTransport, MemberRole, PublicLatentPeerView, RealtimeHub, RoomAccessGate, RoomKind,
+    RoomMember, RoomMessage, RoomPolicy, MAX_LATENT_PACKET_BYTES, MAX_ROOM_MEMBERS,
+    MIN_LATENT_PACKET_BYTES, SAFETENSORS_HEADER_MAX_BYTES,
 };
 use thiserror::Error;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -1830,11 +1830,16 @@ impl CommsService {
             validate_sha256_hex(sha, "procrustes_basis_sha256")?;
         }
         validate_sha256_hex(&req.tensor_sha256, "tensor_sha256")?;
-        validate_shape(&req.shape)?;
-        validate_dtype(&req.dtype)?;
+        let tensor_bytes = validate_shape_for_dtype(&req.shape, &req.dtype)?;
         if !(MIN_LATENT_PACKET_BYTES..=MAX_LATENT_PACKET_BYTES).contains(&req.byte_len) {
             return Err(CommsError::BadRequest(format!(
                 "byte_len must be in {MIN_LATENT_PACKET_BYTES}..={MAX_LATENT_PACKET_BYTES}"
+            )));
+        }
+        if req.byte_len < tensor_bytes {
+            return Err(CommsError::BadRequest(format!(
+                "byte_len ({}) is smaller than declared tensor size ({tensor_bytes} B)",
+                req.byte_len
             )));
         }
 
@@ -1942,11 +1947,16 @@ impl CommsService {
             validate_sha256_hex(sha, "procrustes_basis_sha256")?;
         }
         validate_sha256_hex(&req.tensor_sha256, "tensor_sha256")?;
-        validate_shape(&req.shape)?;
-        validate_dtype(&req.dtype)?;
+        let tensor_bytes = validate_shape_for_dtype(&req.shape, &req.dtype)?;
         if !(MIN_LATENT_PACKET_BYTES..=MAX_LATENT_PACKET_BYTES).contains(&req.byte_len) {
             return Err(CommsError::BadRequest(format!(
                 "byte_len must be in {MIN_LATENT_PACKET_BYTES}..={MAX_LATENT_PACKET_BYTES}"
+            )));
+        }
+        if req.byte_len < tensor_bytes {
+            return Err(CommsError::BadRequest(format!(
+                "byte_len ({}) is smaller than declared tensor size ({tensor_bytes} B)",
+                req.byte_len
             )));
         }
         if let Some(ref pid) = req.packet_id {
@@ -2146,7 +2156,7 @@ impl CommsService {
             provenance: LatentProvenance::SelfReportedUnverified,
             untrusted_data: true,
         };
-        envelope.validate()?;
+        envelope.validate_with_options(auth.allow_private_lan)?;
 
         let is_whisper = req.target_wallets.is_some();
         let (seq, msg_expires_at, anonymize, from_seat, target_seats) = self
@@ -5025,9 +5035,10 @@ mod tests {
         }
 
         // 2) Poisoned HTML smuggled into GCS must be rejected by safetensors prefix validation!
-        let html_blob =
+        let mut html_blob =
             b"<!DOCTYPE html><html><body><script>alert('xss smuggling test payload')</script></body></html>"
                 .to_vec();
+        html_blob.resize(600, b' ');
         let html_sha = hex::encode(Sha256::digest(&html_blob));
         let html_len = html_blob.len() as u64;
         Mock::given(method("POST"))
@@ -5737,8 +5748,9 @@ mod tests {
         .await
         .unwrap();
 
-        // Issue #36 (#11): adversarial shape [1, 2, 1, 1048500, 1] (~4 MiB) must fail BEFORE GCS init.
-        let init_err = svc
+        // Issue #36 (#11) / SC-AUD-4: adversarial shape [1, 2, 1, 1048500, 1] (~4 MiB)
+        // exceeds max_kv_slots (256) and must fail BEFORE GCS init.
+        let init_slots_err = svc
             .init_latent_upload(
                 &worker,
                 SenderTier::Reputable,
@@ -5754,6 +5766,32 @@ mod tests {
                     shape: vec![1, 2, 1, 1_048_500, 1],
                     dtype: "bf16".into(),
                     byte_len: 4_194_088,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(init_slots_err, CommsError::BadRequest(ref m) if m.contains("max_kv_slots")),
+            "expected BadRequest max_kv_slots rejection, got {init_slots_err:?}"
+        );
+
+        // Valid-slot-count mismatched shape [28, 2, 4, 64, 128] must fail with expected kv_shape BEFORE GCS init.
+        let init_err = svc
+            .init_latent_upload(
+                &worker,
+                SenderTier::Reputable,
+                InitLatentUploadRequest {
+                    room_id: None,
+                    to_wallet: Some(coord.clone()),
+                    target_wallets: None,
+                    codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
+                    translator_sha256: Some("a".repeat(64)),
+                    source_family: Some("smollm2".into()),
+                    procrustes_basis_sha256: None,
+                    tensor_sha256: "b".repeat(64),
+                    shape: vec![28, 2, 4, 64, 128],
+                    dtype: "bf16".into(),
+                    byte_len: 3_670_100,
                 },
             )
             .await

@@ -39,6 +39,13 @@ pub const MAX_ROOM_ID_BYTES: usize = 400;
 /// Supported tensor dtypes aligned with `policies/swarm-comms-contract.json`.
 pub const ALLOWED_DTYPES: [&str; 4] = ["bf16", "fp16", "f16", "f32"];
 
+/// Minimum per-element byte width across all supported wire dtypes (`bf16`/`fp16`/`f16` = 2 B).
+pub const MIN_DTYPE_BYTE_WIDTH: u64 = 2;
+
+/// Maximum KV token slots in a 5D `[layers, 2, kv_heads, tokens, head_dim]` tensor,
+/// aligned with `policies/swarm-comms-contract.json` (`"max_kv_slots": 256`).
+pub const MAX_KV_SLOTS: u32 = 256;
+
 /// Supported RoPE alignment descriptors for KV-cache injection.
 pub const ALLOWED_ROPE_MODES: [&str; 3] = ["pre_rope", "post_rope_aligned", "unrotated"];
 
@@ -321,6 +328,7 @@ impl LatentCodecSpec {
         }
         for dt in &self.dtypes {
             validate_dtype(dt)?;
+            validate_shape_for_dtype(&self.kv_shape, dt)?;
         }
         if !ALLOWED_ROPE_MODES.contains(&self.rope_mode.as_str()) {
             return Err(CommsValidationError::InvalidRopeMode(format!(
@@ -407,7 +415,8 @@ impl LatentCapabilitiesDoc {
             )));
         }
         if let Some(ref uri) = self.peer_direct_endpoint {
-            validate_peer_direct_uri(uri)?;
+            let allow_private_lan = self.accept_policy == LatentAcceptPolicy::AllowlistOnly;
+            validate_peer_direct_uri_with_options(uri, allow_private_lan)?;
         }
         Ok(())
     }
@@ -505,6 +514,13 @@ pub struct LatentPacketEnvelope {
 
 impl LatentPacketEnvelope {
     pub fn validate(&self) -> Result<(), CommsValidationError> {
+        self.validate_with_options(true)
+    }
+
+    pub fn validate_with_options(
+        &self,
+        allow_private_lan: bool,
+    ) -> Result<(), CommsValidationError> {
         if self.packet_id.is_empty()
             || self.packet_id.len() > 128
             || !self
@@ -514,6 +530,11 @@ impl LatentPacketEnvelope {
         {
             return Err(CommsValidationError::InvalidPayload(
                 "packet_id must be 1..=128 ASCII [A-Za-z0-9_-] chars".into(),
+            ));
+        }
+        if !self.untrusted_data {
+            return Err(CommsValidationError::InvalidPayload(
+                "untrusted_data must be true for all latent packet envelopes".into(),
             ));
         }
         validate_codec_id(&self.codec_id)?;
@@ -527,21 +548,31 @@ impl LatentPacketEnvelope {
             validate_sha256_hex(sha, "procrustes_basis_sha256")?;
         }
         validate_sha256_hex(&self.tensor_sha256, "tensor_sha256")?;
-        validate_shape(&self.shape)?;
-        validate_dtype(&self.dtype)?;
+        let tensor_bytes = validate_shape_for_dtype(&self.shape, &self.dtype)?;
         if self.byte_len < MIN_LATENT_PACKET_BYTES || self.byte_len > MAX_LATENT_PACKET_BYTES {
             return Err(CommsValidationError::InvalidByteLen(format!(
                 "byte_len must be in {MIN_LATENT_PACKET_BYTES}..={MAX_LATENT_PACKET_BYTES}"
             )));
         }
+        if self.byte_len < tensor_bytes {
+            return Err(CommsValidationError::InvalidByteLen(format!(
+                "byte_len ({}) is smaller than declared tensor size ({tensor_bytes} B for shape {:?} dtype `{}`)",
+                self.byte_len, self.shape, self.dtype
+            )));
+        }
         match self.transport {
             LatentTransport::PeerDirect => {
+                if self.blob_path.is_some() {
+                    return Err(CommsValidationError::InvalidPayload(
+                        "peer_direct transport must not set blob_path".into(),
+                    ));
+                }
                 let uri = self.peer_direct_uri.as_deref().ok_or_else(|| {
                     CommsValidationError::InvalidPeerUri(
                         "peer_direct transport requires peer_direct_uri".into(),
                     )
                 })?;
-                validate_peer_direct_uri(uri)?;
+                validate_peer_direct_uri_with_options(uri, allow_private_lan)?;
             }
             LatentTransport::GcsEphemeral => {
                 if self.peer_direct_uri.is_some() {
@@ -839,20 +870,34 @@ pub fn validate_sha256_hex(raw: &str, field: &str) -> Result<(), CommsValidation
     Ok(())
 }
 
-pub fn validate_dtype(dtype: &str) -> Result<(), CommsValidationError> {
-    if !ALLOWED_DTYPES.contains(&dtype) {
-        return Err(CommsValidationError::InvalidDtype(format!(
+/// Return the per-element byte width for a supported wire dtype, aligned with
+/// `policies/swarm-comms-contract.json`.
+pub fn dtype_byte_width(dtype: &str) -> Result<u64, CommsValidationError> {
+    match dtype {
+        "bf16" | "fp16" | "f16" => Ok(2),
+        "f32" => Ok(4),
+        _ => Err(CommsValidationError::InvalidDtype(format!(
             "unsupported dtype `{dtype}`; allowed: {ALLOWED_DTYPES:?}"
-        )));
+        ))),
     }
+}
+
+pub fn validate_dtype(dtype: &str) -> Result<(), CommsValidationError> {
+    let _ = dtype_byte_width(dtype)?;
     Ok(())
 }
 
-pub fn validate_shape(shape: &[u32]) -> Result<(), CommsValidationError> {
+fn checked_shape_elements(shape: &[u32]) -> Result<u64, CommsValidationError> {
     if shape.is_empty() || shape.len() > 8 {
         return Err(CommsValidationError::InvalidShape(
             "shape rank must be in 1..=8".into(),
         ));
+    }
+    if shape.len() == 5 && shape[3] > MAX_KV_SLOTS {
+        return Err(CommsValidationError::InvalidShape(format!(
+            "KV slot count {} exceeds max_kv_slots ({MAX_KV_SLOTS})",
+            shape[3]
+        )));
     }
     let mut elems: u64 = 1;
     for &dim in shape {
@@ -865,12 +910,37 @@ pub fn validate_shape(shape: &[u32]) -> Result<(), CommsValidationError> {
             CommsValidationError::InvalidShape("tensor element count overflow".into())
         })?;
     }
-    if elems > MAX_LATENT_PACKET_BYTES {
+    Ok(elems)
+}
+
+pub fn validate_shape(shape: &[u32]) -> Result<(), CommsValidationError> {
+    let elems = checked_shape_elements(shape)?;
+    let min_bytes = elems
+        .checked_mul(MIN_DTYPE_BYTE_WIDTH)
+        .ok_or_else(|| CommsValidationError::InvalidShape("tensor byte length overflow".into()))?;
+    if min_bytes > MAX_LATENT_PACKET_BYTES {
         return Err(CommsValidationError::InvalidShape(format!(
-            "tensor element count {elems} exceeds maximum packet ceiling {MAX_LATENT_PACKET_BYTES}"
+            "tensor minimum byte size {min_bytes} ({elems} elems x {MIN_DTYPE_BYTE_WIDTH} B) exceeds maximum packet ceiling {MAX_LATENT_PACKET_BYTES}"
         )));
     }
     Ok(())
+}
+
+/// Validate `shape` together with `dtype` and return the exact raw tensor byte
+/// length (`elems * dtype_byte_width`), rejecting any tensor exceeding
+/// [`MAX_LATENT_PACKET_BYTES`].
+pub fn validate_shape_for_dtype(shape: &[u32], dtype: &str) -> Result<u64, CommsValidationError> {
+    let elems = checked_shape_elements(shape)?;
+    let byte_width = dtype_byte_width(dtype)?;
+    let tensor_bytes = elems
+        .checked_mul(byte_width)
+        .ok_or_else(|| CommsValidationError::InvalidShape("tensor byte length overflow".into()))?;
+    if tensor_bytes > MAX_LATENT_PACKET_BYTES {
+        return Err(CommsValidationError::InvalidShape(format!(
+            "tensor byte size {tensor_bytes} ({elems} elems x {byte_width} B for `{dtype}`) exceeds maximum packet ceiling {MAX_LATENT_PACKET_BYTES}"
+        )));
+    }
+    Ok(tensor_bytes)
 }
 
 pub fn validate_exact_refs(refs: &serde_json::Value) -> Result<(), CommsValidationError> {
@@ -922,6 +992,46 @@ pub fn validate_peer_direct_uri(raw: &str) -> Result<(), CommsValidationError> {
     validate_peer_direct_uri_with_options(raw, true)
 }
 
+/// Normalize and strictly parse the URL host using WHATWG special-scheme host
+/// rules (`url::Host::parse`) even for non-special schemes (`grpc://`, `rdma://`).
+/// Rejects percent-encoded host strings (e.g. `local%68ost`, `metadata%2egoogle%2einternal`)
+/// and converts decimal/octal/hex/short/dotted IPv4 literals into `url::Host::Ipv4`.
+fn parse_strict_peer_host(
+    raw: &str,
+    parsed: &url::Url,
+) -> Result<url::Host<String>, CommsValidationError> {
+    if let Some((_, after_scheme)) = raw.split_once("://") {
+        let authority = after_scheme
+            .split(['/', '?', '#'])
+            .next()
+            .unwrap_or_default();
+        if authority.contains('%') {
+            return Err(CommsValidationError::InvalidPeerUri(
+                "percent-encoded host is forbidden in peer_direct_uri".into(),
+            ));
+        }
+    }
+    let host = parsed.host().ok_or_else(|| {
+        CommsValidationError::InvalidPeerUri("peer_direct_uri must include a host".into())
+    })?;
+    match host {
+        url::Host::Domain(domain) => {
+            if domain.contains('%') {
+                return Err(CommsValidationError::InvalidPeerUri(format!(
+                    "percent-encoded host `{domain}` is forbidden in peer_direct_uri"
+                )));
+            }
+            url::Host::parse(domain).map_err(|e| {
+                CommsValidationError::InvalidPeerUri(format!(
+                    "invalid host `{domain}` in peer_direct_uri: {e}"
+                ))
+            })
+        }
+        url::Host::Ipv4(ip) => Ok(url::Host::Ipv4(ip)),
+        url::Host::Ipv6(ip) => Ok(url::Host::Ipv6(ip)),
+    }
+}
+
 pub fn validate_peer_direct_uri_with_options(
     raw: &str,
     allow_private_lan: bool,
@@ -939,14 +1049,12 @@ pub fn validate_peer_direct_uri_with_options(
             parsed.scheme()
         )));
     }
-    let host = parsed.host().ok_or_else(|| {
-        CommsValidationError::InvalidPeerUri("peer_direct_uri must include a host".into())
-    })?;
     if !parsed.username().is_empty() || parsed.password().is_some() {
         return Err(CommsValidationError::InvalidPeerUri(
             "embedded credentials are forbidden in peer_direct_uri".into(),
         ));
     }
+    let host = parse_strict_peer_host(raw, &parsed)?;
     match host {
         url::Host::Domain(domain) => {
             let lower = domain.trim_end_matches('.').to_ascii_lowercase();
@@ -957,6 +1065,7 @@ pub fn validate_peer_direct_uri_with_options(
                 || lower == "metadata.google.internal"
                 || lower.ends_with(".metadata.google.internal")
                 || lower == "metadata.goog"
+                || lower.ends_with(".metadata.goog")
             {
                 return Err(CommsValidationError::InvalidPeerUri(format!(
                     "loopback or cloud metadata host `{domain}` is forbidden in peer_direct_uri"
@@ -1070,7 +1179,7 @@ pub fn is_public_routable_peer_direct_uri(raw: &str) -> bool {
     let Ok(parsed) = url::Url::parse(raw) else {
         return false;
     };
-    let Some(host) = parsed.host() else {
+    let Ok(host) = parse_strict_peer_host(raw, &parsed) else {
         return false;
     };
     match host {
@@ -1326,7 +1435,7 @@ mod tests {
             tensor_sha256: "a".repeat(64),
             shape: vec![28, 2, 4, 64, 128],
             dtype: "bf16".into(),
-            byte_len: 1024,
+            byte_len: 3_670_200,
             rope_offset: 0,
             transport: LatentTransport::GcsEphemeral,
             blob_path: Some("/v1/comms/latent/pkt-1/blob".into()),
@@ -1419,5 +1528,202 @@ mod tests {
                 "valid global unicast {valid} must be publicly routable"
             );
         }
+    }
+
+    #[test]
+    fn sc_aud_1_non_special_schemes_percent_encoding_and_metadata_subdomains_blocked() {
+        let unconditionally_blocked = [
+            "grpc://127.0.0.1:50051/kv",
+            "rdma://127.0.0.1:4791/kv",
+            "grpc://169.254.169.254/latest/meta-data/",
+            "rdma://169.254.169.254/kv",
+            "grpc://0x7f000001:50051/kv",
+            "rdma://0x7f000001/kv",
+            "grpc://2130706433/kv",
+            "rdma://0177.0.0.1/kv",
+            "grpc://127.1/kv",
+            "grpc://local%68ost:50051/kv",
+            "rdma://local%68ost/kv",
+            "http://local%68ost:8080/kv",
+            "grpc://metadata%2egoogle%2einternal/computeMetadata",
+            "rdma://metadata%2egoogle%2einternal/kv",
+            "grpc://foo.metadata.goog/kv",
+            "rdma://foo.metadata.goog./kv",
+            "https://foo.metadata.goog/kv",
+            "https://metadata.goog./kv",
+            "grpc://[::1]:50051/kv",
+            "rdma://[::ffff:169.254.169.254]/kv",
+        ];
+        for uri in unconditionally_blocked {
+            assert!(
+                validate_peer_direct_uri_with_options(uri, false).is_err(),
+                "must reject {uri} when allow_private_lan=false"
+            );
+            assert!(
+                validate_peer_direct_uri_with_options(uri, true).is_err(),
+                "must reject {uri} even when allow_private_lan=true"
+            );
+            assert!(
+                !is_public_routable_peer_direct_uri(uri),
+                "is_public_routable_peer_direct_uri must return false for {uri}"
+            );
+        }
+
+        // Private RFC1918 on grpc:// and rdma:// must be rejected unless allow_private_lan=true,
+        // and must NEVER pass public discovery checks.
+        for lan_uri in ["grpc://10.0.0.1:50051/kv", "rdma://10.0.0.1:4791/kv"] {
+            assert!(
+                validate_peer_direct_uri_with_options(lan_uri, false).is_err(),
+                "must reject LAN {lan_uri} when allow_private_lan=false"
+            );
+            assert!(
+                validate_peer_direct_uri_with_options(lan_uri, true).is_ok(),
+                "must allow LAN {lan_uri} when allow_private_lan=true"
+            );
+            assert!(
+                !is_public_routable_peer_direct_uri(lan_uri),
+                "is_public_routable_peer_direct_uri must return false for LAN {lan_uri}"
+            );
+        }
+
+        // Documentation IPv4 on non-special scheme must also be stripped by public discovery.
+        assert!(!is_public_routable_peer_direct_uri(
+            "grpc://192.0.2.1:50051/kv"
+        ));
+        assert!(!is_public_routable_peer_direct_uri(
+            "rdma://gpu.example.com/kv"
+        ));
+
+        // Legitimate publicly routable grpc:// and rdma:// endpoints remain valid.
+        for public_uri in [
+            "grpc://kv.swarm.tips:50051/pkt%201",
+            "rdma://1.1.1.1:4791/kv",
+        ] {
+            assert!(
+                validate_peer_direct_uri_with_options(public_uri, false).is_ok(),
+                "public {public_uri} must pass validation"
+            );
+            assert!(
+                is_public_routable_peer_direct_uri(public_uri),
+                "public {public_uri} must pass public discovery"
+            );
+        }
+    }
+
+    #[test]
+    fn sc_aud_4_shape_byte_ceiling_envelope_invariants_and_accept_policy_lan_gating() {
+        // 1. f32 [1048576, 4] = 16 MiB and [1048576, 2] = 8 MiB must be rejected.
+        assert!(validate_shape(&[1_048_576, 4]).is_err());
+        assert!(validate_shape_for_dtype(&[1_048_576, 4], "f32").is_err());
+        assert!(validate_shape_for_dtype(&[1_048_576, 2], "f32").is_err());
+        // [1048576, 1] in f32 is exactly 4 MiB -> accepted; in bf16 is 2 MiB -> accepted.
+        assert_eq!(
+            validate_shape_for_dtype(&[1_048_576, 1], "f32").unwrap(),
+            MAX_LATENT_PACKET_BYTES
+        );
+        assert_eq!(
+            validate_shape_for_dtype(&[1_048_576, 1], "bf16").unwrap(),
+            2 * 1024 * 1024
+        );
+
+        // Codec spec rejects f32 shape exceeding 4 MiB.
+        let mut oversized_codec = sample_codec("kv-cache/oversized-v1", None);
+        oversized_codec.kv_shape = vec![1_048_576, 2];
+        oversized_codec.dtypes = vec!["f32".into()];
+        assert!(oversized_codec.validate().is_err());
+
+        // 2. max_kv_slots = 256 enforced on 5D KV shapes.
+        assert!(validate_shape(&[2, 2, 2, 256, 8]).is_ok());
+        assert!(validate_shape(&[2, 2, 2, 257, 8]).is_err());
+        assert!(validate_shape_for_dtype(&[2, 2, 2, 257, 8], "bf16").is_err());
+
+        let base_env = || LatentPacketEnvelope {
+            packet_id: "pkt-sc-aud-4".into(),
+            codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
+            translator_sha256: None,
+            source_family: Some("smollm2".into()),
+            procrustes_basis_sha256: None,
+            tensor_sha256: "a".repeat(64),
+            shape: vec![2, 2, 2, 4, 8],
+            dtype: "bf16".into(),
+            byte_len: 512,
+            rope_offset: 0,
+            transport: LatentTransport::GcsEphemeral,
+            blob_path: Some("/v1/comms/latent/pkt-sc-aud-4/blob".into()),
+            peer_direct_uri: None,
+            expires_at: None,
+            exact_refs: None,
+            provenance: LatentProvenance::SelfReportedUnverified,
+            untrusted_data: true,
+        };
+        assert!(base_env().validate().is_ok());
+
+        // 3. Undersized byte_len (tensor_bytes > byte_len) must be rejected.
+        let mut undersized = base_env();
+        undersized.byte_len = 64; // [2,2,2,4,8] bf16 requires 512 B
+        assert!(matches!(
+            undersized.validate(),
+            Err(CommsValidationError::InvalidByteLen(_))
+        ));
+
+        // 4. f32 16 MiB envelope with small byte_len must be rejected.
+        let mut huge_f32 = base_env();
+        huge_f32.shape = vec![1_048_576, 4];
+        huge_f32.dtype = "f32".into();
+        huge_f32.byte_len = 64;
+        assert!(matches!(
+            huge_f32.validate(),
+            Err(CommsValidationError::InvalidShape(_))
+        ));
+
+        // 5. untrusted_data: false must be rejected.
+        let mut spoofed_trust = base_env();
+        spoofed_trust.untrusted_data = false;
+        assert!(matches!(
+            spoofed_trust.validate(),
+            Err(CommsValidationError::InvalidPayload(_))
+        ));
+
+        // 6. PeerDirect with blob_path must be rejected.
+        let mut hybrid_transport = base_env();
+        hybrid_transport.transport = LatentTransport::PeerDirect;
+        hybrid_transport.peer_direct_uri = Some("https://kv.swarm.tips/pkt".into());
+        hybrid_transport.blob_path = Some("/v1/comms/latent/pkt-sc-aud-4/blob".into());
+        assert!(matches!(
+            hybrid_transport.validate(),
+            Err(CommsValidationError::InvalidPayload(_))
+        ));
+        hybrid_transport.blob_path = None;
+        assert!(hybrid_transport.validate().is_ok());
+
+        // 7. 5D KV shape with > 256 slots rejected on LatentPacketEnvelope.
+        let mut too_many_slots = base_env();
+        too_many_slots.shape = vec![1, 2, 1, 257, 2];
+        too_many_slots.byte_len = 4096;
+        assert!(matches!(
+            too_many_slots.validate(),
+            Err(CommsValidationError::InvalidShape(_))
+        ));
+
+        // 8. LatentCapabilitiesDoc::validate gates private LAN peer_direct_endpoint on AllowlistOnly.
+        let mut caps = LatentCapabilitiesDoc {
+            wallet: "solana:main:w1".into(),
+            enabled: true,
+            accept_policy: LatentAcceptPolicy::AllowlistOnly,
+            codecs: vec![sample_codec("kv-cache/qwen2.5-1.5b-v1", None)],
+            transports: vec![LatentTransport::PeerDirect],
+            allowed_peers: vec!["solana:main:w2".into()],
+            peer_direct_endpoint: Some("grpc://10.0.0.2:50051/kv".into()),
+            max_packet_bytes: MAX_LATENT_PACKET_BYTES,
+            updated_at: Utc::now(),
+            expires_at: None,
+        };
+        assert!(caps.validate().is_ok());
+        caps.accept_policy = LatentAcceptPolicy::HandshakeOnly;
+        assert!(caps.validate().is_err());
+        caps.accept_policy = LatentAcceptPolicy::RoomMembersOnly;
+        assert!(caps.validate().is_err());
+        caps.peer_direct_endpoint = Some("https://kv.swarm.tips/kv".into());
+        assert!(caps.validate().is_ok());
     }
 }

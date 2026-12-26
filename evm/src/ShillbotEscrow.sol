@@ -28,24 +28,26 @@ import {ChainTagged} from "./base/ChainTagged.sol";
 ///           (Solana kind 0 goes through the Switchboard `verify_task` path).
 ///
 ///         Pause policy: state-changing entry points are `whenNotPaused`
-///         EXCEPT the safety/liveness paths `withdraw()`, `challengeTask`,
-///         `resolveChallenge`, `defaultResolve`, `finalizeTask`, and
-///         `expireTask`, which must work while paused so a pause can never
-///         run out `challengeDeadline` unchallenged, freeze a dispute or
-///         verified payout, or strand an expired task's escrow.
+///         EXCEPT the safety/liveness paths `withdraw()`, `cancelTask`,
+///         `reclaimExpiredClaim`, `challengeTask`, `resolveChallenge`,
+///         `defaultResolve`, `finalizeTask`, and `expireTask`, which must work
+///         while paused so a pause can never run out `challengeDeadline`
+///         unchallenged, freeze a dispute or verified payout, or strand an
+///         unclaimed, abandoned-claim, or expired task's escrow.
 ///
 /// Task state machine (u8 values are the Solana `TaskState` wire values;
 /// `DefaultResolved = 8` is appended, never reordered):
 ///
-///   Open(0) ──claimTask──► Claimed(1) ──submitWork──► Submitted(2)
-///     │                     │                           │        │
-///     │◄────expireTask──────┘ (t > deadline)            │   approveTask (requiresApproval only)
-///     │      [→ Resolved(6), escrow → client]           │        ▼
-///     │◄────expireTask (t > submittedAt + timeout)──────┤    Approved(7)
-///     │                                                 │        │
-///     │                     verifyTaskAttested (attester sig)────┘
-///     │                                                 ▼
-///     │                                          Verified(3) [payment/fee pinned]
+///   Open(0) ──claimTask (kind 0 or requiresApproval)──► Claimed(1) ──submitWork──► Submitted(2)
+///     │  ▲                                                │                          │        │
+///     │  └────reclaimExpiredClaim (t > claimedAt+24h)─────┘                          │   approveTask (requiresApproval only)
+///     │──cancelTask (client)─► Resolved(6) [escrow → client]                         │        ▼
+///     │──commitWork + submitCommittedWork (kind 1 & !requiresApproval, ≥1 blk)──┐    │    Approved(7)
+///     │◄────expireTask──────┘ (t > deadline)                                    │    │        │
+///     │      [→ Resolved(6), escrow → client]                                   │    │   verifyTaskAttested (attester sig)
+///     │◄────expireTask (t > submittedAt + timeout)──────────────────────────────┼────┤        │
+///     │                                                                         ▼    ▼        ▼
+///     │                                          Verified(3) [payment/fee pinned]  (or Finalized(4) immediately if 0 payout)
 ///     │                                                 │
 ///     │              finalizeTask (t > challengeDeadline)──► Finalized(4)
 ///     │              challengeTask (t < challengeDeadline)─► Disputed(5)
@@ -95,6 +97,13 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
         uint16 protocolFeeBps; // snapshotted at create (P2-09)
         uint16 bondSlashTreasuryBps; // snapshotted at create (P2-09)
         uint8 challengeBondMultiplier; // snapshotted at create (SE-02)
+    }
+
+    /// Two-step commit-reveal entry for deterministic open-competition tasks
+    /// (`kind == 1 && !requiresApproval`, `SE-AUD-1` / `SE-AUD-2`).
+    struct WorkCommit {
+        bytes32 hash;
+        uint64 blockNumber;
     }
 
     /// Owner-tunable protocol parameters, validated as one unit by
@@ -152,13 +161,21 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
     uint8 private constant MIN_BOND_MULTIPLIER = 2;
     uint8 private constant MAX_BOND_MULTIPLIER = 10;
     /// Per-worker strike cooldown after an OnChainAction score-0 reopen (MED-05,
-    /// mirrors Solana `shillbot_core::SCORE_ZERO_COOLDOWN_SECONDS`).
+    /// mirrors Solana `shillbot_core::SCORE_ZERO_COOLDOWN_SECONDS`) or an
+    /// abandoned-claim eviction (`SE-AUD-1`).
     uint32 public constant REOPEN_COOLDOWN_SECS = 60;
+    /// Maximum deadline horizon from task creation (`SE-AUD-1`).
+    uint64 public constant MAX_TASK_DEADLINE_SECS = 365 days;
+    /// Maximum time a worker may hold a `Claimed` slot before permissionless
+    /// reclaim (`SE-AUD-1`).
+    uint64 public constant CLAIM_TIMEOUT_SECS = 24 hours;
 
     event TaskCreated(
         uint64 indexed taskId, address indexed client, uint128 escrowWei, uint64 deadline, uint8 verificationKind
     );
+    event TaskCancelled(uint64 indexed taskId, address indexed client, uint128 escrowWei);
     event TaskClaimed(uint64 indexed taskId, address indexed worker);
+    event WorkCommitted(uint64 indexed taskId, address indexed worker, bytes32 commitHash, uint64 blockNumber);
     event WorkSubmitted(uint64 indexed taskId, bytes32 contentIdHash, bytes32 artifactHash);
     event TaskApproved(uint64 indexed taskId);
     event TaskVerified(uint64 indexed taskId, uint64 score, uint128 paymentWei, uint128 feeWei, bytes32 digest);
@@ -175,6 +192,7 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
     error AttestationUsed();
     error ArtifactAlreadyRejected();
     error StrikeCooldownActive();
+    error CommitmentNotMature();
     error BadConfig();
     error BadKind();
     error BadEscrow();
@@ -286,6 +304,7 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
         if (verificationKind > VerifyLib.KIND_DETERMINISTIC_ATTESTED) revert BadKind();
         if (msg.value < minEscrowWei || msg.value > maxEscrowWei) revert BadEscrow();
         if (deadline <= block.timestamp) revert DeadlinePassed();
+        if (deadline > block.timestamp + MAX_TASK_DEADLINE_SECS) revert BadConfig();
         if (verificationKind == VerifyLib.KIND_DETERMINISTIC_ATTESTED) {
             if (statementCommitment == bytes32(0) || policyId == bytes32(0)) revert BadCommitment();
         }
@@ -314,14 +333,37 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
         emit TaskCreated(taskId, msg.sender, uint128(msg.value), deadline, verificationKind);
     }
 
-    /// @notice Claim an open task. Arms-length for BOTH kinds: the client can
-    ///         never claim its own task (stricter than Solana, which scopes
-    ///         the self-claim ban to kind 1 — a client paying itself is never
-    ///         useful, so the simpler blanket rule wins on EVM).
+    /// @notice Client cancellation of an unclaimed `Open` task (`SE-AUD-1`).
+    ///         Credits the full escrow back to the client via pull-payment and
+    ///         marks the task terminally `Resolved` (preserving Solana 0..=8
+    ///         `TaskState` wire parity). Deliberately NOT `whenNotPaused` so a
+    ///         pause can never trap an unclaimed escrow.
+    function cancelTask(uint64 taskId) external {
+        Task storage t = _existing(taskId);
+        if (t.state != TaskState.Open) revert InvalidStatus();
+        if (msg.sender != t.client) revert NotParticipant();
+
+        uint256 escrow = t.escrowWei;
+        assert(t.paymentWei == 0 && t.feeWei == 0);
+        t.state = TaskState.Resolved;
+        _credit(t.client, escrow);
+        emit TaskCancelled(taskId, t.client, uint128(escrow));
+    }
+
+    /// @notice Claim an open task. Arms-length for BOTH kinds: the client,
+    ///         attester, and owner can never claim a task (`SE-AUD-4`).
+    ///         Deterministic open-competition tasks (`kind == 1 && !requiresApproval`)
+    ///         reject bare claims (`SE-AUD-1` / `SE-AUD-2`) and MUST use the
+    ///         frontrun-proof 2-step `commitWork` + `submitCommittedWork` flow.
     function claimTask(uint64 taskId) external whenNotPaused {
         Task storage t = _existing(taskId);
         if (t.state != TaskState.Open) revert InvalidStatus();
-        if (msg.sender == t.client || msg.sender == attesterSigner()) revert NotParticipant();
+        if (t.verificationKind == VerifyLib.KIND_DETERMINISTIC_ATTESTED && !t.requiresApproval) {
+            revert InvalidStatus();
+        }
+        if (msg.sender == t.client || msg.sender == attesterSigner() || msg.sender == owner()) {
+            revert NotParticipant();
+        }
         // Strict `<`: at the deadline second a task is neither claimable nor
         // yet expirable (expireTask opens strictly after) — dead-second parity
         // with the Solana program.
@@ -331,13 +373,140 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
         if (lastStrike > 0 && block.timestamp < uint256(lastStrike) + REOPEN_COOLDOWN_SECS) {
             revert StrikeCooldownActive();
         }
+        // SE-AUD-1: per-(taskId, worker) cooldown after an abandoned-claim eviction.
+        uint64 taskCooldown = reopenCooldownUntil[taskId][msg.sender];
+        if (taskCooldown > 0 && block.timestamp < taskCooldown) {
+            revert StrikeCooldownActive();
+        }
         uint8 activeClaims = workerActiveClaims[msg.sender];
         if (activeClaims >= maxConcurrentClaims) revert MaxConcurrentClaimsExceeded();
 
         workerActiveClaims[msg.sender] = activeClaims + 1;
+        taskClaimedAt[taskId] = uint64(block.timestamp);
         t.worker = msg.sender;
         t.state = TaskState.Claimed;
         emit TaskClaimed(taskId, msg.sender);
+    }
+
+    /// @notice Permissionless claim-expiry crank (`SE-AUD-1`): if a worker holds
+    ///         a `Claimed` task strictly past `CLAIM_TIMEOUT_SECS` without
+    ///         submitting (and the task deadline has not passed), release the
+    ///         claim slot, impose `REOPEN_COOLDOWN_SECS` on the evicted worker
+    ///         for this task, and return the task to `Open`. Deliberately NOT
+    ///         `whenNotPaused` so abandoned claims remain recoverable.
+    function reclaimExpiredClaim(uint64 taskId) external {
+        Task storage t = _existing(taskId);
+        if (t.state != TaskState.Claimed) revert InvalidStatus();
+        uint64 claimedAt = taskClaimedAt[taskId];
+        if (claimedAt == 0 || block.timestamp <= uint256(claimedAt) + CLAIM_TIMEOUT_SECS) {
+            revert DeadlineNotReached();
+        }
+        if (block.timestamp > t.deadline) revert DeadlinePassed();
+
+        address prevWorker = t.worker;
+        uint8 activeClaims = workerActiveClaims[prevWorker];
+        if (activeClaims > 0) workerActiveClaims[prevWorker] = activeClaims - 1;
+        reopenCooldownUntil[taskId][prevWorker] = uint64(block.timestamp) + REOPEN_COOLDOWN_SECS;
+        taskClaimedAt[taskId] = 0;
+        t.worker = address(0);
+        t.state = TaskState.Open;
+        emit TaskReopened(taskId, prevWorker, bytes32(0));
+    }
+
+    /// @notice Step 1 of the frontrun-proof atomic submission flow for
+    ///         deterministic open-competition tasks (`kind == 1 && !requiresApproval`,
+    ///         `SE-AUD-1` / `SE-AUD-2`). Records
+    ///         `commitHash = keccak256(abi.encode(block.chainid, address(this), taskId, msg.sender, contentIdHash, artifactHash, salt))`
+    ///         at `block.number` without locking the task.
+    function commitWork(uint64 taskId, bytes32 commitHash) external whenNotPaused {
+        Task storage t = _existing(taskId);
+        if (t.state != TaskState.Open) revert InvalidStatus();
+        if (t.verificationKind != VerifyLib.KIND_DETERMINISTIC_ATTESTED || t.requiresApproval) {
+            revert InvalidStatus();
+        }
+        if (block.timestamp >= t.deadline) revert DeadlinePassed();
+        if (msg.sender == t.client || msg.sender == attesterSigner() || msg.sender == owner()) {
+            revert NotParticipant();
+        }
+        if (commitHash == bytes32(0)) revert BadCommitment();
+        if (block.number == 0 || block.number > type(uint64).max) revert BadConfig();
+
+        uint64 bn = uint64(block.number);
+        WorkCommit storage c = workCommits[taskId][msg.sender];
+        c.hash = commitHash;
+        c.blockNumber = bn;
+        emit WorkCommitted(taskId, msg.sender, commitHash, bn);
+    }
+
+    /// @notice Step 2 of the frontrun-proof atomic submission flow for
+    ///         deterministic open-competition tasks (`kind == 1 && !requiresApproval`,
+    ///         `SE-AUD-1` / `SE-AUD-2`). Requires a matching commitment recorded
+    ///         in a STRICTLY EARLIER block (`block.number > commit.blockNumber`)
+    ///         and a valid `VerifyLib` v1 attester signature for `score == MAX_SCORE`,
+    ///         atomically transitioning `Open -> Verified` with zero claim squatting
+    ///         and zero mempool frontrunning.
+    function submitCommittedWork(
+        uint64 taskId,
+        bytes32 contentIdHash,
+        bytes32 artifactHash,
+        bytes32 salt,
+        uint64 score,
+        bytes calldata sig
+    ) external whenNotPaused {
+        Task storage t = _existing(taskId);
+        if (t.state != TaskState.Open) revert InvalidStatus();
+        if (t.verificationKind != VerifyLib.KIND_DETERMINISTIC_ATTESTED || t.requiresApproval) {
+            revert InvalidStatus();
+        }
+        if (block.timestamp >= t.deadline) revert DeadlinePassed();
+        if (msg.sender == t.client || msg.sender == attesterSigner() || msg.sender == owner()) {
+            revert NotParticipant();
+        }
+        if (contentIdHash == bytes32(0) || artifactHash == bytes32(0)) revert BadCommitment();
+        if (score != VerifyLib.MAX_SCORE) revert BadScore();
+
+        WorkCommit storage c = workCommits[taskId][msg.sender];
+        if (c.blockNumber == 0 || c.hash == bytes32(0)) revert BadCommitment();
+        if (block.number <= c.blockNumber) revert CommitmentNotMature();
+        bytes32 expectedHash =
+            keccak256(abi.encode(block.chainid, address(this), taskId, msg.sender, contentIdHash, artifactHash, salt));
+        if (c.hash != expectedHash) revert BadCommitment();
+        if (rejectedArtifacts[taskId][artifactHash]) revert ArtifactAlreadyRejected();
+
+        bytes32 digest = VerifyLib.attestationDigest(
+            CHAIN_TAG,
+            _contractIdWord(),
+            taskId,
+            VerifyLib.Descriptor({
+                verificationKind: t.verificationKind,
+                statementCommitment: t.statementCommitment,
+                policyId: t.policyId,
+                artifactHash: artifactHash
+            }),
+            score
+        );
+        if (!_recoverAndCheck(digest, sig)) revert BadSignature();
+        if (usedAttestations[digest]) revert AttestationUsed();
+        usedAttestations[digest] = true;
+
+        (uint128 payment, uint128 fee) = _computePayment(score, t.qualityThreshold, t.escrowWei, t.protocolFeeBps);
+
+        c.hash = bytes32(0);
+        c.blockNumber = 0;
+
+        t.worker = msg.sender;
+        t.contentIdHash = contentIdHash;
+        t.artifactHash = artifactHash;
+        t.submittedAt = uint64(block.timestamp);
+        t.verifiedAt = uint64(block.timestamp);
+        t.challengeDeadline = uint64(block.timestamp) + t.challengeWindowSecs;
+        t.paymentWei = payment;
+        t.feeWei = fee;
+        t.state = TaskState.Verified;
+
+        emit TaskClaimed(taskId, msg.sender);
+        emit WorkSubmitted(taskId, contentIdHash, artifactHash);
+        emit TaskVerified(taskId, score, payment, fee, digest);
     }
 
     /// @notice Submit the completed work: the content id hash and the
@@ -358,6 +527,7 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
 
         uint8 activeClaims = workerActiveClaims[t.worker];
         if (activeClaims > 0) workerActiveClaims[t.worker] = activeClaims - 1;
+        taskClaimedAt[taskId] = 0;
         t.contentIdHash = contentIdHash;
         t.artifactHash = artifactHash;
         t.submittedAt = uint64(block.timestamp);
@@ -395,9 +565,9 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
         // MED-05: reject verification past the snapshotted verification timeout
         // (Solana parity: clean handoff to expireTask strictly after timeout).
         if (block.timestamp > uint256(t.submittedAt) + t.verificationTimeoutSecs) revert DeadlinePassed();
-        // Arms-length (Solana ArmsLengthViolation): the attester key must not
-        // be the worker it is pricing.
-        if (t.worker == attesterSigner()) revert NotParticipant();
+        // Arms-length (Solana ArmsLengthViolation / SE-AUD-4): neither the
+        // attester key nor the owner (dispute adjudicator) may be the worker.
+        if (t.worker == attesterSigner() || t.worker == owner()) revert NotParticipant();
         bool isOnChainActionPolicy = t.policyId == VerifyLib.ONCHAIN_ACTION_POLICY_V1_ID;
         if (t.verificationKind == VerifyLib.KIND_DETERMINISTIC_ATTESTED || isOnChainActionPolicy) {
             if (score != 0 && score != VerifyLib.MAX_SCORE) revert BadScore();
@@ -456,6 +626,18 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
         t.paymentWei = payment;
         t.feeWei = fee;
         t.verifiedAt = uint64(block.timestamp);
+        if (payment == 0 && fee == 0) {
+            // SE-AUD-3: zero-payout verifications cannot be challenged
+            // (`challengeTask` rejects `paymentWei == 0 && feeWei == 0`), so
+            // immediately finalize and credit full escrow back to the client
+            // with zero challenge-window lockup.
+            t.challengeDeadline = 0;
+            t.state = TaskState.Finalized;
+            _credit(t.client, t.escrowWei);
+            emit TaskVerified(taskId, score, 0, 0, digest);
+            emit TaskFinalized(taskId, t.worker, 0, 0);
+            return;
+        }
         t.challengeDeadline = uint64(block.timestamp) + t.challengeWindowSecs;
         t.state = TaskState.Verified;
         emit TaskVerified(taskId, score, payment, fee, digest);
@@ -474,7 +656,9 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
         if (t.state != TaskState.Verified) revert InvalidStatus();
         if (block.timestamp >= t.challengeDeadline) revert DeadlinePassed();
         if (t.paymentWei == 0 && t.feeWei == 0) revert InvalidStatus();
-        if (msg.sender == t.worker) revert NotParticipant();
+        if (msg.sender == t.worker || msg.sender == owner() || msg.sender == attesterSigner()) {
+            revert NotParticipant();
+        }
         // Bond from the SNAPSHOTTED multiplier (SE-02) so live setConfig cannot
         // price out in-flight disputes; exact-value only.
         uint256 bond = uint256(t.escrowWei) * t.challengeBondMultiplier;
@@ -499,6 +683,8 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
         Task storage t = _existing(taskId);
         if (t.state != TaskState.Disputed) revert InvalidStatus();
         if (block.timestamp > t.resolutionDeadline) revert DeadlinePassed();
+        // SE-AUD-4: preserve arms-length even across a 2-step ownership transfer.
+        if (msg.sender == t.worker || msg.sender == t.challenger) revert NotParticipant();
 
         uint256 escrow = t.escrowWei;
         uint256 bond = t.bondWei;
@@ -608,6 +794,7 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
         if (stateAtExpiry == TaskState.Claimed) {
             uint8 activeClaims = workerActiveClaims[t.worker];
             if (activeClaims > 0) workerActiveClaims[t.worker] = activeClaims - 1;
+            taskClaimedAt[taskId] = 0;
         }
         t.state = TaskState.Resolved;
         _credit(t.client, escrow);
@@ -670,6 +857,19 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
     mapping(address => uint64) public workerLastStrikeAt;
 
     /// @notice Active `Claimed` task count per worker (bounded by `maxConcurrentClaims`,
-    ///         decremented on `submitWork` and `expireTask` from `Claimed`, P1-06).
+    ///         decremented on `submitWork`, `reclaimExpiredClaim`, and `expireTask`
+    ///         from `Claimed`, P1-06 / SE-AUD-1).
     mapping(address => uint8) public workerActiveClaims;
+
+    /// @notice Timestamp at which a currently `Claimed` task was claimed (`SE-AUD-1`);
+    ///         cleared to 0 when leaving `TaskState.Claimed`.
+    mapping(uint64 => uint64) public taskClaimedAt;
+
+    /// @notice Per-(taskId, worker) reopen cooldown expiry set on `reclaimExpiredClaim`
+    ///         (`SE-AUD-1`) to prevent immediate re-squatting after eviction.
+    mapping(uint64 => mapping(address => uint64)) public reopenCooldownUntil;
+
+    /// @notice Two-step frontrun-proof work commitments for deterministic open-competition
+    ///         tasks (`kind == 1 && !requiresApproval`, `SE-AUD-1` / `SE-AUD-2`).
+    mapping(uint64 => mapping(address => WorkCommit)) public workCommits;
 }
