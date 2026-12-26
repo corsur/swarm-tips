@@ -720,10 +720,13 @@ export function verifyBuiltTransaction(
     );
   }
   const explicitFeePayer = expected.feePayer ?? expected.sponsor;
+  const isFinalizeIntent =
+    expected.action === "finalize" || expected.instructionName === "finalize_task";
   if (
     explicitFeePayer !== undefined &&
     expected.backer !== undefined &&
-    explicitFeePayer !== expected.backer
+    explicitFeePayer !== expected.backer &&
+    !(isFinalizeIntent && explicitFeePayer === expected.wallet)
   ) {
     throw invalidArg(
       operation,

@@ -209,3 +209,38 @@ pub struct XMirrorLockClamped {
     pub signed_tranche_lamports: u64,
     pub locked_tranche_lamports: u64,
 }
+
+#[event]
+pub struct XShortfallRecorded {
+    pub match_id: [u8; 32],
+    pub player: Pubkey,
+    pub shortfall_lamports: u64,
+}
+
+#[event]
+pub struct XShortfallClaimed {
+    pub match_id: [u8; 32],
+    pub player: Pubkey,
+    pub amount: u64,
+}
+
+#[event]
+pub struct XPoolConfigUpdated {
+    pub operator: Pubkey,
+    pub operator_signer: [u8; 20],
+    pub max_tranche_lamports: u64,
+    pub max_claim_window_secs: u32,
+    pub skew_margin_secs: u32,
+}
+
+#[event]
+pub struct AuthorityProposed {
+    pub current_authority: Pubkey,
+    pub pending_authority: Pubkey,
+}
+
+#[event]
+pub struct AuthorityTransferred {
+    pub old_authority: Pubkey,
+    pub new_authority: Pubkey,
+}

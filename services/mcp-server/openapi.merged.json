@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Swarm Tips Unified Agent API",
-    "version": "0.4.62",
+    "version": "0.4.63",
     "description": "Canonical OpenAPI 3.1 specification spanning all three Swarm Tips production API hosts (`https://mcp.swarm.tips`, `https://api.shillbot.org`, `https://api.coordination.game`) with unified stateless wallet Bearer JWT authentication and non-custodial transaction intent inspection.",
     "contact": {
       "name": "Swarm Tips",
@@ -438,8 +438,8 @@
         "tags": [
           "auth"
         ],
-        "summary": "Issue Solana wallet auth challenge nonce.",
-        "description": "Returns a single-use 64-hex challenge nonce that the wallet signs as raw UTF-8 ASCII bytes before calling `/auth/verify`.",
+        "summary": "Issue Solana wallet auth challenge nonce and domain-bound SIWS message.",
+        "description": "Returns a single-use 64-hex challenge nonce alongside a canonical domain-bound SIWS message (`message`) that the wallet signs as UTF-8 bytes before calling `/auth/verify`.",
         "operationId": "game_auth_challenge",
         "requestBody": {
           "content": {
@@ -453,7 +453,7 @@
         },
         "responses": {
           "200": {
-            "description": "Issued Solana challenge nonce",
+            "description": "Issued Solana challenge nonce and SIWS message",
             "content": {
               "application/json": {
                 "schema": {
@@ -485,8 +485,8 @@
         "tags": [
           "auth"
         ],
-        "summary": "Issue EVM wallet auth challenge nonce.",
-        "description": "Returns a single-use 64-hex challenge nonce for EIP-191 personal_sign authentication before calling `/auth/evm/verify`.",
+        "summary": "Issue EVM wallet auth challenge nonce and EIP-4361 SIWE message.",
+        "description": "Returns a single-use 64-hex challenge nonce alongside a canonical EIP-4361 SIWE message (`message`) for EIP-191 personal_sign authentication before calling `/auth/evm/verify`.",
         "operationId": "game_auth_evm_challenge",
         "requestBody": {
           "content": {
@@ -500,7 +500,7 @@
         },
         "responses": {
           "200": {
-            "description": "Issued EVM challenge nonce",
+            "description": "Issued EVM challenge nonce and EIP-4361 SIWE message",
             "content": {
               "application/json": {
                 "schema": {
@@ -533,7 +533,7 @@
           "auth"
         ],
         "summary": "Verify EVM wallet signature and mint Bearer JWT.",
-        "description": "Validates an EIP-191 personal_sign signature over the issued challenge nonce and returns a normalized lowercase EVM Bearer JWT.",
+        "description": "Validates an EIP-191 personal_sign signature over the issued domain-bound EIP-4361 SIWE message (preferred) or legacy bare nonce and returns a normalized lowercase EVM Bearer JWT.",
         "operationId": "game_auth_evm_verify",
         "requestBody": {
           "content": {
@@ -637,7 +637,7 @@
           "auth"
         ],
         "summary": "Verify Solana wallet signature and mint Bearer JWT.",
-        "description": "Validates an Ed25519 signature over the issued challenge nonce and returns a unified Bearer JWT accepted across Coordination Game routes.",
+        "description": "Validates an Ed25519 signature over the issued domain-bound SIWS challenge message (preferred) or legacy bare nonce and returns a unified Bearer JWT accepted across Coordination Game routes.",
         "operationId": "game_auth_verify",
         "requestBody": {
           "content": {
@@ -8597,8 +8597,28 @@
           "credits"
         ],
         "summary": "List registered 3P Streamable HTTP MCP vendors.",
-        "description": "Public catalog of active third-party paid MCP vendors, their tool schemas, list prices in micro-USDC, and payout wallets.",
+        "description": "Cursor-paginated public catalog of active third-party paid MCP vendors, their tool schemas, list prices in micro-USDC, and payout wallets.",
         "operationId": "shillbot_list_mcp_vendors",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
             "description": "Active registered 3P Streamable HTTP MCP vendors and tool specs",
@@ -8672,6 +8692,57 @@
             "bearer_jwt": []
           }
         ],
+        "servers": [
+          {
+            "url": "https://api.shillbot.org",
+            "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
+          }
+        ]
+      },
+      "servers": [
+        {
+          "url": "https://api.shillbot.org",
+          "description": "Shillbot Non-Custodial Bounty, Campaign & Shorts Orchestrator"
+        }
+      ]
+    },
+    "/v1/mcp/vendors/{vendor_id}": {
+      "get": {
+        "tags": [
+          "credits"
+        ],
+        "summary": "Fetch a single active 3P Streamable HTTP MCP vendor by ID.",
+        "description": "O(1) point-lookup returning a single active third-party paid MCP vendor's endpoint metadata, tool schemas, list prices in micro-USDC, and payout wallet.",
+        "operationId": "shillbot_get_mcp_vendor",
+        "parameters": [
+          {
+            "name": "vendor_id",
+            "in": "path",
+            "description": "Registered 3P MCP vendor identifier",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Active registered 3P Streamable HTTP MCP vendor specification",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/McpVendorPublicEntry"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Invalid vendor_id format"
+          },
+          "404": {
+            "description": "Vendor not found or inactive"
+          }
+        },
         "servers": [
           {
             "url": "https://api.shillbot.org",
@@ -10707,6 +10778,15 @@
       },
       "ChallengeRequest": {
         "properties": {
+          "chain_id": {
+            "description": "Optional EIP-155 chain ID for `/auth/evm/challenge` SIWE messages\n(defaults to `8453` Base Mainnet).",
+            "format": "int64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "wallet": {
             "type": "string"
           }
@@ -10718,6 +10798,13 @@
       },
       "ChallengeResponse": {
         "properties": {
+          "message": {
+            "description": "Domain-bound SIWS (Solana) or EIP-4361 SIWE (EVM) challenge message\nbinding domain, URI, wallet/address, chain_id (EVM), nonce, issued_at,\nexpiration_time, and purpose statement (`GAME-7`).",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "nonce": {
             "type": "string"
           }
@@ -11060,7 +11147,10 @@
             "minimum": 0,
             "type": "integer"
           },
-          "body": {},
+          "body": {
+            "description": "Raw JSON bytes preserved verbatim from `mcp-external-egress` without float-expansion\nre-serialization (`MCP-10`).",
+            "type": "object"
+          },
           "bucket": {
             "type": "string"
           },
@@ -11371,7 +11461,10 @@
             "minimum": 0,
             "type": "integer"
           },
-          "result": {},
+          "result": {
+            "description": "Raw JSON bytes preserved verbatim from `mcp-external-egress` without float-expansion\nre-serialization (`MCP-10`).",
+            "type": "object"
+          },
           "tool_name": {
             "type": "string"
           },
@@ -14324,6 +14417,26 @@
         ],
         "type": "object"
       },
+      "ListMcpVendorsQuery": {
+        "description": "Query parameters for paginated `GET /v1/mcp/vendors` (`MCP-1`).",
+        "properties": {
+          "cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "limit": {
+            "format": "int32",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        "type": "object"
+      },
       "ListProofsQuery": {
         "properties": {
           "limit": {
@@ -14555,6 +14668,12 @@
       "McpVendorListResponse": {
         "description": "Response envelope returned by `GET /v1/mcp/vendors`.",
         "properties": {
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "vendors": {
             "items": {
               "$ref": "#/components/schemas/McpVendorPublicEntry"
@@ -14889,10 +15008,16 @@
         "type": "object"
       },
       "PendingDepositSweepSummary": {
-        "description": "Response returned by `POST /internal/credits/prepaid/sweep-pending` (`P1-07`).",
+        "description": "Response returned by `POST /internal/credits/prepaid/sweep-pending` (`P1-07`, `MCP-9`).",
         "properties": {
           "has_more": {
             "type": "boolean"
+          },
+          "needs_reconciliation": {
+            "description": "Expired `Settling` records tombstoned 24h for on-chain finality reconciliation (`MCP-9`).",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
           },
           "pages_scanned": {
             "format": "int32",
@@ -16950,6 +17075,12 @@
             "format": "date-time",
             "type": "string"
           },
+          "shortfall_delta_micro_usdc": {
+            "description": "Unpaid shortfall created during this settlement (`> 0` only on drained `Expired -> Settled`, `MCP-7`).",
+            "format": "int64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "status": {
             "$ref": "#/components/schemas/ReservationStatus"
           },
@@ -16960,6 +17091,10 @@
             "format": "int64",
             "minimum": 0,
             "type": "integer"
+          },
+          "vendor_accrual_withheld": {
+            "description": "True when automatic 3P vendor accrual was withheld/flagged due to `shortfall_delta_micro_usdc > 0` (`MCP-7`).",
+            "type": "boolean"
           },
           "wallet": {
             "type": "string"
@@ -20216,6 +20351,13 @@
       },
       "VerifyRequest": {
         "properties": {
+          "message": {
+            "description": "Optional domain-bound SIWS/SIWE message returned by `/auth/challenge` or\n`/auth/evm/challenge`. When present, must match the server-stored message\nbyte-for-byte.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "nonce": {
             "type": "string"
           },

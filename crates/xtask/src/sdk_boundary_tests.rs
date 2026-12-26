@@ -914,3 +914,444 @@ fn security_floors_manifest_prevents_silent_timing_floor_or_compat_weakening() {
         "shillbot-program.yml must hard-fail on Mainnet GlobalState invariant violations (no --warn-only)"
     );
 }
+
+/// Strip JS/TS `//` line comments and `/* ... */` block comments so static lints
+/// inspect executable code rather than JSDoc/prose examples.
+fn strip_js_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut in_template = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            out.push(b as char);
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if b == b'\'' {
+                in_single = false;
+            }
+            i += 1;
+        } else if in_double {
+            out.push(b as char);
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+            i += 1;
+        } else if in_template {
+            out.push(b as char);
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push(bytes[i + 1] as char);
+                i += 2;
+                continue;
+            }
+            if b == b'`' {
+                in_template = false;
+            }
+            i += 1;
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+        } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else {
+            if b == b'\'' {
+                in_single = true;
+            } else if b == b'"' {
+                in_double = true;
+            } else if b == b'`' {
+                in_template = true;
+            }
+            out.push(b as char);
+            i += 1;
+        }
+    }
+    out
+}
+
+fn has_identifier_member_access(line: &str, needle: &str) -> bool {
+    let bytes = line.as_bytes();
+    let mut offset = 0usize;
+    while let Some(pos) = line[offset..].find(needle) {
+        let start = offset + pos;
+        let end = start + needle.len();
+        let prev_ok = start == 0
+            || !matches!(bytes[start - 1], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'$' | b'.');
+        let next_ok = end == bytes.len()
+            || !matches!(bytes[end], b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'$');
+        if prev_ok && next_ok {
+            return true;
+        }
+        offset = start + needle.len();
+    }
+    false
+}
+
+fn line_has_bare_fetch_call(line: &str) -> bool {
+    if has_identifier_member_access(line, "globalThis.fetch")
+        || has_identifier_member_access(line, "window.fetch")
+        || has_identifier_member_access(line, "self.fetch")
+    {
+        return true;
+    }
+    let bytes = line.as_bytes();
+    let needle = "fetch(";
+    let mut offset = 0usize;
+    while let Some(pos) = line[offset..].find(needle) {
+        let start = offset + pos;
+        let prev = if start > 0 {
+            Some(bytes[start - 1])
+        } else {
+            None
+        };
+        let preceded_by_ident_or_dot =
+            prev.is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c == b'.');
+        if !preceded_by_ident_or_dot {
+            // Allow TypeScript interface/object-type method signatures such as
+            // `pullFeedAccountData: { fetch(pubkey: PublicKey): Promise<unknown> };`.
+            let prefix = line[..start].trim_end();
+            let after = &line[start + needle.len()..];
+            let is_ts_interface_method = prefix.ends_with('{') && after.contains("):");
+            if !is_ts_interface_method {
+                return true;
+            }
+        }
+        offset = start + needle.len();
+    }
+    false
+}
+
+#[test]
+fn pillar7_static_dead_guard_and_security_invariants() {
+    let root = repo_root();
+
+    // 1. Zero bare `fetch(` or `globalThis.fetch` calls anywhere in `sdk/client/src/`
+    //    outside `http.ts`, `generated/`, and `*.test.ts` (SDK-4 / SDK-10).
+    let sdk_src = root.join("sdk/client/src");
+    let mut stack = vec![sdk_src];
+    let mut bare_fetch_hits = Vec::new();
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir)
+            .expect("read sdk/client/src")
+            .flatten()
+        {
+            let path = entry.path();
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name == "generated" || name == "node_modules" {
+                    continue;
+                }
+                stack.push(path);
+                continue;
+            }
+            let rel = path
+                .strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if !rel.ends_with(".ts") || rel == "sdk/client/src/http.ts" || rel.ends_with(".test.ts")
+            {
+                continue;
+            }
+            let raw = std::fs::read_to_string(&path).expect("read ts source");
+            let code = strip_js_comments(&raw);
+            for (idx, line) in code.lines().enumerate() {
+                if line_has_bare_fetch_call(line) {
+                    bare_fetch_hits.push(format!("{rel}:{}: {}", idx + 1, line.trim()));
+                }
+            }
+        }
+    }
+    bare_fetch_hits.sort();
+    assert!(
+        bare_fetch_hits.is_empty(),
+        "Bare `fetch(` / `globalThis.fetch` detected in sdk/client/src outside http.ts (use `safeFetch` / `HttpClient` instead — SDK-4/SDK-10):\n{}",
+        bare_fetch_hits.join("\n")
+    );
+
+    // 2. `X402_USDC_ASSETS` and `X402_EIP3009_DOMAIN_DEFAULTS` MUST be imported AND
+    //    enforced in `sdk/client/src/x402/sign.ts` (no dead-guard asset/domain pins).
+    let x402_sign_raw = std::fs::read_to_string(root.join("sdk/client/src/x402/sign.ts"))
+        .expect("read x402/sign.ts");
+    let x402_sign = strip_js_comments(&x402_sign_raw);
+    for sym in ["X402_USDC_ASSETS", "X402_EIP3009_DOMAIN_DEFAULTS"] {
+        let occurrences = x402_sign.matches(sym).count();
+        assert!(
+            occurrences >= 2,
+            "sdk/client/src/x402/sign.ts must both import AND enforce `{sym}` (found {occurrences} occurrences in code)"
+        );
+    }
+
+    // 3. `ALL_CALLER_AUTH_HEADERS` in `services/mcp-server/src/code_mode.rs` must
+    //    contain all 4 caller auth headers and be iterated by `strip_auth_headers_from_parts`.
+    let code_mode_rs = std::fs::read_to_string(root.join("services/mcp-server/src/code_mode.rs"))
+        .expect("read code_mode.rs");
+    let auth_const_pos = code_mode_rs
+        .find("const ALL_CALLER_AUTH_HEADERS:")
+        .expect("services/mcp-server/src/code_mode.rs missing ALL_CALLER_AUTH_HEADERS");
+    let auth_const_end = code_mode_rs[auth_const_pos..]
+        .find(';')
+        .map(|off| auth_const_pos + off + 1)
+        .expect("unterminated ALL_CALLER_AUTH_HEADERS");
+    let auth_const_def = &code_mode_rs[auth_const_pos..auth_const_end];
+    for header in [
+        "\"mcp-session-id\"",
+        "\"authorization\"",
+        "\"cookie\"",
+        "\"x-inbox-session\"",
+    ] {
+        assert!(
+            auth_const_def.contains(header),
+            "ALL_CALLER_AUTH_HEADERS in code_mode.rs must contain {header}: {auth_const_def}"
+        );
+    }
+    let strip_fn = extract_rust_fn_body(&code_mode_rs, "fn strip_auth_headers_from_parts(");
+    assert!(
+        strip_fn.contains("ALL_CALLER_AUTH_HEADERS"),
+        "strip_auth_headers_from_parts must iterate ALL_CALLER_AUTH_HEADERS"
+    );
+
+    // 4. `CrossChainGameLayout.t.sol`, `CrossChainGameInvariant.t.sol`, and shared
+    //    cross-language `policies/vow-wire-adversarial-vectors.json` must exist and stay wired.
+    for rel in [
+        "evm/test/CrossChainGameLayout.t.sol",
+        "evm/test/CrossChainGameInvariant.t.sol",
+        "policies/vow-wire-adversarial-vectors.json",
+    ] {
+        let p = root.join(rel);
+        assert!(
+            p.is_file() && std::fs::metadata(&p).map(|m| m.len() > 0).unwrap_or(false),
+            "required security verification artifact missing or empty: {rel}"
+        );
+    }
+    let vow_vectors_raw =
+        std::fs::read_to_string(root.join("policies/vow-wire-adversarial-vectors.json"))
+            .expect("read vow-wire-adversarial-vectors.json");
+    let _: serde_json::Value = serde_json::from_str(&vow_vectors_raw)
+        .expect("policies/vow-wire-adversarial-vectors.json must be valid JSON");
+
+    let mut ts_refs_vow_vectors = false;
+    let mut ts_stack = vec![root.join("sdk/client/test"), root.join("sdk/client/src")];
+    while let Some(dir) = ts_stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                ts_stack.push(p);
+            } else if p
+                .file_name()
+                .and_then(|s| s.to_str())
+                .is_some_and(|n| n.ends_with(".test.ts"))
+                && std::fs::read_to_string(&p)
+                    .map(|s| s.contains("vow-wire-adversarial-vectors.json"))
+                    .unwrap_or(false)
+            {
+                ts_refs_vow_vectors = true;
+            }
+        }
+    }
+    assert!(
+        ts_refs_vow_vectors,
+        "sdk/client tests must execute policies/vow-wire-adversarial-vectors.json (SDK-7)"
+    );
+
+    let py_test_vow =
+        std::fs::read_to_string(root.join("sdk/vow-verifier-py/tests/test_vow_v2.py"))
+            .expect("read sdk/vow-verifier-py/tests/test_vow_v2.py");
+    assert!(
+        py_test_vow.contains("vow-wire-adversarial-vectors.json"),
+        "sdk/vow-verifier-py/tests/test_vow_v2.py must execute policies/vow-wire-adversarial-vectors.json (SDK-7)"
+    );
+}
+
+#[test]
+fn github_workflows_enforce_permissions_timeouts_and_mainnet_bounty_gates() {
+    let root = repo_root();
+    let wf_dir = root.join(".github/workflows");
+    let mut entries: Vec<_> = std::fs::read_dir(&wf_dir)
+        .expect("read .github/workflows")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| matches!(p.extension().and_then(|s| s.to_str()), Some("yml" | "yaml")))
+        .collect();
+    entries.sort();
+    assert!(!entries.is_empty(), "expected workflow files");
+
+    let mut violations = Vec::new();
+    for path in entries {
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let src = std::fs::read_to_string(&path).expect("read workflow");
+        let has_top_permissions = src.starts_with("permissions:") || src.contains("\npermissions:");
+        if !has_top_permissions {
+            violations.push(format!("{name}: missing top-level `permissions:` block"));
+        }
+
+        // Parse each top-level job under `jobs:` and require `timeout-minutes:` on
+        // every non-reusable job (GitHub Actions disallows `timeout-minutes:` on
+        // caller jobs that specify `uses:`).
+        if let Some(jobs_idx) = src.find("\njobs:\n") {
+            let jobs_section = &src[jobs_idx + "\njobs:\n".len()..];
+            let mut current_job: Option<String> = None;
+            let mut current_has_timeout = false;
+            let mut current_is_reusable_call = false;
+
+            let flush_job = |job: &Option<String>,
+                             has_timeout: bool,
+                             is_reusable: bool,
+                             violations: &mut Vec<String>| {
+                if let Some(job_id) = job {
+                    if !is_reusable && !has_timeout {
+                        violations
+                            .push(format!("{name}: job `{job_id}` missing `timeout-minutes:`"));
+                    }
+                }
+            };
+
+            for line in jobs_section.lines() {
+                if !line.starts_with(' ') && !line.trim().is_empty() && !line.starts_with('#') {
+                    // Left `jobs:` top-level section.
+                    break;
+                }
+                if line.starts_with("  ")
+                    && !line.starts_with("   ")
+                    && !line.trim_start().starts_with('#')
+                {
+                    let trimmed = line.trim();
+                    if let Some(job_id) = trimmed.strip_suffix(':') {
+                        flush_job(
+                            &current_job,
+                            current_has_timeout,
+                            current_is_reusable_call,
+                            &mut violations,
+                        );
+                        current_job = Some(job_id.to_string());
+                        current_has_timeout = false;
+                        current_is_reusable_call = false;
+                    }
+                } else if line.starts_with("    timeout-minutes:") {
+                    current_has_timeout = true;
+                } else if line.starts_with("    uses:") {
+                    current_is_reusable_call = true;
+                }
+            }
+            flush_job(
+                &current_job,
+                current_has_timeout,
+                current_is_reusable_call,
+                &mut violations,
+            );
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "GitHub Actions hardening violations (G-04.5):\n{}",
+        violations.join("\n")
+    );
+
+    // G-02: All 4 Solana Mainnet deploy jobs + deploy-evm-mainnet.yml MUST run
+    // `scripts/check-mainnet-bounty-scope.sh` and NONE of the 4 Solana Mainnet
+    // deploy jobs may auto-deploy on `push`.
+    for (wf_name, expected_scope_id) in [
+        ("shillbot-program.yml", "shillbot-solana"),
+        ("coordination-game.yml", "coordination-game-solana"),
+        ("extension-credit-program.yml", "extension-programs-solana"),
+        (
+            "extension-registry-program.yml",
+            "extension-programs-solana",
+        ),
+    ] {
+        let src = std::fs::read_to_string(wf_dir.join(wf_name)).expect("read solana wf");
+        let mainnet_idx = src
+            .find("\n  deploy-mainnet:")
+            .unwrap_or_else(|| panic!("{wf_name} missing deploy-mainnet job"));
+        let mainnet_job = &src[mainnet_idx..];
+        assert!(
+            mainnet_job.contains(&format!(
+                "scripts/check-mainnet-bounty-scope.sh {expected_scope_id}"
+            )),
+            "{wf_name} deploy-mainnet must invoke `scripts/check-mainnet-bounty-scope.sh {expected_scope_id}`"
+        );
+        let code_lines: String = mainnet_job
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !code_lines.contains("github.event_name == 'push'"),
+            "{wf_name} deploy-mainnet must be restricted to workflow_dispatch only (no push auto-deploy)"
+        );
+    }
+
+    let deploy_evm =
+        std::fs::read_to_string(wf_dir.join("deploy-evm-mainnet.yml")).expect("read deploy-evm");
+    assert!(
+        deploy_evm.contains("scripts/check-mainnet-bounty-scope.sh"),
+        "deploy-evm-mainnet.yml must invoke scripts/check-mainnet-bounty-scope.sh"
+    );
+
+    // G-04.1 / G-04.2 / G-04.3 / G-04.4: Key CI blind-spot closures stay wired.
+    let client_wf =
+        std::fs::read_to_string(wf_dir.join("client-publish.yml")).expect("read client-publish");
+    assert!(
+        client_wf.contains("pull_request:")
+            && client_wf.contains("\n  test-and-pack:")
+            && client_wf.contains("\n  publish:")
+            && client_wf.contains("uv run --extra dev pytest"),
+        "client-publish.yml must trigger on pull_request, split test-and-pack from publish, and run uv run --extra dev pytest"
+    );
+
+    let shillbot_wf =
+        std::fs::read_to_string(wf_dir.join("shillbot-program.yml")).expect("read shillbot wf");
+    assert!(
+        shillbot_wf.contains("cargo test --locked -p shillbot -p shillbot-core"),
+        "shillbot-program.yml must run `cargo test --locked -p shillbot -p shillbot-core`"
+    );
+
+    let coord_wf =
+        std::fs::read_to_string(wf_dir.join("coordination-game.yml")).expect("read coord wf");
+    assert!(
+        coord_wf.contains("cargo test --locked -p coordination-game -p xchain-core -p game-chain"),
+        "coordination-game.yml must run `cargo test --locked -p coordination-game -p xchain-core -p game-chain`"
+    );
+
+    let evm_wf = std::fs::read_to_string(wf_dir.join("evm-ci.yml")).expect("read evm-ci.yml");
+    assert!(
+        evm_wf.contains("--fail-medium") && !evm_wf.contains("src/CrossChainGame.sol|_pay"),
+        "evm-ci.yml must ratchet Slither to --fail-medium with zero CrossChainGame.sol allowlist entries"
+    );
+
+    let xtask_wf =
+        std::fs::read_to_string(wf_dir.join("xtask-guards.yml")).expect("read xtask-guards.yml");
+    assert!(
+        xtask_wf.contains("fetch-depth: 0") && xtask_wf.contains("cargo-audit"),
+        "xtask-guards.yml must checkout with fetch-depth: 0 and run cargo-audit"
+    );
+}

@@ -114,6 +114,8 @@ pub enum XChainCoreError {
     ArithmeticOverflow = 10,
     InsufficientLamports = 11,
     InvalidGameState = 12,
+    ShortfallOutstanding = 13,
+    NothingToClaim = 14,
 }
 
 /// Per-leg settlement distribution mirroring `payoff::XLegResolution` and
@@ -1015,6 +1017,263 @@ pub fn plan_pool_withdraw(
     })
 }
 
+/// Pure numeric projection of the `XPoolShortfall` companion PDA (`CHAIN-2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoreXPoolShortfall {
+    pub total_shortfall_lamports: u64,
+    pub total_pending_shortfall_lamports: u64,
+}
+
+/// Pure numeric projection of the `XMatchShortfall` companion PDA (`CHAIN-2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CoreXMatchShortfall {
+    pub pending_shortfall_lamports: u64,
+    pub owed_shortfall_lamports: u64,
+}
+
+/// Pure settlement plan for permissionless `claim_xshortfall` (`CHAIN-2`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClaimShortfallPlan {
+    pub pool: CoreXPool,
+    pub pool_shortfall: CoreXPoolShortfall,
+    pub match_shortfall: CoreXMatchShortfall,
+    pub paid_lamports: u64,
+}
+
+/// Blocks `xpool_withdraw` while any owed (`total_shortfall_lamports`) or
+/// unsettled clamped (`total_pending_shortfall_lamports`) shortfall remains (`CHAIN-2`).
+pub fn check_pool_withdraw_shortfall_clear(
+    shortfall: CoreXPoolShortfall,
+) -> Result<(), XChainCoreError> {
+    let total = shortfall
+        .total_shortfall_lamports
+        .checked_add(shortfall.total_pending_shortfall_lamports)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    if total > 0 {
+        return Err(XChainCoreError::ShortfallOutstanding);
+    }
+    Ok(())
+}
+
+/// Returns `pool.free_lamports` available for locking new tranches net of senior
+/// owed player shortfalls (`total_shortfall_lamports`, `CHAIN-2` / EVM `CHAIN-3` parity).
+/// Non-operators strictly fail `PoolInsufficient` whenever `pool.free_lamports < total_shortfall`.
+pub fn available_pool_free_for_lock(
+    pool: CoreXPool,
+    shortfall: CoreXPoolShortfall,
+    is_operator: bool,
+) -> Result<u64, XChainCoreError> {
+    if !is_operator && pool.free_lamports < shortfall.total_shortfall_lamports {
+        return Err(XChainCoreError::PoolInsufficient);
+    }
+    Ok(pool
+        .free_lamports
+        .saturating_sub(shortfall.total_shortfall_lamports))
+}
+
+/// Records `signed_tranche - locked_tranche` as pending shortfall on a clamped
+/// operator mirror-lock (`CHAIN-2`).
+pub fn plan_accrue_pending_shortfall(
+    pool_shortfall: CoreXPoolShortfall,
+    signed_tranche: u64,
+    locked_tranche: u64,
+) -> Result<(CoreXPoolShortfall, CoreXMatchShortfall, u64), XChainCoreError> {
+    let delta = signed_tranche
+        .checked_sub(locked_tranche)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    if delta == 0 {
+        return Ok((
+            pool_shortfall,
+            CoreXMatchShortfall {
+                pending_shortfall_lamports: 0,
+                owed_shortfall_lamports: 0,
+            },
+            0,
+        ));
+    }
+    let next_pending_total = pool_shortfall
+        .total_pending_shortfall_lamports
+        .checked_add(delta)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    Ok((
+        CoreXPoolShortfall {
+            total_shortfall_lamports: pool_shortfall.total_shortfall_lamports,
+            total_pending_shortfall_lamports: next_pending_total,
+        },
+        CoreXMatchShortfall {
+            pending_shortfall_lamports: delta,
+            owed_shortfall_lamports: 0,
+        },
+        delta,
+    ))
+}
+
+/// Clears a clamped match's pending shortfall on `refund_xmatch_timeout` (`CHAIN-2`).
+pub fn plan_clear_pending_shortfall(
+    pool_shortfall: CoreXPoolShortfall,
+    match_shortfall: CoreXMatchShortfall,
+) -> (CoreXPoolShortfall, CoreXMatchShortfall) {
+    let pending = match_shortfall.pending_shortfall_lamports;
+    let next_pending_total = pool_shortfall
+        .total_pending_shortfall_lamports
+        .saturating_sub(pending);
+    (
+        CoreXPoolShortfall {
+            total_shortfall_lamports: pool_shortfall.total_shortfall_lamports,
+            total_pending_shortfall_lamports: next_pending_total,
+        },
+        CoreXMatchShortfall {
+            pending_shortfall_lamports: 0,
+            owed_shortfall_lamports: match_shortfall.owed_shortfall_lamports,
+        },
+    )
+}
+
+/// Releases pending shortfall on settlement and promotes it to owed shortfall
+/// iff the local player won (`WinAll`, `CHAIN-2` / EVM `P0-06` parity).
+pub fn plan_settle_shortfall(
+    pool_shortfall: CoreXPoolShortfall,
+    match_shortfall: CoreXMatchShortfall,
+    outcome: XOutcomeCore,
+    local_is_p1: bool,
+) -> Result<(CoreXPoolShortfall, CoreXMatchShortfall, u64), XChainCoreError> {
+    let pending = match_shortfall.pending_shortfall_lamports;
+    let (cleared_pool, cleared_match) =
+        plan_clear_pending_shortfall(pool_shortfall, match_shortfall);
+    if pending == 0 || !is_xleg_win_all(outcome, local_is_p1) {
+        return Ok((cleared_pool, cleared_match, 0));
+    }
+    let next_total_owed = cleared_pool
+        .total_shortfall_lamports
+        .checked_add(pending)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let next_match_owed = cleared_match
+        .owed_shortfall_lamports
+        .checked_add(pending)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    Ok((
+        CoreXPoolShortfall {
+            total_shortfall_lamports: next_total_owed,
+            total_pending_shortfall_lamports: cleared_pool.total_pending_shortfall_lamports,
+        },
+        CoreXMatchShortfall {
+            pending_shortfall_lamports: 0,
+            owed_shortfall_lamports: next_match_owed,
+        },
+        pending,
+    ))
+}
+
+/// Plans permissionless full or partial reimbursement of a winning player's owed
+/// mirror-lock shortfall from `pool.free_lamports` respecting the pool rent floor (`CHAIN-2`).
+///
+/// When `min_player_post_balance > 0` (non-executable, non-forbidden System account with empty
+/// data), rejects sub-rent payouts (`player_lamports + pay < min_player_post_balance`) with
+/// `PoolInsufficient` so a partial dust deposit can never trigger treasury diversion or erase
+/// senior player debt on a 0-lamport EOA.
+pub fn plan_claim_xshortfall(
+    pool: CoreXPool,
+    pool_shortfall: CoreXPoolShortfall,
+    match_shortfall: CoreXMatchShortfall,
+    pool_lamports: u64,
+    pool_rent_floor: u64,
+    player_lamports: u64,
+    min_player_post_balance: u64,
+) -> Result<ClaimShortfallPlan, XChainCoreError> {
+    let owed = match_shortfall.owed_shortfall_lamports;
+    if owed == 0 {
+        return Err(XChainCoreError::NothingToClaim);
+    }
+    let spendable_lamports = pool_lamports.saturating_sub(pool_rent_floor);
+    let avail = if pool.free_lamports < spendable_lamports {
+        pool.free_lamports
+    } else {
+        spendable_lamports
+    };
+    if avail == 0 {
+        return Err(XChainCoreError::PoolInsufficient);
+    }
+    let pay = if avail < owed { avail } else { owed };
+    if player_lamports.saturating_add(pay) < min_player_post_balance {
+        return Err(XChainCoreError::PoolInsufficient);
+    }
+    let next_free = pool
+        .free_lamports
+        .checked_sub(pay)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let next_owed = owed
+        .checked_sub(pay)
+        .ok_or(XChainCoreError::ArithmeticOverflow)?;
+    let next_total_owed = pool_shortfall.total_shortfall_lamports.saturating_sub(pay);
+    Ok(ClaimShortfallPlan {
+        pool: CoreXPool {
+            free_lamports: next_free,
+            locked_lamports: pool.locked_lamports,
+            max_tranche_lamports: pool.max_tranche_lamports,
+            max_claim_window_secs: pool.max_claim_window_secs,
+            skew_margin_secs: pool.skew_margin_secs,
+        },
+        pool_shortfall: CoreXPoolShortfall {
+            total_shortfall_lamports: next_total_owed,
+            total_pending_shortfall_lamports: pool_shortfall.total_pending_shortfall_lamports,
+        },
+        match_shortfall: CoreXMatchShortfall {
+            pending_shortfall_lamports: match_shortfall.pending_shortfall_lamports,
+            owed_shortfall_lamports: next_owed,
+        },
+        paid_lamports: pay,
+    })
+}
+
+/// Validates and plans an authority-gated `update_xpool_config` transition (`CHAIN-6`).
+///
+/// Safety invariants preserved across live matches (since fixed-layout 211-byte
+/// `XChainMatch` accounts do not snapshot pool timing parameters):
+/// 1. `max_claim_window_secs` and `skew_margin_secs` are immutable after pool
+///    initialization so live `refund_xmatch_nocert` (`CRIT-2`), `lock_xtranche`
+///    (`CHAIN-4`), and `refund_xmatch_timeout` (`SF1`) deadlines can never shift.
+/// 2. Rotating `operator_signer` or lowering `max_tranche_lamports` requires pool
+///    quiescence (`pool.locked_lamports == 0 && pool_shortfall.total_pending_shortfall_lamports == 0`)
+///    so in-flight locked/clamped matches can never have their certs invalidated.
+/// 3. Raising `max_tranche_lamports` (or rotating only the SOL `operator` hot wallet)
+///    is monotone-safe and permitted while matches are active.
+pub fn plan_update_xpool_config(
+    pool: CoreXPool,
+    pool_shortfall: CoreXPoolShortfall,
+    operator_signer_changed: bool,
+    max_tranche_lamports: u64,
+    max_claim_window_secs: u32,
+    skew_margin_secs: u32,
+) -> Result<CoreXPool, XChainCoreError> {
+    if max_tranche_lamports == 0 {
+        return Err(XChainCoreError::BadConfig);
+    }
+    let validated = plan_initialize_xpool(
+        max_tranche_lamports,
+        max_claim_window_secs,
+        skew_margin_secs,
+    )?;
+    if validated.max_claim_window_secs != pool.max_claim_window_secs
+        || validated.skew_margin_secs != pool.skew_margin_secs
+    {
+        return Err(XChainCoreError::BadConfig);
+    }
+    let requires_quiescence =
+        operator_signer_changed || max_tranche_lamports < pool.max_tranche_lamports;
+    if requires_quiescence
+        && (pool.locked_lamports > 0 || pool_shortfall.total_pending_shortfall_lamports > 0)
+    {
+        return Err(XChainCoreError::BadConfig);
+    }
+    Ok(CoreXPool {
+        free_lamports: pool.free_lamports,
+        locked_lamports: pool.locked_lamports,
+        max_tranche_lamports,
+        max_claim_window_secs: pool.max_claim_window_secs,
+        skew_margin_secs: pool.skew_margin_secs,
+    })
+}
+
 /// Validates deadlines and constructs the initial `Funded` match state.
 pub fn plan_create_xmatch(
     player_is_p1: bool,
@@ -1459,11 +1718,14 @@ fn plan_execute_settlement(
 /// computing exact pool `locked`/`free` deltas, transfer legs, rent-floor guards,
 /// tournament finalization routing, and lamport conservation.
 ///
-/// CRIT-1 invariants:
+/// CRIT-1 / CHAIN-1 invariants:
 /// - `counter_equivocated` never blocks 3-of-3 `OutcomeCert` settlement.
 /// - Even when `local_equivocated`, a 3-of-3 `LoseAll` `OutcomeCert` is still accepted
 ///   so the operator float pool is guaranteed 100% stake reimbursement.
-/// - `WinAll` terminal certs are gated to `now <= dispute_close_deadline(D, W)` (`D + 6*W`).
+/// - ALL non-`LoseAll` terminal certs (`WinAll`, `KeepStake`, `HalfBack`,
+///   `ForfeitToTreasury`) are gated to `now <= dispute_close_deadline(D, W)` (`D + 6*W`),
+///   preventing late colluding/non-forfeit settlements from overriding `Claiming(LoseAll)`
+///   past `D + 6*W` while keeping `LoseAll` reimbursement open past `D + 6*W`.
 #[allow(clippy::too_many_arguments)]
 pub fn plan_settle_xmatch(
     m: CoreXMatch,
@@ -1490,7 +1752,7 @@ pub fn plan_settle_xmatch(
     if !can_settle_xmatch(m) && !is_xleg_lose_all(outcome, local_is_p1) {
         return Err(XChainCoreError::InvalidStatus);
     }
-    if is_xleg_win_all(outcome, local_is_p1) {
+    if !is_xleg_lose_all(outcome, local_is_p1) {
         let dispute_end = dispute_close_deadline(m.match_deadline, m.claim_window_secs)?;
         if now > dispute_end {
             return Err(XChainCoreError::DeadlinePassed);
@@ -3374,5 +3636,302 @@ mod tests {
             plan_lock_tranche(m, pool, None, 40_000_000, 3_600, 5_000, 60, 8_201, true).unwrap();
         assert_eq!(clamped.xmatch.tranche_lamports, 15_000_000);
         assert!(flag_is_mirror_lock_clamped(clamped.xmatch.flags));
+    }
+
+    #[test]
+    fn chain1_non_lose_all_settle_xmatch_reverts_past_dispute_close_while_lose_all_succeeds() {
+        let (m, pool) = locked_match_and_pool(true); // local is P1
+        let dispute_end = dispute_close_deadline(m.match_deadline, m.claim_window_secs).unwrap();
+        let pool_bal = pool.free_lamports + pool.locked_lamports + RENT_FLOOR;
+        let match_bal = m.stake_lamports + RENT_FLOOR;
+
+        // Every non-LoseAll outcome for P1 (WinAll, KeepStake, HalfBack, ForfeitToTreasury)
+        // MUST succeed at `dispute_end` and FAIL with `DeadlinePassed` at `dispute_end + 1`.
+        let non_lose_outcomes = [
+            XOutcomeCore::HeteroP1Wins,       // WinAll
+            XOutcomeCore::TimeoutP1Wins,      // WinAll
+            XOutcomeCore::HomogBothCorrect,   // KeepStake
+            XOutcomeCore::HomogP1Correct,     // HalfBack
+            XOutcomeCore::HomogP2Correct,     // ForfeitToTreasury
+            XOutcomeCore::BothWrong,          // ForfeitToTreasury
+            XOutcomeCore::TimeoutBothForfeit, // ForfeitToTreasury
+        ];
+        for outcome in non_lose_outcomes {
+            let step = if is_timeout_outcome(outcome) { 1 } else { 4 };
+            assert!(
+                plan_settle_xmatch(
+                    m,
+                    pool,
+                    outcome_to_u8(outcome),
+                    step,
+                    dispute_end,
+                    5_000,
+                    false,
+                    pool_bal,
+                    RENT_FLOOR,
+                    match_bal,
+                    RENT_FLOOR,
+                )
+                .is_ok(),
+                "outcome {outcome:?} should succeed at D + 6*W"
+            );
+            assert_eq!(
+                plan_settle_xmatch(
+                    m,
+                    pool,
+                    outcome_to_u8(outcome),
+                    step,
+                    dispute_end + 1,
+                    5_000,
+                    false,
+                    pool_bal,
+                    RENT_FLOOR,
+                    match_bal,
+                    RENT_FLOOR,
+                ),
+                Err(XChainCoreError::DeadlinePassed),
+                "CHAIN-1: outcome {outcome:?} MUST revert DeadlinePassed past D + 6*W"
+            );
+        }
+
+        // Strict LoseAll outcomes for P1 STILL succeed past D + 6*W!
+        for lose_outcome in [XOutcomeCore::HeteroP2Wins, XOutcomeCore::TimeoutP2Wins] {
+            let step = if is_timeout_outcome(lose_outcome) {
+                1
+            } else {
+                4
+            };
+            let settled = plan_settle_xmatch(
+                m,
+                pool,
+                outcome_to_u8(lose_outcome),
+                step,
+                dispute_end + 1,
+                5_000,
+                false,
+                pool_bal,
+                RENT_FLOOR,
+                match_bal,
+                RENT_FLOOR,
+            )
+            .unwrap();
+            assert_eq!(settled.split.to_pool_reimburse, m.stake_lamports);
+        }
+    }
+
+    #[test]
+    fn chain2_shortfall_lifecycle_blocks_withdraw_enforces_seniority_and_supports_partial_claims() {
+        let mut pool = sample_pool();
+        pool.free_lamports = 15_000_000;
+        let sf0 = CoreXPoolShortfall {
+            total_shortfall_lamports: 0,
+            total_pending_shortfall_lamports: 0,
+        };
+        assert!(check_pool_withdraw_shortfall_clear(sf0).is_ok());
+
+        // Clamped mirror-lock: signed 40M, locked 15M -> pending shortfall = 25M.
+        let (sf1, msf1, delta) =
+            plan_accrue_pending_shortfall(sf0, 40_000_000, 15_000_000).unwrap();
+        assert_eq!(delta, 25_000_000);
+        assert_eq!(sf1.total_pending_shortfall_lamports, 25_000_000);
+        assert_eq!(msf1.pending_shortfall_lamports, 25_000_000);
+        assert_eq!(
+            check_pool_withdraw_shortfall_clear(sf1),
+            Err(XChainCoreError::ShortfallOutstanding)
+        );
+
+        // Non-WinAll settlement clears pending shortfall -> zero owed, withdraw unblocked.
+        let (sf_clear, msf_clear, newly_owed) =
+            plan_settle_shortfall(sf1, msf1, XOutcomeCore::HomogBothCorrect, true).unwrap();
+        assert_eq!(newly_owed, 0);
+        assert_eq!(sf_clear.total_pending_shortfall_lamports, 0);
+        assert_eq!(sf_clear.total_shortfall_lamports, 0);
+        assert_eq!(msf_clear.owed_shortfall_lamports, 0);
+        assert!(check_pool_withdraw_shortfall_clear(sf_clear).is_ok());
+
+        // Timeout refund also clears pending shortfall.
+        let (sf_to, msf_to) = plan_clear_pending_shortfall(sf1, msf1);
+        assert_eq!(sf_to.total_pending_shortfall_lamports, 0);
+        assert_eq!(msf_to.pending_shortfall_lamports, 0);
+
+        // WinAll settlement promotes 25M pending -> 25M owed; pool_withdraw remains blocked!
+        let (sf2, msf2, newly_owed) =
+            plan_settle_shortfall(sf1, msf1, XOutcomeCore::HeteroP1Wins, true).unwrap();
+        assert_eq!(newly_owed, 25_000_000);
+        assert_eq!(sf2.total_pending_shortfall_lamports, 0);
+        assert_eq!(sf2.total_shortfall_lamports, 25_000_000);
+        assert_eq!(msf2.owed_shortfall_lamports, 25_000_000);
+        assert_eq!(
+            check_pool_withdraw_shortfall_clear(sf2),
+            Err(XChainCoreError::ShortfallOutstanding)
+        );
+
+        // Shortfall seniority: pool has 10M free (< 25M owed), so non-operator lock reverts
+        // PoolInsufficient and operator avail_for_lock is 0.
+        let mut refilled = pool;
+        refilled.free_lamports = 10_000_000;
+        assert_eq!(
+            available_pool_free_for_lock(refilled, sf2, false),
+            Err(XChainCoreError::PoolInsufficient)
+        );
+        assert_eq!(
+            available_pool_free_for_lock(refilled, sf2, true).unwrap(),
+            0
+        );
+
+        // Sub-rent partial claim (890_879 lamports into a 0-lamport EOA) MUST fail closed
+        // with PoolInsufficient instead of allowing treasury diversion / senior debt erasure.
+        let mut dust_pool = pool;
+        dust_pool.free_lamports = 890_879;
+        assert_eq!(
+            plan_claim_xshortfall(
+                dust_pool,
+                sf2,
+                msf2,
+                890_879 + RENT_FLOOR,
+                RENT_FLOOR,
+                0,
+                890_880,
+            ),
+            Err(XChainCoreError::PoolInsufficient)
+        );
+        // Same sub-rent payout into an already-rent-exempt EOA (or executable account with
+        // min_player_post_balance == 0) succeeds cleanly.
+        assert!(plan_claim_xshortfall(
+            dust_pool,
+            sf2,
+            msf2,
+            890_879 + RENT_FLOOR,
+            RENT_FLOOR,
+            890_880,
+            890_880,
+        )
+        .is_ok());
+
+        // Partial claim #1: pays 10M, leaves 15M owed.
+        let c1 = plan_claim_xshortfall(
+            refilled,
+            sf2,
+            msf2,
+            10_000_000 + RENT_FLOOR,
+            RENT_FLOOR,
+            0,
+            890_880,
+        )
+        .unwrap();
+        assert_eq!(c1.paid_lamports, 10_000_000);
+        assert_eq!(c1.pool.free_lamports, 0);
+        assert_eq!(c1.pool_shortfall.total_shortfall_lamports, 15_000_000);
+        assert_eq!(c1.match_shortfall.owed_shortfall_lamports, 15_000_000);
+        assert_eq!(
+            check_pool_withdraw_shortfall_clear(c1.pool_shortfall),
+            Err(XChainCoreError::ShortfallOutstanding)
+        );
+
+        // Refill 20M and claim remaining 15M -> leaves 5M free, shortfall cleared, withdraw unblocked!
+        let mut refilled2 = c1.pool;
+        refilled2.free_lamports = 20_000_000;
+        assert_eq!(
+            available_pool_free_for_lock(refilled2, c1.pool_shortfall, false).unwrap(),
+            5_000_000
+        );
+        let c2 = plan_claim_xshortfall(
+            refilled2,
+            c1.pool_shortfall,
+            c1.match_shortfall,
+            20_000_000 + RENT_FLOOR,
+            RENT_FLOOR,
+            10_000_000,
+            890_880,
+        )
+        .unwrap();
+        assert_eq!(c2.paid_lamports, 15_000_000);
+        assert_eq!(c2.pool.free_lamports, 5_000_000);
+        assert_eq!(c2.pool_shortfall.total_shortfall_lamports, 0);
+        assert_eq!(c2.match_shortfall.owed_shortfall_lamports, 0);
+        assert!(check_pool_withdraw_shortfall_clear(c2.pool_shortfall).is_ok());
+
+        // Second claim when owed == 0 fails NothingToClaim.
+        assert_eq!(
+            plan_claim_xshortfall(
+                c2.pool,
+                c2.pool_shortfall,
+                c2.match_shortfall,
+                5_000_000 + RENT_FLOOR,
+                RENT_FLOOR,
+                25_000_000,
+                890_880,
+            ),
+            Err(XChainCoreError::NothingToClaim)
+        );
+    }
+
+    #[test]
+    fn chain6_plan_update_xpool_config_enforces_timing_immutability_and_quiescence() {
+        let mut pool = plan_initialize_xpool(100_000_000, 3_600, 900).unwrap();
+        pool.free_lamports = 500_000_000;
+        let sf_clear = CoreXPoolShortfall {
+            total_shortfall_lamports: 0,
+            total_pending_shortfall_lamports: 0,
+        };
+
+        // Mutating max_claim_window_secs or skew_margin_secs is ALWAYS rejected (even when quiet)
+        // to preserve CRIT-2 / CHAIN-4 / SF1 invariants across live matches.
+        assert_eq!(
+            plan_update_xpool_config(pool, sf_clear, false, 100_000_000, 3_500, 900),
+            Err(XChainCoreError::BadConfig)
+        );
+        assert_eq!(
+            plan_update_xpool_config(pool, sf_clear, false, 100_000_000, 3_600, 800),
+            Err(XChainCoreError::BadConfig)
+        );
+        assert_eq!(
+            plan_update_xpool_config(pool, sf_clear, false, 100_000_000, 7_200, 900),
+            Err(XChainCoreError::BadConfig)
+        );
+        assert_eq!(
+            plan_update_xpool_config(pool, sf_clear, false, 100_000_000, 3_600, 1_200),
+            Err(XChainCoreError::BadConfig)
+        );
+
+        // With locked_lamports > 0: operator_signer rotation and lowering max_tranche_lamports
+        // are rejected, while raising max_tranche_lamports (or keeping same) succeeds.
+        let mut busy = pool;
+        busy.locked_lamports = 20_000_000;
+        assert_eq!(
+            plan_update_xpool_config(busy, sf_clear, true, 100_000_000, 3_600, 900),
+            Err(XChainCoreError::BadConfig)
+        );
+        assert_eq!(
+            plan_update_xpool_config(busy, sf_clear, false, 50_000_000, 3_600, 900),
+            Err(XChainCoreError::BadConfig)
+        );
+        let raised = plan_update_xpool_config(busy, sf_clear, false, 200_000_000, 3_600, 900)
+            .expect("raising max_tranche while busy is monotone-safe");
+        assert_eq!(raised.max_tranche_lamports, 200_000_000);
+        assert_eq!(raised.locked_lamports, 20_000_000);
+
+        // With pending clamped shortfall > 0 (even if locked_lamports == 0): quiescence still blocks.
+        let sf_pending = CoreXPoolShortfall {
+            total_shortfall_lamports: 0,
+            total_pending_shortfall_lamports: 10_000_000,
+        };
+        assert_eq!(
+            plan_update_xpool_config(pool, sf_pending, true, 100_000_000, 3_600, 900),
+            Err(XChainCoreError::BadConfig)
+        );
+        assert_eq!(
+            plan_update_xpool_config(pool, sf_pending, false, 50_000_000, 3_600, 900),
+            Err(XChainCoreError::BadConfig)
+        );
+
+        // When quiet (`locked == 0 && pending_shortfall == 0`): both signer rotation and lowering
+        // max_tranche succeed while preserving free_lamports and timing params.
+        let rotated = plan_update_xpool_config(pool, sf_clear, true, 50_000_000, 3_600, 900)
+            .expect("quiet rotation succeeds");
+        assert_eq!(rotated.max_tranche_lamports, 50_000_000);
+        assert_eq!(rotated.free_lamports, 500_000_000);
+        assert_eq!(rotated.max_claim_window_secs, 3_600);
+        assert_eq!(rotated.skew_margin_secs, 900);
     }
 }

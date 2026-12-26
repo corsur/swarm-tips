@@ -11,6 +11,32 @@ import type {
 const TASK_PDA_SEED = new TextEncoder().encode("task");
 const GLOBAL_STATE_PDA_SEED = new TextEncoder().encode("shillbot_global");
 
+export interface ShillbotGlobalState {
+  authority: string;
+  treasury: string;
+  oracle_authority: string;
+  switchboard_feed: string;
+}
+
+/**
+ * Decode Shillbot `GlobalState` body (bytes AFTER the 8-byte Anchor discriminator).
+ * Mirrors `programs/shillbot/src/state/global.rs` and
+ * `sdk/vow-verifier-py/src/vow_verifier/decoders/shillbot.py`.
+ */
+export function decodeShillbotGlobalState(data: Uint8Array): ShillbotGlobalState {
+  if (data.length < 186) {
+    throw new Error(
+      `Shillbot GlobalState body too short: ${data.length} bytes (need >= 186)`,
+    );
+  }
+  return {
+    authority: bs58.encode(data.slice(8, 40)),
+    treasury: bs58.encode(data.slice(40, 72)),
+    oracle_authority: bs58.encode(data.slice(119, 151)),
+    switchboard_feed: bs58.encode(data.slice(154, 186)),
+  };
+}
+
 /**
  * Shillbot Task account decoder (post-#12 layout).
  *

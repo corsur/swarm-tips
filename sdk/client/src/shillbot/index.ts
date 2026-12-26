@@ -720,6 +720,16 @@ export function inspectTransaction(encoded: string): TransactionInspection {
   }
 }
 
+const VALID_SHILLBOT_ACTIONS = new Set<Action>([
+  "create",
+  "claim",
+  "submit",
+  "approve",
+  "verify",
+  "finalize",
+  "expire",
+]);
+
 export function verifyIntent(
   encoded: string,
   intent: TransactionIntent
@@ -728,27 +738,60 @@ export function verifyIntent(
   const expectedDigest = intentDigest(rest);
   if (expectedDigest !== intent.digest)
     throw new Error("intent digest mismatch");
-  const inspected = inspectTransaction(encoded);
-  if (inspected.fee_payer !== intent.fee_payer)
-    throw new Error("fee payer differs from intent");
-  if (!inspected.signers.includes(intent.wallet))
-    throw new Error("wallet is not a required signer");
-  const shillbotProgramId = SHILLBOT_PROGRAM_ID.toBase58();
-  const extensionCreditId = EXTENSION_CREDIT_PROGRAM_ID.toBase58();
-  const allowedPrograms = new Set<string>([
-    shillbotProgramId,
-    COMPUTE_BUDGET_PROGRAM_ID,
-    ...(intent.action === "verify" && intent.network === "devnet"
-      ? [SWITCHBOARD_PROGRAM_IDS.devnet, SECP256K1_PROGRAM_ID]
-      : []),
-    ...(intent.action === "finalize" ? [extensionCreditId] : []),
-  ]);
-  for (const ix of inspected.instructions) {
-    if (!allowedPrograms.has(ix.program_id)) {
-      throw new Error(`unexpected companion program ${ix.program_id}`);
-    }
+  if (intent.network !== "mainnet" && intent.network !== "devnet") {
+    throw new Error(`unsupported intent network: ${String(intent.network)}`);
   }
-  validateComputeBudgetInstructions(inspected.instructions);
+  if (!VALID_SHILLBOT_ACTIONS.has(intent.action)) {
+    throw new Error(`unsupported intent action: ${String(intent.action)}`);
+  }
+  const shillbotProgramId = SHILLBOT_PROGRAM_ID.toBase58();
+  if (intent.program_id !== shillbotProgramId) {
+    throw new Error(`unexpected intent program_id: ${String(intent.program_id)}`);
+  }
+
+  const rawPayoutTo =
+    typeof intent.arguments?.payoutTo === "string" && intent.arguments.payoutTo.trim()
+      ? intent.arguments.payoutTo.trim()
+      : undefined;
+  const rawRecoupBacker =
+    typeof intent.arguments?.recoupBacker === "string" && intent.arguments.recoupBacker.trim()
+      ? intent.arguments.recoupBacker.trim()
+      : undefined;
+  const rawSwitchboardFeed =
+    intent.action === "verify" &&
+    typeof intent.arguments?.switchboardFeed === "string" &&
+    intent.arguments.switchboardFeed.trim()
+      ? intent.arguments.switchboardFeed.trim()
+      : undefined;
+  const rawEscrowLamports =
+    intent.action === "create" && intent.arguments?.escrowLamports !== undefined
+      ? BigInt(String(intent.arguments.escrowLamports))
+      : undefined;
+  const rawContentId =
+    intent.action === "submit" && typeof intent.arguments?.contentId === "string"
+      ? intent.arguments.contentId
+      : undefined;
+
+  const inspected = verifyBuiltTransaction(
+    encoded,
+    {
+      action: intent.action,
+      network: intent.network,
+      wallet: intent.wallet,
+      taskPda: intent.task_pda,
+      feePayer: intent.fee_payer,
+      ...(rawPayoutTo ? { payoutTo: rawPayoutTo } : {}),
+      ...(rawRecoupBacker ? { backer: rawRecoupBacker } : {}),
+      ...(rawSwitchboardFeed ? { oracleAuthority: rawSwitchboardFeed } : {}),
+      ...(rawEscrowLamports !== undefined ? { escrowLamports: rawEscrowLamports } : {}),
+      ...(rawContentId !== undefined ? { contentId: rawContentId } : {}),
+    },
+    "shillbot.verifyIntent",
+  );
+
+  if (inspected.fee_payer !== intent.fee_payer) {
+    throw new Error("fee payer differs from intent");
+  }
   const expectedDiscriminator = shillbotInstructionDiscriminator(
     intent.action === "submit" ? "submit_work" : `${intent.action}_task`
   );
@@ -759,151 +802,11 @@ export function verifyIntent(
         .subarray(0, 8)
         .equals(expectedDiscriminator)
   );
-  if (lifecycle.length !== 1)
+  if (lifecycle.length !== 1) {
     throw new Error("expected exactly one Shillbot lifecycle instruction");
-  const shillbotInstructions = inspected.instructions.filter(
-    (ix) => ix.program_id === shillbotProgramId
-  );
-  const payoutDiscriminator = shillbotInstructionDiscriminator("set_payout_to");
-  const companions = shillbotInstructions.filter((ix) => ix !== lifecycle[0]);
-  const lifecycleIndex = inspected.instructions.indexOf(lifecycle[0]);
-  const switchboardPullFeedDiscriminator = Buffer.from(
-    sha256.arrayBuffer("global:pull_feed_submit_response_consensus")
-  ).subarray(0, 8);
-  const secpEntries = inspected.instructions
-    .map((ix, txIndex) => ({ ix, txIndex }))
-    .filter((entry) => entry.ix.program_id === SECP256K1_PROGRAM_ID);
-  const switchboardEntries = inspected.instructions
-    .map((ix, txIndex) => ({ ix, txIndex }))
-    .filter(
-      (entry) =>
-        entry.ix.program_id === SWITCHBOARD_PROGRAM_IDS.mainnet ||
-        entry.ix.program_id === SWITCHBOARD_PROGRAM_IDS.devnet
-    );
-  if (secpEntries.length > 0 || switchboardEntries.length > 0) {
-    if (intent.network !== "devnet" || intent.action !== "verify") {
-      throw new Error(
-        "Switchboard/Secp256k1 crank instructions are only permitted on devnet verify_task"
-      );
-    }
-    if (secpEntries.length !== 1 || switchboardEntries.length !== 1) {
-      throw new Error(
-        "devnet verify_task Switchboard crank requires exactly 1 Secp256k1 and 1 Switchboard instruction"
-      );
-    }
-    const secpEntry = secpEntries[0];
-    const sbEntry = switchboardEntries[0];
-    if (sbEntry.ix.program_id !== SWITCHBOARD_PROGRAM_IDS.devnet) {
-      throw new Error(`unexpected Switchboard program ${sbEntry.ix.program_id}`);
-    }
-    const secpData = Buffer.from(secpEntry.ix.data_base64, "base64");
-    if (secpData.length === 0 || secpData[0] === 0) {
-      throw new Error(
-        "Secp256k1 companion instruction must carry at least 1 signature"
-      );
-    }
-    if (
-      secpEntry.txIndex + 1 !== sbEntry.txIndex ||
-      sbEntry.txIndex >= lifecycleIndex
-    ) {
-      throw new Error(
-        "Switchboard crank must follow exact order Secp256k1 -> Switchboard -> verify_task"
-      );
-    }
-    const sbData = Buffer.from(sbEntry.ix.data_base64, "base64");
-    if (
-      sbData.length < 8 ||
-      !sbData.subarray(0, 8).equals(switchboardPullFeedDiscriminator)
-    ) {
-      throw new Error(
-        "Switchboard companion instruction must be pull_feed_submit_response_consensus"
-      );
-    }
-    const expectedFeed = lifecycle[0].accounts[2];
-    if (!expectedFeed || !sbEntry.ix.accounts.includes(expectedFeed)) {
-      throw new Error(
-        "Switchboard companion instruction does not reference expected feed"
-      );
-    }
-  }
-  if (
-    intent.action === "claim" &&
-    companions.some(
-      (ix) =>
-        Buffer.from(ix.data_base64, "base64")
-          .subarray(0, 8)
-          .equals(payoutDiscriminator) &&
-        inspected.instructions.indexOf(ix) < lifecycleIndex
-    )
-  ) {
-    throw new Error("payout route must follow claim");
-  }
-  if (
-    companions.length >
-      (intent.action === "claim" && intent.arguments.payoutTo ? 1 : 0) ||
-    companions.some(
-      (ix) =>
-        intent.action !== "claim" ||
-        !Buffer.from(ix.data_base64, "base64")
-          .subarray(0, 8)
-          .equals(payoutDiscriminator) ||
-        ix.accounts.join(",") !== [intent.task_pda, intent.wallet].join(",") ||
-        Buffer.from(ix.data_base64, "base64").subarray(8).toString("hex") !==
-          asSolanaPublicKey(String(intent.arguments.payoutTo))
-            .toBuffer()
-            .toString("hex")
-    )
-  ) {
-    throw new Error("unexpected Shillbot companion instruction");
-  }
-  const creditInstructions = inspected.instructions.filter(
-    (ix) => ix.program_id === extensionCreditId
-  );
-  if (creditInstructions.length > 0) {
-    if (intent.action !== "finalize" || creditInstructions.length !== 1) {
-      throw new Error("unexpected extension-credit companion instruction");
-    }
-    const creditIx = creditInstructions[0];
-    if (inspected.instructions.indexOf(creditIx) <= lifecycleIndex) {
-      throw new Error("route_and_recoup must follow finalize_task");
-    }
-    const creditData = Buffer.from(creditIx.data_base64, "base64");
-    if (
-      creditData.length !== 8 ||
-      !creditData.equals(routeAndRecoupDiscriminator()) ||
-      creditIx.accounts.length !== 3 ||
-      creditIx.accounts[0] !== intent.accounts[2]
-    ) {
-      throw new Error("malformed route_and_recoup companion instruction");
-    }
   }
   if (lifecycle[0].accounts.join(",") !== intent.accounts.join(",")) {
     throw new Error("lifecycle accounts differ from intent");
-  }
-  if (
-    intent.action === "create" &&
-    intent.arguments.escrowLamports !== undefined
-  ) {
-    const data = Buffer.from(lifecycle[0].data_base64, "base64");
-    if (data.length < 24) throw new Error("create instruction data is truncated");
-    const view = new DataView(data.buffer, data.byteOffset + 16, 8);
-    if (view.getBigUint64(0, true) !== BigInt(String(intent.arguments.escrowLamports))) {
-      throw new Error("escrow amount differs from intent");
-    }
-  }
-  if (
-    intent.action === "submit" &&
-    typeof intent.arguments.contentId === "string"
-  ) {
-    const data = Buffer.from(lifecycle[0].data_base64, "base64");
-    if (data.length < 12) throw new Error("submit instruction data is truncated");
-    const len = data.readUInt32LE(8);
-    if (
-      data.length !== 12 + len ||
-      data.subarray(12, 12 + len).toString("utf8") !== intent.arguments.contentId
-    ) {
-      throw new Error("content id differs from intent");
-    }
   }
   return inspected;
 }
@@ -988,7 +891,7 @@ export const buildExpire = (request: Omit<ExpireBuild, "action">) =>
 export { buildSwitchboardCrankAndVerify } from "./switchboard.js";
 export type { SwitchboardVerifyRequest } from "./switchboard.js";
 export * from "./payout-oracle.js";
-import { validateComputeBudgetInstructions } from "./verify-tx.js";
+import { verifyBuiltTransaction } from "./verify-tx.js";
 export {
   MAX_COMPUTE_UNIT_LIMIT,
   MAX_COMPUTE_UNIT_PRICE_MICROLAMPORTS,

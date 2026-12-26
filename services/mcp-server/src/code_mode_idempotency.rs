@@ -935,7 +935,10 @@ mod tests {
             ok: true,
             vendor_id: "lean-oracle".into(),
             tool_name: "suggest_tactic".into(),
-            result: serde_json::json!({ "structuredContent": { "tactic": "omega" } }),
+            result: serde_json::value::RawValue::from_string(
+                r#"{"structuredContent":{"tactic":"omega"}}"#.to_string(),
+            )
+            .expect("valid raw json"),
             bytes_read: 42,
             latency_ms: 15,
             reservation_id: "res-1".into(),

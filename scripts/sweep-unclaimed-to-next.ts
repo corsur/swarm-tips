@@ -38,6 +38,19 @@ function pdaForTournament(programId: PublicKey, id: bigint): PublicKey {
   return pda;
 }
 
+function pdaForTournamentFinalization(
+  programId: PublicKey,
+  id: bigint
+): PublicKey {
+  const buf = Buffer.alloc(8);
+  buf.writeBigUInt64LE(id);
+  const [pda] = PublicKey.findProgramAddressSync(
+    [Buffer.from("tournament_finalization"), buf],
+    programId
+  );
+  return pda;
+}
+
 async function main() {
   const provider = anchor.AnchorProvider.env();
   anchor.setProvider(provider);
@@ -51,6 +64,10 @@ async function main() {
   console.log();
 
   const srcPda = pdaForTournament(program.programId, SRC_ID);
+  const srcFinalizationPda = pdaForTournamentFinalization(
+    program.programId,
+    SRC_ID
+  );
   const destPda = pdaForTournament(program.programId, DEST_ID);
   const [globalConfigPda] = PublicKey.findProgramAddressSync(
     [Buffer.from("global_config")],
@@ -87,6 +104,7 @@ async function main() {
       destTournament: destPda,
       globalConfig: globalConfigPda,
       authority: wallet,
+      srcFinalization: srcFinalizationPda,
     })
     .rpc();
 

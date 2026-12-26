@@ -77,6 +77,7 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           # Full history: the diff base is the last successful run's head.
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Did the upgradeable contract's own sources change?
         id: diff
@@ -185,10 +186,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
           submodules: recursive
+          persist-credentials: false
 
       - name: Mainnet allowlist guard
         run: bash ../scripts/check-mainnet-allowlist.sh ${{ matrix.proxy_var }}
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Mainnet bounty-scope gate
+        working-directory: .
+        run: bash scripts/check-mainnet-bounty-scope.sh coordination-game-evm
 
       - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:
@@ -303,10 +312,18 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          fetch-depth: 0
           submodules: recursive
+          persist-credentials: false
 
       - name: Mainnet allowlist guard
         run: bash ../scripts/check-mainnet-allowlist.sh ${{ matrix.proxy_var }}
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Mainnet bounty-scope gate
+        working-directory: .
+        run: bash scripts/check-mainnet-bounty-scope.sh coordination-game-evm
 
       - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:

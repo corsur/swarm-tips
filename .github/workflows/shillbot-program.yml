@@ -74,6 +74,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          persist-credentials: false
       # Diff against the last fully successful push run, not the previous
       # push, so a program change whose pipeline failed still deploys once
       # a later commit goes green (see scripts/deploy-base-sha.sh).
@@ -100,6 +101,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
@@ -128,6 +131,7 @@ jobs:
       - run: pnpm --filter @swarm-tips/client build
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test --locked -p shillbot -p shillbot-core
 
       - name: Generate throwaway keypair for local validator
         run: |
@@ -203,6 +207,8 @@ jobs:
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
@@ -292,22 +298,21 @@ jobs:
         run: rm -rf ~/.config/solana target/deploy/shillbot-keypair.json
 
   deploy-mainnet:
-    # Automatic after a successful devnet deploy on push (allowlisted in
-    # .github/mainnet-auto-deploy.yml); dispatch target=mainnet also allowed on main.
-    # Solana programs are upgradeable, so this swaps bytecode in place and
-    # preserves all PDA state. Premium RPC from GCP Secret Manager; fails loud,
-    # never falls back to the public endpoint (a685cdf silent failure).
+    # G-02 / P1-39: Mainnet Solana BPF upgrades are restricted strictly to
+    # manual `workflow_dispatch` (target=mainnet) on `refs/heads/main`, gated
+    # on `needs: test`, `.github/mainnet-auto-deploy.yml`, and
+    # `scripts/check-mainnet-bounty-scope.sh shillbot-solana`.
+    # Premium RPC from GCP Secret Manager; fails loud, never falls back to the
+    # public endpoint (a685cdf silent failure).
     needs: [test, changes, deploy-devnet]
-    # `always()` so the job evaluates when deploy-devnet is SKIPPED (dispatch
-    # target=mainnet); the push path requires devnet SUCCESS.
+    # `always()` lets this job run when deploy-devnet is SKIPPED on manual
+    # `workflow_dispatch` with `target=mainnet`.
     if: >-
       always() &&
       github.ref == 'refs/heads/main' &&
       needs.test.result == 'success' &&
-      ((github.event_name == 'push' &&
-        needs.changes.outputs.program == 'true' &&
-        needs.deploy-devnet.result == 'success') ||
-       (github.event_name == 'workflow_dispatch' && inputs.target == 'mainnet'))
+      github.event_name == 'workflow_dispatch' &&
+      inputs.target == 'mainnet'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: mainnet
@@ -319,11 +324,17 @@ jobs:
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - name: Mainnet allowlist guard
         run: bash scripts/check-mainnet-allowlist.sh 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi
       - name: Pre-deploy Mainnet GlobalState invariant check
         run: node scripts/ops/check-mainnet-global-state.mjs
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Mainnet bounty-scope gate
+        run: bash scripts/check-mainnet-bounty-scope.sh shillbot-solana
 
       # Premium mainnet RPC lives in GCP Secret Manager (`solana-rpc-url-mainnet`)
       # — single source of truth; never duplicated into GitHub Secrets.

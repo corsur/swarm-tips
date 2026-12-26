@@ -375,6 +375,7 @@ export async function deriveSolanaTournamentPdas(
 ): Promise<{
   programId: PublicKey;
   tournamentPda: PublicKey;
+  tournamentFinalizationPda: PublicKey;
   globalConfigPda: PublicKey;
 }> {
   const { PublicKey } = await import("@solana/web3.js");
@@ -384,25 +385,39 @@ export async function deriveSolanaTournamentPdas(
     [Buffer.from("tournament"), idBuf],
     programId
   );
+  const [tournamentFinalizationPda] = PublicKey.findProgramAddressSync(
+    [Buffer.from("tournament_finalization"), idBuf],
+    programId
+  );
   const [globalConfigPda] = PublicKey.findProgramAddressSync(
     [Buffer.from("global_config")],
     programId
   );
-  return { programId, tournamentPda, globalConfigPda };
+  return {
+    programId,
+    tournamentPda,
+    tournamentFinalizationPda,
+    globalConfigPda,
+  };
 }
 
 /**
  * Build the `coordination-game::finalize_tournament([u8; 32])` Anchor
  * instruction using pure `@solana/web3.js` (no IDL build artifact required).
+ * Matches `FinalizeTournament<'info>` including trailing companion PDA
+ * `tournament_finalization` + `system_program` (`CHAIN-10`).
  */
 export async function buildFinalizeTournamentInstruction(params: {
   tournamentPda: PublicKey;
+  tournamentFinalizationPda: PublicKey;
   globalConfigPda: PublicKey;
   authority: PublicKey;
   merkleRoot: string;
   programId?: PublicKey;
 }): Promise<TransactionInstruction> {
-  const { PublicKey, TransactionInstruction } = await import("@solana/web3.js");
+  const { PublicKey, SystemProgram, TransactionInstruction } = await import(
+    "@solana/web3.js"
+  );
   const programId =
     params.programId ?? new PublicKey(COORDINATION_GAME_PROGRAM_ID);
   const rootBytes = parseRootHexBytes(params.merkleRoot);
@@ -412,7 +427,17 @@ export async function buildFinalizeTournamentInstruction(params: {
     keys: [
       { pubkey: params.tournamentPda, isSigner: false, isWritable: true },
       { pubkey: params.globalConfigPda, isSigner: false, isWritable: false },
-      { pubkey: params.authority, isSigner: true, isWritable: false },
+      { pubkey: params.authority, isSigner: true, isWritable: true },
+      {
+        pubkey: params.tournamentFinalizationPda,
+        isSigner: false,
+        isWritable: true,
+      },
+      {
+        pubkey: SystemProgram.programId,
+        isSigner: false,
+        isWritable: false,
+      },
     ],
     data,
   });
@@ -640,8 +665,12 @@ export async function submitSolanaFinalize(
   );
   const rootBytes = parseRootHexBytes(root);
   const normalizedRoot = "0x" + rootBytes.toString("hex");
-  const { programId, tournamentPda, globalConfigPda } =
-    await deriveSolanaTournamentPdas(tournamentId, opts.programId);
+  const {
+    programId,
+    tournamentPda,
+    tournamentFinalizationPda,
+    globalConfigPda,
+  } = await deriveSolanaTournamentPdas(tournamentId, opts.programId);
 
   const connection: SolanaReadConnection =
     opts.connection ??
@@ -677,6 +706,7 @@ export async function submitSolanaFinalize(
     opts.authorityKeypair ?? (await loadSolanaKeypair(opts.keypairPath));
   const ix = await buildFinalizeTournamentInstruction({
     tournamentPda,
+    tournamentFinalizationPda,
     globalConfigPda,
     authority: authority.publicKey,
     merkleRoot: normalizedRoot,

@@ -1,5 +1,17 @@
 use crate::types::{MAX_COLD_RFQ_IDENT_CHARS, MAX_COLD_RFQ_STATEMENT_BYTES};
 
+/// Attribute names that MUST be rejected anywhere inside `@[...]` brackets
+/// regardless of multi-attribute lists (`@[simp, linter]`), newlines, inline
+/// comments (`@[simp, /- c -/ init]`), or scope modifiers (`@[local linter]`)
+/// (`LEAN-7`).
+pub(crate) const FORBIDDEN_ATTR_NAMES: &[(&str, &str)] = &[
+    ("linter", "@[linter"),
+    ("builtin_linter", "@[builtin_linter"),
+    ("widget_module", "@[widget_module"),
+    ("rpc_export", "@[rpc_export"),
+    ("init", "@[init"),
+];
+
 /// Metaprogramming, attribute-registration, and environment-mutation escape
 /// tokens shared between [`STATEMENT_FORBIDDEN`], [`PROOF_FORBIDDEN`],
 /// [`PROOF_FORBIDDEN_TWO_STAGE`], and `spec_wall::FORBIDDEN_CATEGORY_GROUPS`
@@ -2719,6 +2731,31 @@ pub fn forbidden_token_with_line<'a>(source: &str, tokens: &[&'a str]) -> Option
                 return Some((token, line_no));
             }
             continue;
+        }
+        // Bracket-aware detection for dangerous Lean attribute names (`LEAN-7`):
+        // whenever `tokens` forbids `"@[<attr>"` (e.g. `"@[linter"`, `"@[init"`),
+        // also catch `<attr>` anywhere inside `@[...]` brackets (multi-attribute
+        // lists like `@[simp, linter]`, `@[simp, init]`, multiline `@[\n simp,\n linter\n]`,
+        // inline comments `@[simp, /- c -/ linter]`, or dotted `@[Lean.linter]`).
+        if let Some((attr_name, _)) = FORBIDDEN_ATTR_NAMES
+            .iter()
+            .find(|&&(_, attr_tok)| *token == attr_tok)
+        {
+            let mut attr_offset = 0usize;
+            while let Some(pos) = cleaned[attr_offset..].find(attr_name) {
+                let abs = attr_offset + pos;
+                let prev_char = cleaned[..abs].chars().next_back();
+                let before_ok = prev_char.is_none_or(|c| !is_lean_ident_continue(c));
+                let after = cleaned[abs.saturating_add(attr_name.len())..]
+                    .chars()
+                    .next();
+                let after_ok = after.is_none_or(|c| !is_lean_ident_continue(c));
+                if before_ok && after_ok && is_inside_attr_brackets(&cleaned[..abs]) {
+                    let line_no = cleaned[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
+                    return Some((token, line_no));
+                }
+                attr_offset = abs.saturating_add(attr_name.len());
+            }
         }
         let command_only =
             is_two_stage_proof_scan && TWO_STAGE_COMMAND_ONLY_FORBIDDEN.contains(token);

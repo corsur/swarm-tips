@@ -322,18 +322,15 @@ export function selectX402Requirement(
   let candidates = byScheme;
   if (opts.network) {
     const rawLower = opts.network.trim().toLowerCase();
-    const normalized = normalizeX402Network(opts.network);
-    const exact = candidates.filter(
-      (r) => normalizeX402Network(r.network) === normalized,
-    );
-    if (exact.length > 0) {
-      candidates = exact;
-    } else if (rawLower === "evm" || rawLower === "base") {
+    if (rawLower === "evm") {
       candidates = candidates.filter((r) => isX402EvmNetwork(r.network));
-    } else if (rawLower === "solana" || rawLower === "svm") {
+    } else if (rawLower === "svm") {
       candidates = candidates.filter((r) => isX402SolanaNetwork(r.network));
     } else {
-      candidates = [];
+      const normalized = normalizeX402Network(opts.network);
+      candidates = candidates.filter(
+        (r) => normalizeX402Network(r.network) === normalized,
+      );
     }
   } else if (opts.signerChain === "evm") {
     candidates = candidates.filter((r) => isX402EvmNetwork(r.network));

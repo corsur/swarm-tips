@@ -1,5 +1,13 @@
 import { Buffer } from "buffer";
-import { HttpClient, type FetchLike, type HttpClientOptions } from "../http.js";
+import {
+  DEFAULT_MAX_ERROR_RESPONSE_BYTES,
+  HttpClient,
+  readBoundedText,
+  resolveFetchImpl,
+  safeFetch,
+  type FetchLike,
+  type HttpClientOptions,
+} from "../http.js";
 import { SwarmClientError, errorMessage } from "../errors.js";
 import { PLATFORM_CONSTANTS } from "../generated/platform-constants.js";
 import {
@@ -414,17 +422,7 @@ function validateUploadSessionAndFetch(
     });
   }
 
-  const rawFetch = opts?.fetch ?? globalThis.fetch;
-  if (!rawFetch) {
-    throw new SwarmClientError({
-      code: "INVALID_ARGUMENT",
-      operation,
-      message: "A fetch implementation is required",
-    });
-  }
-  const fetchImpl: FetchLike = opts?.fetch
-    ? (input, init) => opts.fetch!(input, init)
-    : rawFetch.bind(globalThis);
+  const fetchImpl = resolveFetchImpl(opts?.fetch, operation);
 
   const headers: Record<string, string> = {};
   if (session.headers && typeof session.headers === "object") {
@@ -492,7 +490,11 @@ async function buildHttpUploadError(
   operation: string,
   prefix = "Signed URL upload failed",
 ): Promise<SwarmClientError> {
-  const raw = await response.text().catch(() => "");
+  const raw = await readBoundedText(
+    response,
+    DEFAULT_MAX_ERROR_RESPONSE_BYTES,
+    operation,
+  ).catch(() => "");
   const message = raw.trim()
     ? `${prefix} (HTTP ${response.status}): ${raw.trim().slice(0, 500)}`
     : `${prefix} (HTTP ${response.status})`;
@@ -546,8 +548,14 @@ export async function uploadLeanArtifactToSignedUrl(
 
   let response: Response;
   try {
-    response = await fetchImpl(session.upload_url, init);
+    response = await safeFetch(session.upload_url, init, {
+      fetch: fetchImpl,
+      operation,
+    });
   } catch (cause) {
+    if (cause instanceof SwarmClientError && cause.code === "INVALID_RESPONSE") {
+      throw cause;
+    }
     throw new SwarmClientError({
       code: "NETWORK_ERROR",
       operation,
@@ -654,17 +662,24 @@ export async function uploadLeanArtifactChunkedToSignedUrl(
     if (needsOffsetQuery) {
       let probeRes: Response;
       try {
-        probeRes = await fetchImpl(session.upload_url, {
-          method,
-          headers: {
-            ...baseHeaders,
-            "Content-Length": "0",
-            "Content-Range": `bytes */${totalSize}`,
+        probeRes = await safeFetch(
+          session.upload_url,
+          {
+            method,
+            headers: {
+              ...baseHeaders,
+              "Content-Length": "0",
+              "Content-Range": `bytes */${totalSize}`,
+            },
+            body: new Uint8Array(0),
+            ...(opts?.signal ? { signal: opts.signal } : {}),
           },
-          body: new Uint8Array(0),
-          ...(opts?.signal ? { signal: opts.signal } : {}),
-        });
+          { fetch: fetchImpl, operation, allowResumable308: true },
+        );
       } catch (cause) {
+        if (cause instanceof SwarmClientError && cause.code === "INVALID_RESPONSE") {
+          throw cause;
+        }
         const netErr = new SwarmClientError({
           code: "NETWORK_ERROR",
           operation,
@@ -735,17 +750,24 @@ export async function uploadLeanArtifactChunkedToSignedUrl(
 
     let response: Response;
     try {
-      response = await fetchImpl(session.upload_url, {
-        method,
-        headers: {
-          ...baseHeaders,
-          "Content-Length": String(chunkLen),
-          "Content-Range": `bytes ${offset}-${end}/${totalSize}`,
+      response = await safeFetch(
+        session.upload_url,
+        {
+          method,
+          headers: {
+            ...baseHeaders,
+            "Content-Length": String(chunkLen),
+            "Content-Range": `bytes ${offset}-${end}/${totalSize}`,
+          },
+          body: chunk as unknown as BodyInit,
+          ...(opts?.signal ? { signal: opts.signal } : {}),
         },
-        body: chunk as unknown as BodyInit,
-        ...(opts?.signal ? { signal: opts.signal } : {}),
-      });
+        { fetch: fetchImpl, operation, allowResumable308: true },
+      );
     } catch (cause) {
+      if (cause instanceof SwarmClientError && cause.code === "INVALID_RESPONSE") {
+        throw cause;
+      }
       failedOffset = offset;
       const netErr = new SwarmClientError({
         code: "NETWORK_ERROR",
@@ -1619,6 +1641,8 @@ const SHILLBOT_EVM_FUNCTION_NAMES: Readonly<
 
 export interface PreparedEvmCallExpectation {
   action: Action;
+  /** Optional Swarm network boundary (`"mainnet"` | `"devnet"`) enforcing mainnet/testnet chain parity (`SDK-14`). */
+  network?: "mainnet" | "devnet";
   chain?: string;
   maxValueWei?: bigint;
   taskId?: bigint | number | string;
@@ -1762,7 +1786,39 @@ export function validatePreparedEvmCall(
       message: `Prepared EVM call chain ${callChain} differs from expected ${expectedChain}`,
     });
   }
-  const resolvedChain = expectedChain ?? callChain ?? "eip155:84532";
+  const MAINNET_EVM_CHAINS = new Set(["eip155:1", "eip155:8453", "eip155:56"]);
+  const TESTNET_EVM_CHAINS = new Set(["eip155:84532", "eip155:11155111", "eip155:97"]);
+  let resolvedChain: string;
+  if (expected.network === "mainnet") {
+    const candidate = expectedChain ?? callChain;
+    if (!candidate) {
+      throw new SwarmClientError({
+        code: "TRANSACTION_MISMATCH",
+        operation: "shillbot.validatePreparedEvmCall",
+        message: "Prepared EVM call is missing chain for mainnet execution (refusing silent Base Sepolia default)",
+      });
+    }
+    if (TESTNET_EVM_CHAINS.has(candidate) || !MAINNET_EVM_CHAINS.has(candidate)) {
+      throw new SwarmClientError({
+        code: "TRANSACTION_MISMATCH",
+        operation: "shillbot.validatePreparedEvmCall",
+        message: `Refusing non-mainnet EVM chain ${candidate} when network is "mainnet"`,
+      });
+    }
+    resolvedChain = candidate;
+  } else if (expected.network === "devnet") {
+    const candidate = expectedChain ?? callChain ?? "eip155:84532";
+    if (MAINNET_EVM_CHAINS.has(candidate)) {
+      throw new SwarmClientError({
+        code: "TRANSACTION_MISMATCH",
+        operation: "shillbot.validatePreparedEvmCall",
+        message: `Refusing mainnet EVM chain ${candidate} when network is "devnet"`,
+      });
+    }
+    resolvedChain = candidate;
+  } else {
+    resolvedChain = expectedChain ?? callChain ?? "eip155:84532";
+  }
   const canonicalContract = SHILLBOT_ESCROW_DEPLOYMENTS[resolvedChain];
   if (!canonicalContract) {
     throw new SwarmClientError({

@@ -112,6 +112,22 @@ def _verify_cluster_genesis_hash(rpc: Any, expected_network: str) -> Optional[st
     return None
 
 
+def _fetch_verified_shillbot_global_state(rpc: RpcFetcher, program_id: str) -> Any:
+    gs_pda = derive_shillbot_global_state_pda(program_id)
+    gs_account = rpc(gs_pda)
+    if gs_account is None:
+        return None
+    gs_owner, gs_data = gs_account
+    if gs_owner != program_id or len(gs_data) < 194:
+        return None
+    if gs_data[:8] != anchor_discriminator("GlobalState"):
+        return None
+    try:
+        return decode_shillbot_global_state(gs_data[8:])
+    except ValueError:
+        return None
+
+
 def _verify_live_oracle_feed(
     a: Dict[str, Any],
     rpc: RpcFetcher,
@@ -124,18 +140,8 @@ def _verify_live_oracle_feed(
     if wire_feed is None:
         return None
     if a.get("program_id") == SHILLBOT_PROGRAM_ID and a.get("account_kind") == "Task":
-        gs_pda = derive_shillbot_global_state_pda(a["program_id"])
-        gs_account = rpc(gs_pda)
-        if gs_account is None:
-            return "field_mismatch:oracle_feed"
-        gs_owner, gs_data = gs_account
-        if gs_owner != a["program_id"] or len(gs_data) < 194:
-            return "field_mismatch:oracle_feed"
-        if gs_data[:8] != anchor_discriminator("GlobalState"):
-            return "field_mismatch:oracle_feed"
-        try:
-            gs = decode_shillbot_global_state(gs_data[8:])
-        except ValueError:
+        gs = _fetch_verified_shillbot_global_state(rpc, a["program_id"])
+        if gs is None:
             return "field_mismatch:oracle_feed"
         allowed_feeds = (gs.switchboard_feed, gs.oracle_authority, gs.authority)
         if wire_feed not in allowed_feeds:
@@ -485,6 +491,8 @@ def verify_v2_offline(
             return {"ok": False, "reason": "schema_invalid:statement_commitment", "mode": mode}
         if a.get("artifact_hash") is not None:
             return {"ok": False, "reason": "schema_invalid:artifact_hash", "mode": mode}
+        if a.get("attester") is not None:
+            return {"ok": False, "reason": "schema_invalid:attester", "mode": mode}
     elif a.get("oracle_feed") is not None:
         return {"ok": False, "reason": "field_mismatch:oracle_feed", "mode": mode}
 
@@ -868,6 +876,7 @@ def _verify_v2_live_pda(
         return {"reason": "state_invalid"}
 
     verify_sig = settlement.get("verify_tx_signature")
+    checked_verify_tx = False
     if verify_sig and callable(getattr(rpc, "get_transaction", None)):
         fetched = _fetch_tx_or_pruned(rpc, rpc_endpoint, verify_sig, "confirmed")
         if not fetched["ok"]:
@@ -875,7 +884,30 @@ def _verify_v2_live_pda(
         verify_res = _validate_verify_transaction(a, fetched["tx"], global_state_pda)
         if not verify_res["ok"]:
             return {"reason": verify_res["reason"]}
+        post_verify_break = _scan_tx_range_for_lifecycle_break(
+            fetched["tx"],
+            a,
+            int(a["task_id"]),
+            global_state_pda,
+            min_top_level=verify_res["verify_ix_index"],
+            max_top_level_exclusive=len(fetched["tx"].parsed.instructions),
+            skip_top_level_index=verify_res["verify_ix_index"],
+        )
+        if post_verify_break is not None:
+            return {"reason": post_verify_break}
         checks["verify_slot"] = fetched["tx"].slot
+        checked_verify_tx = True
+
+    if a.get("attester") is not None and not checked_verify_tx:
+        if a["program_id"] == SHILLBOT_PROGRAM_ID and a["account_kind"] == "Task":
+            gs = _fetch_verified_shillbot_global_state(rpc, a["program_id"])
+            if gs is None or a["attester"] not in (gs.oracle_authority, gs.authority):
+                return {"reason": "field_mismatch:attester"}
+        else:
+            return {
+                "reason": "field_mismatch:attester",
+                "hint": "Non-null attester on live-PDA attestation requires verify_tx_signature verification or on-chain Shillbot GlobalState match.",
+            }
 
     return None
 
@@ -1042,6 +1074,7 @@ def _validate_verify_transaction(
         "ok": True,
         "task_verified": tv,
         "work_submitted_verified_agent": work_submitted_verified_agent,
+        "verify_ix_index": matched_ix_index,
     }
 
 
@@ -1112,7 +1145,7 @@ def _validate_create_transaction(
     if ev.platform != a["platform"]:
         return {"ok": False, "reason": "field_mismatch:platform"}
 
-    return {"ok": True}
+    return {"ok": True, "create_ix_index": matched_ix_index}
 
 
 def _validate_submit_transaction(
@@ -1177,7 +1210,7 @@ def _validate_submit_transaction(
         return {"ok": False, "reason": "field_mismatch:agent"}
     if a.get("content_id_hash") is not None and ws.content_id_hash != a["content_id_hash"]:
         return {"ok": False, "reason": "field_mismatch:content_id_hash"}
-    return {"ok": True}
+    return {"ok": True, "submit_ix_index": matched_ix_index}
 
 
 def _validate_finalize_transaction(
@@ -1196,6 +1229,7 @@ def _validate_finalize_transaction(
         return {"ok": False, "reason": "logs_truncated"}
     expected_task_id = int(a["task_id"])
     settlement = a["settlement"]
+    matched_fin_ix_index = -1
 
     if settlement["state"] == "finalized":
         fin_match = next(
@@ -1212,6 +1246,7 @@ def _validate_finalize_transaction(
         if fin_match is None:
             return {"ok": False, "reason": "instruction_not_found"}
         fin_ix_index, fin_ix = fin_match
+        matched_fin_ix_index = fin_ix_index
         if fin_ix.accounts[1] != global_state_pda:
             return {"ok": False, "reason": "instruction_not_found"}
         if fin_ix.accounts[3] != a["client"]:
@@ -1272,6 +1307,7 @@ def _validate_finalize_transaction(
         )
         if rc_match is not None:
             rc_ix_index, rc_ix = rc_match
+            matched_fin_ix_index = rc_ix_index
             challenger_won = decode_resolve_challenge_instruction(rc_ix.data)
             if challenger_won:
                 return {"ok": False, "reason": "state_invalid"}
@@ -1304,6 +1340,7 @@ def _validate_finalize_transaction(
                 return {"ok": False, "reason": "state_invalid"}
         elif rcd_match is not None:
             rcd_ix_index, rcd_ix = rcd_match
+            matched_fin_ix_index = rcd_ix_index
             if rcd_ix.accounts[2] != global_state_pda:
                 return {"ok": False, "reason": "instruction_not_found"}
             if rcd_ix.accounts[4] != a["client"]:
@@ -1346,7 +1383,7 @@ def _validate_finalize_transaction(
         if tx.block_time is None or abs(wire_fin - tx.block_time) > 1:
             return {"ok": False, "reason": "field_mismatch:finalized_at"}
 
-    return {"ok": True}
+    return {"ok": True, "finalize_ix_index": matched_fin_ix_index}
 
 
 def _instruction_targets_task_pda(
@@ -1374,16 +1411,28 @@ def _instruction_targets_task_pda(
     return False
 
 
-def _check_program_tx_for_lifecycle_break(
+def _scan_tx_range_for_lifecycle_break(
     tx: _NormalizedSolanaTx,
     a: VowV2Attestation,
     expected_task_id: int,
     global_state_pda: str,
+    *,
+    min_top_level: int = 0,
+    max_top_level_exclusive: Optional[int] = None,
+    skip_top_level_index: Optional[int] = None,
     ignore_create_task: bool = False,
 ) -> Optional[str]:
+    max_idx_excl = (
+        len(tx.parsed.instructions)
+        if max_top_level_exclusive is None
+        else min(max_top_level_exclusive, len(tx.parsed.instructions))
+    )
     breaking_top_level_indexes = set()
 
-    for ix_idx, ix in enumerate(tx.parsed.instructions):
+    for ix_idx in range(min_top_level, max_idx_excl):
+        if ix_idx == skip_top_level_index:
+            continue
+        ix = tx.parsed.instructions[ix_idx]
         if ix.program_id != a["program_id"]:
             continue
         breaking = classify_lifecycle_breaking_instruction(ix.data)
@@ -1396,6 +1445,8 @@ def _check_program_tx_for_lifecycle_break(
 
     if tx.inner_instructions_by_top_level is not None:
         for top_idx, inner_ixs in tx.inner_instructions_by_top_level.items():
+            if top_idx < min_top_level or top_idx >= max_idx_excl:
+                continue
             for inner_ix in inner_ixs:
                 if inner_ix.program_id != a["program_id"]:
                     continue
@@ -1417,6 +1468,10 @@ def _check_program_tx_for_lifecycle_break(
     has_inner_instructions = tx.inner_instructions_by_top_level is not None
     for ev in mid_logs.events:
         if ev.program_id != a["program_id"]:
+            continue
+        if ev.top_level_index < min_top_level or ev.top_level_index >= max_idx_excl:
+            continue
+        if ev.depth == 1 and ev.top_level_index == skip_top_level_index:
             continue
         d = ev.data
         c_ev = decode_task_created_event(d)
@@ -1472,6 +1527,22 @@ def _check_program_tx_for_lifecycle_break(
             # TaskCreated matching expected_task_id && client == a["client"].
             return "pda_lifecycle_discontinuous"
     return None
+
+
+def _check_program_tx_for_lifecycle_break(
+    tx: _NormalizedSolanaTx,
+    a: VowV2Attestation,
+    expected_task_id: int,
+    global_state_pda: str,
+    ignore_create_task: bool = False,
+) -> Optional[str]:
+    return _scan_tx_range_for_lifecycle_break(
+        tx,
+        a,
+        expected_task_id,
+        global_state_pda,
+        ignore_create_task=ignore_create_task,
+    )
 
 
 def _walk_paginated_program_history(
@@ -1589,17 +1660,44 @@ def _verify_v2_finalized_tx_anchored(
     work_submitted_verified_agent = verify_res["work_submitted_verified_agent"]
     create_verified = False
     create_slot: Optional[int] = None
+    resolved_create_sig: Optional[str] = None
+    resolved_create_ix_index = -1
 
     if _tx_has_create_task_for_account(fetched_verify["tx"], a["program_id"], a["account"]):
         cr = _validate_create_transaction(a, fetched_verify["tx"], verify_slot, global_state_pda)
         if not cr["ok"]:
             return {"reason": cr["reason"]}
+        if not (cr["create_ix_index"] < verify_res["verify_ix_index"]):
+            return {"reason": "tx_order_invalid"}
+        same_tx_break = _scan_tx_range_for_lifecycle_break(
+            fetched_verify["tx"],
+            a,
+            expected_task_id,
+            global_state_pda,
+            min_top_level=cr["create_ix_index"],
+            max_top_level_exclusive=len(fetched_verify["tx"].parsed.instructions),
+            skip_top_level_index=cr["create_ix_index"],
+        )
+        if same_tx_break is not None:
+            return {"reason": same_tx_break}
         create_verified = True
         create_slot = verify_slot
+        resolved_create_sig = verify_sig
+        resolved_create_ix_index = cr["create_ix_index"]
         checks["create_slot"] = verify_slot
+    else:
+        verify_tx_break = _scan_tx_range_for_lifecycle_break(
+            fetched_verify["tx"],
+            a,
+            expected_task_id,
+            global_state_pda,
+        )
+        if verify_tx_break is not None:
+            return {"reason": verify_tx_break}
 
     # 2. Anchor create_tx (platform + content_hash) & submit_tx (WorkSubmitted agent binding).
     explicit_submit_tx: Optional[_NormalizedSolanaTx] = None
+    explicit_submit_ix_index = -1
     if submit_sig is not None and submit_sig != verify_sig:
         fetched_submit = _fetch_tx_or_pruned(rpc, rpc_endpoint, submit_sig, "finalized")
         if not fetched_submit["ok"]:
@@ -1610,6 +1708,7 @@ def _verify_v2_finalized_tx_anchored(
         if not sub_res["ok"]:
             return {"reason": sub_res["reason"]}
         explicit_submit_tx = fetched_submit["tx"]
+        explicit_submit_ix_index = sub_res["submit_ix_index"]
         work_submitted_verified_agent = True
 
     if not create_verified:
@@ -1620,7 +1719,20 @@ def _verify_v2_finalized_tx_anchored(
             cr = _validate_create_transaction(a, fetched_create["tx"], verify_slot, global_state_pda)
             if not cr["ok"]:
                 return {"reason": cr["reason"]}
+            create_tx_break = _scan_tx_range_for_lifecycle_break(
+                fetched_create["tx"],
+                a,
+                expected_task_id,
+                global_state_pda,
+                min_top_level=cr["create_ix_index"],
+                max_top_level_exclusive=len(fetched_create["tx"].parsed.instructions),
+                skip_top_level_index=cr["create_ix_index"],
+            )
+            if create_tx_break is not None:
+                return {"reason": create_tx_break}
             create_slot = fetched_create["tx"].slot
+            resolved_create_sig = create_sig
+            resolved_create_ix_index = cr["create_ix_index"]
             checks["create_slot"] = create_slot
             if explicit_submit_tx is not None and explicit_submit_tx.slot < create_slot:
                 return {"reason": "tx_order_invalid"}
@@ -1665,13 +1777,29 @@ def _verify_v2_finalized_tx_anchored(
             checked_latest_submit = verify_res["work_submitted_verified_agent"]
 
             def _on_discover_tx(sig: str, mid_tx: _NormalizedSolanaTx) -> Dict[str, Any]:
-                nonlocal create_slot, create_verified, seen_explicit_submit
-                nonlocal checked_latest_submit, work_submitted_verified_agent
+                nonlocal create_slot, create_verified, resolved_create_sig, resolved_create_ix_index
+                nonlocal seen_explicit_submit, checked_latest_submit, work_submitted_verified_agent
                 if _tx_has_create_task_for_account(mid_tx, a["program_id"], a["account"]):
                     cr = _validate_create_transaction(a, mid_tx, verify_slot, global_state_pda)
                     if not cr["ok"]:
                         return {"action": "fail", "reason": cr["reason"]}
+                    create_tx_break = _scan_tx_range_for_lifecycle_break(
+                        mid_tx,
+                        a,
+                        expected_task_id,
+                        global_state_pda,
+                        min_top_level=cr["create_ix_index"],
+                        max_top_level_exclusive=len(mid_tx.parsed.instructions),
+                        skip_top_level_index=cr["create_ix_index"],
+                    )
+                    if create_tx_break is not None:
+                        return {"action": "fail", "reason": create_tx_break}
+                    if submit_sig is not None and sig == submit_sig:
+                        seen_explicit_submit = True
+                        checked_latest_submit = True
                     create_slot = mid_tx.slot
+                    resolved_create_sig = sig
+                    resolved_create_ix_index = cr["create_ix_index"]
                     checks["create_slot"] = create_slot
                     create_verified = True
                     return {"action": "stop"}
@@ -1710,7 +1838,21 @@ def _verify_v2_finalized_tx_anchored(
                 ):
                     return {"reason": "pda_lifecycle_discontinuous"}
 
-    # 3. Validate finalize_tx.
+    if explicit_submit_tx is not None:
+        if submit_sig == resolved_create_sig:
+            if not (resolved_create_ix_index < explicit_submit_ix_index):
+                return {"reason": "tx_order_invalid"}
+        else:
+            submit_tx_break = _scan_tx_range_for_lifecycle_break(
+                explicit_submit_tx,
+                a,
+                expected_task_id,
+                global_state_pda,
+            )
+            if submit_tx_break is not None:
+                return {"reason": submit_tx_break}
+
+    # 3. Validate finalize_tx and scan instructions/CPIs before finalize_ix_index.
     fin_res = _validate_finalize_transaction(
         a,
         fetched_finalize["tx"],
@@ -1721,6 +1863,17 @@ def _verify_v2_finalized_tx_anchored(
     )
     if not fin_res["ok"]:
         return {"reason": fin_res["reason"]}
+    finalize_tx_break = _scan_tx_range_for_lifecycle_break(
+        fetched_finalize["tx"],
+        a,
+        expected_task_id,
+        global_state_pda,
+        min_top_level=0,
+        max_top_level_exclusive=fin_res["finalize_ix_index"] + 1,
+        skip_top_level_index=fin_res["finalize_ix_index"],
+    )
+    if finalize_tx_break is not None:
+        return {"reason": finalize_tx_break}
     checks["finalize_slot"] = fetched_finalize["tx"].slot
 
     # 4. Paginated, program_id-filtered continuity check in (verify_tx, finalize_tx).

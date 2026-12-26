@@ -140,6 +140,7 @@ export interface XchainCtx {
   tournamentPda: PublicKey;
   poolPda: PublicKey;
   dailyWindowPda: PublicKey;
+  poolShortfallPda: PublicKey;
   tournamentId: BN;
   stake: BN;
   tranche: BN;
@@ -171,6 +172,7 @@ export async function setupXchain(
   ]);
   const poolPda = rt.pda([Buffer.from("xpool")]);
   const dailyWindowPda = rt.pda([Buffer.from("xpool_daily")]);
+  const poolShortfallPda = rt.pda([Buffer.from("xpool_shortfall")]);
 
   await rt.program.methods
     .initialize()
@@ -225,6 +227,16 @@ export async function setupXchain(
     })
     .rpc();
   await rt.program.methods
+    .initXpoolShortfall()
+    .accountsPartial({
+      pool: poolPda,
+      poolShortfall: poolShortfallPda,
+      globalConfig: globalConfigPda,
+      authority,
+      systemProgram: SystemProgram.programId,
+    })
+    .rpc();
+  await rt.program.methods
     .xpoolDeposit(p.tranche.muln(8))
     .accountsPartial({
       pool: poolPda,
@@ -240,6 +252,7 @@ export async function setupXchain(
     tournamentPda,
     poolPda,
     dailyWindowPda,
+    poolShortfallPda,
     tournamentId: p.tournamentId,
     stake: p.stake,
     tranche: p.tranche,
@@ -335,6 +348,7 @@ export async function lockMatch(
       xmatch: xmatchPda,
       pool: ctx.poolPda,
       dailyWindow: ctx.dailyWindowPda,
+      poolShortfall: ctx.poolShortfallPda,
       cranker: rt.payer,
     })
     .rpc();

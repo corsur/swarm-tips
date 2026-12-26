@@ -334,14 +334,19 @@ describe("scripts/finalize-season Solana restoration", () => {
   it("submitSolanaFinalize skips idempotently when already finalized and confirms on-chain readback when finalizing", async () => {
     const authority = Keypair.generate();
     const tournamentId = 4n;
-    const { programId, tournamentPda, globalConfigPda } =
-      await deriveSolanaTournamentPdas(tournamentId);
+    const {
+      programId,
+      tournamentPda,
+      tournamentFinalizationPda,
+      globalConfigPda,
+    } = await deriveSolanaTournamentPdas(tournamentId);
     const rootHex = "0x" + "ab".repeat(32);
     const rootBytes = Buffer.from("ab".repeat(32), "hex");
 
     // Verify instruction layout matches programs/coordination-game/src/instructions/finalize_tournament.rs
     const ix = await buildFinalizeTournamentInstruction({
       tournamentPda,
+      tournamentFinalizationPda,
       globalConfigPda,
       authority: authority.publicKey,
       merkleRoot: rootHex,
@@ -353,10 +358,13 @@ describe("scripts/finalize-season Solana restoration", () => {
       ix.data.subarray(0, 8).equals(FINALIZE_TOURNAMENT_DISCRIMINATOR)
     ).toBe(true);
     expect(ix.data.subarray(8).equals(rootBytes)).toBe(true);
+    const { SystemProgram } = await import("@solana/web3.js");
     expect(ix.keys).toEqual([
       { pubkey: tournamentPda, isSigner: false, isWritable: true },
       { pubkey: globalConfigPda, isSigner: false, isWritable: false },
-      { pubkey: authority.publicKey, isSigner: true, isWritable: false },
+      { pubkey: authority.publicKey, isSigner: true, isWritable: true },
+      { pubkey: tournamentFinalizationPda, isSigner: false, isWritable: true },
+      { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
     ]);
 
     // 1. Already finalized -> idempotent skip, sendAndConfirm is NOT called.

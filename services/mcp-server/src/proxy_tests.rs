@@ -1749,4 +1749,88 @@ mod video_and_attestation_flow_tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn mcp1_get_mcp_vendor_point_lookup_pagination_and_fail_closed_catalog_cap() {
+        use wiremock::matchers::query_param;
+        let server = MockServer::start().await;
+
+        let vendor_json = |id: &str| {
+            serde_json::json!({
+                "vendor_id": id,
+                "endpoint_url": format!("https://{id}.example.com/mcp"),
+                "description": "test vendor",
+                "payout_wallet": "eip155:8453:0x1111111111111111111111111111111111111111",
+                "active": true,
+                "tools": [{
+                    "name": "ping",
+                    "description": "ping tool",
+                    "price_micro_usdc": 1000,
+                    "input_schema": { "type": "object" },
+                    "output_schema": { "type": "object" }
+                }]
+            })
+        };
+
+        // 1. Point lookup GET /v1/mcp/vendors/{vendor_id} works independently of global catalog.
+        Mock::given(method("GET"))
+            .and(path("/v1/mcp/vendors/vendor-alpha"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(vendor_json("vendor-alpha")))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        // 2. Cursor-paginated GET /v1/mcp/vendors walks multiple pages.
+        Mock::given(method("GET"))
+            .and(path("/v1/mcp/vendors"))
+            .and(wiremock::matchers::query_param_is_missing("cursor"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "vendors": [vendor_json("v1")],
+                "next_cursor": "cursor-page-2"
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/mcp/vendors"))
+            .and(query_param("cursor", "cursor-page-2"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "vendors": [vendor_json("v2")],
+                "next_cursor": serde_json::Value::Null
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let proxy = OrchestratorProxy::new(server.uri(), server.uri());
+        let single = proxy
+            .get_mcp_vendor("vendor-alpha")
+            .await
+            .unwrap()
+            .expect("vendor-alpha found");
+        assert_eq!(single.vendor_id, "vendor-alpha");
+
+        let all = proxy.list_mcp_vendors().await.unwrap();
+        let ids: Vec<&str> = all.vendors.iter().map(|v| v.vendor_id.as_str()).collect();
+        assert_eq!(ids, vec!["v1", "v2"]);
+
+        // 3. Oversized > 2 MiB catalog page MUST fail closed instead of silently truncating!
+        let oversized_server = MockServer::start().await;
+        let huge_payload = "x".repeat(MAX_VENDOR_CATALOG_BYTES + 1024);
+        Mock::given(method("GET"))
+            .and(path("/v1/mcp/vendors"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(format!(r#"{{"vendors":[],"pad":"{huge_payload}"}}"#)),
+            )
+            .expect(1)
+            .mount(&oversized_server)
+            .await;
+        let proxy_huge = OrchestratorProxy::new(oversized_server.uri(), oversized_server.uri());
+        let err = proxy_huge
+            .list_mcp_vendors()
+            .await
+            .expect_err("oversized vendor catalog MUST fail closed");
+        assert_eq!(err.code, "mcp_vendors_response_too_large");
+    }
 }

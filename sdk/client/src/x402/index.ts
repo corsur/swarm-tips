@@ -25,6 +25,7 @@ export {
 } from "./parse.js";
 
 export {
+  MAX_EIP3009_TIMEOUT_SECS,
   signX402Payment,
   type SignX402PaymentOptions,
   type SignedX402Payment,

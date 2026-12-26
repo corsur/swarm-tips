@@ -27,4 +27,7 @@ pub mod pda;
 /// Keeping this un-exported makes the compiler the enforcement.
 pub use coordination::cert::{CertLegArg, MatchLiveCertArg, MatchLiveCertNoA, OutcomeCertArg};
 pub use coordination::instructions::xchain::CreateXMatchArgs;
-pub use coordination::state::{Game, GameState, GlobalConfig, XChainMatch, XChainStatus};
+pub use coordination::state::{
+    Game, GameState, GlobalConfig, PendingAuthority, TournamentFinalization, XChainMatch,
+    XChainStatus, XMatchShortfall, XPoolShortfall,
+};

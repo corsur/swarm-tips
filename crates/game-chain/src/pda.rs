@@ -72,6 +72,39 @@ pub fn xpool_daily_pda() -> (Pubkey, u8) {
     Pubkey::find_program_address(&[b"xpool_daily"], &PROGRAM_ID)
 }
 
+/// Derive the cross-chain payout pool aggregate shortfall PDA (`CHAIN-2`).
+/// Seeds: `["xpool_shortfall"]`.
+pub fn xpool_shortfall_pda() -> (Pubkey, u8) {
+    Pubkey::find_program_address(&[b"xpool_shortfall"], &PROGRAM_ID)
+}
+
+/// Derive the per-match cross-chain shortfall PDA (`CHAIN-2`).
+/// Seeds: `["xmatch_shortfall", match_id]`.
+pub fn xmatch_shortfall_pda(match_id: &[u8; 32]) -> (Pubkey, u8) {
+    Pubkey::find_program_address(&[b"xmatch_shortfall", match_id], &PROGRAM_ID)
+}
+
+/// Derive the hot `lock_operator` companion PDA for `XPayoutPool` (`P0-06`).
+/// Seeds: `["xlock_operator", pool]`.
+pub fn xlock_operator_pda(pool: &Pubkey) -> (Pubkey, u8) {
+    Pubkey::find_program_address(&[b"xlock_operator", pool.as_ref()], &PROGRAM_ID)
+}
+
+/// Derive the tournament finalization timestamp companion PDA (`CHAIN-10`).
+/// Seeds: `["tournament_finalization", tournament_id.to_le_bytes()]`.
+pub fn tournament_finalization_pda(tournament_id: u64) -> (Pubkey, u8) {
+    Pubkey::find_program_address(
+        &[b"tournament_finalization", &tournament_id.to_le_bytes()],
+        &PROGRAM_ID,
+    )
+}
+
+/// Derive the 2-step governance pending authority companion PDA (`CHAIN-10`).
+/// Seeds: `["pending_authority"]`.
+pub fn pending_authority_pda() -> (Pubkey, u8) {
+    Pubkey::find_program_address(&[b"pending_authority"], &PROGRAM_ID)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,6 +317,10 @@ mod tests {
         let (escrow_addr, _) = escrow_pda(id, &wallet);
         let (global_config_addr, _) = global_config_pda();
         let (game_counter_addr, _) = game_counter_pda();
+        let (xpool_shortfall_addr, _) = xpool_shortfall_pda();
+        let (xmatch_shortfall_addr, _) = xmatch_shortfall_pda(&[0x11; 32]);
+        let (tournament_fin_addr, _) = tournament_finalization_pda(id);
+        let (pending_auth_addr, _) = pending_authority_pda();
 
         let addrs = [
             game_addr,
@@ -292,11 +329,44 @@ mod tests {
             escrow_addr,
             global_config_addr,
             game_counter_addr,
+            xpool_shortfall_addr,
+            xmatch_shortfall_addr,
+            tournament_fin_addr,
+            pending_auth_addr,
         ];
         for i in 0..addrs.len() {
             for j in (i + 1)..addrs.len() {
                 assert_ne!(addrs[i], addrs[j], "PDA type {i} and {j} must not collide");
             }
         }
+    }
+
+    #[test]
+    fn pillar6b_companion_pdas_match_manual_derivation() {
+        let match_id = [0x42; 32];
+        let (xpool_addr, _) = xpool_pda();
+        assert_eq!(
+            xpool_shortfall_pda(),
+            Pubkey::find_program_address(&[b"xpool_shortfall"], &PROGRAM_ID)
+        );
+        assert_eq!(
+            xmatch_shortfall_pda(&match_id),
+            Pubkey::find_program_address(&[b"xmatch_shortfall", &match_id], &PROGRAM_ID)
+        );
+        assert_eq!(
+            xlock_operator_pda(&xpool_addr),
+            Pubkey::find_program_address(&[b"xlock_operator", xpool_addr.as_ref()], &PROGRAM_ID)
+        );
+        assert_eq!(
+            tournament_finalization_pda(7),
+            Pubkey::find_program_address(
+                &[b"tournament_finalization", &7u64.to_le_bytes()],
+                &PROGRAM_ID
+            )
+        );
+        assert_eq!(
+            pending_authority_pda(),
+            Pubkey::find_program_address(&[b"pending_authority"], &PROGRAM_ID)
+        );
     }
 }

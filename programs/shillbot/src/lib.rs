@@ -189,6 +189,10 @@ pub mod shillbot {
         instructions::challenge_task::challenge_task(ctx)
     }
 
+    pub fn challenge_task_v2(ctx: Context<ChallengeTaskV2>) -> Result<()> {
+        instructions::challenge_task::challenge_task_v2(ctx)
+    }
+
     pub fn resolve_challenge(ctx: Context<ResolveChallenge>, challenger_won: bool) -> Result<()> {
         instructions::resolve_challenge::resolve_challenge(ctx, challenger_won)
     }
@@ -245,6 +249,14 @@ pub mod shillbot {
         new_authority: Pubkey,
     ) -> Result<()> {
         instructions::transfer_authority::transfer_authority(ctx, new_authority)
+    }
+
+    pub fn propose_authority(ctx: Context<ProposeAuthority>, new_authority: Pubkey) -> Result<()> {
+        instructions::transfer_authority::propose_authority(ctx, new_authority)
+    }
+
+    pub fn accept_authority(ctx: Context<AcceptAuthority>) -> Result<()> {
+        instructions::transfer_authority::accept_authority(ctx)
     }
 
     pub fn update_treasury(ctx: Context<UpdateTreasury>, new_treasury: Pubkey) -> Result<()> {

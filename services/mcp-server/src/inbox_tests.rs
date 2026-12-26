@@ -86,18 +86,20 @@ fn thread_meta_roundtrip_and_defaults() {
         message_count: 42,
         muted: true,
         reported: true,
+        bug_report_quarantined: true,
         last_msg_at: Some(ts("2026-08-24T00:00:00Z")),
         expires_at: Some(ts("2026-09-23T00:00:00Z")),
     };
     let json = serde_json::to_string(&doc).expect("serialize");
     let parsed: ThreadMetaDoc = serde_json::from_str(&json).expect("deserialize");
-    assert!(parsed.muted && parsed.reported);
+    assert!(parsed.muted && parsed.reported && parsed.bug_report_quarantined);
     assert_eq!(parsed.message_count, 42);
 
-    // A mute-created doc has no timestamps or count.
+    // A mute-created doc has no timestamps, count, or quarantine flag.
     let partial = r#"{"thread_id":"t","muted":true,"reported":false}"#;
     let parsed: ThreadMetaDoc = serde_json::from_str(partial).expect("partial deserializes");
     assert_eq!(parsed.message_count, 0);
+    assert!(!parsed.bug_report_quarantined);
     assert!(parsed.last_msg_at.is_none());
 }
 
@@ -2825,6 +2827,7 @@ fn p1_10_and_p2_09_thread_ttl_resets_cap_dm_participants_enforced_and_support_qu
         message_count: limits::THREAD_MESSAGE_CAP,
         muted: false,
         reported: false,
+        bug_report_quarantined: false,
         last_msg_at: Some(FirestoreTimestamp(now - chrono::Duration::days(1))),
         expires_at: Some(FirestoreTimestamp(now + chrono::Duration::days(29))),
     };
@@ -2933,4 +2936,135 @@ async fn p1_09_town_square_report_post_resists_3_sybils_and_hides_at_3_weighted_
             .unwrap();
         assert_eq!(out.hidden, idx == 2);
     }
+}
+
+#[tokio::test]
+async fn mcp14_transactional_max_webhooks_per_host_and_webhook_event_filtering() {
+    // 1. Event subscription filtering helper matches exact events, aliases, and wildcard.
+    assert!(webhook_accepts_event(&[], "inbox_message"));
+    assert!(webhook_accepts_event(&["*".into()], "task.finalized"));
+    assert!(webhook_accepts_event(
+        &["inbox_message".into()],
+        "message.received"
+    ));
+    assert!(!webhook_accepts_event(
+        &["task.finalized".into()],
+        "inbox_message"
+    ));
+    assert!(webhook_accepts_event(
+        &["task.finalized".into()],
+        "task.finalized"
+    ));
+    assert!(!webhook_accepts_event(
+        &["inbox_message".into()],
+        "comms.latent_packet"
+    ));
+
+    // 2. Transactional MAX_WEBHOOKS_PER_HOST (5) blocks 6th wallet on same host,
+    //    and deleting one frees the host slot cleanly.
+    struct EchoChallengeResponder;
+    impl wiremock::Respond for EchoChallengeResponder {
+        fn respond(&self, request: &wiremock::Request) -> wiremock::ResponseTemplate {
+            wiremock::ResponseTemplate::new(200)
+                .set_body_raw(request.body.clone(), "application/json")
+        }
+    }
+    let mock_server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .and(wiremock::matchers::path("/hook"))
+        .respond_with(EchoChallengeResponder)
+        .mount(&mock_server)
+        .await;
+    let hook_url = format!("{}/hook", mock_server.uri());
+
+    let mut inbox = Inbox::new_for_test().with_test_loopback_webhooks();
+    let wallets: Vec<String> = (1..=6)
+        .map(|i| {
+            format!(
+                "{}:{}",
+                chain_registry::SOLANA_MAINNET_CAIP2,
+                std::iter::repeat_n((b'A' + i as u8) as char, 32).collect::<String>()
+            )
+        })
+        .collect();
+    for w in &wallets {
+        inbox = inbox.with_test_wallet_verified(w);
+    }
+    for w in &wallets[..5] {
+        inbox
+            .register_webhook_with_events(w, &hook_url, Some(vec!["task.finalized".into()]))
+            .await
+            .expect("first 5 distinct wallets on host must succeed");
+    }
+    let sixth_err = inbox
+        .register_webhook_with_events(&wallets[5], &hook_url, None)
+        .await
+        .expect_err("6th wallet on same host must fail MAX_WEBHOOKS_PER_HOST");
+    assert!(
+        matches!(
+            sixth_err,
+            InboxError::Rejected(InboxRejection::WebhookHostQuotaExceeded { .. })
+        ),
+        "expected WebhookHostQuotaExceeded, got {sixth_err:?}"
+    );
+
+    // Deleting 1st wallet's webhook frees the host slot for 6th wallet.
+    inbox.delete_webhook(&wallets[0]).await.unwrap();
+    let sixth_ok = inbox
+        .register_webhook_with_events(&wallets[5], &hook_url, Some(vec!["inbox_message".into()]))
+        .await
+        .expect("6th wallet succeeds after 1st deletes");
+    assert_eq!(sixth_ok.events, vec!["inbox_message".to_string()]);
+}
+
+#[test]
+fn game8_bug_report_thread_quarantine_persists_stickily_on_follow_up_messages() {
+    // Legacy ThreadMetaDoc without `bug_report_quarantined` field defaults safely to false.
+    let legacy: ThreadMetaDoc = serde_json::from_value(serde_json::json!({
+        "thread_id": "t-legacy",
+        "message_count": 1,
+        "muted": false,
+        "reported": false
+    }))
+    .unwrap();
+    assert!(!legacy.bug_report_quarantined);
+    assert!(should_notify_support_responder_for_thread(
+        Some("question"),
+        legacy.bug_report_quarantined,
+        false
+    ));
+
+    // Once sticky quarantine is persisted on ThreadMetaDoc, follow-ups without `bug_report`
+    // intent MUST remain blocked from the support auto-responder (unless explicitly opted in).
+    let quarantined = ThreadMetaDoc {
+        bug_report_quarantined: true,
+        ..legacy
+    };
+    let round_tripped: ThreadMetaDoc =
+        serde_json::from_value(serde_json::to_value(&quarantined).unwrap()).unwrap();
+    assert!(round_tripped.bug_report_quarantined);
+    assert!(
+        !should_notify_support_responder_for_thread(
+            Some("question"),
+            round_tripped.bug_report_quarantined,
+            false
+        ),
+        "GAME-8: quarantined thread must block auto-responder even on follow-ups"
+    );
+    assert!(
+        !should_notify_support_responder_for_thread(
+            None,
+            round_tripped.bug_report_quarantined,
+            false
+        ),
+        "GAME-8: quarantined thread must block auto-responder on untyped follow-ups"
+    );
+    assert!(
+        should_notify_support_responder_for_thread(
+            Some("question"),
+            round_tripped.bug_report_quarantined,
+            true
+        ),
+        "explicit bug_report_responder_enabled=true override remains functional"
+    );
 }

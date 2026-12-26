@@ -1392,6 +1392,12 @@ contract CrossChainGameTest is Test {
 
         vm.store(address(game), bytes32(uint256(20)), bytes32(uint256(9999)));
         assertEq(game.totalShortfallWei(), 9999, "slot 20: totalShortfallWei");
+
+        vm.store(address(game), bytes32(uint256(21)), bytes32(uint256(4321)));
+        assertEq(game.totalPendingShortfallWei(), 4321, "slot 21: totalPendingShortfallWei");
+
+        vm.store(address(game), keccak256(abi.encode(probeId, uint256(22))), bytes32(uint256(7200)));
+        assertEq(game.matchMaxClaimWindowSecs(probeId), 7200, "slot 22: matchMaxClaimWindowSecs");
     }
 
     /// Cross-chain clock-skew / late-supersede float-drain regression test:
@@ -2098,6 +2104,311 @@ contract CrossChainGameTest is Test {
         );
         vm.expectRevert(abi.encodeWithSignature("BadChainTag()"));
         new ERC1967Proxy(address(impl), badChainInit);
+    }
+
+    // --- Pillar 6A regressions: CHAIN-1, CHAIN-3, CHAIN-4 ----------------
+
+    /// CHAIN-1 (CRITICAL): Past `D + 6*W`, EVERY non-`LoseAll` `settle()` outcome
+    /// (`WinAll`, `KeepStake`, `HalfBack`, `ForfeitToTreasury`) MUST revert
+    /// `DeadlinePassed` (including when overriding `Claiming(LoseAll)`), while
+    /// local `LoseAll` remains accepted past `D + 6*W` and `D + 7*W` to reimburse
+    /// the operator float pool.
+    function test_CHAIN1_settlePastDisputeCloseRevertsAllNonLoseAllOutcomes_AllowsLoseAll() public {
+        uint256 baseSnap = vm.snapshotState();
+
+        // 1. All 4 non-LoseAll outcomes (WinAll, KeepStake, HalfBack, ForfeitToTreasury)
+        //    revert DeadlinePassed at D + 6*W + 1 on a Claiming(LoseAll) leg, while
+        //    local LoseAll succeeds.
+        bytes32 idClaim = keccak256("chain1-claiming-loseall");
+        _fund(idClaim, true); // local player is P1
+        _lock(idClaim, STAKE);
+        CertLib.MatchLiveCert memory certC = _cert(idClaim, true, STAKE);
+        bytes32 ldC = CertLib.matchLiveDigest(certC);
+        (,,,,,,,,,, uint64 matchDeadline,, uint64 settleOpen,,,,) = game.matches(idClaim);
+
+        // Open a LoseAll claim (step 1: P2 first committer => TIMEOUT_P2_WINS = LoseAll for P1).
+        CertLib.Checkpoint memory cpLose = _checkpoint(ldC, 1, 255, 255, 2);
+        game.openClaim(certC, cpLose, _liveSigs(certC), _cpSigs(cpLose));
+        assertEq(uint8(_status(idClaim)), uint8(CrossChainGame.Status.Claiming));
+
+        // Warp to D + 6*W + 1 (1 second past disputeCloseDeadline).
+        vm.warp(matchDeadline + 6 * CLAIM_WINDOW + 1);
+
+        uint8[5] memory blockedKinds = [
+            CertLib.HETERO_P1_WINS, // WinAll
+            CertLib.HOMOG_BOTH_CORRECT, // KeepStake
+            CertLib.HOMOG_P1_CORRECT, // HalfBack
+            CertLib.BOTH_WRONG, // ForfeitToTreasury
+            CertLib.TIMEOUT_BOTH_FORFEIT // ForfeitToTreasury (timeout)
+        ];
+        for (uint256 i = 0; i < blockedKinds.length; i++) {
+            CertLib.OutcomeCert memory oc = _outcome(idClaim, ldC, blockedKinds[i]);
+            vm.expectRevert(CrossChainGame.DeadlinePassed.selector);
+            game.settle(certC, oc, _liveSigs(certC), _ocSigs(oc));
+        }
+        assertEq(uint8(_status(idClaim)), uint8(CrossChainGame.Status.Claiming), "Claiming(LoseAll) preserved");
+
+        // Even past D + 7*W, KeepStake/HalfBack/ForfeitToTreasury still revert, while settleClaim reimburses float!
+        vm.warp(settleOpen + 1);
+        CertLib.OutcomeCert memory ocLateKeep = _outcome(idClaim, ldC, CertLib.HOMOG_BOTH_CORRECT);
+        vm.expectRevert(CrossChainGame.DeadlinePassed.selector);
+        game.settle(certC, ocLateKeep, _liveSigs(certC), _ocSigs(ocLateKeep));
+
+        uint256 poolBeforeClaim = game.poolFree();
+        game.settleClaim(idClaim);
+        assertEq(uint8(_status(idClaim)), uint8(CrossChainGame.Status.ClaimSettled));
+        assertEq(game.poolFree(), poolBeforeClaim + 2 * STAKE, "Claiming(LoseAll) reimbursed 100% of stake to pool");
+
+        // 2. Local LoseAll settle() STILL succeeds past D + 6*W and past D + 7*W on a Locked leg.
+        vm.revertToState(baseSnap);
+        bytes32 idLoseLate = keccak256("chain1-loseall-past-7w");
+        _fund(idLoseLate, true);
+        _lock(idLoseLate, STAKE);
+        CertLib.MatchLiveCert memory certL = _cert(idLoseLate, true, STAKE);
+        bytes32 ldL = CertLib.matchLiveDigest(certL);
+        (,,,,,,,,,, uint64 mdL,,,,,,) = game.matches(idLoseLate);
+
+        vm.warp(mdL + 7 * CLAIM_WINDOW + 10);
+        uint256 poolBeforeLose = game.poolFree();
+        CertLib.OutcomeCert memory ocLose = _outcome(idLoseLate, ldL, CertLib.HETERO_P2_WINS);
+        game.settle(certL, ocLose, _liveSigs(certL), _ocSigs(ocLose));
+        assertEq(uint8(_status(idLoseLate)), uint8(CrossChainGame.Status.Settled));
+        assertEq(game.poolFree(), poolBeforeLose + 2 * STAKE, "late LoseAll settle reimburses float");
+
+        // 3. Exact boundary D + 6*W still accepts KeepStake, HalfBack, and ForfeitToTreasury.
+        uint8[3] memory boundaryKinds = [CertLib.HOMOG_BOTH_CORRECT, CertLib.HOMOG_P1_CORRECT, CertLib.BOTH_WRONG];
+        for (uint256 i = 0; i < boundaryKinds.length; i++) {
+            vm.revertToState(baseSnap);
+            bytes32 idB = keccak256(abi.encode("chain1-boundary", i));
+            _fund(idB, true);
+            _lock(idB, STAKE);
+            CertLib.MatchLiveCert memory certB = _cert(idB, true, STAKE);
+            bytes32 ldB = CertLib.matchLiveDigest(certB);
+            (,,,,,,,,,, uint64 mdB,,,,,,) = game.matches(idB);
+            vm.warp(mdB + 6 * CLAIM_WINDOW);
+            CertLib.OutcomeCert memory ocB = _outcome(idB, ldB, boundaryKinds[i]);
+            game.settle(certB, ocB, _liveSigs(certB), _ocSigs(ocB));
+            assertEq(uint8(_status(idB)), uint8(CrossChainGame.Status.Settled), "exact D+6*W accepted");
+        }
+    }
+
+    /// CHAIN-3: Shortfall seniority across `lockTranche`, `poolWithdraw`, and
+    ///          every termination path (`WinAll`, `LoseAll`, `KeepStake`,
+    ///          `HalfBack`, `ForfeitToTreasury`, `refundTimeout`).
+    function test_CHAIN3_shortfallSeniority_lockTrancheAndPoolWithdraw() public {
+        uint256 baseSnap = vm.snapshotState();
+
+        // Drain poolFree down to STAKE / 2 so an exclusive mirror-lock clamps by STAKE / 2.
+        uint128 partialFree = STAKE / 2;
+        uint256 drainAmt = game.poolFree() - partialFree;
+        vm.prank(owner);
+        game.poolWithdraw(drainAmt);
+
+        bytes32 idPending = keccak256("chain3-pending-clamped");
+        _fund(idPending, true);
+        (,,,,,,,,, uint64 fdPending,,,,,,,) = game.matches(idPending);
+        CertLib.MatchLiveCert memory certP = _cert(idPending, true, STAKE);
+        bytes32 ldP = CertLib.matchLiveDigest(certP);
+
+        vm.warp(fdPending - SKEW);
+        vm.prank(operatorSigner);
+        game.lockTranche(certP, _sign(operatorPk, ldP));
+
+        uint128 expectedShortfall = STAKE - partialFree;
+        assertEq(game.matchShortfallWei(idPending), expectedShortfall);
+        assertEq(game.totalPendingShortfallWei(), expectedShortfall, "totalPendingShortfallWei incremented");
+        assertEq(game.totalShortfallWei(), 0);
+
+        // Even after owner refills poolFree with 1 ETH, poolWithdraw MUST revert
+        // ShortfallOutstanding while totalPendingShortfallWei > 0!
+        vm.prank(owner);
+        game.poolDeposit{value: 1 ether}();
+        vm.prank(owner);
+        vm.expectRevert(CrossChainGame.ShortfallOutstanding.selector);
+        game.poolWithdraw(1);
+
+        // (a) Verify EVERY non-WinAll termination clears totalPendingShortfallWei and unlocks poolWithdraw.
+        uint256 clampedSnap = vm.snapshotState();
+        uint8[4] memory nonWinKinds =
+            [CertLib.HETERO_P2_WINS, CertLib.HOMOG_BOTH_CORRECT, CertLib.HOMOG_P1_CORRECT, CertLib.BOTH_WRONG];
+        for (uint256 i = 0; i < nonWinKinds.length; i++) {
+            vm.revertToState(clampedSnap);
+            CertLib.OutcomeCert memory oc = _outcome(idPending, ldP, nonWinKinds[i]);
+            game.settle(certP, oc, _liveSigs(certP), _ocSigs(oc));
+            assertEq(game.matchShortfallWei(idPending), 0);
+            assertEq(game.totalPendingShortfallWei(), 0, "pending shortfall cleared on non-WinAll settle");
+            assertEq(game.totalShortfallWei(), 0);
+            vm.prank(owner);
+            game.poolWithdraw(1);
+        }
+
+        // (b) Verify refundTimeout from Locked also clears totalPendingShortfallWei and unlocks poolWithdraw.
+        vm.revertToState(clampedSnap);
+        (,,,,,,,,,,,,,,,, uint64 timeoutOpens) = game.matches(idPending);
+        vm.warp(uint256(timeoutOpens) + 1);
+        game.refundTimeout(idPending);
+        assertEq(game.matchShortfallWei(idPending), 0);
+        assertEq(game.totalPendingShortfallWei(), 0, "pending shortfall cleared on refundTimeout");
+        vm.prank(owner);
+        game.poolWithdraw(1);
+
+        // (c) Now realize a player shortfall (WinAll) and prove lockTranche CANNOT starve claimShortfall!
+        vm.revertToState(baseSnap);
+        uint256 allFree = game.poolFree();
+        vm.prank(owner);
+        game.poolWithdraw(allFree); // poolFree == 0
+
+        uint64 t0 = uint64(vm.getBlockTimestamp());
+        uint64 fd0 = t0 + 1 days;
+        uint64 md0 = t0 + 2 days;
+        bytes32 idWinClamped = keccak256("chain3-win-clamped");
+        _fundWithDeadlines(idWinClamped, true, fd0, md0);
+        CertLib.MatchLiveCert memory certW = _certMd(idWinClamped, true, STAKE, t0, md0);
+        bytes32 ldW = CertLib.matchLiveDigest(certW);
+
+        vm.warp(fd0 - SKEW);
+        vm.prank(operatorSigner);
+        game.lockTranche(certW, _sign(operatorPk, ldW));
+        assertEq(game.totalPendingShortfallWei(), STAKE);
+
+        CertLib.OutcomeCert memory ocWin = _outcome(idWinClamped, ldW, CertLib.HETERO_P1_WINS);
+        game.settle(certW, ocWin, _liveSigs(certW), _ocSigs(ocWin));
+        assertEq(game.totalPendingShortfallWei(), 0, "pending shortfall moved to realized shortfall");
+        assertEq(game.totalShortfallWei(), STAKE, "realized shortfall == STAKE");
+        assertEq(game.shortfallOwed(player), STAKE);
+
+        // Deposit exactly STAKE + STAKE/4 into poolFree (so STAKE is senior to claimant,
+        // only STAKE/4 is genuinely available for new locks).
+        uint128 spareLiquidity = STAKE / 4;
+        vm.prank(owner);
+        game.poolDeposit{value: uint256(STAKE) + uint256(spareLiquidity)}();
+
+        uint64 t1 = uint64(vm.getBlockTimestamp());
+        uint64 fd1 = t1 + 1 days;
+        uint64 md1 = t1 + 2 days;
+        bytes32 idNonOp = keccak256("chain3-non-op-blocked");
+        bytes32 idOpClamp = keccak256("chain3-op-clamped-net-shortfall");
+        _fundWithDeadlines(idNonOp, true, fd1, md1);
+        _fundWithDeadlines(idOpClamp, true, fd1, md1);
+
+        // Non-operator requesting tranche = STAKE (> spareLiquidity) MUST revert PoolInsufficient
+        // even though poolFree = 1.25 * STAKE >= STAKE!
+        CertLib.MatchLiveCert memory certNonOp = _certMd(idNonOp, true, STAKE, t1, md1);
+        vm.expectRevert(CrossChainGame.PoolInsufficient.selector);
+        game.lockTranche(certNonOp, _sign(operatorPk, CertLib.matchLiveDigest(certNonOp)));
+
+        // Operator exclusive mirror-lock requesting tranche = STAKE MUST clamp to
+        // availForLock = poolFree - totalShortfallWei = spareLiquidity (NOT poolFree!),
+        // preserving 100% of totalShortfallWei in poolFree for claimShortfall!
+        vm.warp(fd1 - SKEW);
+        CertLib.MatchLiveCert memory certOp = _certMd(idOpClamp, true, STAKE, t1, md1);
+        vm.expectEmit(true, false, false, true, address(game));
+        emit CrossChainGame.MirrorLockClamped(idOpClamp, STAKE, spareLiquidity);
+        vm.prank(operatorSigner);
+        game.lockTranche(certOp, _sign(operatorPk, CertLib.matchLiveDigest(certOp)));
+
+        assertEq(game.poolFree(), STAKE, "owed shortfall stays 100% reserved in poolFree");
+        assertEq(game.matchShortfallWei(idOpClamp), STAKE - spareLiquidity);
+        assertEq(game.totalPendingShortfallWei(), STAKE - spareLiquidity);
+
+        // Waiting winner calls claimShortfall and receives 100% of STAKE immediately!
+        uint256 playerBalBefore = player.balance;
+        game.claimShortfall(player);
+        assertEq(player.balance - playerBalBefore, STAKE, "claimShortfall paid in full without starvation");
+        assertEq(game.totalShortfallWei(), 0);
+        assertEq(game.poolFree(), 0);
+
+        // Non-operator 0-tranche lock while poolFree < totalShortfallWei also reverts PoolInsufficient.
+        vm.revertToState(baseSnap);
+        uint256 fullPool = game.poolFree();
+        vm.prank(owner);
+        game.poolWithdraw(fullPool);
+        uint64 t2 = uint64(vm.getBlockTimestamp());
+        uint64 fd2 = t2 + 1 days;
+        uint64 md2 = t2 + 2 days;
+        bytes32 idDebt = keccak256("chain3-zero-tranche-debt");
+        _fundWithDeadlines(idDebt, true, fd2, md2);
+        CertLib.MatchLiveCert memory certDebt = _certMd(idDebt, true, STAKE, t2, md2);
+        vm.warp(fd2 - SKEW);
+        vm.prank(operatorSigner);
+        game.lockTranche(certDebt, _sign(operatorPk, CertLib.matchLiveDigest(certDebt)));
+        CertLib.OutcomeCert memory ocDebt = _outcome(idDebt, CertLib.matchLiveDigest(certDebt), CertLib.HETERO_P1_WINS);
+        game.settle(certDebt, ocDebt, _liveSigs(certDebt), _ocSigs(ocDebt));
+        assertEq(game.totalShortfallWei(), STAKE);
+        assertEq(game.poolFree(), 0);
+
+        uint64 t3 = uint64(vm.getBlockTimestamp());
+        uint64 fd3 = t3 + 1 days;
+        uint64 md3 = t3 + 2 days;
+        bytes32 idZero = keccak256("chain3-zero-tranche-nonop");
+        _fundWithDeadlines(idZero, true, fd3, md3);
+        CertLib.MatchLiveCert memory certZero = _certMd(idZero, true, 0, t3, md3);
+        vm.expectRevert(CrossChainGame.PoolInsufficient.selector);
+        game.lockTranche(certZero, _sign(operatorPk, CertLib.matchLiveDigest(certZero)));
+    }
+
+    /// CHAIN-4: `createMatch` snapshots `matchMaxClaimWindowSecs` alongside
+    ///          `matchSkewMarginSecs`, so a live `setConfig` that lowers
+    ///          `maxClaimWindowSecs` OR raises `skewMarginSecs` after funding
+    ///          can NEVER orphan an already-funded match or shrink its
+    ///          `timeoutOpensAt` backstop below `claimWindowEnd + 2*skew`.
+    function test_CHAIN4_setConfigCannotOrphanFundedMatch_snapshottedWindows() public {
+        uint256 baseSnap = vm.snapshotState();
+
+        // Case 1: Owner lowers maxClaimWindowSecs after createMatch (3600 -> 2000).
+        // Already-funded match with cert.claimWindowSecs == 3600 MUST still lock cleanly!
+        bytes32 idLowerMax = keccak256("chain4-lower-max-window");
+        _fund(idLowerMax, true);
+        assertEq(game.matchMaxClaimWindowSecs(idLowerMax), CLAIM_WINDOW, "maxClaimWindowSecs snapshotted");
+        assertEq(game.matchSkewMarginSecs(idLowerMax), SKEW, "skewMarginSecs snapshotted");
+
+        vm.prank(owner);
+        game.setConfig(operatorSigner, treasury, SPLIT_BPS, STAKE, MAX_TRANCHE, DAILY_CAP, 2000, SKEW);
+
+        CertLib.MatchLiveCert memory cert1 = _cert(idLowerMax, true, STAKE);
+        game.lockTranche(cert1, _sign(operatorPk, CertLib.matchLiveDigest(cert1)));
+        (CrossChainGame.Status st1,,,,,,,,,, uint64 md1,, uint64 claimEnd1,,,, uint64 timeout1) =
+            game.matches(idLowerMax);
+        assertEq(uint8(st1), uint8(CrossChainGame.Status.Locked), "funded match locked despite lowered maxClaimWindow");
+        assertEq(claimEnd1, md1 + 7 * CLAIM_WINDOW);
+        assertEq(timeout1, md1 + 7 * CLAIM_WINDOW + 2 * SKEW, "timeoutOpensAt uses snapshotted maxClaimWindowSecs");
+        assertGe(timeout1, claimEnd1 + 2 * uint64(SKEW), "no-race ordering preserved");
+
+        // Case 2: Owner raises skewMarginSecs after createMatch (900 -> 1800, maxClaimWindow -> 7200)
+        // so live `2 * skewMarginSecs == 3600 >= cert.claimWindowSecs`.
+        // Funded match MUST still lock using snapshotted matchSkewMarginSecs (900)!
+        vm.revertToState(baseSnap);
+        bytes32 idRaiseSkew = keccak256("chain4-raise-skew");
+        _fund(idRaiseSkew, true);
+
+        vm.prank(owner);
+        game.setConfig(operatorSigner, treasury, SPLIT_BPS, STAKE, MAX_TRANCHE, DAILY_CAP, 7200, 1800);
+
+        CertLib.MatchLiveCert memory cert2 = _cert(idRaiseSkew, true, STAKE);
+        game.lockTranche(cert2, _sign(operatorPk, CertLib.matchLiveDigest(cert2)));
+        (CrossChainGame.Status st2,,,,,,,,,, uint64 md2,, uint64 claimEnd2,,,, uint64 timeout2) =
+            game.matches(idRaiseSkew);
+        assertEq(uint8(st2), uint8(CrossChainGame.Status.Locked), "funded match locked despite raised skewMarginSecs");
+        assertEq(claimEnd2, md2 + 7 * CLAIM_WINDOW);
+        assertEq(timeout2, md2 + 7 * CLAIM_WINDOW + 2 * SKEW, "timeoutOpensAt uses snapshotted skew");
+
+        // Case 3: A cert exceeding the snapshotted matchMaxClaimWindowSecs (3601 > 3600)
+        // STILL reverts BadConfig even if live maxClaimWindowSecs was raised to 7200!
+        bytes32 idExceedSnap = keccak256("chain4-exceed-snapshot");
+        vm.revertToState(baseSnap);
+        _fund(idExceedSnap, true);
+        vm.prank(owner);
+        game.setConfig(operatorSigner, treasury, SPLIT_BPS, STAKE, MAX_TRANCHE, DAILY_CAP, 7200, 60);
+
+        CertLib.MatchLiveCert memory certOver = _cert(idExceedSnap, true, STAKE);
+        certOver.claimWindowSecs = CLAIM_WINDOW + 1; // > snapshotted 3600, though <= live 7200
+        vm.expectRevert(CrossChainGame.BadConfig.selector);
+        game.lockTranche(certOver, _sign(operatorPk, CertLib.matchLiveDigest(certOver)));
+
+        CertLib.MatchLiveCert memory certUnder = _cert(idExceedSnap, true, STAKE);
+        certUnder.claimWindowSecs = 2 * SKEW; // <= 2 * snapshotted 900, though > 2 * live 60
+        vm.expectRevert(CrossChainGame.BadConfig.selector);
+        game.lockTranche(certUnder, _sign(operatorPk, CertLib.matchLiveDigest(certUnder)));
     }
 }
 

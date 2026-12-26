@@ -1,7 +1,7 @@
 {
   "version": 1,
   "default_policy": "deny",
-  "promotion_rule": "Default-deny: cash SOL bug bounties are OFF for every new or modified contract, program, crate, or service until an internal blind adversarial audit + automated invariant suite completes and the founder explicitly promotes the component to `in_scope`.",
+  "promotion_rule": "Default-deny: cash SOL bug bounties are OFF for every new or modified contract, program, crate, service, or 2nd-level feature submodule (`sdk/client/src/*`, `services/mcp-server/src/*`) until an internal blind adversarial audit + automated invariant suite completes and the founder explicitly promotes the component to `in_scope`.",
   "components": [
     {
       "id": "shillbot-solana",
@@ -20,6 +20,9 @@
         "crates/lean-check",
         "crates/proof-registry"
       ],
+      "excluded_paths": [
+        "crates/lean-check/src/spec_wall.rs"
+      ],
       "approved_by": "corsur",
       "approved_at": "2026-12-10",
       "audit_commit": "6d828587daa31a657384fe941dda0b023c9230ef",
@@ -29,7 +32,7 @@
         "rust-aeneas-extract.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Live Solana Mainnet escrow, VOW v1 OnChainAction, and Lean 4 Policies v1-v8."
+      "notes": "Live Solana Mainnet escrow, VOW v1 OnChainAction, and Lean 4 Policies v1-v8 (excluding pre_audit `crates/lean-check/src/spec_wall.rs`)."
     },
     {
       "id": "coordination-game-solana",
@@ -53,7 +56,7 @@
         "rust-aeneas-extract.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Live Solana Mainnet Coordination Game, fixed global 7-epoch xchain schedule, and XPoolDailyWindow PDA."
+      "notes": "Live Solana Mainnet Coordination Game, fixed global 7-epoch xchain schedule, XPoolDailyWindow PDA, and XPoolShortfall/XMatchShortfall parity."
     },
     {
       "id": "coordination-game-evm",
@@ -95,6 +98,37 @@
       ],
       "paths": [
         "services/mcp-server",
+        "services/mcp-server/src/a2a.rs",
+        "services/mcp-server/src/capabilities.rs",
+        "services/mcp-server/src/composite_trust.rs",
+        "services/mcp-server/src/config.rs",
+        "services/mcp-server/src/discovery",
+        "services/mcp-server/src/errors.rs",
+        "services/mcp-server/src/game_proxy.rs",
+        "services/mcp-server/src/game_session.rs",
+        "services/mcp-server/src/inbox",
+        "services/mcp-server/src/inbox.rs",
+        "services/mcp-server/src/inbox_http.rs",
+        "services/mcp-server/src/instructions.rs",
+        "services/mcp-server/src/jwt.rs",
+        "services/mcp-server/src/lib.rs",
+        "services/mcp-server/src/listings",
+        "services/mcp-server/src/main.rs",
+        "services/mcp-server/src/openapi.rs",
+        "services/mcp-server/src/proxy.rs",
+        "services/mcp-server/src/rate_limit.rs",
+        "services/mcp-server/src/reputation.rs",
+        "services/mcp-server/src/reputation_lookup.rs",
+        "services/mcp-server/src/request_errors.rs",
+        "services/mcp-server/src/server",
+        "services/mcp-server/src/session_binding.rs",
+        "services/mcp-server/src/solana_reads.rs",
+        "services/mcp-server/src/solana_tx.rs",
+        "services/mcp-server/src/surfaces.rs",
+        "services/mcp-server/src/traffic_stats.rs",
+        "services/mcp-server/src/web_position.rs",
+        "services/mcp-server/src/workflows_trigger.rs",
+        "services/mcp-server/src/xchain.rs",
         "services/eigentrust",
         "crates/api-transport",
         "crates/chain-core",
@@ -105,6 +139,15 @@
         "crates/safe-http-fetch",
         "crates/shared"
       ],
+      "excluded_paths": [
+        "services/mcp-server/src/code_mode.rs",
+        "services/mcp-server/src/code_mode_gateway.rs",
+        "services/mcp-server/src/code_mode_idempotency.rs",
+        "services/mcp-server/src/code_mode_matrix_tests.rs",
+        "services/mcp-server/src/comms.rs",
+        "services/mcp-server/src/comms_http.rs",
+        "services/mcp-server/src/comms_playground.rs"
+      ],
       "approved_by": "corsur",
       "approved_at": "2026-12-10",
       "audit_commit": "6d828587daa31a657384fe941dda0b023c9230ef",
@@ -113,7 +156,7 @@
         "eigentrust.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Production mcp.swarm.tips surface, wallet/EVM auth, SSRF guards, inbox quarantine, and EigenTrust graph."
+      "notes": "Production mcp.swarm.tips surface, wallet/EVM auth, SSRF guards, inbox quarantine, and EigenTrust graph (excluding pre_audit `mcp-code-mode-gateway` and `mcp-comms-http` submodules)."
     },
     {
       "id": "sdk-client",
@@ -127,16 +170,157 @@
         "eip155:1"
       ],
       "paths": [
-        "sdk/client"
+        "sdk/client",
+        "sdk/client/src/auth",
+        "sdk/client/src/cli",
+        "sdk/client/src/comms",
+        "sdk/client/src/contracts",
+        "sdk/client/src/coordination-game",
+        "sdk/client/src/evm",
+        "sdk/client/src/generated",
+        "sdk/client/src/inbox",
+        "sdk/client/src/mcp",
+        "sdk/client/src/multiplayer",
+        "sdk/client/src/shillbot",
+        "sdk/client/src/shorts",
+        "sdk/client/src/signer",
+        "sdk/client/src/solana",
+        "sdk/client/src/swarm",
+        "sdk/client/src/testing"
+      ],
+      "excluded_paths": [
+        "sdk/client/src/codemode",
+        "sdk/client/src/vow",
+        "sdk/client/src/x402"
       ],
       "approved_by": "corsur",
       "approved_at": "2026-12-10",
       "audit_commit": "6d828587daa31a657384fe941dda0b023c9230ef",
       "required_checks": [
+        "client-publish.yml",
         "mcp-server.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Published @swarm-tips/client transaction verification, keyfile permissions, and signing safety."
+      "notes": "Published @swarm-tips/client transaction verification, keyfile permissions, and signing safety (excluding pre_audit `x402`, `codemode`, and `vow` submodules)."
+    },
+    {
+      "id": "sdk-client-x402",
+      "name": "Client SDK x402 Payment Parsing & EIP-3009/Solana Signing",
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
+      "eigentrust_scope": "example",
+      "networks": [],
+      "paths": [
+        "sdk/client/src/x402"
+      ],
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
+      "required_checks": [
+        "client-publish.yml",
+        "xtask-guards.yml"
+      ],
+      "notes": "Split Dec 20-24 x402 client signing vertical (`sdk/client/src/x402`). Cash SOL bounties OFF until post-remediation blind adversarial audit completes and founder promotes to in_scope."
+    },
+    {
+      "id": "sdk-client-codemode",
+      "name": "Client SDK Compact Code Mode & Local Stdio Bridge",
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
+      "eigentrust_scope": "example",
+      "networks": [],
+      "paths": [
+        "sdk/client/src/codemode"
+      ],
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
+      "required_checks": [
+        "client-publish.yml",
+        "xtask-guards.yml"
+      ],
+      "notes": "Split Dec 20-24 Code Mode SDK vertical (`sdk/client/src/codemode`). Cash SOL bounties OFF until post-remediation blind adversarial audit completes and founder promotes to in_scope."
+    },
+    {
+      "id": "sdk-client-vow",
+      "name": "Client SDK VOW v1/v2 On-Chain Verification Subpath",
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
+      "eigentrust_scope": "example",
+      "networks": [],
+      "paths": [
+        "sdk/client/src/vow"
+      ],
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
+      "required_checks": [
+        "client-publish.yml",
+        "xtask-guards.yml"
+      ],
+      "notes": "Split Dec 20-24 VOW v2 verification vertical (`sdk/client/src/vow`). Cash SOL bounties OFF until post-remediation blind adversarial audit completes and founder promotes to in_scope."
+    },
+    {
+      "id": "mcp-code-mode-gateway",
+      "name": "MCP Server Code Mode Execution & Prepaid Gateway",
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
+      "eigentrust_scope": "example",
+      "networks": [],
+      "paths": [
+        "services/mcp-server/src/code_mode.rs",
+        "services/mcp-server/src/code_mode_gateway.rs",
+        "services/mcp-server/src/code_mode_idempotency.rs",
+        "services/mcp-server/src/code_mode_matrix_tests.rs"
+      ],
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
+      "required_checks": [
+        "mcp-server.yml",
+        "xtask-guards.yml"
+      ],
+      "notes": "Split Dec 20-24 MCP Code Mode & paid gateway vertical. Cash SOL bounties OFF until post-remediation blind adversarial audit completes and founder promotes to in_scope."
+    },
+    {
+      "id": "mcp-comms-http",
+      "name": "MCP Server Swarm Comms Rooms, WebSockets & Playground",
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
+      "eigentrust_scope": "example",
+      "networks": [],
+      "paths": [
+        "services/mcp-server/src/comms.rs",
+        "services/mcp-server/src/comms_http.rs",
+        "services/mcp-server/src/comms_playground.rs"
+      ],
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
+      "required_checks": [
+        "mcp-server.yml",
+        "xtask-guards.yml"
+      ],
+      "notes": "Split Dec 20-24 Swarm Comms room & HTTP/WS vertical. Cash SOL bounties OFF until post-remediation blind adversarial audit completes and founder promotes to in_scope."
+    },
+    {
+      "id": "lean-check-spec-wall",
+      "name": "Lean Check SpecGuard Static Specification Wall",
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
+      "eigentrust_scope": "example",
+      "networks": [],
+      "paths": [
+        "crates/lean-check/src/spec_wall.rs"
+      ],
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
+      "required_checks": [
+        "proof-registry-ci.yml",
+        "xtask-guards.yml"
+      ],
+      "notes": "Split Dec 20-24 SpecGuard wall (`crates/lean-check/src/spec_wall.rs`). Cash SOL bounties OFF until blind adversarial audit completes and founder promotes to in_scope."
     },
     {
       "id": "shillbot-escrow-evm",
@@ -181,7 +365,7 @@
         "extension-registry-program.yml",
         "extension-credit-program.yml"
       ],
-      "notes": "Deployed on Solana Mainnet and Devnet per Anchor.toml (H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j, Ec628D7GH3hwgnVf1gqrUh83qcZprYjmTzvtdHHEr7oh). Mainnet upgrade path restored in .github/mainnet-auto-deploy.yml with CI Rust unit + Bankrun + Aeneas extraction gates and P0/P2 audit fixes applied; remains pre_audit (cash SOL bounties OFF) until explicit founder promotion to in_scope."
+      "notes": "Deployed on Solana Mainnet and Devnet per Anchor.toml (H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j, Ec628D7GH3hwgnVf1gqrUh83qcZprYjmTzvtdHHEr7oh). Mainnet BPF deploys are restricted to workflow_dispatch and gated by scripts/check-mainnet-bounty-scope.sh; remains pre_audit (cash SOL bounties OFF) until explicit founder promotion to in_scope."
     },
     {
       "id": "swarm-comms-neuralese",
@@ -216,6 +400,7 @@
       "approved_at": null,
       "audit_commit": null,
       "required_checks": [
+        "client-publish.yml",
         "xtask-guards.yml"
       ],
       "notes": "Reference verifier; cash bounties OFF unless promoted by founder."

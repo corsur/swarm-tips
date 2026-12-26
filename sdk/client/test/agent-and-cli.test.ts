@@ -1899,6 +1899,7 @@ describe("Phase 5.1 Security Hardening (HIGH-02, HIGH-03, HIGH-37, MED-09)", () 
     };
     const customFeeCap = 12_345_000_000n;
     const okAgent = new SwarmAgent({
+      network: "devnet",
       signer: matchingSigner,
       token: makeJwt(baseAccount.address, Math.floor(Date.now() / 1000) + 3600),
       maxNetworkFeeWei: customFeeCap,
@@ -2774,6 +2775,8 @@ describe("Onboarding, Devnet Advance PDA, 0x EVM CLI keyfiles, and Python 8aa400
           "tasks",
           "claim",
           "evm-task-1",
+          "--network",
+          "devnet",
           "--keypair-file",
           evmKeyPath,
           "--evm-rpc-url",
@@ -2797,7 +2800,7 @@ describe("Onboarding, Devnet Advance PDA, 0x EVM CLI keyfiles, and Python 8aa400
                 },
               });
             }
-            if (url.endsWith("/tasks/evm-task-1/confirm")) {
+            if (url.includes("/tasks/evm-task-1/confirm")) {
               return jsonResponse({ task_id: "evm-task-1", action: "claim", message: "confirmed" });
             }
             throw new Error(`Unexpected URL: ${url}`);

@@ -536,6 +536,10 @@ function ocForAbi(o: OutcomeCert) {
         [Buffer.from("xpool_daily")],
         PROGRAM_ID
       )[0];
+      const xpoolShortfallPda = PublicKey.findProgramAddressSync(
+        [Buffer.from("xpool_shortfall")],
+        PROGRAM_ID
+      )[0];
       await m
         .lockXtranche(toCertArg(cert), signSol(operator, liveDigest))
         .accounts({
@@ -543,6 +547,7 @@ function ocForAbi(o: OutcomeCert) {
           pool: xpoolPda,
           dailyWindow: xpoolDailyPda,
           cranker: player.publicKey,
+          poolShortfall: xpoolShortfallPda,
         })
         .signers([player])
         .rpc();

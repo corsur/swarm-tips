@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
-from typing import Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import base58
 
@@ -194,21 +194,38 @@ class ParsedWireSolanaTx:
     address_table_lookup_count: int
 
 
+def _is_canonical_pubkey(v: Any) -> bool:
+    """Return True iff ``v`` is a canonical Base58-encoded 32-byte Solana pubkey (no whitespace)."""
+    if not isinstance(v, str) or not v or len(v) > 44 or any(ch.isspace() for ch in v):
+        return False
+    try:
+        raw = base58.b58decode(v)
+        return len(raw) == 32 and base58.b58encode(raw).decode("ascii") == v
+    except Exception:
+        return False
+
+
 def _decode_short_vec_len(buf: bytes, offset: int) -> Tuple[int, int]:
     length = 0
-    size = 0
-    while True:
+    for i in range(3):
         if offset >= len(buf):
             raise ValueError("Unexpected EOF while decoding Solana shortvec length")
         elem = buf[offset]
         offset += 1
-        length |= (elem & 0x7F) << (size * 7)
-        size += 1
-        if size > 3:
-            raise ValueError("Solana shortvec length exceeded 3 bytes")
+        # Reject non-canonical compact-u16 encodings:
+        # - 2nd byte terminating with 0x00 (values < 128 must use 1 byte)
+        # - 3rd byte with continuation bit set (4+ bytes), 0x00 (values < 16384 must use 1-2 bytes),
+        #   or > 0x03 (values > 0xffff)
+        if i == 1 and (elem & 0x80) == 0 and elem == 0:
+            raise ValueError("Non-canonical Solana compact-u16 length")
+        if i == 2 and ((elem & 0x80) != 0 or elem == 0 or elem > 0x03):
+            raise ValueError("Non-canonical or out-of-range Solana compact-u16 length")
+        length |= (elem & 0x7F) << (i * 7)
         if (elem & 0x80) == 0:
-            break
-    return length, offset
+            if length > 0xFFFF:
+                raise ValueError("Solana compact-u16 length overflow")
+            return length, offset
+    raise ValueError("Solana shortvec length exceeded 3 bytes")
 
 
 def decode_wire_solana_transaction(
@@ -253,6 +270,29 @@ def decode_wire_solana_transaction(
     for _ in range(key_count):
         static_keys.append(base58.b58encode(raw[offset : offset + 32]).decode("ascii"))
         offset += 32
+
+    if len(static_keys) == 0:
+        raise ValueError("Solana wire transaction contains zero static account keys")
+    if header.num_required_signatures < 1 or header.num_required_signatures > len(static_keys):
+        raise ValueError(
+            f"Invalid num_required_signatures ({header.num_required_signatures}) "
+            f"for {len(static_keys)} static account key(s)"
+        )
+    if len(signatures) != header.num_required_signatures:
+        raise ValueError(
+            f"Signature count ({len(signatures)}) does not match "
+            f"num_required_signatures ({header.num_required_signatures})"
+        )
+    if header.num_readonly_signed_accounts >= header.num_required_signatures:
+        raise ValueError(
+            f"num_readonly_signed_accounts ({header.num_readonly_signed_accounts}) must be "
+            f"less than num_required_signatures ({header.num_required_signatures})"
+        )
+    if header.num_readonly_unsigned_accounts > len(static_keys) - header.num_required_signatures:
+        raise ValueError(
+            f"num_readonly_unsigned_accounts ({header.num_readonly_unsigned_accounts}) exceeds "
+            f"unsigned static account count ({len(static_keys) - header.num_required_signatures})"
+        )
 
     if offset + 32 > len(raw):
         raise ValueError("Truncated recent blockhash")
@@ -302,23 +342,45 @@ def decode_wire_solana_transaction(
         raise ValueError(f"Trailing bytes in Solana wire transaction: {len(raw) - offset}")
 
     resolved_keys = list(static_keys)
-    if version == "v0" and (writable_lookup_total > 0 or readonly_lookup_total > 0):
-        if loaded_addresses is None:
-            raise ValueError("Mismatched loadedAddresses: v0 ALT lookups require meta.loadedAddresses")
-        loaded_w = list(loaded_addresses.get("writable") or ())
-        loaded_r = list(loaded_addresses.get("readonly") or ())
+    if loaded_addresses is not None:
+        if not isinstance(loaded_addresses, Mapping):
+            raise ValueError("loaded_addresses must be a mapping")
+        raw_w = loaded_addresses.get("writable", ())
+        raw_r = loaded_addresses.get("readonly", ())
+        if raw_w is None:
+            raw_w = ()
+        if raw_r is None:
+            raw_r = ()
+        if isinstance(raw_w, (str, bytes, bytearray)) or isinstance(raw_r, (str, bytes, bytearray)):
+            raise ValueError("loaded_addresses.writable and readonly must be pubkey sequences")
+        loaded_w = list(raw_w)
+        loaded_r = list(raw_r)
         if len(loaded_w) != writable_lookup_total or len(loaded_r) != readonly_lookup_total:
             raise ValueError(
                 f"Mismatched loadedAddresses count: expected ({writable_lookup_total}, {readonly_lookup_total}), "
                 f"got ({len(loaded_w)}, {len(loaded_r)})"
             )
+        for key in loaded_w:
+            if not _is_canonical_pubkey(key):
+                raise ValueError(f"Invalid loadedAddresses.writable pubkey: {key!r}")
+        for key in loaded_r:
+            if not _is_canonical_pubkey(key):
+                raise ValueError(f"Invalid loadedAddresses.readonly pubkey: {key!r}")
         resolved_keys.extend(loaded_w)
         resolved_keys.extend(loaded_r)
+    elif writable_lookup_total > 0 or readonly_lookup_total > 0:
+        raise ValueError(
+            "Mismatched loadedAddresses: v0 ALT lookups require meta.loadedAddresses"
+        )
 
     instructions: List[ParsedWireInstruction] = []
     for prog_idx, acct_idxs, ix_data in raw_instructions:
-        if prog_idx >= len(resolved_keys):
-            raise ValueError(f"Instruction programIdIndex out of bounds: {prog_idx}")
+        # Solana forbids invoking programs loaded via Address Lookup Tables:
+        # programIdIndex MUST reference a static account key.
+        if prog_idx >= len(static_keys):
+            raise ValueError(
+                f"Instruction programIdIndex out of static account bounds: {prog_idx} >= {len(static_keys)}"
+            )
         accounts: List[str] = []
         for idx in acct_idxs:
             if idx >= len(resolved_keys):
@@ -326,7 +388,7 @@ def decode_wire_solana_transaction(
             accounts.append(resolved_keys[idx])
         instructions.append(
             ParsedWireInstruction(
-                program_id=resolved_keys[prog_idx],
+                program_id=static_keys[prog_idx],
                 program_id_index=prog_idx,
                 account_key_indexes=acct_idxs,
                 accounts=tuple(accounts),

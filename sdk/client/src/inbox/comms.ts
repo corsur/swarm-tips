@@ -28,6 +28,13 @@ import {
   type AllowedSafetensorsDtype,
   type SwarmCommsContract,
 } from "../generated/swarm-comms-contract.js";
+import {
+  DEFAULT_MAX_HTTP_RESPONSE_BYTES,
+  readBoundedBytes,
+  readBoundedText,
+  safeFetch,
+  type FetchLike,
+} from "../http.js";
 import { InboxApiError } from "./client.js";
 
 export { MAX_LATENT_PACKET_BYTES, SWARM_COMMS_CONTRACT, type SwarmCommsContract };
@@ -785,7 +792,7 @@ export function buildSafetensorsBytes(
 }
 
 async function parseJson<T>(res: Response): Promise<T> {
-  const text = await res.text();
+  const text = await readBoundedText(res, DEFAULT_MAX_HTTP_RESPONSE_BYTES, "comms.response");
   if (!res.ok) {
     let message = text || res.statusText;
     try {
@@ -803,16 +810,14 @@ const LATENT_BLOB_PATH_RE = /^\/v1\/comms\/latent\/[A-Za-z0-9_-]{1,128}\/blob$/;
 
 export class SwarmCommsClient {
   private readonly baseUrl: string;
-  private readonly fetchFn: typeof fetch;
+  private readonly fetchFn?: FetchLike;
   private readonly getToken?: SwarmCommsClientOpts["getToken"];
   private readonly onUnauthorized?: SwarmCommsClientOpts["onUnauthorized"];
   private readonly getInboxSession?: SwarmCommsClientOpts["getInboxSession"];
 
   constructor(opts: SwarmCommsClientOpts = {}) {
     this.baseUrl = (opts.baseUrl ?? PLATFORM_CONSTANTS.hosts.mcp_swarm).replace(/\/+$/, "");
-    this.fetchFn = opts.fetchFn
-      ? (input, init) => opts.fetchFn!(input, init)
-      : (input, init) => globalThis.fetch(input, init);
+    this.fetchFn = opts.fetchFn;
     this.getToken = opts.getToken;
     this.onUnauthorized = opts.onUnauthorized;
     this.getInboxSession = opts.getInboxSession;
@@ -863,9 +868,11 @@ export class SwarmCommsClient {
 
   /** Fetch the public curated catalog of verified Universal Neuralese codecs (`GET /v1/comms/latent/codecs`). */
   async listCodecs(): Promise<ListLatentCodecsResponse> {
-    const res = await this.fetchFn(`${this.baseUrl}/v1/comms/latent/codecs`, {
-      method: "GET",
-    });
+    const res = await safeFetch(
+      `${this.baseUrl}/v1/comms/latent/codecs`,
+      { method: "GET" },
+      { fetch: this.fetchFn, operation: "comms.listCodecs" },
+    );
     return parseJson<ListLatentCodecsResponse>(res);
   }
 
@@ -877,9 +884,10 @@ export class SwarmCommsClient {
     if (query.codec_id) params.set("codec_id", query.codec_id);
     if (query.anchor_family) params.set("anchor_family", query.anchor_family);
     const qs = params.toString();
-    const res = await this.fetchFn(
+    const res = await safeFetch(
       `${this.baseUrl}/v1/comms/latent/peers${qs ? `?${qs}` : ""}`,
-      { method: "GET" }
+      { method: "GET" },
+      { fetch: this.fetchFn, operation: "comms.discoverLatentPeers" },
     );
     return parseJson<DiscoverLatentPeersResponse>(res);
   }
@@ -893,9 +901,10 @@ export class SwarmCommsClient {
 
   /** Fetch public Live Neuralese Playground availability, active GPU peers, and queue depth (`GET /v1/comms/latent/playground/status`). */
   async getPlaygroundStatus(): Promise<NeuralesePlaygroundStatus> {
-    const res = await this.fetchFn(
+    const res = await safeFetch(
       `${this.baseUrl}/v1/comms/latent/playground/status`,
-      { method: "GET" }
+      { method: "GET" },
+      { fetch: this.fetchFn, operation: "comms.getPlaygroundStatus" },
     );
     return parseJson<NeuralesePlaygroundStatus>(res);
   }
@@ -904,13 +913,14 @@ export class SwarmCommsClient {
   async submitPlaygroundJob(
     input: SubmitPlaygroundJobInput
   ): Promise<SubmitPlaygroundJobResponse> {
-    const res = await this.fetchFn(
+    const res = await safeFetch(
       `${this.baseUrl}/v1/comms/latent/playground`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(input),
-      }
+      },
+      { fetch: this.fetchFn, operation: "comms.submitPlaygroundJob" },
     );
     return parseJson<SubmitPlaygroundJobResponse>(res);
   }
@@ -923,9 +933,10 @@ export class SwarmCommsClient {
     const params = new URLSearchParams();
     if (opts?.waitMs !== undefined) params.set("wait_ms", String(opts.waitMs));
     const qs = params.toString();
-    const res = await this.fetchFn(
+    const res = await safeFetch(
       `${this.baseUrl}/v1/comms/latent/playground/${encodeURIComponent(jobId)}${qs ? `?${qs}` : ""}`,
-      { method: "GET" }
+      { method: "GET" },
+      { fetch: this.fetchFn, operation: "comms.getPlaygroundJob" },
     );
     return parseJson<NeuralesePlaygroundJob>(res);
   }
@@ -1081,15 +1092,21 @@ export class SwarmCommsClient {
       );
     }
     validateSafetensorsBytes(bytes, undefined, opts);
-    const res = await this.fetchFn(uploadUrl, {
-      method: "PUT",
-      headers: {
-        "Content-Type": "application/octet-stream",
+    const res = await safeFetch(
+      uploadUrl,
+      {
+        method: "PUT",
+        headers: {
+          "Content-Type": "application/octet-stream",
+        },
+        body: bytes as unknown as BodyInit,
       },
-      body: bytes as unknown as BodyInit,
-    });
+      { fetch: this.fetchFn, operation: "comms.uploadLatentSafetensorsBlob" },
+    );
     if (!res.ok) {
-      const text = await res.text().catch(() => res.statusText);
+      const text = await readBoundedText(res, 1024 * 1024, "comms.uploadLatentSafetensorsBlob").catch(
+        () => res.statusText,
+      );
       throw new InboxApiError(res.status, `latent blob upload failed: ${text}`);
     }
   }
@@ -1131,10 +1148,12 @@ export class SwarmCommsClient {
     }
     const res = await this.authedFetch(path, { method: "GET" }, false);
     if (!res.ok) {
-      const text = await res.text().catch(() => res.statusText);
+      const text = await readBoundedText(res, 1024 * 1024, "comms.fetchLatentBlob").catch(
+        () => res.statusText,
+      );
       throw new InboxApiError(res.status, text || res.statusText);
     }
-    const bytes = new Uint8Array(await res.arrayBuffer());
+    const bytes = await readBoundedBytes(res, MAX_LATENT_PACKET_BYTES, "comms.fetchLatentBlob");
     const serverSha = res.headers.get("x-latent-sha256")?.toLowerCase();
     const targetSha = expectedSha256?.toLowerCase() ?? serverSha;
     const header = validateSafetensorsBytes(bytes, targetSha, opts);
@@ -1178,10 +1197,15 @@ export class SwarmCommsClient {
     allowRefreshRetry = true
   ): Promise<Response> {
     const { headers, token } = await this.authHeadersWithToken(hasJsonBody);
-    const res = await this.fetchFn(`${this.baseUrl}${path}`, {
-      ...init,
-      headers,
-    });
+    const operation = `comms.${init.method} ${path}`;
+    const res = await safeFetch(
+      `${this.baseUrl}${path}`,
+      {
+        ...init,
+        headers,
+      },
+      { fetch: this.fetchFn, operation },
+    );
     if (
       res.status === 401 &&
       allowRefreshRetry &&
@@ -1189,6 +1213,7 @@ export class SwarmCommsClient {
       this.onUnauthorized &&
       this.getToken
     ) {
+      await res.body?.cancel?.().catch(() => undefined);
       await this.onUnauthorized();
       const freshToken = await this.getToken();
       if (freshToken && freshToken !== token) {
@@ -1196,10 +1221,14 @@ export class SwarmCommsClient {
           Authorization: `Bearer ${freshToken}`,
         };
         if (hasJsonBody) retryHeaders["Content-Type"] = "application/json";
-        return this.fetchFn(`${this.baseUrl}${path}`, {
-          ...init,
-          headers: retryHeaders,
-        });
+        return safeFetch(
+          `${this.baseUrl}${path}`,
+          {
+            ...init,
+            headers: retryHeaders,
+          },
+          { fetch: this.fetchFn, operation },
+        );
       }
     }
     return res;

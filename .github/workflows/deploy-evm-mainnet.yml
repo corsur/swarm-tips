@@ -53,6 +53,11 @@ jobs:
     environment: mainnet
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Verify branch, confirmation phrase, and bounty-scope audit promotion
         env:
@@ -70,33 +75,24 @@ jobs:
             echo "::error::confirmation phrase mismatch — type exactly DEPLOY-MAINNET to proceed"
             exit 1
           fi
-          # Fresh mainnet deployments require the component to be explicitly promoted
-          # from `pre_audit` -> `in_scope` in policies/bounty-scope.json after internal
-          # audit. In-place UUPS security upgrades (`*-upgrade`) remain permitted on
-          # already-live proxies. Legacy v3 `coordination` (`coordination-game-evm-legacy-v3`,
-          # `out_of_scope`) is permanently barred from Mainnet dispatch (S04-P1-03).
+          # Unified Mainnet bounty-scope gate (G-02): every Mainnet EVM deploy/upgrade
+          # requires its component to be explicitly promoted to `in_scope` +
+          # `cash_bounty_eligible: true` in `policies/bounty-scope.json`. Legacy v3
+          # `coordination` (`coordination-game-evm-legacy-v3`, `out_of_scope`) is
+          # permanently barred from Mainnet dispatch (S04-P1-03).
           case "$INPUT_CONTRACT" in
             shillbot)
               SCOPE_ID="shillbot-escrow-evm"
               ;;
-            crosschain|coordinationv4)
+            crosschain|coordinationv4|crosschain-upgrade|coordinationv4-upgrade)
               SCOPE_ID="coordination-game-evm"
-              ;;
-            *-upgrade)
-              SCOPE_ID=""
               ;;
             *)
               echo "::error::unrecognized or forbidden mainnet contract '$INPUT_CONTRACT'"
               exit 1
               ;;
           esac
-          if [ -n "$SCOPE_ID" ]; then
-            STATUS=$(jq -r --arg id "$SCOPE_ID" '.components[] | select(.id == $id) | .status' policies/bounty-scope.json)
-            if [ "$STATUS" != "in_scope" ]; then
-              echo "::error::cannot deploy fresh mainnet contract '$INPUT_CONTRACT' while component '$SCOPE_ID' has status '$STATUS' in policies/bounty-scope.json (complete internal audit and promote to in_scope first)"
-              exit 1
-            fi
-          fi
+          bash scripts/check-mainnet-bounty-scope.sh "$SCOPE_ID"
           echo "Confirmed mainnet deploy: $INPUT_CONTRACT → $INPUT_NETWORK on $CURRENT_REF"
 
   deploy:

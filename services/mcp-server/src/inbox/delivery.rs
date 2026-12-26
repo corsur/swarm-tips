@@ -36,7 +36,7 @@ fn digest(parts: &[&str]) -> String {
 }
 
 type TransactionError = backoff::Error<firestore::errors::FirestoreError>;
-type DeliveryOutcome = Result<(SendReceipt, bool), InboxRejection>;
+type DeliveryOutcome = Result<(SendReceipt, bool, bool), InboxRejection>;
 
 #[derive(Clone)]
 struct ProposedDelivery {
@@ -104,6 +104,7 @@ impl Accounting {
                 message_count: 0,
                 muted: false,
                 reported: false,
+                bug_report_quarantined: false,
                 last_msg_at: None,
                 expires_at: None,
             }),
@@ -140,6 +141,9 @@ impl Accounting {
         self.quota.sends = self.quota.sends.saturating_add(1);
         if is_bug_report {
             self.quota.bug_reports = self.quota.bug_reports.saturating_add(1);
+            // Sticky quarantine on the thread doc (`GAME-8`): once set, never cleared
+            // by subsequent follow-up messages without `intent: "bug_report"`.
+            self.thread.bug_report_quarantined = true;
         }
         self.thread.message_count = active_thread_count.saturating_add(1);
         self.thread.last_msg_at = Some(doc.sent_at.clone());
@@ -244,7 +248,7 @@ async fn commit(
         .map_err(Permanent)?;
     if let Some(existing) = existing {
         return Ok(if existing.fingerprint == proposed.fingerprint {
-            Ok((existing.receipt, false))
+            Ok((existing.receipt, false, false))
         } else {
             Err(InboxRejection::InvalidRequest(
                 "delivery_key was already used with different message content".into(),
@@ -256,6 +260,7 @@ async fn commit(
         Ok(receipt) => receipt,
         Err(error) => return Ok(Err(error)),
     };
+    let thread_quarantined = accounting.thread.bug_report_quarantined;
     accounting.persist(&db, tx, &proposed.message)?;
     db.fluent()
         .update()
@@ -267,7 +272,7 @@ async fn commit(
         })
         .add_to_transaction(tx)
         .map_err(Permanent)?;
-    Ok(Ok((receipt, true)))
+    Ok(Ok((receipt, true, thread_quarantined)))
 }
 
 impl Inbox {
@@ -322,7 +327,7 @@ impl Inbox {
                 direction: DIRECTION_RECEIVED.into(),
             },
         };
-        let (receipt, fresh) = self
+        let (receipt, fresh, thread_quarantined) = self
             .db
             .run_transaction_with_options(
                 |db, tx| Box::pin(commit(db, tx, proposed.clone())),
@@ -350,6 +355,7 @@ impl Inbox {
                 &receipt.msg_id,
                 &req.body,
                 proposed.message.intent.as_deref(),
+                thread_quarantined,
                 req.tier,
                 req.ip_cluster.as_deref(),
             )
@@ -371,6 +377,92 @@ mod tests {
         assert!(validate_key("support_123-abc").is_ok());
         assert_ne!(digest(&["ab", "c"]), digest(&["a", "bc"]));
         assert_ne!(digest(&["alice", "same"]), digest(&["bob", "same"]));
+    }
+
+    #[test]
+    fn game8_accounting_record_sets_and_preserves_sticky_bug_report_quarantine() {
+        let now = chrono::Utc::now();
+        let expiry = FirestoreTimestamp(now + chrono::Duration::days(3));
+        let mut acct = Accounting {
+            quota_id: "q:1".into(),
+            quota: QuotaDoc {
+                wallet: "solana:main:AAA".into(),
+                date: "20261225".into(),
+                sends: 0,
+                reads: 0,
+                bug_reports: 0,
+                posts: 0,
+                expires_at: expiry.clone(),
+            },
+            thread: ThreadMetaDoc {
+                thread_id: "t-sec".into(),
+                message_count: 0,
+                muted: false,
+                reported: false,
+                bug_report_quarantined: false,
+                last_msg_at: None,
+                expires_at: None,
+            },
+            mailbox: MailboxMetaDoc {
+                wallet: default_recipient_wallet(),
+                unread_count: 0,
+                latest_cursor: String::new(),
+                read_watermark: String::new(),
+                updated_at: FirestoreTimestamp(now),
+            },
+        };
+        let mk_proposed = |intent: Option<&str>, body: &str| ProposedDelivery {
+            id: format!("del-{body}"),
+            fingerprint: format!("fp-{body}"),
+            limit: 50,
+            bug_report_limit: 5,
+            quota_expiry: expiry.clone(),
+            message: InboxMessageDoc {
+                schema: MESSAGE_SCHEMA.into(),
+                msg_id: format!("msg-{body}"),
+                from_wallet: "solana:main:AAA".into(),
+                to_wallet: default_recipient_wallet(),
+                thread_id: "t-sec".into(),
+                intent: intent.map(str::to_string),
+                body: body.into(),
+                sent_at: FirestoreTimestamp(now),
+                expires_at: Some(expiry.clone()),
+                seed: false,
+                direction: DIRECTION_RECEIVED.into(),
+            },
+        };
+
+        // 1. First message with intent="bug_report" flips sticky quarantine true.
+        acct.record(&mk_proposed(Some("bug_report"), "disclosure"))
+            .unwrap();
+        assert!(
+            acct.thread.bug_report_quarantined,
+            "GAME-8: bug_report must set bug_report_quarantined=true"
+        );
+        assert!(
+            !should_notify_support_responder_for_thread(
+                Some("bug_report"),
+                acct.thread.bug_report_quarantined,
+                false
+            ),
+            "GAME-8: bug_report blocks auto-responder"
+        );
+
+        // 2. Follow-up message WITHOUT intent="bug_report" MUST keep sticky quarantine true!
+        acct.record(&mk_proposed(Some("question"), "followup"))
+            .unwrap();
+        assert!(
+            acct.thread.bug_report_quarantined,
+            "GAME-8: follow-up without bug_report intent must NOT clear bug_report_quarantined"
+        );
+        assert!(
+            !should_notify_support_responder_for_thread(
+                Some("question"),
+                acct.thread.bug_report_quarantined,
+                false
+            ),
+            "GAME-8: quarantined thread must block auto-responder on follow-ups"
+        );
     }
     #[tokio::test]
     #[ignore = "dedicated isolated Firestore database"]

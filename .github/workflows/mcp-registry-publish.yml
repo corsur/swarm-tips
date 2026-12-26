@@ -29,10 +29,15 @@ permissions:
   contents: read
   id-token: write
 
+concurrency:
+  group: mcp-registry-publish
+  cancel-in-progress: false
+
 jobs:
   publish-mcp-registry:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
       id-token: write

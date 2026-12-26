@@ -299,6 +299,78 @@ impl XLockOperator {
         + 1; // bump
 }
 
+/// Companion PDA tracking aggregate mirror-lock shortfalls for `XPayoutPool` (`CHAIN-2`,
+/// 100% EVM `CrossChainGame.totalShortfallWei` + `totalPendingShortfallWei` parity).
+/// Stored as a sibling PDA so live 93-byte `XPayoutPool` accounts need zero migration.
+///
+/// Seeds: `["xpool_shortfall"]`
+#[account]
+pub struct XPoolShortfall {
+    /// Aggregate owed player shortfalls from settled clamped `WinAll` matches.
+    /// Senior to new tranche locks and blocks `xpool_withdraw` while `> 0`.
+    pub total_shortfall_lamports: u64,
+    /// Aggregate pending shortfalls across unsettled (`Locked`/`Claiming`) clamped matches.
+    /// Blocks `xpool_withdraw` while `> 0` so float cannot exit before clamped matches settle.
+    pub total_pending_shortfall_lamports: u64,
+    pub bump: u8,
+}
+
+impl XPoolShortfall {
+    pub const SPACE: usize = 8  // discriminator
+        + 8 // total_shortfall_lamports
+        + 8 // total_pending_shortfall_lamports
+        + 1; // bump
+
+    pub(crate) fn to_core(&self) -> xchain_core::CoreXPoolShortfall {
+        xchain_core::CoreXPoolShortfall {
+            total_shortfall_lamports: self.total_shortfall_lamports,
+            total_pending_shortfall_lamports: self.total_pending_shortfall_lamports,
+        }
+    }
+
+    pub(crate) fn apply_core(&mut self, core: xchain_core::CoreXPoolShortfall) {
+        self.total_shortfall_lamports = core.total_shortfall_lamports;
+        self.total_pending_shortfall_lamports = core.total_pending_shortfall_lamports;
+    }
+}
+
+/// Companion PDA tracking a clamped cross-chain match's pending and owed player
+/// shortfall (`CHAIN-2`). Stored separately so live 211-byte `XChainMatch` accounts
+/// need zero migration.
+///
+/// Seeds: `["xmatch_shortfall", match_id]`
+#[account]
+pub struct XMatchShortfall {
+    pub match_id: [u8; 32],
+    pub player: Pubkey,
+    /// `signed_tranche - locked_tranche` recorded at clamped mirror-lock time; cleared on settle/timeout.
+    pub pending_shortfall_lamports: u64,
+    /// Unpaid shortfall owed to `player` after settling `WinAll`; reduced via permissionless `claim_xshortfall`.
+    pub owed_shortfall_lamports: u64,
+    pub bump: u8,
+}
+
+impl XMatchShortfall {
+    pub const SPACE: usize = 8   // discriminator
+        + 32 // match_id
+        + 32 // player
+        + 8  // pending_shortfall_lamports
+        + 8  // owed_shortfall_lamports
+        + 1; // bump
+
+    pub(crate) fn to_core(&self) -> xchain_core::CoreXMatchShortfall {
+        xchain_core::CoreXMatchShortfall {
+            pending_shortfall_lamports: self.pending_shortfall_lamports,
+            owed_shortfall_lamports: self.owed_shortfall_lamports,
+        }
+    }
+
+    pub(crate) fn apply_core(&mut self, core: xchain_core::CoreXMatchShortfall) {
+        self.pending_shortfall_lamports = core.pending_shortfall_lamports;
+        self.owed_shortfall_lamports = core.owed_shortfall_lamports;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

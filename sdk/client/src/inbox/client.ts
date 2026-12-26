@@ -180,6 +180,12 @@ export interface DeletePostReceipt {
 }
 
 import { PLATFORM_CONSTANTS } from "../generated/platform-constants.js";
+import {
+  DEFAULT_MAX_HTTP_RESPONSE_BYTES,
+  readBoundedText,
+  safeFetch,
+  type FetchLike,
+} from "../http.js";
 import { VALID_TOPICS, isValidTopicId, type TopicId } from "./types.js";
 export { VALID_TOPICS, isValidTopicId, type TopicId };
 
@@ -290,7 +296,7 @@ function defaultStorage(): StorageLike | null {
 }
 
 async function parseBody<T>(res: Response): Promise<T> {
-  const text = await res.text();
+  const text = await readBoundedText(res, DEFAULT_MAX_HTTP_RESPONSE_BYTES, "inbox.response");
   if (!res.ok) {
     let message = text || res.statusText || `HTTP ${res.status}`;
     try {
@@ -311,7 +317,7 @@ async function parseBody<T>(res: Response): Promise<T> {
 export class InboxClient {
   private readonly baseUrl: string;
   private readonly storage: StorageLike | null;
-  private readonly fetchFn: typeof fetch;
+  private readonly fetchFn?: FetchLike;
   private readonly getToken?: () => Promise<string | undefined> | string | undefined;
   private readonly onUnauthorized?: () => Promise<void> | void;
   private session: InboxSession | null = null;
@@ -321,9 +327,7 @@ export class InboxClient {
   constructor(opts: InboxClientOpts = {}) {
     this.baseUrl = (opts.baseUrl ?? DEFAULT_BASE_URL).replace(/\/+$/, "");
     this.storage = opts.storage === undefined ? defaultStorage() : opts.storage;
-    this.fetchFn =
-      opts.fetchFn ??
-      ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init));
+    this.fetchFn = opts.fetchFn;
     this.getToken = opts.getToken;
     this.onUnauthorized = opts.onUnauthorized;
   }
@@ -648,7 +652,11 @@ export class InboxClient {
   // -- internals ------------------------------------------------------------
 
   private async getUnauthed<T>(path: string): Promise<T> {
-    const res = await this.fetchFn(`${this.baseUrl}${path}`, { method: "GET" });
+    const res = await safeFetch(
+      `${this.baseUrl}${path}`,
+      { method: "GET" },
+      { fetch: this.fetchFn, operation: `inbox.GET ${path}` },
+    );
     return parseBody<T>(res);
   }
 
@@ -694,11 +702,15 @@ export class InboxClient {
     path: string,
     body: Record<string, unknown>
   ): Promise<T> {
-    const res = await this.fetchFn(`${this.baseUrl}${path}`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
+    const res = await safeFetch(
+      `${this.baseUrl}${path}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      },
+      { fetch: this.fetchFn, operation: `inbox.POST ${path}` },
+    );
     return parseBody<T>(res);
   }
 
@@ -753,7 +765,11 @@ export class InboxClient {
       Authorization: `Bearer ${token}`,
     };
     if (init.body !== undefined) headers["Content-Type"] = "application/json";
-    return this.fetchFn(`${this.baseUrl}${path}`, { ...init, headers });
+    return safeFetch(
+      `${this.baseUrl}${path}`,
+      { ...init, headers },
+      { fetch: this.fetchFn, operation: `inbox.${init.method} ${path}` },
+    );
   }
 
   private doFetch(
@@ -763,7 +779,11 @@ export class InboxClient {
   ): Promise<Response> {
     const headers: Record<string, string> = { "X-Inbox-Session": sessionId };
     if (init.body !== undefined) headers["Content-Type"] = "application/json";
-    return this.fetchFn(`${this.baseUrl}${path}`, { ...init, headers });
+    return safeFetch(
+      `${this.baseUrl}${path}`,
+      { ...init, headers },
+      { fetch: this.fetchFn, operation: `inbox.${init.method} ${path}` },
+    );
   }
 
   private readCachedSession(wallet: string): InboxSession | null {

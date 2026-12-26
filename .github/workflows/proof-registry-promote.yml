@@ -35,6 +35,7 @@ jobs:
   fetch-and-stage:
     if: github.event_name != 'push'
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: read
       id-token: write
@@ -118,6 +119,7 @@ jobs:
     needs: fetch-and-stage
     if: needs.fetch-and-stage.outputs.has_candidates == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     permissions:
       contents: read
     steps:
@@ -219,6 +221,7 @@ jobs:
       (inputs.network == '' || inputs.network == 'mainnet') &&
       inputs.dry_run != true
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
       pull-requests: write
@@ -350,6 +353,7 @@ jobs:
       github.ref == 'refs/heads/main' &&
       vars.SWARM_PROOFS_RUNNER_DISPATCH_ENABLED == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     permissions:
       contents: read
     steps:

@@ -453,8 +453,17 @@ describe("coordination-game EVM", () => {
   });
 
   it("pins and quorum-validates cross-chain funding", async () => {
-    const pin = { contract: `0x${"34".repeat(20)}` as const, stakeWei: 3200n };
-    expect(buildEvmFundCall(match, pin)).toMatchObject({ to: pin.contract, value: 3200n });
+    const pin = {
+      contract: `0x${"34".repeat(20)}` as const,
+      stakeWei: 3200n,
+      sessionKey: `0x${"78".repeat(20)}` as const,
+      chain: "eip155:84532",
+    };
+    expect(buildEvmFundCall(match, pin)).toMatchObject({
+      to: pin.contract,
+      value: 3200n,
+      chain: "eip155:84532",
+    });
     await expect(verifyEvmFundTarget(match, pin, [
       { stakeWei: async () => 3200n, matchStatus: async () => 0 },
       { stakeWei: async () => 3200n, matchStatus: async () => 0 },
@@ -467,7 +476,12 @@ describe("coordination-game EVM", () => {
   });
 
   it("reconstructs cert tuples, normalizes v, and encodes lockTranche and settle", () => {
-    const pin = { contract: `0x${"34".repeat(20)}` as const, stakeWei: 3200n };
+    const pin = {
+      contract: `0x${"34".repeat(20)}` as const,
+      stakeWei: 3200n,
+      sessionKey: `0x${"78".repeat(20)}` as const,
+      chain: "eip155:84532",
+    };
     expect(normalizeEvmSigV(relaySig0)).toBe(`0x${"aa".repeat(64)}1b`);
     expect(normalizeEvmSigV(relaySig1)).toBe(`0x${"bb".repeat(64)}1c`);
     expect(normalizeEvmSigV(evmSig27)).toBe(evmSig27);
@@ -532,6 +546,7 @@ describe("coordination-game EVM", () => {
       contract: `0x${"34".repeat(20)}` as const,
       stakeWei: 3200n,
       sessionKey: `0x${"78".repeat(20)}` as const,
+      chain: "eip155:84532",
       nowSec: 1_000,
     };
 

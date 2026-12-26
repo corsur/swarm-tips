@@ -7,6 +7,7 @@ on:
       - 'programs/coordination-game/**'
       - 'crates/protocol-math/**'
       - 'crates/xchain-core/**'
+      - 'crates/game-chain/**'
       - 'crates/shared/**'
       - 'tests/coordination-game.ts'
       - 'tests/coordination-game/**'
@@ -28,6 +29,7 @@ on:
       - 'programs/coordination-game/**'
       - 'crates/protocol-math/**'
       - 'crates/xchain-core/**'
+      - 'crates/game-chain/**'
       - 'crates/shared/**'
       - 'tests/coordination-game.ts'
       - 'tests/coordination-game/**'
@@ -76,6 +78,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          persist-credentials: false
       # Diff against the last fully successful push run, not the previous
       # push, so a program change whose pipeline failed still deploys once
       # a later commit goes green (see scripts/deploy-base-sha.sh).
@@ -102,6 +105,8 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
@@ -128,8 +133,9 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
       - run: pnpm --filter @swarm-tips/client build
-      - run: cargo fmt -p coordination-game -p xchain-core -- --check
-      - run: cargo clippy -p coordination-game -p xchain-core --all-targets -- -D warnings
+      - run: cargo fmt -p coordination-game -p xchain-core -p game-chain -- --check
+      - run: cargo clippy -p coordination-game -p xchain-core -p game-chain --all-targets -- -D warnings
+      - run: cargo test --locked -p coordination-game -p xchain-core -p game-chain
 
       - name: Generate throwaway keypair for local validator
         run: |
@@ -215,6 +221,8 @@ jobs:
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
@@ -336,23 +344,18 @@ jobs:
         run: rm -rf ~/.config/solana target/deploy/coordination_game-keypair.json
 
   deploy-mainnet:
-    # Auto-upgrades mainnet on every merge to main, plus manual dispatch on main.
-    # Safe to automate specifically BECAUSE Solana programs are upgradeable:
-    # `solana program deploy` against an existing program ID replaces the
-    # bytecode in place, preserving the program address and every PDA's state.
-    # A merge therefore upgrades; it never orphans accounts or funds.
-    # Gated on `needs: test` AND a successful devnet deploy on the push path,
-    # so a red test suite or a broken devnet deploy blocks the upgrade.
-    # `always()` lets the job evaluate when deploy-devnet is SKIPPED (the
-    # dispatch target=mainnet path).
+    # G-02 / P1-39: Mainnet Solana BPF upgrades are restricted strictly to
+    # manual `workflow_dispatch` (target=mainnet) on `refs/heads/main`, gated
+    # on `needs: test`, `.github/mainnet-auto-deploy.yml`, and
+    # `scripts/check-mainnet-bounty-scope.sh coordination-game-solana`.
+    # `always()` lets this job run when deploy-devnet is SKIPPED on manual
+    # `workflow_dispatch` with `target=mainnet`.
     if: >-
       always() &&
       github.ref == 'refs/heads/main' &&
       needs.test.result == 'success' &&
-      ((github.event_name == 'push' &&
-        needs.changes.outputs.program == 'true' &&
-        needs.deploy-devnet.result == 'success') ||
-       (github.event_name == 'workflow_dispatch' && inputs.target == 'mainnet'))
+      github.event_name == 'workflow_dispatch' &&
+      inputs.target == 'mainnet'
     environment: mainnet
     needs: [test, changes, deploy-devnet]
     runs-on: ubuntu-latest
@@ -365,9 +368,15 @@ jobs:
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
       - name: Mainnet allowlist guard
         run: bash scripts/check-mainnet-allowlist.sh 2qqVk7kUqffnahiJpcQJCsSd8ErbEUgKTgCn1zYsw64P
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Mainnet bounty-scope gate
+        run: bash scripts/check-mainnet-bounty-scope.sh coordination-game-solana
 
       # Premium mainnet RPC lives in GCP Secret Manager (`solana-rpc-url-mainnet`)
       # — single source of truth, same as shillbot-program.yml.

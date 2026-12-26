@@ -1290,6 +1290,7 @@ pub fn plan_verify_oracle(
     composite_score: u64,
     verification_hash_is_nonzero: bool,
     oracle_authorized_and_signed: bool,
+    oracle_is_task_agent: bool,
     now: i64,
 ) -> Result<VerifyPlan, CoreError> {
     if global.paused {
@@ -1333,6 +1334,9 @@ pub fn plan_verify_oracle(
     }
     if !oracle_authorized_and_signed {
         return Err(CoreError::OracleAuthorityMismatch);
+    }
+    if oracle_is_task_agent {
+        return Err(CoreError::ArmsLengthViolation);
     }
     commit_verify_plan(task, global, composite_score, now)
 }
@@ -2200,7 +2204,15 @@ mod tests {
         // Requires approval -> verify before approve fails
         let verify_ts = submit_ts.checked_add(g.attestation_delay_seconds).unwrap();
         assert_eq!(
-            plan_verify_oracle(submitted.next_task, g, MAX_SCORE, true, true, verify_ts),
+            plan_verify_oracle(
+                submitted.next_task,
+                g,
+                MAX_SCORE,
+                true,
+                true,
+                false,
+                verify_ts
+            ),
             Err(CoreError::InvalidTaskState)
         );
 
@@ -2220,6 +2232,7 @@ mod tests {
                 MAX_SCORE,
                 true,
                 true,
+                false,
                 verify_ts.checked_sub(1).unwrap()
             ),
             Err(CoreError::AttestationStale)
@@ -2231,6 +2244,7 @@ mod tests {
                 MAX_SCORE,
                 true,
                 true,
+                false,
                 verify_ts
                     .checked_add(g.staleness_window_seconds)
                     .unwrap()
@@ -2240,7 +2254,14 @@ mod tests {
             Err(CoreError::AttestationStale)
         );
 
-        let verified = plan_verify_oracle(approved, g, 600_000, true, true, verify_ts).unwrap();
+        // CHAIN-8: oracle/authority matching task.agent MUST reject ArmsLengthViolation
+        assert_eq!(
+            plan_verify_oracle(approved, g, 600_000, true, true, true, verify_ts),
+            Err(CoreError::ArmsLengthViolation)
+        );
+
+        let verified =
+            plan_verify_oracle(approved, g, 600_000, true, true, false, verify_ts).unwrap();
         assert!(!verified.reopened);
         assert_eq!(verified.next_task.status, TaskStatusCore::Verified);
         assert_eq!(verified.payment_amount, 4_500_000);

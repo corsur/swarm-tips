@@ -8,6 +8,82 @@
   },
   "instructions": [
     {
+      "name": "accept_authority",
+      "discriminator": [
+        107,
+        86,
+        198,
+        91,
+        33,
+        12,
+        107,
+        160
+      ],
+      "accounts": [
+        {
+          "name": "global_config",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  103,
+                  108,
+                  111,
+                  98,
+                  97,
+                  108,
+                  95,
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "pending_authority",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  112,
+                  101,
+                  110,
+                  100,
+                  105,
+                  110,
+                  103,
+                  95,
+                  97,
+                  117,
+                  116,
+                  104,
+                  111,
+                  114,
+                  105,
+                  116,
+                  121
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "new_authority",
+          "signer": true
+        }
+      ],
+      "args": []
+    },
+    {
       "name": "claim_reward",
       "discriminator": [
         149,
@@ -99,6 +175,106 @@
           }
         }
       ]
+    },
+    {
+      "name": "claim_xshortfall",
+      "discriminator": [
+        174,
+        193,
+        47,
+        77,
+        48,
+        221,
+        249,
+        80
+      ],
+      "accounts": [
+        {
+          "name": "pool",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "pool_shortfall",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108,
+                  95,
+                  115,
+                  104,
+                  111,
+                  114,
+                  116,
+                  102,
+                  97,
+                  108,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "match_shortfall",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  109,
+                  97,
+                  116,
+                  99,
+                  104,
+                  95,
+                  115,
+                  104,
+                  111,
+                  114,
+                  116,
+                  102,
+                  97,
+                  108,
+                  108
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "match_shortfall.match_id",
+                "account": "XMatchShortfall"
+              }
+            ]
+          }
+        },
+        {
+          "name": "player",
+          "writable": true
+        }
+      ],
+      "args": []
     },
     {
       "name": "close_game",
@@ -294,6 +470,77 @@
         },
         {
           "name": "player",
+          "writable": true
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "close_xmatch_shortfall",
+      "discriminator": [
+        21,
+        121,
+        225,
+        205,
+        226,
+        29,
+        56,
+        135
+      ],
+      "accounts": [
+        {
+          "name": "match_shortfall",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  109,
+                  97,
+                  116,
+                  99,
+                  104,
+                  95,
+                  115,
+                  104,
+                  111,
+                  114,
+                  116,
+                  102,
+                  97,
+                  108,
+                  108
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "match_shortfall.match_id",
+                "account": "XMatchShortfall"
+              }
+            ]
+          }
+        },
+        {
+          "name": "pool",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "operator",
           "writable": true
         }
       ],
@@ -1357,7 +1604,53 @@
         },
         {
           "name": "authority",
+          "writable": true,
           "signer": true
+        },
+        {
+          "name": "tournament_finalization",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  116,
+                  111,
+                  117,
+                  114,
+                  110,
+                  97,
+                  109,
+                  101,
+                  110,
+                  116,
+                  95,
+                  102,
+                  105,
+                  110,
+                  97,
+                  108,
+                  105,
+                  122,
+                  97,
+                  116,
+                  105,
+                  111,
+                  110
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "tournament.tournament_id",
+                "account": "Tournament"
+              }
+            ]
+          }
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
         }
       ],
       "args": [
@@ -1371,6 +1664,183 @@
           }
         }
       ]
+    },
+    {
+      "name": "init_xmatch_shortfall",
+      "discriminator": [
+        190,
+        73,
+        221,
+        165,
+        207,
+        153,
+        140,
+        104
+      ],
+      "accounts": [
+        {
+          "name": "xmatch",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  109,
+                  97,
+                  116,
+                  99,
+                  104
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "xmatch.match_id",
+                "account": "XChainMatch"
+              }
+            ]
+          }
+        },
+        {
+          "name": "match_shortfall",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  109,
+                  97,
+                  116,
+                  99,
+                  104,
+                  95,
+                  115,
+                  104,
+                  111,
+                  114,
+                  116,
+                  102,
+                  97,
+                  108,
+                  108
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "xmatch.match_id",
+                "account": "XChainMatch"
+              }
+            ]
+          }
+        },
+        {
+          "name": "payer",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "init_xpool_shortfall",
+      "discriminator": [
+        50,
+        133,
+        193,
+        184,
+        144,
+        216,
+        205,
+        92
+      ],
+      "accounts": [
+        {
+          "name": "pool",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "pool_shortfall",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108,
+                  95,
+                  115,
+                  104,
+                  111,
+                  114,
+                  116,
+                  102,
+                  97,
+                  108,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "global_config",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  103,
+                  108,
+                  111,
+                  98,
+                  97,
+                  108,
+                  95,
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "authority",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": []
     },
     {
       "name": "initialize",
@@ -2107,7 +2577,36 @@
         },
         {
           "name": "cranker",
+          "writable": true,
           "signer": true
+        },
+        {
+          "name": "pool_shortfall",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108,
+                  95,
+                  115,
+                  104,
+                  111,
+                  114,
+                  116,
+                  102,
+                  97,
+                  108,
+                  108
+                ]
+              }
+            ]
+          }
         }
       ],
       "args": [
@@ -2274,6 +2773,91 @@
               2
             ]
           }
+        }
+      ]
+    },
+    {
+      "name": "propose_authority",
+      "discriminator": [
+        20,
+        148,
+        236,
+        198,
+        76,
+        119,
+        99,
+        142
+      ],
+      "accounts": [
+        {
+          "name": "global_config",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  103,
+                  108,
+                  111,
+                  98,
+                  97,
+                  108,
+                  95,
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "pending_authority",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  112,
+                  101,
+                  110,
+                  100,
+                  105,
+                  110,
+                  103,
+                  95,
+                  97,
+                  117,
+                  116,
+                  104,
+                  111,
+                  114,
+                  105,
+                  116,
+                  121
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "authority",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "system_program",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "new_authority",
+          "type": "pubkey"
         }
       ]
     },
@@ -3924,6 +4508,46 @@
         {
           "name": "authority",
           "signer": true
+        },
+        {
+          "name": "src_finalization",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  116,
+                  111,
+                  117,
+                  114,
+                  110,
+                  97,
+                  109,
+                  101,
+                  110,
+                  116,
+                  95,
+                  102,
+                  105,
+                  110,
+                  97,
+                  108,
+                  105,
+                  122,
+                  97,
+                  116,
+                  105,
+                  111,
+                  110
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "src_tournament.tournament_id",
+                "account": "Tournament"
+              }
+            ]
+          }
         }
       ],
       "args": []
@@ -3988,6 +4612,122 @@
         {
           "name": "new_authority",
           "type": "pubkey"
+        }
+      ]
+    },
+    {
+      "name": "update_xpool_config",
+      "discriminator": [
+        44,
+        87,
+        186,
+        88,
+        78,
+        148,
+        198,
+        239
+      ],
+      "accounts": [
+        {
+          "name": "pool",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "global_config",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  103,
+                  108,
+                  111,
+                  98,
+                  97,
+                  108,
+                  95,
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "authority",
+          "signer": true
+        },
+        {
+          "name": "pool_shortfall",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108,
+                  95,
+                  115,
+                  104,
+                  111,
+                  114,
+                  116,
+                  102,
+                  97,
+                  108,
+                  108
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "operator",
+          "type": "pubkey"
+        },
+        {
+          "name": "operator_signer",
+          "type": {
+            "array": [
+              "u8",
+              20
+            ]
+          }
+        },
+        {
+          "name": "max_tranche_lamports",
+          "type": "u64"
+        },
+        {
+          "name": "max_claim_window_secs",
+          "type": "u32"
+        },
+        {
+          "name": "skew_margin_secs",
+          "type": "u32"
         }
       ]
     },
@@ -4126,6 +4866,33 @@
           "name": "operator",
           "writable": true,
           "signer": true
+        },
+        {
+          "name": "pool_shortfall",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108,
+                  95,
+                  115,
+                  104,
+                  111,
+                  114,
+                  116,
+                  102,
+                  97,
+                  108,
+                  108
+                ]
+              }
+            ]
+          }
         }
       ],
       "args": [
@@ -4174,6 +4941,19 @@
         252,
         176,
         217
+      ]
+    },
+    {
+      "name": "PendingAuthority",
+      "discriminator": [
+        108,
+        91,
+        208,
+        174,
+        216,
+        189,
+        207,
+        93
       ]
     },
     {
@@ -4229,6 +5009,19 @@
       ]
     },
     {
+      "name": "TournamentFinalization",
+      "discriminator": [
+        36,
+        154,
+        45,
+        141,
+        90,
+        27,
+        244,
+        139
+      ]
+    },
+    {
       "name": "XChainMatch",
       "discriminator": [
         54,
@@ -4252,6 +5045,19 @@
         21,
         232,
         49
+      ]
+    },
+    {
+      "name": "XMatchShortfall",
+      "discriminator": [
+        103,
+        158,
+        70,
+        23,
+        238,
+        209,
+        196,
+        41
       ]
     },
     {
@@ -4279,9 +5085,48 @@
         166,
         27
       ]
+    },
+    {
+      "name": "XPoolShortfall",
+      "discriminator": [
+        236,
+        18,
+        125,
+        61,
+        107,
+        100,
+        7,
+        167
+      ]
     }
   ],
   "events": [
+    {
+      "name": "AuthorityProposed",
+      "discriminator": [
+        244,
+        117,
+        94,
+        112,
+        53,
+        151,
+        35,
+        89
+      ]
+    },
+    {
+      "name": "AuthorityTransferred",
+      "discriminator": [
+        245,
+        109,
+        179,
+        54,
+        135,
+        92,
+        22,
+        64
+      ]
+    },
     {
       "name": "ConfigUpdated",
       "discriminator": [
@@ -4621,6 +5466,19 @@
       ]
     },
     {
+      "name": "XPoolConfigUpdated",
+      "discriminator": [
+        79,
+        8,
+        103,
+        121,
+        62,
+        79,
+        247,
+        102
+      ]
+    },
+    {
       "name": "XPoolDailyCapUpdated",
       "discriminator": [
         126,
@@ -4657,6 +5515,32 @@
         109,
         42,
         103
+      ]
+    },
+    {
+      "name": "XShortfallClaimed",
+      "discriminator": [
+        205,
+        5,
+        201,
+        221,
+        134,
+        236,
+        200,
+        11
+      ]
+    },
+    {
+      "name": "XShortfallRecorded",
+      "discriminator": [
+        43,
+        229,
+        149,
+        108,
+        142,
+        133,
+        140,
+        212
       ]
     },
     {
@@ -4898,9 +5782,61 @@
       "code": 6044,
       "name": "TournamentEndsInPast",
       "msg": "Tournament end_time must be in the future"
+    },
+    {
+      "code": 6045,
+      "name": "XShortfallOutstanding",
+      "msg": "Outstanding mirror-lock shortfall blocks pool withdrawal"
+    },
+    {
+      "code": 6046,
+      "name": "XNothingToClaim",
+      "msg": "No owed mirror-lock shortfall available to claim"
+    },
+    {
+      "code": 6047,
+      "name": "AuthorityTransferRequiresTwoStep",
+      "msg": "Authority transfer requires 2-step propose_authority + accept_authority"
+    },
+    {
+      "code": 6048,
+      "name": "InvalidConfigSeparation",
+      "msg": "Key-separation or non-executable validation failed for protocol config"
     }
   ],
   "types": [
+    {
+      "name": "AuthorityProposed",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "current_authority",
+            "type": "pubkey"
+          },
+          {
+            "name": "pending_authority",
+            "type": "pubkey"
+          }
+        ]
+      }
+    },
+    {
+      "name": "AuthorityTransferred",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "old_authority",
+            "type": "pubkey"
+          },
+          {
+            "name": "new_authority",
+            "type": "pubkey"
+          }
+        ]
+      }
+    },
     {
       "name": "CertLegArg",
       "type": {
@@ -5593,6 +6529,22 @@
       }
     },
     {
+      "name": "PendingAuthority",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "pending_authority",
+            "type": "pubkey"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
       "name": "PlayerProfile",
       "type": {
         "kind": "struct",
@@ -5885,6 +6837,26 @@
           {
             "name": "end_time",
             "type": "i64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "TournamentFinalization",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "tournament_id",
+            "type": "u64"
+          },
+          {
+            "name": "finalized_at",
+            "type": "i64"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
           }
         ]
       }
@@ -6287,6 +7259,39 @@
       }
     },
     {
+      "name": "XMatchShortfall",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "match_id",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "player",
+            "type": "pubkey"
+          },
+          {
+            "name": "pending_shortfall_lamports",
+            "type": "u64"
+          },
+          {
+            "name": "owed_shortfall_lamports",
+            "type": "u64"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
       "name": "XMirrorLockClamped",
       "type": {
         "kind": "struct",
@@ -6357,6 +7362,39 @@
       }
     },
     {
+      "name": "XPoolConfigUpdated",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "operator",
+            "type": "pubkey"
+          },
+          {
+            "name": "operator_signer",
+            "type": {
+              "array": [
+                "u8",
+                20
+              ]
+            }
+          },
+          {
+            "name": "max_tranche_lamports",
+            "type": "u64"
+          },
+          {
+            "name": "max_claim_window_secs",
+            "type": "u32"
+          },
+          {
+            "name": "skew_margin_secs",
+            "type": "u32"
+          }
+        ]
+      }
+    },
+    {
       "name": "XPoolDailyCapUpdated",
       "type": {
         "kind": "struct",
@@ -6409,12 +7447,82 @@
       }
     },
     {
+      "name": "XPoolShortfall",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "total_shortfall_lamports",
+            "type": "u64"
+          },
+          {
+            "name": "total_pending_shortfall_lamports",
+            "type": "u64"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
       "name": "XPoolWithdrawn",
       "type": {
         "kind": "struct",
         "fields": [
           {
             "name": "amount",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "XShortfallClaimed",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "match_id",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "player",
+            "type": "pubkey"
+          },
+          {
+            "name": "amount",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "XShortfallRecorded",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "match_id",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "player",
+            "type": "pubkey"
+          },
+          {
+            "name": "shortfall_lamports",
             "type": "u64"
           }
         ]

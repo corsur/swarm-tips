@@ -28,12 +28,14 @@ pub fn verify_task(
     let oracle_authorized_and_signed =
         is_authorized_oracle_pubkey(global, &ctx.accounts.switchboard_feed.key())
             && ctx.accounts.switchboard_feed.is_signer;
+    let oracle_is_task_agent = ctx.accounts.switchboard_feed.key() == task.agent;
     let plan = shillbot_core::plan_verify_oracle(
         task.to_core_state(),
         global.to_core_params(),
         composite_score,
         verification_hash != [0u8; 32],
         oracle_authorized_and_signed,
+        oracle_is_task_agent,
         clock.unix_timestamp,
     )
     .map_err(|err| error!(ShillbotError::from(err)))?;
@@ -450,5 +452,119 @@ mod tests {
         let updated = crate::state::AgentState::try_deserialize(&mut &raw[..]).unwrap();
         assert_eq!(updated.last_strike_at, 50_000);
         assert_eq!(updated.claimed_count, 1);
+    }
+
+    #[test]
+    fn chain8_verify_task_rejects_oracle_or_authority_matching_task_agent() {
+        let authority = Pubkey::new_unique();
+        let oracle_authority = Pubkey::new_unique();
+        let global = GlobalState {
+            task_counter: 1,
+            authority,
+            treasury: Pubkey::new_unique(),
+            protocol_fee_bps: 100,
+            quality_threshold: 200_000,
+            challenge_window_seconds: 86_400,
+            verification_timeout_seconds: 604_800,
+            attestation_delay_seconds: 300,
+            staleness_window_seconds: 604_800,
+            max_concurrent_claims: 5,
+            challenge_bond_multiplier_bps: 2,
+            bond_slash_treasury_bps: 5_000,
+            oracle_authority,
+            paused: false,
+            paused_platforms: 0,
+            switchboard_feed: Pubkey::new_unique(),
+            min_escrow_lamports: 0,
+            rate_limit_window_seconds: 3_600,
+            max_tasks_per_rate_window: 100,
+            dispute_resolution_window_seconds: 86_400,
+            devnet_enabled: false,
+            _reserved: [0; 3],
+            bump: 255,
+        };
+        let make_task = |agent: Pubkey| Task {
+            task_id: 7,
+            client: Pubkey::new_unique(),
+            agent,
+            state: TaskState::Submitted,
+            platform: shared::PlatformType::Referral.discriminant(),
+            escrow_lamports: 15_000_000,
+            content_hash: [0x11; 32],
+            content_id_hash: [0x22; 32],
+            task_nonce: [0x33; 16],
+            composite_score: 0,
+            payment_amount: 0,
+            fee_amount: 0,
+            deadline: 100_000,
+            submit_margin: 3_600,
+            claim_buffer: 14_400,
+            created_at: 1_000,
+            submitted_at: 2_000,
+            verified_at: 0,
+            challenge_deadline: 0,
+            attestation_delay_override: 0,
+            challenge_window_override: 0,
+            verification_timeout_override: 0,
+            verification_hash: [0; 32],
+            requires_approval: 0,
+            verification_kind: 0,
+            payout_route_kind: crate::state::PAYOUT_ROUTE_UNSET_OR_LEGACY,
+            _reserved: [0; 17],
+            bump: 254,
+            payout_to: Pubkey::default(),
+        };
+
+        // Oracle signing a task where oracle_authority == task.agent -> ArmsLengthViolation.
+        let task_self_oracle = make_task(oracle_authority);
+        assert!(is_authorized_oracle_pubkey(&global, &oracle_authority));
+        let err = shillbot_core::plan_verify_oracle(
+            task_self_oracle.to_core_state(),
+            global.to_core_params(),
+            800_000,
+            true,
+            true,
+            oracle_authority == task_self_oracle.agent,
+            2_500,
+        )
+        .unwrap_err();
+        assert_eq!(err, shillbot_core::CoreError::ArmsLengthViolation);
+        assert!(matches!(
+            ShillbotError::from(err),
+            ShillbotError::ArmsLengthViolation
+        ));
+
+        // Authority signing a task where authority == task.agent -> ArmsLengthViolation.
+        let task_self_auth = make_task(authority);
+        assert!(is_authorized_oracle_pubkey(&global, &authority));
+        let err = shillbot_core::plan_verify_oracle(
+            task_self_auth.to_core_state(),
+            global.to_core_params(),
+            800_000,
+            true,
+            true,
+            authority == task_self_auth.agent,
+            2_500,
+        )
+        .unwrap_err();
+        assert_eq!(err, shillbot_core::CoreError::ArmsLengthViolation);
+        assert!(matches!(
+            ShillbotError::from(err),
+            ShillbotError::ArmsLengthViolation
+        ));
+
+        // Distinct honest agent passes.
+        let honest_agent = Pubkey::new_unique();
+        let task_honest = make_task(honest_agent);
+        assert!(shillbot_core::plan_verify_oracle(
+            task_honest.to_core_state(),
+            global.to_core_params(),
+            800_000,
+            true,
+            true,
+            oracle_authority == task_honest.agent,
+            2_500,
+        )
+        .is_ok());
     }
 }

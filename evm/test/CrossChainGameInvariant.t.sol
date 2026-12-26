@@ -8,7 +8,7 @@ import {ERC1967Proxy} from "../lib/openzeppelin-contracts/contracts/proxy/ERC196
 
 /// @dev Hostile player contract that reverts on ETH receive to prove
 ///      CrossChainGame's push-preferred `_settle` fallback to `withdrawable`
-///      never blocks settlement, refunds, or tranche release.
+///      never blocks settlement, refunds, shortfall claims, or tranche release.
 contract RevertingCrossChainPlayer {
     CrossChainGame public immutable game;
 
@@ -43,9 +43,17 @@ contract RevertingCrossChainPlayer {
     }
 }
 
-/// @dev Handler driving randomized lifecycles including `pause`/`unpause`,
-///      counter-equivocation & local-equivocation slashing, refund paths,
-///      owner pool/prize sweeps, both player seats, and a reverting ETH receiver.
+/// @dev Stateful handler driving randomized lifecycles including:
+///      - `poolDeposit`, `poolWithdraw` (including active revert assertions while
+///        `totalShortfallWei > 0 || totalPendingShortfallWei > 0`),
+///      - `createMatch`, permissionless `lockTranche` (including shortfall-seniority
+///        revert checks), and operator exclusive mirror-lock clamping,
+///      - `openClaim`, `supersedeClaim`, counter-equivocation & local-equivocation,
+///      - `settle` across all 9 outcome kinds before and after `D + 6*W` and `D + 7*W`
+///        (actively asserting non-`LoseAll` reverts `DeadlinePassed` past `D + 6*W`),
+///      - `settleClaim`, `refundNoCert`, `refundTimeout`,
+///      - `claimShortfall`, `setConfig`, `pause`/`unpause`, `withdraw`, `withdrawPrizePool`,
+///      - both player seats (`playerIsP1` true/false) and a reverting ETH receiver.
 contract Handler is Test {
     CrossChainGame public game;
 
@@ -59,20 +67,27 @@ contract Handler is Test {
 
     uint128 public constant STAKE = 0.0025 ether;
     uint128 public constant MAX_TRANCHE = 0.005 ether;
-    uint32 public constant CLAIM_WINDOW = 3600;
     bytes32 public constant R_MATCHUP = bytes32(uint256(0xE1));
 
     struct MatchMeta {
         address playerAddr;
         bool playerIsP1;
         uint64 quoteTimestamp;
+        uint64 fundDeadline;
         uint64 matchDeadline;
+        uint32 claimWindowSecs;
+        uint32 skewAtCreate;
         uint128 tranche;
     }
 
     bytes32[] public openMatches;
     mapping(bytes32 => MatchMeta) public meta;
     uint256 public createdCount;
+
+    // Ghost violation counters asserted == 0 by invariants.
+    uint256 public ghost_lateNonLoseAllSettleSucceeded;
+    uint256 public ghost_poolWithdrawBypassedShortfall;
+    uint256 public ghost_nonOpLockStarvedShortfall;
 
     constructor(CrossChainGame game_, address owner_, address treasury_) {
         game = game_;
@@ -112,7 +127,7 @@ contract Handler is Test {
             quoteTimestamp: mm.quoteTimestamp,
             quoteMaxAgeSecs: 600,
             matchDeadline: mm.matchDeadline,
-            claimWindowSecs: CLAIM_WINDOW,
+            claimWindowSecs: mm.claimWindowSecs,
             // Seat invariant: contract enforces (aIsP1 == 1) != playerIsP1.
             aIsP1: mm.playerIsP1 ? 0 : 1
         });
@@ -148,11 +163,14 @@ contract Handler is Test {
         id = keccak256(abi.encode("inv", createdCount));
         createdCount++;
         address playerAddr = useHostile ? address(hostilePlayer) : player;
-        uint64 fundDeadline = uint64(block.timestamp + 1 days);
-        uint64 matchDeadline = uint64(block.timestamp + 2 days);
+        uint64 nowTs = uint64(vm.getBlockTimestamp());
+        uint64 fundDeadline = nowTs + 1 days;
+        uint64 matchDeadline = nowTs + 2 days;
+        uint32 maxW = game.maxClaimWindowSecs();
+        uint32 skewNow = game.skewMarginSecs();
         bytes32 createDigest = keccak256(
             abi.encode(
-                block.chainid,
+                vm.getChainId(),
                 address(game),
                 id,
                 playerAddr,
@@ -177,8 +195,11 @@ contract Handler is Test {
         meta[id] = MatchMeta({
             playerAddr: playerAddr,
             playerIsP1: playerIsP1,
-            quoteTimestamp: uint64(block.timestamp),
+            quoteTimestamp: nowTs,
+            fundDeadline: fundDeadline,
             matchDeadline: matchDeadline,
+            claimWindowSecs: maxW,
+            skewAtCreate: skewNow,
             tranche: 0
         });
         openMatches.push(id);
@@ -192,15 +213,103 @@ contract Handler is Test {
     function createAndLock(uint128 trancheSeed, bool useHostile, bool playerIsP1) external {
         if (game.paused()) return;
         uint128 tranche = uint128(bound(trancheSeed, 0, MAX_TRANCHE));
-        if (game.poolFree() < tranche) return;
-        bool newWindow = block.timestamp >= uint256(game.trancheWindowStart()) + 1 days;
+        bool newWindow = vm.getBlockTimestamp() >= uint256(game.trancheWindowStart()) + 1 days;
         uint256 windowLocked = newWindow ? 0 : game.trancheLockedInWindow();
         if (windowLocked + tranche > game.dailyTrancheCapWei()) return;
 
         bytes32 id = _createFunded(useHostile, playerIsP1);
         meta[id].tranche = tranche;
         CertLib.MatchLiveCert memory cert = _cert(id);
-        game.lockTranche(cert, _sign(operatorPk, CertLib.matchLiveDigest(cert)));
+        bytes memory opSig = _sign(operatorPk, CertLib.matchLiveDigest(cert));
+
+        uint256 poolFreeBefore = game.poolFree();
+        uint256 owedBefore = game.totalShortfallWei();
+        if (poolFreeBefore < uint256(tranche) + owedBefore) {
+            // CHAIN-3: non-operator lock MUST revert PoolInsufficient when
+            // poolFree < tranche + totalShortfallWei (cannot starve claimShortfall).
+            try game.lockTranche(cert, opSig) {
+                ghost_nonOpLockStarvedShortfall++;
+            } catch (bytes memory err) {
+                assertEq(bytes4(err), CrossChainGame.PoolInsufficient.selector, "expected PoolInsufficient");
+            }
+            return;
+        }
+        game.lockTranche(cert, opSig);
+    }
+
+    /// @dev Non-operator permissionless lock on an existing Funded match (including
+    ///      after live `setConfig` changes to exercise CHAIN-4 snapshot isolation
+    ///      and CHAIN-3 shortfall seniority).
+    function lockExistingNormal(uint256 idx, uint128 trancheSeed) external {
+        if (openMatches.length == 0 || game.paused()) return;
+        idx = bound(idx, 0, openMatches.length - 1);
+        bytes32 id = openMatches[idx];
+        (CrossChainGame.Status status,,,,,,,,, uint64 fundDeadline, uint64 matchDeadline,,,,,,) = game.matches(id);
+        if (status != CrossChainGame.Status.Funded) return;
+
+        MatchMeta storage mm = meta[id];
+        uint32 matchSkew = game.matchSkewMarginSecs(id);
+        if (matchSkew == 0) matchSkew = game.skewMarginSecs();
+        uint256 nowTs = vm.getBlockTimestamp();
+        uint256 quoteValidUntil = uint256(mm.quoteTimestamp) + 600;
+        if (
+            quoteValidUntil < nowTs || quoteValidUntil > fundDeadline || nowTs > fundDeadline
+                || nowTs + 2 * uint256(matchSkew) > fundDeadline || nowTs >= matchDeadline
+        ) return;
+
+        uint128 tranche = uint128(bound(trancheSeed, 0, MAX_TRANCHE));
+        bool newWindow = nowTs >= uint256(game.trancheWindowStart()) + 1 days;
+        uint256 windowLocked = newWindow ? 0 : game.trancheLockedInWindow();
+        if (windowLocked + tranche > game.dailyTrancheCapWei()) return;
+
+        mm.tranche = tranche;
+        CertLib.MatchLiveCert memory cert = _cert(id);
+        bytes memory opSig = _sign(operatorPk, CertLib.matchLiveDigest(cert));
+        if (game.poolFree() < uint256(tranche) + game.totalShortfallWei()) {
+            try game.lockTranche(cert, opSig) {
+                ghost_nonOpLockStarvedShortfall++;
+            } catch (bytes memory err) {
+                assertEq(bytes4(err), CrossChainGame.PoolInsufficient.selector, "expected PoolInsufficient");
+            }
+            return;
+        }
+        game.lockTranche(cert, opSig);
+    }
+
+    /// @dev Operator exclusive mirror-lock on an existing Funded match, directly
+    ///      exercising clamping against `availForLock = max(poolFree - totalShortfallWei, 0)`,
+    ///      `totalPendingShortfallWei` accrual, and snapshotted `matchMaxClaimWindowSecs`
+    ///      across `setConfig` changes.
+    function operatorMirrorLockOne(uint256 idx, uint128 trancheSeed) external {
+        if (openMatches.length == 0) return;
+        idx = bound(idx, 0, openMatches.length - 1);
+        bytes32 id = openMatches[idx];
+        (CrossChainGame.Status status,,,,,,,,, uint64 fundDeadline, uint64 matchDeadline,,,,,,) = game.matches(id);
+        if (status != CrossChainGame.Status.Funded) return;
+
+        MatchMeta storage mm = meta[id];
+        uint32 matchSkew = game.matchSkewMarginSecs(id);
+        if (matchSkew == 0) matchSkew = game.skewMarginSecs();
+        uint256 nowTs = vm.getBlockTimestamp();
+        if (nowTs > fundDeadline || nowTs >= matchDeadline) return;
+
+        // If we are still before the exclusive mirror window and pool is short,
+        // advance into the exclusive mirror window so clamping is exercised!
+        uint128 tranche = uint128(bound(trancheSeed, 1, MAX_TRANCHE));
+        uint256 exclusiveStart = uint256(fundDeadline) - 2 * uint256(matchSkew) + 1;
+        if (nowTs < exclusiveStart) {
+            uint256 avail = game.poolFree() > game.totalShortfallWei() ? game.poolFree() - game.totalShortfallWei() : 0;
+            if (avail < tranche) {
+                if (exclusiveStart >= matchDeadline) return;
+                vm.warp(exclusiveStart);
+            }
+        }
+
+        mm.tranche = tranche;
+        CertLib.MatchLiveCert memory cert = _cert(id);
+        bytes memory opSig = _sign(operatorPk, CertLib.matchLiveDigest(cert));
+        vm.prank(vm.addr(operatorPk));
+        game.lockTranche(cert, opSig);
     }
 
     function settleOne(uint256 idx, uint8 rawKind) external {
@@ -213,12 +322,11 @@ contract Handler is Test {
         uint8 kind = rawKind % 9;
         bool p1Wins = kind == CertLib.HETERO_P1_WINS || kind == CertLib.TIMEOUT_P1_WINS;
         bool p2Wins = kind == CertLib.HETERO_P2_WINS || kind == CertLib.TIMEOUT_P2_WINS;
-        bool isWinAll = (p1Wins && isP1) || (p2Wins && !isP1);
         bool isLoseAll = (p1Wins && !isP1) || (p2Wins && isP1);
         bool anyLocalEq = localEq || game.localEquivocated(id);
         if (status == CrossChainGame.Status.Claiming && anyLocalEq && !isLoseAll) return;
-        if (isWinAll && block.timestamp > uint256(matchDeadline) + 6 * uint256(CLAIM_WINDOW)) return;
 
+        MatchMeta memory mm = meta[id];
         CertLib.MatchLiveCert memory cert = _cert(id);
         bytes32 liveDigest = CertLib.matchLiveDigest(cert);
         CertLib.OutcomeCert memory oc = CertLib.OutcomeCert({
@@ -236,6 +344,22 @@ contract Handler is Test {
             [_sign(counterPk, liveDigest), _sign(localPk, liveDigest), _sign(operatorPk, liveDigest)];
         bytes32 ocDigest = CertLib.outcomeDigest(oc);
         bytes[3] memory ocSigs = [_sign(counterPk, ocDigest), _sign(localPk, ocDigest), _sign(operatorPk, ocDigest)];
+
+        uint256 disputeClose = uint256(matchDeadline) + 6 * uint256(mm.claimWindowSecs);
+        if (!isLoseAll && vm.getBlockTimestamp() > disputeClose) {
+            // CHAIN-1: ANY non-LoseAll settle() (WinAll, KeepStake, HalfBack,
+            // ForfeitToTreasury) MUST revert DeadlinePassed past D + 6*W and
+            // MUST NEVER override Claiming(LoseAll).
+            try game.settle(cert, oc, liveSigs, ocSigs) {
+                ghost_lateNonLoseAllSettleSucceeded++;
+            } catch (bytes memory err) {
+                assertEq(
+                    bytes4(err), CrossChainGame.DeadlinePassed.selector, "late non-LoseAll must revert DeadlinePassed"
+                );
+            }
+            return;
+        }
+
         game.settle(cert, oc, liveSigs, ocSigs);
     }
 
@@ -253,16 +377,18 @@ contract Handler is Test {
         if (status != CrossChainGame.Status.Locked || localEq || game.localEquivocated(id)) {
             return;
         }
-        if (block.timestamp > timeoutOpensAt) return;
+        uint256 nowTs = vm.getBlockTimestamp();
+        if (nowTs > timeoutOpensAt) return;
 
+        MatchMeta memory mm = meta[id];
         CertLib.MatchLiveCert memory cert = _cert(id);
         bytes32 liveDigest = CertLib.matchLiveDigest(cert);
         uint8 step = stepSeed % 5; // 0..=4
-        uint256 stepEnd = uint256(matchDeadline) + (uint256(step) + 1) * uint256(CLAIM_WINDOW);
+        uint256 stepEnd = uint256(matchDeadline) + (uint256(step) + 1) * uint256(mm.claimWindowSecs);
         CertLib.Checkpoint memory cp;
-        if (block.timestamp > stepEnd) {
+        if (nowTs > stepEnd) {
             // HIGH-01: late-mirror openClaim for step 1 closes strictly at D + 3*W.
-            if (block.timestamp > uint256(matchDeadline) + 3 * uint256(CLAIM_WINDOW)) return;
+            if (nowTs > uint256(matchDeadline) + 3 * uint256(mm.claimWindowSecs)) return;
             // Late mirror window: only local LoseAll is valid.
             uint8 loserFirstCommitter = isP1 ? 2 : 1;
             cp = CertLib.Checkpoint({
@@ -293,10 +419,12 @@ contract Handler is Test {
         bytes32 id = openMatches[idx];
         (CrossChainGame.Status status,,,, bool isP1, bool localEq,,,,, uint64 matchDeadline,,,, uint8 bestStep,,) =
             game.matches(id);
-        uint256 disputeEnd = uint256(matchDeadline) + 6 * uint256(CLAIM_WINDOW);
+        MatchMeta memory mm = meta[id];
+        uint256 disputeEnd = uint256(matchDeadline) + 6 * uint256(mm.claimWindowSecs);
+        uint256 nowTs = vm.getBlockTimestamp();
         if (
-            status != CrossChainGame.Status.Claiming || localEq || game.localEquivocated(id)
-                || block.timestamp > disputeEnd || bestStep >= CertLib.TERMINAL_STEP_COUNT
+            status != CrossChainGame.Status.Claiming || localEq || game.localEquivocated(id) || nowTs > disputeEnd
+                || bestStep >= CertLib.TERMINAL_STEP_COUNT
         ) return;
 
         uint8 nextStep = uint8(bound(stepSeed, bestStep + 1, CertLib.TERMINAL_STEP_COUNT));
@@ -304,9 +432,9 @@ contract Handler is Test {
         bytes32 liveDigest = CertLib.matchLiveDigest(cert);
         CertLib.Checkpoint memory cp = _checkpoint(liveDigest, nextStep, bytes32(uint256(1)));
         // _checkpoint always sets P1 as winner for steps 1,3,4 (LoseAll only when !isP1) and BothForfeit for step 2.
-        uint256 stepEnd = uint256(matchDeadline) + (uint256(nextStep) + 1) * uint256(CLAIM_WINDOW);
+        uint256 stepEnd = uint256(matchDeadline) + (uint256(nextStep) + 1) * uint256(mm.claimWindowSecs);
         bool isLoseAll = !isP1 && (nextStep == 1 || nextStep == 3 || nextStep == 4);
-        if (!isLoseAll && block.timestamp > stepEnd) return;
+        if (!isLoseAll && nowTs > stepEnd) return;
         bytes32 cpDigest = CertLib.checkpointDigest(cp);
         bytes[2] memory cpSigs = [_sign(counterPk, cpDigest), _sign(localPk, cpDigest)];
         game.supersedeClaim(cert, cp, cpSigs);
@@ -318,9 +446,10 @@ contract Handler is Test {
         idx = bound(idx, 0, openMatches.length - 1);
         bytes32 id = openMatches[idx];
         (CrossChainGame.Status status,,,,,, bool counterEq,,,, uint64 matchDeadline,,,,,,) = game.matches(id);
-        uint256 disputeEnd = uint256(matchDeadline) + 6 * uint256(CLAIM_WINDOW);
+        MatchMeta memory mm = meta[id];
+        uint256 disputeEnd = uint256(matchDeadline) + 6 * uint256(mm.claimWindowSecs);
         if (status != CrossChainGame.Status.Locked && status != CrossChainGame.Status.Claiming) return;
-        if (counterEq || block.timestamp > disputeEnd) return;
+        if (counterEq || vm.getBlockTimestamp() > disputeEnd) return;
 
         uint8 step = stepSeed % 5;
         CertLib.MatchLiveCert memory cert = _cert(id);
@@ -360,7 +489,7 @@ contract Handler is Test {
         (CrossChainGame.Status status,,,,, bool localEq, bool counterEq,,,,,, uint64 windowEnd,,,,) = game.matches(id);
         if (status != CrossChainGame.Status.Claiming) return;
         bool immediateLocalForfeit = (localEq || game.localEquivocated(id)) && !counterEq;
-        if (!immediateLocalForfeit && block.timestamp <= windowEnd) return;
+        if (!immediateLocalForfeit && vm.getBlockTimestamp() <= windowEnd) return;
         game.settleClaim(id);
     }
 
@@ -370,7 +499,9 @@ contract Handler is Test {
         bytes32 id = openMatches[idx];
         (CrossChainGame.Status status,,,,,,,,, uint64 fundDeadline,,,,,,,) = game.matches(id);
         if (status != CrossChainGame.Status.Funded) return;
-        if (block.timestamp <= uint256(fundDeadline) + 2 * uint256(game.skewMarginSecs())) return;
+        uint32 matchSkew = game.matchSkewMarginSecs(id);
+        if (matchSkew == 0) matchSkew = game.skewMarginSecs();
+        if (vm.getBlockTimestamp() <= uint256(fundDeadline) + 2 * uint256(matchSkew)) return;
         game.refundNoCert(id);
     }
 
@@ -380,8 +511,25 @@ contract Handler is Test {
         bytes32 id = openMatches[idx];
         (CrossChainGame.Status status,,,,, bool localEq,,,,,,,,,,, uint64 timeoutOpensAt) = game.matches(id);
         if (status != CrossChainGame.Status.Locked && status != CrossChainGame.Status.Claiming) return;
-        if (localEq || game.localEquivocated(id) || block.timestamp <= timeoutOpensAt) return;
+        if (localEq || game.localEquivocated(id) || vm.getBlockTimestamp() <= timeoutOpensAt) return;
         game.refundTimeout(id);
+    }
+
+    function claimShortfallOne(bool useHostile) external {
+        address target = useHostile ? address(hostilePlayer) : player;
+        if (game.shortfallOwed(target) == 0 || game.poolFree() == 0) return;
+        game.claimShortfall(target);
+    }
+
+    /// @dev Mutate live `treasurySplitBps`, `maxClaimWindowSecs`, `skewMarginSecs`,
+    ///      and `dailyTrancheCapWei` within valid bounds to prove CHAIN-4 snapshot
+    ///      isolation protects all Funded/Locked matches.
+    function setConfigOne(uint16 splitSeed, uint32 skewSeed, uint32 windowExtraSeed) external {
+        uint16 splitBps = uint16(bound(splitSeed, 2000, 8000));
+        uint32 newSkew = uint32(bound(skewSeed, 60, 1800));
+        uint32 newMaxWindow = uint32(bound(windowExtraSeed, 2 * newSkew + 60, 7200));
+        vm.prank(owner);
+        game.setConfig(vm.addr(operatorPk), treasury, splitBps, STAKE, MAX_TRANCHE, 100 ether, newMaxWindow, newSkew);
     }
 
     function togglePause() external {
@@ -394,11 +542,22 @@ contract Handler is Test {
         }
     }
 
-    function poolWithdrawOne(uint96 amtSeed) external {
+    function poolWithdrawOne(uint96 amtSeed, bool withdrawAll) external {
         uint256 free = game.poolFree();
         if (free == 0) return;
-        uint256 amt = bound(amtSeed, 1, free);
+        uint256 amt = withdrawAll ? free : bound(amtSeed, 1, free);
+        bool hasShortfall = game.totalShortfallWei() > 0 || game.totalPendingShortfallWei() > 0;
         vm.prank(owner);
+        if (hasShortfall) {
+            // CHAIN-3: poolWithdraw MUST always revert ShortfallOutstanding
+            // while either realized or pending shortfall is > 0.
+            try game.poolWithdraw(amt) {
+                ghost_poolWithdrawBypassedShortfall++;
+            } catch (bytes memory err) {
+                assertEq(bytes4(err), CrossChainGame.ShortfallOutstanding.selector, "expected ShortfallOutstanding");
+            }
+            return;
+        }
         game.poolWithdraw(amt);
     }
 
@@ -426,21 +585,28 @@ contract Handler is Test {
 
     function warp(uint256 deltaSeed) external {
         uint256 delta = bound(deltaSeed, 1 minutes, 3 days);
-        vm.warp(block.timestamp + delta);
+        vm.warp(vm.getBlockTimestamp() + delta);
     }
 
     function fundPool(uint96 amount) external {
-        uint256 amt = bound(amount, 0, 5 ether);
+        uint256 amt = bound(amount, 0, 0.015 ether);
         vm.deal(owner, amt);
         vm.prank(owner);
         game.poolDeposit{value: amt}();
     }
 }
 
-/// @notice Invariant: the contract's ETH balance always equals the sum of
-///         its tracked buckets (poolFree + poolLocked + prizePool + live
-///         stake escrows + withdrawable credits including reverting receivers),
-///         and `poolLocked` always equals the exact sum of live locked tranches.
+/// @notice Stateful solvency, shortfall-seniority, and timing invariant suite:
+///         1) Contract ETH balance ALWAYS equals exact tracked buckets
+///            (`poolFree + poolLocked + prizePoolWei + liveStakes + withdrawable`).
+///         2) `poolLocked` ALWAYS equals the exact sum of live locked tranches.
+///         3) `totalPendingShortfallWei` ALWAYS equals the exact sum of live
+///            `matchShortfallWei[id]`, and terminal matches have `matchShortfallWei == 0`.
+///         4) `totalShortfallWei` ALWAYS equals the exact sum of `shortfallOwed`.
+///         5) `lateMirrorClaim` matches NEVER hold a `WinAll` outcome.
+///         6) Every `Locked`/`Claiming` match preserves `timeoutOpensAt >= claimWindowEnd + 2*matchSkew`.
+///         7) Zero late non-`LoseAll` `settle()` past `D + 6*W`, zero `poolWithdraw`
+///            bypass while shortfalls exist, and zero non-operator shortfall starvation.
 contract CrossChainGameInvariantTest is Test {
     CrossChainGame internal game;
     Handler internal handler;
@@ -468,16 +634,18 @@ contract CrossChainGameInvariantTest is Test {
             )
         );
         game = CrossChainGame(payable(address(new ERC1967Proxy(address(impl), init))));
+        // Modest initial float (0.01 ether = 2..4 tranches) so mirror-lock
+        // clamping, pending shortfalls, and claimShortfall are exercised heavily.
         vm.deal(owner, 100 ether);
         vm.prank(owner);
-        game.poolDeposit{value: 50 ether}();
+        game.poolDeposit{value: 0.01 ether}();
 
         handler = new Handler(game, owner, treasury);
         targetContract(address(handler));
     }
 
-    /// poolFree + poolLocked + prizePool + (stake per live match) + credits must
-    /// equal the contract's actual ETH balance, always.
+    /// Exact ETH conservation: poolFree + poolLocked + prizePool + active stakes
+    /// + withdrawable credits ALWAYS equals `address(game).balance`.
     function invariant_trackedBalancesReconcile() public view {
         uint256 liveStakes;
         uint256 n = handler.createdCount();
@@ -495,9 +663,14 @@ contract CrossChainGameInvariantTest is Test {
             + game.withdrawable(treasury);
         uint256 tracked = game.poolFree() + game.poolLocked() + game.prizePoolWei() + liveStakes + credited;
         assertEq(address(game).balance, tracked, "contract balance must reconcile with accounting");
+        assertGe(
+            address(game).balance,
+            game.poolFree() + game.poolLocked() + credited + liveStakes,
+            "solvency floor must hold"
+        );
     }
 
-    /// poolLocked must equal the exact sum of trancheWei across all Locked/Claiming matches.
+    /// `poolLocked` must equal the exact sum of `trancheWei` across all Locked/Claiming matches.
     function invariant_poolLockedMatchesLiveTranches() public view {
         uint256 liveTranches;
         uint256 n = handler.createdCount();
@@ -509,6 +682,34 @@ contract CrossChainGameInvariantTest is Test {
             }
         }
         assertEq(game.poolLocked(), liveTranches, "poolLocked must match sum of live tranches");
+    }
+
+    /// `totalPendingShortfallWei` must equal the exact sum of `matchShortfallWei`
+    /// across all Locked/Claiming matches, and terminal matches must have 0 pending shortfall.
+    function invariant_totalPendingShortfallMatchesLiveClampedMatches() public view {
+        uint256 livePendingShortfalls;
+        uint256 n = handler.createdCount();
+        for (uint256 i = 0; i < n; i++) {
+            bytes32 id = keccak256(abi.encode("inv", i));
+            (CrossChainGame.Status status,,,,,,,,,,,,,,,,) = game.matches(id);
+            uint128 s = game.matchShortfallWei(id);
+            if (status == CrossChainGame.Status.Locked || status == CrossChainGame.Status.Claiming) {
+                livePendingShortfalls += s;
+            } else {
+                assertEq(s, 0, "non-live match must have zero matchShortfallWei");
+            }
+        }
+        assertEq(
+            game.totalPendingShortfallWei(),
+            livePendingShortfalls,
+            "totalPendingShortfallWei must match sum of live clamped shortfalls"
+        );
+    }
+
+    /// `totalShortfallWei` must equal the exact sum of `shortfallOwed` across all players.
+    function invariant_totalShortfallMatchesPlayerOwed() public view {
+        uint256 owed = game.shortfallOwed(handler.player()) + game.shortfallOwed(address(handler.hostilePlayer()));
+        assertEq(game.totalShortfallWei(), owed, "totalShortfallWei must match sum of shortfallOwed");
     }
 
     /// Any match that entered Claiming via the late cross-leg mirror window can
@@ -524,5 +725,40 @@ contract CrossChainGameInvariantTest is Test {
             bool localWins = (p1Wins && isP1) || (p2Wins && !isP1);
             assertFalse(localWins, "lateMirrorClaim must never hold a WinAll outcome");
         }
+    }
+
+    /// Even under live `setConfig` changes, every Locked/Claiming match must
+    /// satisfy `timeoutOpensAt >= claimWindowEnd + 2 * matchSkewMarginSecs[id]`.
+    function invariant_claimWindowEndAndTimeoutOrdering() public view {
+        uint256 n = handler.createdCount();
+        for (uint256 i = 0; i < n; i++) {
+            bytes32 id = keccak256(abi.encode("inv", i));
+            (CrossChainGame.Status status,,,,,,,,,,,, uint64 claimEnd,,,, uint64 timeoutOpens) = game.matches(id);
+            if (status == CrossChainGame.Status.Locked || status == CrossChainGame.Status.Claiming) {
+                uint32 matchSkew = game.matchSkewMarginSecs(id);
+                assertGe(
+                    uint256(timeoutOpens),
+                    uint256(claimEnd) + 2 * uint256(matchSkew),
+                    "timeoutOpensAt must stay >= claimWindowEnd + 2*matchSkew"
+                );
+            }
+        }
+    }
+
+    /// Adversarial timing & shortfall-seniority ghost assertions.
+    function invariant_noAdversarialTimingOrShortfallBypass() public view {
+        assertEq(
+            handler.ghost_lateNonLoseAllSettleSucceeded(), 0, "non-LoseAll settle() must NEVER succeed past D + 6*W"
+        );
+        assertEq(
+            handler.ghost_poolWithdrawBypassedShortfall(),
+            0,
+            "poolWithdraw must NEVER succeed while shortfalls are outstanding"
+        );
+        assertEq(
+            handler.ghost_nonOpLockStarvedShortfall(),
+            0,
+            "non-operator lockTranche must NEVER starve waiting claimShortfall claimants"
+        );
     }
 }

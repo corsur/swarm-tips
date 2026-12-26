@@ -14,6 +14,82 @@ export type CoordinationGame = {
   },
   "instructions": [
     {
+      "name": "acceptAuthority",
+      "discriminator": [
+        107,
+        86,
+        198,
+        91,
+        33,
+        12,
+        107,
+        160
+      ],
+      "accounts": [
+        {
+          "name": "globalConfig",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  103,
+                  108,
+                  111,
+                  98,
+                  97,
+                  108,
+                  95,
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "pendingAuthority",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  112,
+                  101,
+                  110,
+                  100,
+                  105,
+                  110,
+                  103,
+                  95,
+                  97,
+                  117,
+                  116,
+                  104,
+                  111,
+                  114,
+                  105,
+                  116,
+                  121
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "newAuthority",
+          "signer": true
+        }
+      ],
+      "args": []
+    },
+    {
       "name": "claimReward",
       "discriminator": [
         149,
@@ -105,6 +181,106 @@ export type CoordinationGame = {
           }
         }
       ]
+    },
+    {
+      "name": "claimXshortfall",
+      "discriminator": [
+        174,
+        193,
+        47,
+        77,
+        48,
+        221,
+        249,
+        80
+      ],
+      "accounts": [
+        {
+          "name": "pool",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "poolShortfall",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108,
+                  95,
+                  115,
+                  104,
+                  111,
+                  114,
+                  116,
+                  102,
+                  97,
+                  108,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "matchShortfall",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  109,
+                  97,
+                  116,
+                  99,
+                  104,
+                  95,
+                  115,
+                  104,
+                  111,
+                  114,
+                  116,
+                  102,
+                  97,
+                  108,
+                  108
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "match_shortfall.match_id",
+                "account": "xMatchShortfall"
+              }
+            ]
+          }
+        },
+        {
+          "name": "player",
+          "writable": true
+        }
+      ],
+      "args": []
     },
     {
       "name": "closeGame",
@@ -300,6 +476,77 @@ export type CoordinationGame = {
         },
         {
           "name": "player",
+          "writable": true
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "closeXmatchShortfall",
+      "discriminator": [
+        21,
+        121,
+        225,
+        205,
+        226,
+        29,
+        56,
+        135
+      ],
+      "accounts": [
+        {
+          "name": "matchShortfall",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  109,
+                  97,
+                  116,
+                  99,
+                  104,
+                  95,
+                  115,
+                  104,
+                  111,
+                  114,
+                  116,
+                  102,
+                  97,
+                  108,
+                  108
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "match_shortfall.match_id",
+                "account": "xMatchShortfall"
+              }
+            ]
+          }
+        },
+        {
+          "name": "pool",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "operator",
           "writable": true
         }
       ],
@@ -1363,7 +1610,53 @@ export type CoordinationGame = {
         },
         {
           "name": "authority",
+          "writable": true,
           "signer": true
+        },
+        {
+          "name": "tournamentFinalization",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  116,
+                  111,
+                  117,
+                  114,
+                  110,
+                  97,
+                  109,
+                  101,
+                  110,
+                  116,
+                  95,
+                  102,
+                  105,
+                  110,
+                  97,
+                  108,
+                  105,
+                  122,
+                  97,
+                  116,
+                  105,
+                  111,
+                  110
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "tournament.tournament_id",
+                "account": "tournament"
+              }
+            ]
+          }
+        },
+        {
+          "name": "systemProgram",
+          "address": "11111111111111111111111111111111"
         }
       ],
       "args": [
@@ -1377,6 +1670,183 @@ export type CoordinationGame = {
           }
         }
       ]
+    },
+    {
+      "name": "initXmatchShortfall",
+      "discriminator": [
+        190,
+        73,
+        221,
+        165,
+        207,
+        153,
+        140,
+        104
+      ],
+      "accounts": [
+        {
+          "name": "xmatch",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  109,
+                  97,
+                  116,
+                  99,
+                  104
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "xmatch.match_id",
+                "account": "xChainMatch"
+              }
+            ]
+          }
+        },
+        {
+          "name": "matchShortfall",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  109,
+                  97,
+                  116,
+                  99,
+                  104,
+                  95,
+                  115,
+                  104,
+                  111,
+                  114,
+                  116,
+                  102,
+                  97,
+                  108,
+                  108
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "xmatch.match_id",
+                "account": "xChainMatch"
+              }
+            ]
+          }
+        },
+        {
+          "name": "payer",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "systemProgram",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "initXpoolShortfall",
+      "discriminator": [
+        50,
+        133,
+        193,
+        184,
+        144,
+        216,
+        205,
+        92
+      ],
+      "accounts": [
+        {
+          "name": "pool",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "poolShortfall",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108,
+                  95,
+                  115,
+                  104,
+                  111,
+                  114,
+                  116,
+                  102,
+                  97,
+                  108,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "globalConfig",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  103,
+                  108,
+                  111,
+                  98,
+                  97,
+                  108,
+                  95,
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "authority",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "systemProgram",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": []
     },
     {
       "name": "initialize",
@@ -2113,7 +2583,36 @@ export type CoordinationGame = {
         },
         {
           "name": "cranker",
+          "writable": true,
           "signer": true
+        },
+        {
+          "name": "poolShortfall",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108,
+                  95,
+                  115,
+                  104,
+                  111,
+                  114,
+                  116,
+                  102,
+                  97,
+                  108,
+                  108
+                ]
+              }
+            ]
+          }
         }
       ],
       "args": [
@@ -2280,6 +2779,91 @@ export type CoordinationGame = {
               2
             ]
           }
+        }
+      ]
+    },
+    {
+      "name": "proposeAuthority",
+      "discriminator": [
+        20,
+        148,
+        236,
+        198,
+        76,
+        119,
+        99,
+        142
+      ],
+      "accounts": [
+        {
+          "name": "globalConfig",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  103,
+                  108,
+                  111,
+                  98,
+                  97,
+                  108,
+                  95,
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "pendingAuthority",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  112,
+                  101,
+                  110,
+                  100,
+                  105,
+                  110,
+                  103,
+                  95,
+                  97,
+                  117,
+                  116,
+                  104,
+                  111,
+                  114,
+                  105,
+                  116,
+                  121
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "authority",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "systemProgram",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "newAuthority",
+          "type": "pubkey"
         }
       ]
     },
@@ -3930,6 +4514,46 @@ export type CoordinationGame = {
         {
           "name": "authority",
           "signer": true
+        },
+        {
+          "name": "srcFinalization",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  116,
+                  111,
+                  117,
+                  114,
+                  110,
+                  97,
+                  109,
+                  101,
+                  110,
+                  116,
+                  95,
+                  102,
+                  105,
+                  110,
+                  97,
+                  108,
+                  105,
+                  122,
+                  97,
+                  116,
+                  105,
+                  111,
+                  110
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "src_tournament.tournament_id",
+                "account": "tournament"
+              }
+            ]
+          }
         }
       ],
       "args": []
@@ -3994,6 +4618,122 @@ export type CoordinationGame = {
         {
           "name": "newAuthority",
           "type": "pubkey"
+        }
+      ]
+    },
+    {
+      "name": "updateXpoolConfig",
+      "discriminator": [
+        44,
+        87,
+        186,
+        88,
+        78,
+        148,
+        198,
+        239
+      ],
+      "accounts": [
+        {
+          "name": "pool",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "globalConfig",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  103,
+                  108,
+                  111,
+                  98,
+                  97,
+                  108,
+                  95,
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "authority",
+          "signer": true
+        },
+        {
+          "name": "poolShortfall",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108,
+                  95,
+                  115,
+                  104,
+                  111,
+                  114,
+                  116,
+                  102,
+                  97,
+                  108,
+                  108
+                ]
+              }
+            ]
+          }
+        }
+      ],
+      "args": [
+        {
+          "name": "operator",
+          "type": "pubkey"
+        },
+        {
+          "name": "operatorSigner",
+          "type": {
+            "array": [
+              "u8",
+              20
+            ]
+          }
+        },
+        {
+          "name": "maxTrancheLamports",
+          "type": "u64"
+        },
+        {
+          "name": "maxClaimWindowSecs",
+          "type": "u32"
+        },
+        {
+          "name": "skewMarginSecs",
+          "type": "u32"
         }
       ]
     },
@@ -4132,6 +4872,33 @@ export type CoordinationGame = {
           "name": "operator",
           "writable": true,
           "signer": true
+        },
+        {
+          "name": "poolShortfall",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108,
+                  95,
+                  115,
+                  104,
+                  111,
+                  114,
+                  116,
+                  102,
+                  97,
+                  108,
+                  108
+                ]
+              }
+            ]
+          }
         }
       ],
       "args": [
@@ -4180,6 +4947,19 @@ export type CoordinationGame = {
         252,
         176,
         217
+      ]
+    },
+    {
+      "name": "pendingAuthority",
+      "discriminator": [
+        108,
+        91,
+        208,
+        174,
+        216,
+        189,
+        207,
+        93
       ]
     },
     {
@@ -4235,6 +5015,19 @@ export type CoordinationGame = {
       ]
     },
     {
+      "name": "tournamentFinalization",
+      "discriminator": [
+        36,
+        154,
+        45,
+        141,
+        90,
+        27,
+        244,
+        139
+      ]
+    },
+    {
       "name": "xChainMatch",
       "discriminator": [
         54,
@@ -4258,6 +5051,19 @@ export type CoordinationGame = {
         21,
         232,
         49
+      ]
+    },
+    {
+      "name": "xMatchShortfall",
+      "discriminator": [
+        103,
+        158,
+        70,
+        23,
+        238,
+        209,
+        196,
+        41
       ]
     },
     {
@@ -4285,9 +5091,48 @@ export type CoordinationGame = {
         166,
         27
       ]
+    },
+    {
+      "name": "xPoolShortfall",
+      "discriminator": [
+        236,
+        18,
+        125,
+        61,
+        107,
+        100,
+        7,
+        167
+      ]
     }
   ],
   "events": [
+    {
+      "name": "authorityProposed",
+      "discriminator": [
+        244,
+        117,
+        94,
+        112,
+        53,
+        151,
+        35,
+        89
+      ]
+    },
+    {
+      "name": "authorityTransferred",
+      "discriminator": [
+        245,
+        109,
+        179,
+        54,
+        135,
+        92,
+        22,
+        64
+      ]
+    },
     {
       "name": "configUpdated",
       "discriminator": [
@@ -4627,6 +5472,19 @@ export type CoordinationGame = {
       ]
     },
     {
+      "name": "xPoolConfigUpdated",
+      "discriminator": [
+        79,
+        8,
+        103,
+        121,
+        62,
+        79,
+        247,
+        102
+      ]
+    },
+    {
       "name": "xPoolDailyCapUpdated",
       "discriminator": [
         126,
@@ -4663,6 +5521,32 @@ export type CoordinationGame = {
         109,
         42,
         103
+      ]
+    },
+    {
+      "name": "xShortfallClaimed",
+      "discriminator": [
+        205,
+        5,
+        201,
+        221,
+        134,
+        236,
+        200,
+        11
+      ]
+    },
+    {
+      "name": "xShortfallRecorded",
+      "discriminator": [
+        43,
+        229,
+        149,
+        108,
+        142,
+        133,
+        140,
+        212
       ]
     },
     {
@@ -4904,9 +5788,61 @@ export type CoordinationGame = {
       "code": 6044,
       "name": "tournamentEndsInPast",
       "msg": "Tournament end_time must be in the future"
+    },
+    {
+      "code": 6045,
+      "name": "xShortfallOutstanding",
+      "msg": "Outstanding mirror-lock shortfall blocks pool withdrawal"
+    },
+    {
+      "code": 6046,
+      "name": "xNothingToClaim",
+      "msg": "No owed mirror-lock shortfall available to claim"
+    },
+    {
+      "code": 6047,
+      "name": "authorityTransferRequiresTwoStep",
+      "msg": "Authority transfer requires 2-step propose_authority + accept_authority"
+    },
+    {
+      "code": 6048,
+      "name": "invalidConfigSeparation",
+      "msg": "Key-separation or non-executable validation failed for protocol config"
     }
   ],
   "types": [
+    {
+      "name": "authorityProposed",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "currentAuthority",
+            "type": "pubkey"
+          },
+          {
+            "name": "pendingAuthority",
+            "type": "pubkey"
+          }
+        ]
+      }
+    },
+    {
+      "name": "authorityTransferred",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "oldAuthority",
+            "type": "pubkey"
+          },
+          {
+            "name": "newAuthority",
+            "type": "pubkey"
+          }
+        ]
+      }
+    },
     {
       "name": "certLegArg",
       "type": {
@@ -5599,6 +6535,22 @@ export type CoordinationGame = {
       }
     },
     {
+      "name": "pendingAuthority",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "pendingAuthority",
+            "type": "pubkey"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
       "name": "playerProfile",
       "type": {
         "kind": "struct",
@@ -5891,6 +6843,26 @@ export type CoordinationGame = {
           {
             "name": "endTime",
             "type": "i64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "tournamentFinalization",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "tournamentId",
+            "type": "u64"
+          },
+          {
+            "name": "finalizedAt",
+            "type": "i64"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
           }
         ]
       }
@@ -6293,6 +7265,39 @@ export type CoordinationGame = {
       }
     },
     {
+      "name": "xMatchShortfall",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "matchId",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "player",
+            "type": "pubkey"
+          },
+          {
+            "name": "pendingShortfallLamports",
+            "type": "u64"
+          },
+          {
+            "name": "owedShortfallLamports",
+            "type": "u64"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
       "name": "xMirrorLockClamped",
       "type": {
         "kind": "struct",
@@ -6363,6 +7368,39 @@ export type CoordinationGame = {
       }
     },
     {
+      "name": "xPoolConfigUpdated",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "operator",
+            "type": "pubkey"
+          },
+          {
+            "name": "operatorSigner",
+            "type": {
+              "array": [
+                "u8",
+                20
+              ]
+            }
+          },
+          {
+            "name": "maxTrancheLamports",
+            "type": "u64"
+          },
+          {
+            "name": "maxClaimWindowSecs",
+            "type": "u32"
+          },
+          {
+            "name": "skewMarginSecs",
+            "type": "u32"
+          }
+        ]
+      }
+    },
+    {
       "name": "xPoolDailyCapUpdated",
       "type": {
         "kind": "struct",
@@ -6415,12 +7453,82 @@ export type CoordinationGame = {
       }
     },
     {
+      "name": "xPoolShortfall",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "totalShortfallLamports",
+            "type": "u64"
+          },
+          {
+            "name": "totalPendingShortfallLamports",
+            "type": "u64"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
+          }
+        ]
+      }
+    },
+    {
       "name": "xPoolWithdrawn",
       "type": {
         "kind": "struct",
         "fields": [
           {
             "name": "amount",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "xShortfallClaimed",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "matchId",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "player",
+            "type": "pubkey"
+          },
+          {
+            "name": "amount",
+            "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "xShortfallRecorded",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "matchId",
+            "type": {
+              "array": [
+                "u8",
+                32
+              ]
+            }
+          },
+          {
+            "name": "player",
+            "type": "pubkey"
+          },
+          {
+            "name": "shortfallLamports",
             "type": "u64"
           }
         ]

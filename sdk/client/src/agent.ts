@@ -7,7 +7,7 @@ import {
 } from "./coordination-game/api.js";
 import { SwarmClientError } from "./errors.js";
 import { PLATFORM_CONSTANTS } from "./generated/platform-constants.js";
-import { HttpClient, type FetchLike } from "./http.js";
+import { HttpClient, resolveFetchImpl, type FetchLike } from "./http.js";
 import {
   InboxClient,
   type AckMessageResult,
@@ -133,11 +133,22 @@ import {
 import type { Verdict } from "./vow/types.js";
 import { verifyVow } from "./vow/verify.js";
 import {
+  X402_NETWORK_BASE_MAINNET,
+  X402_NETWORK_BASE_SEPOLIA,
+  X402_NETWORK_SOLANA_DEVNET,
+  X402_NETWORK_SOLANA_MAINNET,
+  X402_USDC_ASSETS,
+  getRequirementAmountMicroUsdc,
+  isX402EvmNetwork,
+  normalizeX402Network,
   parsePaymentRequiredHeader,
   selectX402Requirement,
   signX402Payment,
   type SignX402PaymentOptions,
   type SignedX402Payment,
+  type X402CanonicalNetwork,
+  type X402PaymentRequired,
+  type X402PaymentRequirement,
 } from "./x402/index.js";
 import {
   CodeModeClient,
@@ -187,6 +198,15 @@ export const MIN_SELF_PAID_SOLANA_BALANCE_LAMPORTS = 2_550_000;
 /** Minimum SOL balance (`50_000` lamports) required for standalone post-claim `submit_work` fee payment. */
 const MIN_POST_CLAIM_SUBMIT_SOLANA_BALANCE_LAMPORTS = 50_000;
 
+export interface X402ChallengePreview {
+  readonly paymentRequired: X402PaymentRequired;
+  readonly requirement: X402PaymentRequirement;
+  readonly amountMicroUsdc: bigint;
+  readonly network: X402CanonicalNetwork;
+  readonly asset: string;
+  readonly payTo: string;
+}
+
 export interface X402AutoPayOptions {
   /**
    * C9 Spend Cap in micro-USDC (`1 USDC = 1_000_000n`). Defaults to `agent.maxX402SpendMicroUsdc` (`0n`).
@@ -207,6 +227,11 @@ export interface X402AutoPayOptions {
   nowSecs?: number;
   /** Optional explicit Bearer token override for Shorts requests. */
   token?: string | null;
+  /**
+   * Optional confirmation callback invoked AFTER fetching & validating the live HTTP 402
+   * challenge and BEFORE signing it (`SDK-15`). Returning `false` aborts without signing.
+   */
+  onChallenge?: (preview: X402ChallengePreview) => Promise<boolean> | boolean;
 }
 
 export interface SwarmAgentOptions {
@@ -947,17 +972,7 @@ export class SwarmAgent {
     this.strictTaskPda = options.strictTaskPda ?? false;
     this.signer = options.signer;
 
-    const rawFetch = options.fetch ?? globalThis.fetch;
-    if (!rawFetch) {
-      throw new SwarmClientError({
-        code: "INVALID_ARGUMENT",
-        operation: "agent.constructor",
-        message: "A fetch implementation is required",
-      });
-    }
-    this.fetchImpl = options.fetch
-      ? (input, init) => options.fetch!(input, init)
-      : rawFetch.bind(globalThis);
+    this.fetchImpl = resolveFetchImpl(options.fetch, "agent.constructor");
 
     this.tokenManager = new WalletTokenManager({
       signer: options.signer,
@@ -1034,22 +1049,31 @@ export class SwarmAgent {
       parseChallenge: parsePaymentRequiredHeader,
       selectRequirement: selectX402Requirement,
       signPayment: (opts) => {
+        const operation = opts.operation ?? "x402.signPayment";
         const signer = opts.signer ?? self.signer;
         if (!signer) {
           return Promise.reject(
             new SwarmClientError({
               code: "AUTH_REQUIRED",
-              operation: opts.operation ?? "x402.signPayment",
+              operation,
               message: "A Solana or EVM signer is required to sign x402 payments",
             }),
           );
         }
+        let boundNetwork: X402CanonicalNetwork;
+        try {
+          boundNetwork = self.resolveBoundX402Network(opts.network, signer, operation);
+        } catch (err) {
+          return Promise.reject(err);
+        }
         return signX402Payment({
           ...opts,
+          network: boundNetwork,
           signer,
           maxAmountMicroUsdc: opts.maxAmountMicroUsdc ?? self.maxX402SpendMicroUsdc,
           solanaRpcUrl: opts.solanaRpcUrl ?? self.rpcUrl,
           fetch: opts.fetch ?? self.fetchImpl,
+          operation,
         });
       },
     };
@@ -1061,37 +1085,31 @@ export class SwarmAgent {
       create: (body) => self.shortsClient.create(body),
       createCrypto: (body, tokenOrOpts) => self.shortsClient.createCrypto(body, tokenOrOpts),
       async createCryptoAndPay(body, opts = {}) {
-        const initial = await self.shortsClient.createCrypto(body, {
-          ...(opts.token !== undefined ? { token: opts.token } : {}),
-        });
-        if (!initial.payment_required) {
-          return initial;
-        }
-        const challenge = initial.payment_required_parsed ?? initial.payment_required_header;
-        if (!challenge) {
-          throw new SwarmClientError({
-            code: "INVALID_RESPONSE",
-            operation: "shorts.createCryptoAndPay",
-            status: 402,
-            message: "HTTP 402 response from /shorts/create-crypto did not include a PAYMENT-REQUIRED header",
-          });
-        }
-        const signed = await self.x402.signPayment({
-          paymentRequired: challenge,
-          signer: opts.signer,
-          maxAmountMicroUsdc: opts.maxAmountMicroUsdc ?? self.maxX402SpendMicroUsdc,
-          network: opts.network,
-          solanaRpcUrl: opts.solanaRpcUrl,
-          recentBlockhash: opts.recentBlockhash,
-          nonce: opts.nonce,
-          nowSecs: opts.nowSecs,
+        return self.executePaid402Call<CreateShortCryptoResponse>({
           operation: "shorts.createCryptoAndPay",
+          opts,
+          invoke: async (paymentSignature) => {
+            const res = await self.shortsClient.createCrypto(body, {
+              ...(paymentSignature ? { paymentSignature } : {}),
+              ...(opts.token !== undefined ? { token: opts.token } : {}),
+            });
+            if (!res.payment_required) {
+              return { done: true, value: res };
+            }
+            const challenge = res.payment_required_parsed ?? res.payment_required_header;
+            if (!challenge) {
+              throw new SwarmClientError({
+                code: "INVALID_RESPONSE",
+                operation: "shorts.createCryptoAndPay",
+                status: 402,
+                retryable: false,
+                message:
+                  "HTTP 402 response from /shorts/create-crypto did not include a PAYMENT-REQUIRED header",
+              });
+            }
+            return { done: false, challenge, raw402Value: res };
+          },
         });
-        const settled = await self.shortsClient.createCrypto(body, {
-          paymentSignature: signed.paymentSignature,
-          ...(opts.token !== undefined ? { token: opts.token } : {}),
-        });
-        return { ...settled, payment_signed: signed };
       },
       getStatus: (sessionId) => self.shortsClient.getStatus(sessionId),
       getCampaignShorts: (campaignId, token) =>
@@ -1251,33 +1269,27 @@ export class SwarmAgent {
       prepaidDeposit: (req, paymentSignature) =>
         self.shillbotClient.prepaidDeposit(req, paymentSignature),
       async prepaidDepositAndPay(req = {}, opts = {}) {
-        try {
-          return await self.shillbotClient.prepaidDeposit(req);
-        } catch (err) {
-          if (
-            !(err instanceof SwarmClientError) ||
-            err.status !== 402 ||
-            !err.paymentRequired
-          ) {
-            throw err;
-          }
-          const signed = await self.x402.signPayment({
-            paymentRequired: err.paymentRequired,
-            signer: opts.signer,
-            maxAmountMicroUsdc: opts.maxAmountMicroUsdc ?? self.maxX402SpendMicroUsdc,
-            network: opts.network ?? req.network,
-            solanaRpcUrl: opts.solanaRpcUrl,
-            recentBlockhash: opts.recentBlockhash,
-            nonce: opts.nonce,
-            nowSecs: opts.nowSecs,
-            operation: "credits.prepaidDepositAndPay",
-          });
-          const receipt = await self.shillbotClient.prepaidDeposit(
-            req,
-            signed.paymentSignature,
-          );
-          return { ...receipt, payment_signed: signed };
-        }
+        return self.executePaid402Call<DepositReceipt>({
+          operation: "credits.prepaidDepositAndPay",
+          opts,
+          requestedNetwork: req.network,
+          invoke: async (paymentSignature) => {
+            try {
+              const receipt = await self.shillbotClient.prepaidDeposit(req, paymentSignature);
+              return { done: true, value: receipt };
+            } catch (err) {
+              if (
+                !paymentSignature &&
+                err instanceof SwarmClientError &&
+                err.status === 402 &&
+                err.paymentRequired
+              ) {
+                return { done: false, challenge: err.paymentRequired };
+              }
+              throw err;
+            }
+          },
+        });
       },
     };
 
@@ -1455,116 +1467,50 @@ export class SwarmAgent {
       externalFetch: (req, paymentSignature) =>
         self.codeModeClient.externalFetch(req, paymentSignature),
       async externalFetchAndPay(req, opts = {}) {
-        try {
-          return await self.codeModeClient.externalFetch(req);
-        } catch (err) {
-          if (
-            !(err instanceof SwarmClientError) ||
-            err.status !== 402 ||
-            !err.paymentRequired
-          ) {
-            throw err;
-          }
-          const signed = await self.x402.signPayment({
-            paymentRequired: err.paymentRequired,
-            signer: opts.signer,
-            maxAmountMicroUsdc: opts.maxAmountMicroUsdc ?? self.maxX402SpendMicroUsdc,
-            network: opts.network,
-            solanaRpcUrl: opts.solanaRpcUrl,
-            recentBlockhash: opts.recentBlockhash,
-            nonce: opts.nonce,
-            nowSecs: opts.nowSecs,
-            operation: "codemode.externalFetchAndPay",
-          });
-          try {
-            const res = await self.codeModeClient.externalFetch(req, signed.paymentSignature);
-            return { ...res, payment_signed: signed };
-          } catch (postSignErr) {
-            if (postSignErr && typeof postSignErr === "object" && Object.isExtensible(postSignErr)) {
-              try {
-                (
-                  postSignErr as {
-                    payment_signed?: { amountMicroUsdc?: bigint | number };
-                  }
-                ).payment_signed = signed;
-                throw postSignErr;
-              } catch (attachErr) {
-                if (attachErr === postSignErr) throw postSignErr;
+        return self.executePaid402Call<CodeExternalFetchResponse>({
+          operation: "codemode.externalFetchAndPay",
+          opts,
+          invoke: async (paymentSignature) => {
+            try {
+              const res = await self.codeModeClient.externalFetch(req, paymentSignature);
+              return { done: true, value: res };
+            } catch (err) {
+              if (
+                !paymentSignature &&
+                err instanceof SwarmClientError &&
+                err.status === 402 &&
+                err.paymentRequired
+              ) {
+                return { done: false, challenge: err.paymentRequired };
               }
+              throw err;
             }
-            const wrapped = new SwarmClientError({
-              code: postSignErr instanceof SwarmClientError ? postSignErr.code : "NETWORK_ERROR",
-              operation: "codemode.externalFetchAndPay",
-              message:
-                postSignErr instanceof Error
-                  ? postSignErr.message
-                  : typeof postSignErr === "string"
-                    ? postSignErr
-                    : "Post-sign externalFetch failed",
-              status: postSignErr instanceof SwarmClientError ? postSignErr.status : undefined,
-              cause: postSignErr,
-            }) as SwarmClientError & { payment_signed?: { amountMicroUsdc?: bigint | number } };
-            wrapped.payment_signed = signed;
-            throw wrapped;
-          }
-        }
+          },
+        });
       },
       mcpCall: (req, paymentSignature) =>
         self.codeModeClient.mcpCall(req, paymentSignature),
       async mcpCallAndPay(req, opts = {}) {
-        try {
-          return await self.codeModeClient.mcpCall(req);
-        } catch (err) {
-          if (
-            !(err instanceof SwarmClientError) ||
-            err.status !== 402 ||
-            !err.paymentRequired
-          ) {
-            throw err;
-          }
-          const signed = await self.x402.signPayment({
-            paymentRequired: err.paymentRequired,
-            signer: opts.signer,
-            maxAmountMicroUsdc: opts.maxAmountMicroUsdc ?? self.maxX402SpendMicroUsdc,
-            network: opts.network,
-            solanaRpcUrl: opts.solanaRpcUrl,
-            recentBlockhash: opts.recentBlockhash,
-            nonce: opts.nonce,
-            nowSecs: opts.nowSecs,
-            operation: "codemode.mcpCallAndPay",
-          });
-          try {
-            const res = await self.codeModeClient.mcpCall(req, signed.paymentSignature);
-            return { ...res, payment_signed: signed };
-          } catch (postSignErr) {
-            if (postSignErr && typeof postSignErr === "object" && Object.isExtensible(postSignErr)) {
-              try {
-                (
-                  postSignErr as {
-                    payment_signed?: { amountMicroUsdc?: bigint | number };
-                  }
-                ).payment_signed = signed;
-                throw postSignErr;
-              } catch (attachErr) {
-                if (attachErr === postSignErr) throw postSignErr;
+        return self.executePaid402Call<CodeMcpCallResponse>({
+          operation: "codemode.mcpCallAndPay",
+          opts,
+          invoke: async (paymentSignature) => {
+            try {
+              const res = await self.codeModeClient.mcpCall(req, paymentSignature);
+              return { done: true, value: res };
+            } catch (err) {
+              if (
+                !paymentSignature &&
+                err instanceof SwarmClientError &&
+                err.status === 402 &&
+                err.paymentRequired
+              ) {
+                return { done: false, challenge: err.paymentRequired };
               }
+              throw err;
             }
-            const wrapped = new SwarmClientError({
-              code: postSignErr instanceof SwarmClientError ? postSignErr.code : "NETWORK_ERROR",
-              operation: "codemode.mcpCallAndPay",
-              message:
-                postSignErr instanceof Error
-                  ? postSignErr.message
-                  : typeof postSignErr === "string"
-                    ? postSignErr
-                    : "Post-sign mcpCall failed",
-              status: postSignErr instanceof SwarmClientError ? postSignErr.status : undefined,
-              cause: postSignErr,
-            }) as SwarmClientError & { payment_signed?: { amountMicroUsdc?: bigint | number } };
-            wrapped.payment_signed = signed;
-            throw wrapped;
-          }
-        }
+          },
+        });
       },
       listMcpVendors: () => self.shillbotClient.listMcpVendors(),
       registerMcpVendor: (req, opts) => self.shillbotClient.registerMcpVendor(req, opts),
@@ -1634,6 +1580,218 @@ export class SwarmAgent {
           opts,
         ),
     };
+  }
+
+  /**
+   * Resolve the single canonical CAIP-2 x402 network bound to `this.network` (`SDK-2`).
+   * Rejects any cross-boundary override (e.g. Base/Solana Mainnet on a `devnet` agent or vice versa).
+   */
+  private resolveBoundX402Network(
+    requestedNetwork: string | undefined,
+    signer: SwarmSigner,
+    operation: string,
+  ): X402CanonicalNetwork {
+    const allowed: readonly X402CanonicalNetwork[] =
+      this.network === "devnet"
+        ? [X402_NETWORK_BASE_SEPOLIA, X402_NETWORK_SOLANA_DEVNET]
+        : [X402_NETWORK_BASE_MAINNET, X402_NETWORK_SOLANA_MAINNET];
+
+    if (requestedNetwork !== undefined && requestedNetwork.trim() !== "") {
+      const rawLower = requestedNetwork.trim().toLowerCase();
+      if (rawLower === "evm") {
+        return this.network === "devnet"
+          ? X402_NETWORK_BASE_SEPOLIA
+          : X402_NETWORK_BASE_MAINNET;
+      }
+      if (rawLower === "svm") {
+        return this.network === "devnet"
+          ? X402_NETWORK_SOLANA_DEVNET
+          : X402_NETWORK_SOLANA_MAINNET;
+      }
+      const normalized = normalizeX402Network(requestedNetwork);
+      if (!allowed.includes(normalized as X402CanonicalNetwork)) {
+        throw new SwarmClientError({
+          code: "TRANSACTION_MISMATCH",
+          operation,
+          message: `Requested x402 network "${requestedNetwork}" (${normalized}) violates SwarmAgent network boundary "${this.network}" (allowed: ${allowed.join(", ")})`,
+        });
+      }
+      return normalized as X402CanonicalNetwork;
+    }
+
+    if (signer.chain === "evm") {
+      return this.network === "devnet"
+        ? X402_NETWORK_BASE_SEPOLIA
+        : X402_NETWORK_BASE_MAINNET;
+    }
+    return this.network === "devnet"
+      ? X402_NETWORK_SOLANA_DEVNET
+      : X402_NETWORK_SOLANA_MAINNET;
+  }
+
+  /**
+   * Wrap any post-sign transport, HTTP, or JSON parse failure as strictly non-retryable
+   * while always attaching `payment_signed` so spend accounting never drops signed payments (`SDK-9`).
+   */
+  private wrapPostSign402Error(
+    postSignErr: unknown,
+    signed: SignedX402Payment,
+    operation: string,
+  ): SwarmClientError & { payment_signed: SignedX402Payment } {
+    const sce = postSignErr instanceof SwarmClientError ? postSignErr : undefined;
+    const wrapped = new SwarmClientError({
+      code: sce?.code ?? "NETWORK_ERROR",
+      operation,
+      message:
+        postSignErr instanceof Error
+          ? postSignErr.message
+          : typeof postSignErr === "string"
+            ? postSignErr
+            : `Post-sign ${operation} failed`,
+      retryable: false,
+      ...(sce?.status !== undefined ? { status: sce.status } : {}),
+      ...(sce?.errorCode ? { errorCode: sce.errorCode } : {}),
+      ...(sce?.retryAfterSecs !== undefined ? { retryAfterSecs: sce.retryAfterSecs } : {}),
+      ...(sce?.recovery ? { recovery: sce.recovery } : {}),
+      ...(sce?.requestId ? { requestId: sce.requestId } : {}),
+      ...(sce?.paymentRequired ? { paymentRequired: sce.paymentRequired } : {}),
+      cause: postSignErr,
+    }) as SwarmClientError & { payment_signed: SignedX402Payment };
+    wrapped.payment_signed = signed;
+    return wrapped;
+  }
+
+  /**
+   * Single unified x402 paid-402 executor governing `codemode.{externalFetchAndPay,mcpCallAndPay}`,
+   * `shorts.createCryptoAndPay`, and `credits.prepaidDepositAndPay` (`SDK-2`, `SDK-9`, `SDK-15`).
+   */
+  private async executePaid402Call<T extends object>(params: {
+    operation: string;
+    opts?: X402AutoPayOptions;
+    requestedNetwork?: string;
+    invoke: (
+      paymentSignature?: string,
+    ) => Promise<
+      | { done: true; value: T }
+      | { done: false; challenge: string | X402PaymentRequired; raw402Value?: T }
+    >;
+  }): Promise<T & { payment_signed?: SignedX402Payment }> {
+    const { operation, invoke } = params;
+    const opts = params.opts ?? {};
+
+    const first = await invoke(undefined);
+    if (first.done) {
+      return first.value;
+    }
+
+    const signer = opts.signer ?? this.signer;
+    if (!signer) {
+      throw new SwarmClientError({
+        code: "AUTH_REQUIRED",
+        operation,
+        message: "A Solana or EVM signer is required to sign x402 payments",
+      });
+    }
+
+    const boundNetwork = this.resolveBoundX402Network(
+      opts.network ?? params.requestedNetwork,
+      signer,
+      operation,
+    );
+    const parsedChallenge =
+      typeof first.challenge === "string"
+        ? parsePaymentRequiredHeader(first.challenge, operation)
+        : first.challenge;
+    const requirement = selectX402Requirement(
+      parsedChallenge,
+      { network: boundNetwork, scheme: "exact" },
+      operation,
+    );
+
+    const cap = opts.maxAmountMicroUsdc ?? this.maxX402SpendMicroUsdc;
+    if (typeof cap !== "bigint" || cap < 0n) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation,
+        message: "maxAmountMicroUsdc must be a non-negative bigint",
+      });
+    }
+    const amountMicroUsdc = getRequirementAmountMicroUsdc(requirement, operation);
+    if (amountMicroUsdc > cap) {
+      const reqUsdc = (Number(amountMicroUsdc) / 1_000_000).toFixed(6);
+      const capUsdc = (Number(cap) / 1_000_000).toFixed(6);
+      throw new SwarmClientError({
+        code: "SPEND_CAP_EXCEEDED",
+        operation,
+        message:
+          cap === 0n
+            ? `x402 payment requires ${amountMicroUsdc} micro-USDC ($${reqUsdc}), but maxAmountMicroUsdc is 0 (default fail-closed C9 spend cap — pass an explicit maxAmountMicroUsdc cap to authorize spend)`
+            : `x402 payment requires ${amountMicroUsdc} micro-USDC ($${reqUsdc}), exceeding maxAmountMicroUsdc cap ${cap} ($${capUsdc})`,
+      });
+    }
+
+    const canonicalAsset = X402_USDC_ASSETS[boundNetwork];
+    const assetMatches = isX402EvmNetwork(boundNetwork)
+      ? requirement.asset.toLowerCase() === canonicalAsset.toLowerCase()
+      : requirement.asset === canonicalAsset;
+    if (!assetMatches) {
+      throw new SwarmClientError({
+        code: "TRANSACTION_MISMATCH",
+        operation,
+        message: `Refusing to sign x402 payment for non-canonical asset "${requirement.asset}" on ${boundNetwork} (expected ${canonicalAsset})`,
+      });
+    }
+
+    if (opts.onChallenge) {
+      const approved = await opts.onChallenge({
+        paymentRequired: parsedChallenge,
+        requirement,
+        amountMicroUsdc,
+        network: boundNetwork,
+        asset: requirement.asset,
+        payTo: requirement.payTo,
+      });
+      if (!approved) {
+        throw new SwarmClientError({
+          code: "INVALID_ARGUMENT",
+          operation,
+          errorCode: "payment_cancelled",
+          retryable: false,
+          message: "x402 payment cancelled before signing",
+        });
+      }
+    }
+
+    const signed = await this.x402.signPayment({
+      paymentRequired: parsedChallenge,
+      signer,
+      maxAmountMicroUsdc: cap,
+      network: boundNetwork,
+      solanaRpcUrl: opts.solanaRpcUrl,
+      recentBlockhash: opts.recentBlockhash,
+      nonce: opts.nonce,
+      nowSecs: opts.nowSecs,
+      operation,
+    });
+
+    try {
+      const second = await invoke(signed.paymentSignature);
+      if (second.done) {
+        return { ...second.value, payment_signed: signed };
+      }
+      if (second.raw402Value !== undefined) {
+        return { ...second.raw402Value, payment_signed: signed };
+      }
+      throw new SwarmClientError({
+        code: "HTTP_ERROR",
+        operation,
+        status: 402,
+        retryable: false,
+        message: `Server returned HTTP 402 after signed x402 payment on ${operation}`,
+      });
+    } catch (postSignErr) {
+      throw this.wrapPostSign402Error(postSignErr, signed, operation);
+    }
   }
 
   /** Legacy standalone onboard endpoint (retired in favor of zero-extraction atomic onboarding inside verify/build-verify). */
@@ -2251,6 +2409,7 @@ export class SwarmAgent {
         : evmExp?.taskId;
     const validated = validatePreparedEvmCall(prepared.evm_call, {
       action,
+      network: this.network,
       chain: opts.chain,
       maxValueWei: action === "create" ? this.maxEscrowSpendWei : 0n,
       ...(inferredTaskId !== undefined ? { taskId: inferredTaskId } : {}),

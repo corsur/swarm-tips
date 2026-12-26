@@ -156,6 +156,8 @@ def check_schema_v2(input_value: Any) -> Optional[str]:
             return "schema_invalid:statement_commitment"
         if a.get("artifact_hash") is not None:
             return "schema_invalid:artifact_hash"
+        if a.get("attester") is not None:
+            return "schema_invalid:attester"
 
     if not _is_decimal_u64(a.get("composite_score")):
         return "schema_invalid:composite_score"

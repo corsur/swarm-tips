@@ -1059,7 +1059,10 @@ fn build_router(
             )
             .route(
                 "/internal/webhooks/delivery-result",
-                inbox_http::delivery_result_handler(Arc::clone(&inbox_http_state)),
+                inbox_http::delivery_result_handler(
+                    Arc::clone(&inbox_http_state),
+                    internal_api_key.clone(),
+                ),
             )
             // Accord v2: service-to-service passive matchmaker & sealed sub-lemma buyer delivery.
             .route(

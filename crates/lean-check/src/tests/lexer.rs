@@ -772,3 +772,105 @@ fn s05_p1_01_guillemet_lambda_and_trailing_bang_ident_cannot_bypass_command_guar
         );
     }
 }
+
+#[test]
+fn lean7_bracket_aware_forbidden_attributes_caught_across_statements_specs_and_proofs() {
+    use crate::lexer::{FORBIDDEN_META_ESCAPE_TOKENS, PROOF_FORBIDDEN, STATEMENT_FORBIDDEN};
+
+    let payloads = [
+        ("@[simp, linter]\ndef bad : Nat := 0\ndef statementProp : Prop := True", "@[linter"),
+        ("@[simp, builtin_linter]\ndef bad : Nat := 0\ndef statementProp : Prop := True", "@[builtin_linter"),
+        ("@[simp, widget_module]\ndef bad : Nat := 0\ndef statementProp : Prop := True", "@[widget_module"),
+        ("@[simp, rpc_export]\ndef bad : Nat := 0\ndef statementProp : Prop := True", "@[rpc_export"),
+        ("@[simp, init]\ndef bad : Nat := 0\ndef statementProp : Prop := True", "@[init"),
+        ("@[simp,\n  linter]\ndef bad : Nat := 0\ndef statementProp : Prop := True", "@[linter"),
+        ("@[simp, /- inline comment -/ init]\ndef bad : Nat := 0\ndef statementProp : Prop := True", "@[init"),
+        ("@[simp,\n  -- line comment\n  /- block -/\n  rpc_export]\ndef bad : Nat := 0\ndef statementProp : Prop := True", "@[rpc_export"),
+    ];
+
+    for (src, expected_tok) in payloads {
+        assert_eq!(
+            forbidden_token(src, STATEMENT_FORBIDDEN),
+            Some(expected_tok),
+            "STATEMENT_FORBIDDEN must catch `{src}`"
+        );
+        assert_eq!(
+            forbidden_token(src, FORBIDDEN_META_ESCAPE_TOKENS),
+            Some(expected_tok),
+            "FORBIDDEN_META_ESCAPE_TOKENS must catch `{src}`"
+        );
+        assert_eq!(
+            forbidden_token(src, PROOF_FORBIDDEN),
+            Some(expected_tok),
+            "PROOF_FORBIDDEN must catch `{src}`"
+        );
+        assert!(
+            forbidden_token(src, PROOF_FORBIDDEN_TWO_STAGE).is_some(),
+            "PROOF_FORBIDDEN_TWO_STAGE must catch `{src}`"
+        );
+        // Also verify precheck_two_stage rejects both as statement and as proof:
+        let stmt_req = req(
+            src,
+            "theorem proof : statementProp := trivial",
+            CheckMode::SelfContained,
+        );
+        assert!(
+            matches!(
+                precheck_two_stage(&stmt_req),
+                TwoStagePreCheck::StatementRejected { .. }
+            ),
+            "precheck_two_stage must reject statement `{src}`"
+        );
+        let proof_src = format!("{src}\ntheorem proof : statementProp := trivial");
+        let proof_req = req(
+            "def statementProp : Prop := True",
+            &proof_src,
+            CheckMode::SelfContained,
+        );
+        assert!(
+            matches!(
+                precheck_two_stage(&proof_req),
+                TwoStagePreCheck::Fail { .. }
+            ),
+            "precheck_two_stage must reject proof `{proof_src}`"
+        );
+    }
+
+    // Benign identifiers outside `@[...]` brackets (e.g., `linter_count`, `let init := 0`)
+    // must NOT false-positive.
+    let benign_stmt = "def linter_count : Nat := 1\ndef statementProp : Prop := linter_count = 1";
+    assert_eq!(forbidden_token(benign_stmt, STATEMENT_FORBIDDEN), None);
+    let benign_proof = "def helper : Nat := let init := 0 in let linter := 1 in init + linter\ntheorem proof : statementProp := rfl";
+    assert_eq!(
+        forbidden_token(benign_proof, PROOF_FORBIDDEN_TWO_STAGE),
+        None
+    );
+}
+
+#[test]
+fn lean1_validate_and_compose_target_statement_returns_parsed_proof_limits() {
+    let stmt = "-- swarm:max_proof_lines=42\n-- swarm:max_proof_bytes=2048\ndef statementProp : Prop := True\n";
+    let plan = crate::validate_and_compose_target_statement(
+        stmt,
+        "statementProp",
+        CheckMode::SelfContained,
+        &[],
+    )
+    .expect("valid statement with proof limits");
+    assert_eq!(plan.proof_limits.max_proof_lines, Some(42));
+    assert_eq!(plan.proof_limits.max_proof_bytes, Some(2048));
+    assert_eq!(
+        plan.proof_limits.max_line_width,
+        Some(crate::DEFAULT_COMPRESSION_MAX_LINE_WIDTH)
+    );
+    assert!(!plan.proof_limits.is_empty());
+
+    let plain = crate::validate_and_compose_target_statement(
+        "def statementProp : Prop := True\n",
+        "statementProp",
+        CheckMode::SelfContained,
+        &[],
+    )
+    .expect("valid statement without limits");
+    assert!(plain.proof_limits.is_empty());
+}

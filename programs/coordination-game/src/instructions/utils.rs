@@ -156,6 +156,52 @@ pub fn transfer_lamports_or_fallback(
     }
 }
 
+/// Upper bound on `remaining_accounts` inspected when resolving verified
+/// `[global_config, treasury]` fallback accounts (Anchor Rule 2).
+const MAX_FALLBACK_SCAN_ACCOUNTS: usize = 6;
+
+/// Credit `lamports` from PDA `from` to `primary_to`, or fall back to the
+/// protocol `treasury` verified via `[global_config, treasury]` in
+/// `remaining_accounts` when `primary_to` is executable or intrinsically
+/// uncreditable (`CHAIN-6` / `F-P0-03`).
+///
+/// Anti-grief guarantee: when `primary_to` IS creditable, it MUST be writable
+/// (`primary_to.is_writable`); a permissionless cranker cannot strip the write
+/// lock on an honest EOA to divert its refund to `treasury`.
+pub fn credit_or_fallback_to_treasury(
+    from: &AccountInfo,
+    primary_to: &AccountInfo,
+    remaining_accounts: &[AccountInfo],
+    lamports: u64,
+    zero_byte_rent_floor: u64,
+) -> Result<()> {
+    if lamports == 0 {
+        return Ok(());
+    }
+    if !is_intrinsically_uncreditable(primary_to, lamports, zero_byte_rent_floor) {
+        require!(primary_to.is_writable, CoordinationError::InvalidGameState);
+        return transfer_lamports(from, primary_to, lamports);
+    }
+    let (expected_global, _) = Pubkey::find_program_address(&[b"global_config"], &crate::ID);
+    let mut global_opt: Option<crate::state::GlobalConfig> = None;
+    for info in remaining_accounts.iter().take(MAX_FALLBACK_SCAN_ACCOUNTS) {
+        if info.owner == &crate::ID && info.key() == expected_global {
+            let parsed =
+                crate::state::GlobalConfig::try_deserialize(&mut &info.try_borrow_data()?[..])
+                    .map_err(|_| error!(CoordinationError::InvalidTreasury))?;
+            global_opt = Some(parsed);
+            break;
+        }
+    }
+    let global = global_opt.ok_or_else(|| error!(CoordinationError::InvalidTreasury))?;
+    let treasury_info = remaining_accounts
+        .iter()
+        .take(MAX_FALLBACK_SCAN_ACCOUNTS)
+        .find(|info| info.key() == global.treasury && info.is_writable && !info.executable)
+        .ok_or_else(|| error!(CoordinationError::InvalidTreasury))?;
+    transfer_lamports(from, treasury_info, lamports)
+}
+
 /// Safely closes a program-owned PDA, transferring 100% of its lamports to `dest`,
 /// zeroing data in a scoped borrow (Q1 rule), reassigning to System, and resizing to 0.
 pub fn close_pda(from: &AccountInfo, dest: &AccountInfo) -> Result<()> {
@@ -597,8 +643,41 @@ mod tests {
 
         // 1. Executable P1 wins 2S while executable P2 receives 0 -> P1's 2S redirects to treasury,
         //    P2 (0 payout) is skipped cleanly, total lamports strictly conserved.
-        let mut game_l = 102_000_000u64;
-        let mut game_d = vec![0u8; 64];
+        //    Use Solana-layout-aligned backing for `game_ai` because `close_pda` calls
+        //    `AccountInfo::resize(0)` which reads `*(key - 4)` and writes `*(data - 8)`.
+        #[repr(C, align(8))]
+        struct ResizableAccountBacking {
+            _pad: u32,
+            original_data_len: u32,
+            key: Pubkey,
+            owner: Pubkey,
+            lamports: u64,
+            data_len_prefix: u64,
+            data: [u8; 64],
+        }
+        assert_eq!(
+            std::mem::offset_of!(ResizableAccountBacking, key).checked_sub(std::mem::offset_of!(
+                ResizableAccountBacking,
+                original_data_len
+            )),
+            Some(4)
+        );
+        assert_eq!(
+            std::mem::offset_of!(ResizableAccountBacking, data).checked_sub(std::mem::offset_of!(
+                ResizableAccountBacking,
+                data_len_prefix
+            )),
+            Some(8)
+        );
+        let mut game_backing = ResizableAccountBacking {
+            _pad: 0,
+            original_data_len: 64,
+            key: game_key,
+            owner: prog_owner,
+            lamports: 102_000_000u64,
+            data_len_prefix: 64,
+            data: [0u8; 64],
+        };
         let mut p1_l = 1_141_440u64;
         let mut p1_d = vec![1u8; 36];
         let mut p2_l = 1_141_440u64;
@@ -609,12 +688,12 @@ mod tests {
         let mut tn_d = vec![0u8; 64];
 
         let game_ai = AccountInfo::new(
-            &game_key,
+            &game_backing.key,
             false,
             true,
-            &mut game_l,
-            &mut game_d,
-            &prog_owner,
+            &mut game_backing.lamports,
+            &mut game_backing.data[..],
+            &game_backing.owner,
             false,
             0,
         );

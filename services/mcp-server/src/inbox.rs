@@ -158,6 +158,8 @@ const TOPICS_COLLECTION: &str = "topics";
 const TOPIC_POSTS_SUBCOLLECTION: &str = "posts";
 /// Webhook push registrations: `inbox_webhooks/{caip10}`. Durable — no TTL.
 const INBOX_WEBHOOKS_COLLECTION: &str = "inbox_webhooks";
+/// Transactional per-host webhook index: `inbox_webhook_hosts/host:{host}` (`MCP-14`).
+const INBOX_WEBHOOK_HOSTS_COLLECTION: &str = "inbox_webhook_hosts";
 
 /// The durable delivery workflow (coordination-app/infra/workflows/
 /// agent-webhook-delivery.yaml). mcp-server only STARTS executions; retries,
@@ -314,6 +316,12 @@ pub struct ThreadMetaDoc {
     /// Owner reported this thread (griefing hygiene signal for review).
     #[serde(default)]
     pub reported: bool,
+    /// Sticky quarantine flag set on the first `intent == "bug_report"` message
+    /// landing in this thread (`GAME-8`). Never cleared by subsequent non-bug_report
+    /// messages so downstream auto-responders (`telegram-bridge`) and inbox queries
+    /// can always detect quarantined threads even on follow-ups without `intent`.
+    #[serde(default)]
+    pub bug_report_quarantined: bool,
     #[serde(default)]
     pub last_msg_at: Option<FirestoreTimestamp>,
     #[serde(default)]
@@ -979,16 +987,63 @@ pub fn validate_bug_report_send(
     Ok(())
 }
 
+/// Transactional per-host active webhook roster (`inbox_webhook_hosts/host:{host}`)
+/// preventing concurrent `register_webhook` TOCTOU races past `MAX_WEBHOOKS_PER_HOST` (`MCP-14`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct WebhookHostIndexDoc {
+    host: String,
+    #[serde(default)]
+    wallets: Vec<String>,
+    updated_at: FirestoreTimestamp,
+}
+
+fn webhook_host_doc_id(host: &str) -> String {
+    format!("host:{}", host.trim().to_ascii_lowercase())
+}
+
+/// Returns `true` iff a registered webhook's `events` filter subscribes to `event_name` (`MCP-14`).
+///
+/// - An empty `events` list (default registration) subscribes to ALL events.
+/// - `"*"` subscribes to ALL events.
+/// - Direct inbox message aliases (`"inbox_message"`, `"inbox.message"`, `"message.received"`)
+///   match each other case-insensitively.
+pub fn webhook_accepts_event(subscribed_events: &[String], event_name: &str) -> bool {
+    if subscribed_events.is_empty() {
+        return true;
+    }
+    let target = event_name.trim().to_ascii_lowercase();
+    let is_inbox_alias =
+        |ev: &str| matches!(ev, "inbox_message" | "inbox.message" | "message.received");
+    let target_is_inbox = is_inbox_alias(&target);
+    subscribed_events.iter().any(|raw| {
+        let ev = raw.trim().to_ascii_lowercase();
+        ev == "*" || ev == target || (target_is_inbox && is_inbox_alias(&ev))
+    })
+}
+
 /// By default (`bug_report_responder_enabled == false`), `bug_report` disclosures
 /// are quarantined in the support mailbox and NOT forwarded to the general Q&A
 /// auto-responder (preventing prompt-injection or 0-day echo leaks). Setting
 /// `BUG_REPORT_RESPONDER_ENABLED=true` enables forwarding when an isolated
 /// autonomous bug-triage/fix agent is attached.
+#[cfg(test)]
 pub fn should_notify_support_responder(
     intent: Option<&str>,
     bug_report_responder_enabled: bool,
 ) -> bool {
-    intent != Some("bug_report") || bug_report_responder_enabled
+    should_notify_support_responder_for_thread(intent, false, bug_report_responder_enabled)
+}
+
+/// Thread-aware support-responder quarantine gate (`GAME-8`): blocks forwarding
+/// whenever EITHER this message carries `intent == Some("bug_report")` OR the
+/// thread already has sticky `bug_report_quarantined == true` (unless
+/// `bug_report_responder_enabled == true`).
+pub fn should_notify_support_responder_for_thread(
+    intent: Option<&str>,
+    thread_bug_report_quarantined: bool,
+    bug_report_responder_enabled: bool,
+) -> bool {
+    (intent != Some("bug_report") && !thread_bug_report_quarantined) || bug_report_responder_enabled
 }
 
 /// v1 topic gate: only the two seeded topics exist; anything else is
@@ -3680,7 +3735,10 @@ impl Inbox {
             .await
             .context("write message doc")?;
 
-        // 3. Thread meta (masked so `muted`/`reported` are never touched; sliding 30d TTL per P1-10).
+        // 3. Thread meta (masked so `muted`/`reported` and sticky `bug_report_quarantined`
+        //    are never cleared by non-bug_report messages; sliding 30d TTL per P1-10, `GAME-8`).
+        let already_quarantined = thread.as_ref().is_some_and(|t| t.bug_report_quarantined);
+        let thread_quarantined = already_quarantined || is_bug_report;
         let thread_expires_at = now
             .checked_add_signed(chrono::Duration::days(limits::THREAD_TTL_DAYS))
             .context("thread expiry overflow")?;
@@ -3689,13 +3747,25 @@ impl Inbox {
             message_count: thread_count.saturating_add(1),
             muted: false,
             reported: false,
+            bug_report_quarantined: thread_quarantined,
             last_msg_at: Some(FirestoreTimestamp(now)),
             expires_at: Some(FirestoreTimestamp(thread_expires_at)),
+        };
+        let thread_fields: &[&str] = if is_bug_report {
+            &[
+                "thread_id",
+                "message_count",
+                "bug_report_quarantined",
+                "last_msg_at",
+                "expires_at",
+            ]
+        } else {
+            &["thread_id", "message_count", "last_msg_at", "expires_at"]
         };
         self.db
             .fluent()
             .update()
-            .fields(["thread_id", "message_count", "last_msg_at", "expires_at"])
+            .fields(thread_fields.iter().copied())
             .in_col(INBOX_THREADS_SUBCOLLECTION)
             .document_id(&thread_id)
             .parent(&parent)
@@ -3754,6 +3824,7 @@ impl Inbox {
             &msg_id,
             &req.body,
             intent.as_deref(),
+            thread_quarantined,
             req.tier,
             req.ip_cluster.as_deref(),
         )
@@ -3967,6 +4038,14 @@ impl Inbox {
         if !webhook.verified || webhook.disabled_at.is_some() {
             return;
         }
+        if !webhook_accepts_event(&webhook.events, "inbox_message") {
+            tracing::debug!(
+                wallet = %to,
+                event = "inbox_message",
+                "webhook skipped: event not in webhook.events filter"
+            );
+            return;
+        }
         let Some(workflows) = &self.workflows else {
             tracing::warn!(wallet = %to, "webhook registered but workflow trigger unavailable — delivery skipped (agent falls back to polling)");
             return;
@@ -4038,6 +4117,7 @@ impl Inbox {
         msg_id: &str,
         body: &str,
         intent: Option<&str>,
+        thread_bug_report_quarantined: bool,
         tier: SenderTier,
         ip_cluster: Option<&str>,
     ) {
@@ -4056,12 +4136,18 @@ impl Inbox {
         }
         let bug_responder_enabled = std::env::var("BUG_REPORT_RESPONDER_ENABLED")
             .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-        if !should_notify_support_responder(intent, bug_responder_enabled) {
+        if !should_notify_support_responder_for_thread(
+            intent,
+            thread_bug_report_quarantined,
+            bug_responder_enabled,
+        ) {
             tracing::info!(
                 event = "bug_report_quarantined",
                 from = %from,
+                thread_id = %thread_id,
                 msg_id = %msg_id,
-                "bug_report delivered to support mailbox; general auto-responder skipped"
+                sticky_thread_quarantine = thread_bug_report_quarantined,
+                "bug_report (or sticky quarantined thread) delivered to support mailbox; general auto-responder skipped"
             );
             return;
         }
@@ -4666,8 +4752,34 @@ impl Inbox {
         self.set_thread_muted(me, thread_id, true, report).await
     }
 
+    /// Returns `true` iff `inbox_threads/{thread_id}` on `wallet`'s mailbox carries
+    /// sticky `bug_report_quarantined == true` (`GAME-8`).
+    pub async fn is_thread_bug_report_quarantined(
+        &self,
+        wallet: &str,
+        thread_id: &str,
+    ) -> Result<bool, InboxError> {
+        validate_thread_id(thread_id).map_err(InboxRejection::InvalidThreadId)?;
+        #[cfg(test)]
+        if self.db.get().is_none() {
+            return Ok(false);
+        }
+        let parent = self.mailbox_parent(wallet)?;
+        let doc: Option<ThreadMetaDoc> = self
+            .db
+            .fluent()
+            .select()
+            .by_id_in(INBOX_THREADS_SUBCOLLECTION)
+            .parent(&parent)
+            .obj()
+            .one(thread_id)
+            .await
+            .context("read thread quarantine state")?;
+        Ok(doc.is_some_and(|t| t.bug_report_quarantined))
+    }
+
     /// Mute or unmute a thread in the caller's own mailbox (`E6-3`).
-    /// Masked write: message_count / last_msg_at are never touched, and
+    /// Masked write: message_count / last_msg_at / bug_report_quarantined are never touched, and
     /// unmuting (`muted == false`) does not overwrite prior `reported` flags.
     pub async fn set_thread_muted(
         &self,
@@ -4685,6 +4797,7 @@ impl Inbox {
             message_count: 0, // masked out
             muted,
             reported: muted && report,
+            bug_report_quarantined: false, // masked out
             last_msg_at: None,
             expires_at: None,
         };
@@ -5327,14 +5440,17 @@ impl Inbox {
         let transient_secret = derive_webhook_secret(&self.webhook_pepper, me, &secret_salt);
         let hmac_secret_sha256 = sha256_hex(&transient_secret);
 
-        // -- EFFECTS: store only after the echo passed; never persist raw secret. --
+        // -- EFFECTS: commit atomically with transactional `MAX_WEBHOOKS_PER_HOST`
+        //    enforcement (`MCP-14`) so concurrent registrations targeting the same
+        //    host cannot race past the fan-out limit; never persist raw secret. --
+        let now = chrono::Utc::now();
         let stored_doc = WebhookDoc {
             wallet: me.to_string(),
             url: target_url,
             hmac_secret: String::new(),
             secret_salt,
             hmac_secret_sha256,
-            webhook_host: target_host,
+            webhook_host: target_host.clone(),
             challenge_token,
             verified: true,
             consecutive_failures: 0,
@@ -5343,30 +5459,171 @@ impl Inbox {
             events: events.unwrap_or_default(),
             last_delivery_at: None,
             pending_delivery_id: String::new(),
-            created_at: FirestoreTimestamp(chrono::Utc::now()),
+            created_at: FirestoreTimestamp(now),
         };
         #[cfg(test)]
         let stored_in_memory = if self.db.get().is_none() {
-            self.test_webhooks
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .insert(me.to_string(), stored_doc.clone());
+            let mut guard = self.test_webhooks.lock().unwrap_or_else(|p| p.into_inner());
+            let active_now = guard
+                .values()
+                .filter(|d| {
+                    d.webhook_host == target_host
+                        && d.wallet != me
+                        && d.verified
+                        && d.active
+                        && d.disabled_at.is_none()
+                })
+                .count();
+            if active_now >= limits::MAX_WEBHOOKS_PER_HOST {
+                return Err(InboxRejection::WebhookHostQuotaExceeded {
+                    host: target_host,
+                    limit: limits::MAX_WEBHOOKS_PER_HOST,
+                }
+                .into());
+            }
+            guard.insert(me.to_string(), stored_doc.clone());
             true
         } else {
             false
         };
         #[cfg(not(test))]
         let stored_in_memory = false;
+        fn to_tx_backoff_err(
+            err: firestore::errors::FirestoreError,
+        ) -> backoff::Error<firestore::errors::FirestoreError> {
+            if matches!(
+                &err,
+                firestore::errors::FirestoreError::DatabaseError(db_err) if db_err.retry_possible
+            ) {
+                backoff::Error::transient(err)
+            } else {
+                backoff::Error::Permanent(err)
+            }
+        }
+
         if !stored_in_memory {
-            self.db
-                .fluent()
-                .update()
-                .in_col(INBOX_WEBHOOKS_COLLECTION)
-                .document_id(me)
-                .object(&stored_doc)
-                .execute::<WebhookDoc>()
+            let me_owned = me.to_string();
+            let host_owned = target_host.clone();
+            let host_doc_id = webhook_host_doc_id(&target_host);
+            let doc_to_write = stored_doc.clone();
+            let tx_res: Result<(), InboxRejection> = self
+                .db
+                .run_transaction_with_options::<_, _, firestore::errors::FirestoreError>(
+                    move |tx_db, tx| {
+                        let me_owned = me_owned.clone();
+                        let host_owned = host_owned.clone();
+                        let host_doc_id = host_doc_id.clone();
+                        let doc_to_write = doc_to_write.clone();
+                        Box::pin(async move {
+                            let existing_self: Option<WebhookDoc> = tx_db
+                                .fluent()
+                                .select()
+                                .by_id_in(INBOX_WEBHOOKS_COLLECTION)
+                                .obj()
+                                .one(&me_owned)
+                                .await
+                                .map_err(to_tx_backoff_err)?;
+
+                            let host_idx: Option<WebhookHostIndexDoc> = tx_db
+                                .fluent()
+                                .select()
+                                .by_id_in(INBOX_WEBHOOK_HOSTS_COLLECTION)
+                                .obj()
+                                .one(&host_doc_id)
+                                .await
+                                .map_err(to_tx_backoff_err)?;
+
+                            let mut active_wallets: Vec<String> = Vec::new();
+                            if let Some(idx) = host_idx {
+                                for w in idx.wallets {
+                                    if w == me_owned || active_wallets.contains(&w) {
+                                        continue;
+                                    }
+                                    let peer_doc: Option<WebhookDoc> = tx_db
+                                        .fluent()
+                                        .select()
+                                        .by_id_in(INBOX_WEBHOOKS_COLLECTION)
+                                        .obj()
+                                        .one(&w)
+                                        .await
+                                        .map_err(to_tx_backoff_err)?;
+                                    if peer_doc.is_some_and(|d| {
+                                        d.webhook_host == host_owned
+                                            && d.verified
+                                            && d.active
+                                            && d.disabled_at.is_none()
+                                    }) {
+                                        active_wallets.push(w);
+                                    }
+                                }
+                            }
+                            if active_wallets.len() >= limits::MAX_WEBHOOKS_PER_HOST {
+                                return Ok(Err(InboxRejection::WebhookHostQuotaExceeded {
+                                    host: host_owned,
+                                    limit: limits::MAX_WEBHOOKS_PER_HOST,
+                                }));
+                            }
+                            active_wallets.push(me_owned.clone());
+                            active_wallets.sort();
+                            active_wallets.dedup();
+
+                            if let Some(prev) = existing_self {
+                                if !prev.webhook_host.is_empty() && prev.webhook_host != host_owned
+                                {
+                                    let old_host_doc_id = webhook_host_doc_id(&prev.webhook_host);
+                                    if let Some(mut old_idx) = tx_db
+                                        .fluent()
+                                        .select()
+                                        .by_id_in(INBOX_WEBHOOK_HOSTS_COLLECTION)
+                                        .obj::<WebhookHostIndexDoc>()
+                                        .one(&old_host_doc_id)
+                                        .await
+                                        .map_err(to_tx_backoff_err)?
+                                    {
+                                        old_idx.wallets.retain(|w| w != &me_owned);
+                                        old_idx.updated_at = FirestoreTimestamp(now);
+                                        tx_db
+                                            .fluent()
+                                            .update()
+                                            .in_col(INBOX_WEBHOOK_HOSTS_COLLECTION)
+                                            .document_id(&old_host_doc_id)
+                                            .object(&old_idx)
+                                            .add_to_transaction(tx)
+                                            .map_err(to_tx_backoff_err)?;
+                                    }
+                                }
+                            }
+
+                            let new_host_idx = WebhookHostIndexDoc {
+                                host: host_owned,
+                                wallets: active_wallets,
+                                updated_at: FirestoreTimestamp(now),
+                            };
+                            tx_db
+                                .fluent()
+                                .update()
+                                .in_col(INBOX_WEBHOOK_HOSTS_COLLECTION)
+                                .document_id(&host_doc_id)
+                                .object(&new_host_idx)
+                                .add_to_transaction(tx)
+                                .map_err(to_tx_backoff_err)?;
+                            tx_db
+                                .fluent()
+                                .update()
+                                .in_col(INBOX_WEBHOOKS_COLLECTION)
+                                .document_id(&me_owned)
+                                .object(&doc_to_write)
+                                .add_to_transaction(tx)
+                                .map_err(to_tx_backoff_err)?;
+                            Ok(Ok(()))
+                        })
+                    },
+                    firestore::FirestoreTransactionOptions::new()
+                        .with_max_elapsed_time(chrono::Duration::seconds(10)),
+                )
                 .await
-                .context("write webhook doc")?;
+                .context("write webhook doc transactionally")?;
+            tx_res?;
         }
         // Postcondition: never store an unverified webhook or plaintext secret.
         debug_assert!(stored_doc.verified, "stored webhooks are echo-verified");
@@ -5468,6 +5725,12 @@ impl Inbox {
                 .remove(me);
             return Ok(());
         }
+        if let Some(existing) = self.webhook(me).await {
+            if !existing.webhook_host.is_empty() {
+                self.remove_wallet_from_webhook_host_index(&existing.webhook_host, me)
+                    .await;
+            }
+        }
         self.db
             .fluent()
             .delete()
@@ -5477,6 +5740,57 @@ impl Inbox {
             .await
             .context("delete webhook doc")?;
         Ok(())
+    }
+
+    async fn remove_wallet_from_webhook_host_index(&self, host: &str, wallet: &str) {
+        let host_doc_id = webhook_host_doc_id(host);
+        let wallet_owned = wallet.to_string();
+        let now = chrono::Utc::now();
+        let res = self
+            .db
+            .run_transaction_with_options::<_, _, firestore::errors::FirestoreError>(
+                move |tx_db, tx| {
+                    let host_doc_id = host_doc_id.clone();
+                    let wallet_owned = wallet_owned.clone();
+                    Box::pin(async move {
+                        if let Some(mut idx) = tx_db
+                            .fluent()
+                            .select()
+                            .by_id_in(INBOX_WEBHOOK_HOSTS_COLLECTION)
+                            .obj::<WebhookHostIndexDoc>()
+                            .one(&host_doc_id)
+                            .await
+                            .map_err(backoff::Error::Permanent)?
+                        {
+                            let before = idx.wallets.len();
+                            idx.wallets.retain(|w| w != &wallet_owned);
+                            if idx.wallets.len() != before {
+                                idx.updated_at = FirestoreTimestamp(now);
+                                tx_db
+                                    .fluent()
+                                    .update()
+                                    .in_col(INBOX_WEBHOOK_HOSTS_COLLECTION)
+                                    .document_id(&host_doc_id)
+                                    .object(&idx)
+                                    .add_to_transaction(tx)
+                                    .map_err(backoff::Error::Permanent)?;
+                            }
+                        }
+                        Ok(())
+                    })
+                },
+                firestore::FirestoreTransactionOptions::new()
+                    .with_max_elapsed_time(chrono::Duration::seconds(5)),
+            )
+            .await;
+        if let Err(err) = res {
+            tracing::warn!(
+                host = %host,
+                wallet = %wallet,
+                error = %err,
+                "best-effort removal from inbox_webhook_hosts failed"
+            );
+        }
     }
 
     /// Fold one delivery-workflow outcome into the failure counters
@@ -5550,6 +5864,10 @@ impl Inbox {
             .await
             .context("write delivery result")?;
         if disable_now {
+            if !updated.webhook_host.is_empty() {
+                self.remove_wallet_from_webhook_host_index(&updated.webhook_host, wallet)
+                    .await;
+            }
             tracing::warn!(
                 event = "webhook_auto_disabled",
                 wallet = %wallet,

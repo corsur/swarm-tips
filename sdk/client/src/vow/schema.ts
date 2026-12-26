@@ -144,6 +144,9 @@ export function checkSchemaV2(input: unknown): FailureReason | null {
     if (a.artifact_hash !== null && a.artifact_hash !== undefined) {
       return "schema_invalid:artifact_hash";
     }
+    if (a.attester !== null && a.attester !== undefined) {
+      return "schema_invalid:attester";
+    }
   }
 
   if (!isDecimalU64(a.composite_score)) return "schema_invalid:composite_score";

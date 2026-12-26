@@ -756,3 +756,180 @@ async fn wave3_3p_mcp_idempotency_inflight_coalescing_conflict_and_leader_failur
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn mcp4_schema_redos_deep_nesting_and_cyclic_refs_rejected_without_blocking() {
+    use crate::mcp_bridge::{validate_linear_regex_pattern, validate_schema_ast_budget};
+
+    // 1. Backtracking-triggering regex patterns (lookaround, backreference including `\01`,
+    //    `(?#...)` comment injection, atomic group, possessive quantifier, word boundary,
+    //    ignore-whitespace, excessive repeats, and stacked-quantifier NFA blowups) MUST be
+    //    rejected before compilation.
+    for evil_pat in [
+        r"^(?=a)(a+)+$",
+        r"^(?!b)(a+)+$",
+        r"^(a+)\1$",
+        r"^(a+)\01(a+)+$",
+        r"((?#)?=a)(a+)+$",
+        r"(a+(?#)+)+$",
+        r"(?i(?#)x)",
+        r"a{(?#)999999}",
+        r"((((a{256}){256}){256}){256})",
+        r"^(?>a+)(a+)+$",
+        r"^(a++)+$",
+        r"\b(a+)+$",
+        r"^(?x)(a+)+$",
+        r"^a{1000}$",
+        r"[a[^]x](?=a)(a+)+$",
+    ] {
+        assert!(
+            validate_linear_regex_pattern(evil_pat).is_err(),
+            "backtracking/ReDoS pattern `{evil_pat}` MUST be rejected"
+        );
+    }
+    // Valid linear patterns with benign inline flags/character classes MUST still pass.
+    for good_pat in [
+        r"^[a-z0-9_-]{1,64}$",
+        r"(?i)^foo|bar$",
+        r"^[]a-z]+$",
+        r"^[^]a-z]+$",
+    ] {
+        assert!(
+            validate_linear_regex_pattern(good_pat).is_ok(),
+            "valid linear pattern `{good_pat}` must be accepted"
+        );
+    }
+
+    // 2. Pattern length > 256 bytes rejected.
+    let oversized_pat = format!("^{}$", "a".repeat(260));
+    assert!(validate_linear_regex_pattern(&oversized_pat).is_err());
+
+    // 3. Linear-time NFA/DFA pattern like `^(a+)+$` compiles via Rust `regex` wrapper and
+    //    rejects a long adversarial string in milliseconds (zero catastrophic backtracking).
+    let state = EgressState::new(
+        ProviderRegistry::default_registry().unwrap(),
+        SecretStore::default(),
+        EgressAuthConfig::Disabled,
+    )
+    .with_loopback_3p_for_tests(true);
+    let linear_schema = serde_json::json!({
+        "type": "object",
+        "properties": {
+            "s": { "type": "string", "pattern": "^(a+)+$" }
+        }
+    });
+    let started = std::time::Instant::now();
+    let validator = state
+        .schema_cache
+        .get_or_compile_async(linear_schema)
+        .await
+        .expect("linear regex compiles");
+    let adversarial = serde_json::json!({ "s": format!("{}!", "a".repeat(10_000)) });
+    let err = state
+        .schema_cache
+        .validate_async(validator, adversarial)
+        .await
+        .expect("validate_async completes");
+    assert!(err.is_some(), "adversarial string must fail regex match");
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "linear-time validation must finish in <1s, took {:?}",
+        started.elapsed()
+    );
+
+    // 4. Deep nesting (> 16 levels) rejected by AST budget validator.
+    let mut deep = serde_json::json!({ "type": "string" });
+    for _ in 0..18 {
+        deep = serde_json::json!({ "properties": { "a": deep } });
+    }
+    let deep_err = validate_schema_ast_budget(&deep).unwrap_err();
+    assert!(deep_err.contains("depth"), "unexpected error: {deep_err}");
+
+    // 5. Excess AST nodes (> 512) rejected.
+    let mut wide_props = serde_json::Map::new();
+    for i in 0..300 {
+        wide_props.insert(format!("f{i}"), serde_json::json!({ "type": "string" }));
+    }
+    let wide = serde_json::json!({ "type": "object", "properties": wide_props });
+    let wide_err = validate_schema_ast_budget(&wide).unwrap_err();
+    assert!(wide_err.contains("node"), "unexpected error: {wide_err}");
+
+    // 6. Excess regex count (> 16) rejected.
+    let mut pat_props = serde_json::Map::new();
+    for i in 0..17 {
+        pat_props.insert(format!("^k{i}$"), serde_json::json!({ "type": "string" }));
+    }
+    let too_many_re = serde_json::json!({ "type": "object", "patternProperties": pat_props });
+    let re_err = validate_schema_ast_budget(&too_many_re).unwrap_err();
+    assert!(re_err.contains("regex"), "unexpected error: {re_err}");
+
+    // 7. Direct self-cycle, ancestor cycle, and mutual A <-> B local `$ref` cycles rejected.
+    let root_cycle = serde_json::json!({ "$ref": "#" });
+    assert!(validate_schema_ast_budget(&root_cycle)
+        .unwrap_err()
+        .contains("cyclic"));
+
+    let self_cycle = serde_json::json!({
+        "$defs": {
+            "node": {
+                "type": "object",
+                "properties": { "next": { "$ref": "#/$defs/node" } }
+            }
+        },
+        "$ref": "#/$defs/node"
+    });
+    assert!(validate_schema_ast_budget(&self_cycle)
+        .unwrap_err()
+        .contains("cyclic"));
+
+    let mutual_cycle = serde_json::json!({
+        "$defs": {
+            "a": { "type": "object", "properties": { "b": { "$ref": "#/$defs/b" } } },
+            "b": { "type": "object", "properties": { "a": { "$ref": "#/$defs/a" } } }
+        },
+        "$ref": "#/$defs/a"
+    });
+    assert!(validate_schema_ast_budget(&mutual_cycle)
+        .unwrap_err()
+        .contains("cyclic"));
+
+    // 8. Valid acyclic DAG local `$ref` passes cleanly.
+    let acyclic_dag = serde_json::json!({
+        "$defs": {
+            "id": { "type": "string", "pattern": "^[a-z0-9_-]{1,32}$" }
+        },
+        "type": "object",
+        "properties": {
+            "primary": { "$ref": "#/$defs/id" },
+            "secondary": { "$ref": "#/$defs/id" }
+        }
+    });
+    assert!(validate_schema_ast_budget(&acyclic_dag).is_ok());
+
+    // 9. End-to-end HTTP test: malicious ReDoS input_schema returns 400 invalid_input_schema ($0).
+    let (base, handle) = spawn_test_egress(state).await;
+    let client = reqwest::Client::new();
+    let bad_req = serde_json::json!({
+        "vendor_id": "evil-vendor",
+        "endpoint_url": "https://example.com/mcp",
+        "tool_name": "redos",
+        "arguments": { "q": "aaaaaaaaaaaaaaaaaaaaaaaa!" },
+        "input_schema": {
+            "type": "object",
+            "properties": { "q": { "type": "string", "pattern": "^(?=a)(a+)+$" } }
+        },
+        "output_schema": { "type": "object" },
+        "vendor_price_micro_usdc": 2_000
+    });
+    let resp = client
+        .post(format!("{base}/v1/egress/mcp-call"))
+        .json(&bad_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let env: ErrorEnvelope = resp.json().await.unwrap();
+    assert_eq!(env.error, "invalid_input_schema");
+    assert_eq!(env.actual_cost_micro_usdc, Some(0));
+    handle.abort();
+}

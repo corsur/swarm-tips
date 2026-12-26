@@ -1,5 +1,10 @@
 import { PLATFORM_CONSTANTS } from "../generated/platform-constants.js";
-import { type FetchLike } from "../http.js";
+import {
+  DEFAULT_MAX_HTTP_RESPONSE_BYTES,
+  readBoundedText,
+  safeFetch,
+  type FetchLike,
+} from "../http.js";
 
 export type SeatAlias = "Cobalt" | "Ember" | "Moss" | "Ochre" | string;
 export type MindKind = "human" | "house_ai" | "external_mcp" | "ai" | string;
@@ -533,15 +538,13 @@ export interface MultiplayerClientOptions {
  */
 export class MultiplayerClient {
   readonly baseUrl: string;
-  private readonly fetchImpl: FetchLike;
+  private readonly fetchImpl?: FetchLike;
   private readonly getToken?: () => Promise<string | null | undefined> | string | null | undefined;
   private readonly onUnauthorized?: () => Promise<void> | void;
 
   constructor(options: MultiplayerClientOptions = {}) {
     this.baseUrl = (options.baseUrl ?? DEFAULT_MULTIPLAYER_BASE_URL).replace(/\/+$/, "");
-    this.fetchImpl = options.fetch
-      ? (input, init) => options.fetch!(input, init)
-      : (input, init) => globalThis.fetch(input, init);
+    this.fetchImpl = options.fetch;
     this.getToken = options.getToken;
     this.onUnauthorized = options.onUnauthorized;
   }
@@ -557,6 +560,7 @@ export class MultiplayerClient {
     allowRefreshRetry = true,
   ): Promise<T> {
     const url = `${this.baseUrl}${path}`;
+    const operation = `multiplayer.${options.method ?? "GET"} ${path}`;
     const headers: Record<string, string> = {
       Accept: "application/json",
     };
@@ -569,12 +573,16 @@ export class MultiplayerClient {
       headers["Authorization"] = `Bearer ${resolvedToken}`;
     }
 
-    const res = await this.fetchImpl(url, {
-      method: options.method ?? "GET",
-      headers,
-      body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
-      signal: options.signal,
-    });
+    const res = await safeFetch(
+      url,
+      {
+        method: options.method ?? "GET",
+        headers,
+        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+        signal: options.signal,
+      },
+      { fetch: this.fetchImpl, operation },
+    );
 
     if (
       res.status === 401 &&
@@ -583,6 +591,7 @@ export class MultiplayerClient {
       this.onUnauthorized &&
       this.getToken
     ) {
+      await res.body?.cancel?.().catch(() => undefined);
       await this.onUnauthorized();
       const freshToken = await this.getToken();
       if (freshToken && freshToken !== resolvedToken) {
@@ -595,7 +604,7 @@ export class MultiplayerClient {
     }
 
     const retryAfterSec = parseRetryAfterSeconds(res.headers?.get?.("Retry-After"));
-    const text = await res.text();
+    const text = await readBoundedText(res, DEFAULT_MAX_HTTP_RESPONSE_BYTES, operation);
     let parsed: unknown = null;
     if (text) {
       try {
@@ -788,16 +797,20 @@ export class MultiplayerClient {
     const route =
       meta?.route ??
       (typeof window !== "undefined" ? window.location.pathname : undefined);
-    void this.fetchImpl(`${this.baseUrl}/v1/multiplayer/events`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        event,
-        ...(route ? { route } : {}),
-        webdriver: false,
-      }),
-      keepalive: true,
-    }).catch(() => undefined);
+    void safeFetch(
+      `${this.baseUrl}/v1/multiplayer/events`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          event,
+          ...(route ? { route } : {}),
+          webdriver: false,
+        }),
+        keepalive: true,
+      },
+      { fetch: this.fetchImpl, operation: "multiplayer.trackEvent" },
+    ).catch(() => undefined);
   }
 }
 

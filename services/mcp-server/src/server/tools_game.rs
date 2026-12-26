@@ -21,19 +21,46 @@ pub(crate) const CLIENT_REGION_HEADER: &str = "x-client-region";
 pub(crate) const MCP_OFAC_BLOCKED_REGIONS: [&str; 5] = ["KP", "IR", "SY", "CU", "RU"];
 
 /// Extract and enforce the OFAC-only staked-matchmaking geo policy from
-/// incoming HTTP `Parts`:
-/// - Rejects immediately with canonical `geo_blocked` error if any
+/// incoming HTTP `Parts` (`P0-01`, `GAME-7`):
+/// - Always rejects immediately with canonical `geo_blocked` error if any
 ///   `X-Client-Region` header value (case-insensitive, comma-split, trimmed)
 ///   matches `KP|IR|SY|CU|RU`.
+/// - On Mainnet (`is_mainnet == true`), FAILS CLOSED whenever `parts` is absent
+///   or `X-Client-Region` is missing, empty, or contains `"ZZ"` (unknown/unmapped
+///   edge region). Devnet/Testnet (`is_mainnet == false`) remains unaffected.
 /// - Returns the normalized header value (when present) so staked-join calls
 ///   propagate `X-Client-Region` to `game-api`.
 pub(crate) fn enforce_mcp_staked_geo(
     parts: Option<&http::request::Parts>,
+    is_mainnet: bool,
 ) -> Result<Option<String>, McpError> {
+    let geo_blocked_err = |code: &str, msg: String| {
+        McpError::invalid_params(
+            msg,
+            Some(serde_json::json!({
+                "error": "geo_blocked",
+                "reason": "geo_blocked",
+                "region": code,
+                "retryable": false,
+            })),
+        )
+    };
     let Some(parts) = parts else {
+        if is_mainnet {
+            tracing::warn!(
+                event = "mcp_staked_join_geo_blocked",
+                region = "ZZ",
+                "mainnet staked matchmaking join rejected: missing HTTP request parts / X-Client-Region"
+            );
+            return Err(geo_blocked_err(
+                "ZZ",
+                "geo_blocked: Staked Mainnet 1v1 matchmaking requires a verified non-OFAC X-Client-Region header; reveal/refund/withdraw and the Free $0 Dilemma Table remain available.".to_string(),
+            ));
+        }
         return Ok(None);
     };
     let mut forwarded = Vec::new();
+    let mut saw_unknown_zz = false;
     for raw in parts.headers.get_all(CLIENT_REGION_HEADER) {
         let Ok(val) = raw.to_str() else {
             continue;
@@ -50,28 +77,45 @@ pub(crate) fn enforce_mcp_staked_geo(
                     region = %code,
                     "staked matchmaking join rejected by OFAC X-Client-Region geo policy"
                 );
-                return Err(McpError::invalid_params(
+                return Err(geo_blocked_err(
+                    &code,
                     format!(
                         "geo_blocked: Staked 1v1 matchmaking is not available in region {code}; reveal/refund/withdraw and the Free $0 Dilemma Table remain available."
                     ),
-                    Some(serde_json::json!({
-                        "error": "geo_blocked",
-                        "reason": "geo_blocked",
-                        "region": code,
-                        "retryable": false,
-                    })),
                 ));
+            }
+            if code == "ZZ" {
+                saw_unknown_zz = true;
             }
             if code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
                 forwarded.push(code);
             }
         }
     }
+    if is_mainnet && (forwarded.is_empty() || saw_unknown_zz) {
+        tracing::warn!(
+            event = "mcp_staked_join_geo_blocked",
+            region = "ZZ",
+            "mainnet staked matchmaking join rejected: missing, empty, or ZZ X-Client-Region"
+        );
+        return Err(geo_blocked_err(
+            "ZZ",
+            "geo_blocked: Staked Mainnet 1v1 matchmaking requires a verified non-OFAC X-Client-Region header (missing or unknown region ZZ); reveal/refund/withdraw and the Free $0 Dilemma Table remain available.".to_string(),
+        ));
+    }
     if forwarded.is_empty() {
         Ok(None)
     } else {
         Ok(Some(forwarded.join(", ")))
     }
+}
+
+fn chain_is_mainnet_fail_closed(chain: &str) -> bool {
+    chain_core::ChainId::parse(chain)
+        .ok()
+        .and_then(|cid| chain_registry::entry(&cid))
+        .map(|e| e.is_mainnet)
+        .unwrap_or(true)
 }
 
 fn map_staked_join_proxy_error(prefix: &str, err: &crate::errors::McpServiceError) -> McpError {
@@ -453,7 +497,7 @@ impl SwarmTipsMcp {
         Parameters(args): Parameters<XchainFindMatchArgs>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<CallToolResult, McpError> {
-        let client_region = enforce_mcp_staked_geo(Some(&parts))?;
+        let _ = enforce_mcp_staked_geo(Some(&parts), false)?;
         if args.session_key.is_empty() {
             return Err(invalid_input("session_key (0x address) is required"));
         }
@@ -461,6 +505,8 @@ impl SwarmTipsMcp {
         let (chain, address) = bound.to_xchain_native().ok_or_else(|| {
             invalid_input("registered wallet is not a cross-chain wallet (Solana base58 or EVM 0x)")
         })?;
+        let is_mainnet = chain_is_mainnet_fail_closed(&chain);
+        let client_region = enforce_mcp_staked_geo(Some(&parts), is_mainnet)?;
         let tournament_id = match args.tournament_id {
             Some(tid) => tid,
             None => default_xchain_tournament_id_for_chain(&chain)?,
@@ -570,7 +616,7 @@ impl SwarmTipsMcp {
         Parameters(args): Parameters<EvmFindMatchArgs>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<CallToolResult, McpError> {
-        let client_region = enforce_mcp_staked_geo(Some(&parts))?;
+        let _ = enforce_mcp_staked_geo(Some(&parts), false)?;
         let bound = self.require_verified_bound_wallet(Some(&parts)).await?;
         let (chain, address) = bound
             .to_xchain_native()
@@ -580,6 +626,8 @@ impl SwarmTipsMcp {
                 "game_find_evm_match is for same-chain EVM play; register an EVM (0x) wallet",
             ));
         }
+        let is_mainnet = chain_is_mainnet_fail_closed(&chain);
+        let client_region = enforce_mcp_staked_geo(Some(&parts), is_mainnet)?;
         let tournament_id = args
             .tournament_id
             .unwrap_or_else(|| default_tournament_id(None));
@@ -1196,7 +1244,12 @@ impl SwarmTipsMcp {
         Parameters(args): Parameters<GameFindMatchArgs>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<CallToolResult, McpError> {
-        let client_region = enforce_mcp_staked_geo(Some(&parts))?;
+        let parsed_network = super::tools_shillbot::parse_network_arg(args.network.as_deref())?;
+        let is_mainnet = effective_network_is_mainnet(
+            parsed_network,
+            self.state.game_sessions.default_network(),
+        );
+        let client_region = enforce_mcp_staked_geo(Some(&parts), is_mainnet)?;
         let (wallet, is_verified) = self.require_game_wallet_with_status(Some(&parts)).await?;
         let response = execute_game_find_match(&args, |tournament_id, network| {
             let game_sessions = Arc::clone(&self.state.game_sessions);
@@ -1231,7 +1284,11 @@ impl SwarmTipsMcp {
     ) -> Result<CallToolResult, McpError> {
         let parsed_network = super::tools_shillbot::parse_network_arg(args.network.as_deref())?;
         let client_region = if args.action == "deposit_stake" {
-            enforce_mcp_staked_geo(Some(&parts))?
+            let is_mainnet = effective_network_is_mainnet(
+                parsed_network,
+                self.state.game_sessions.default_network(),
+            );
+            enforce_mcp_staked_geo(Some(&parts), is_mainnet)?
         } else {
             None
         };

@@ -20,6 +20,12 @@ use crate::transfers::{close_pda_with_fallback, transfer_lamports};
 pub fn resolve_challenge_default(ctx: Context<ResolveChallengeDefault>) -> Result<()> {
     let now = Clock::get()?.unix_timestamp;
     let zero_byte_rent_floor = Rent::get()?.minimum_balance(0);
+    crate::instructions::challenge_task::verify_challenge_pda(
+        &ctx.accounts.challenge.key(),
+        &ctx.accounts.task.key(),
+        &ctx.accounts.challenge,
+        ctx.program_id,
+    )?;
     let task = &ctx.accounts.task;
     let challenge = &ctx.accounts.challenge;
     let global = &ctx.accounts.global_state;
@@ -138,15 +144,10 @@ pub struct ResolveChallengeDefault<'info> {
         bump = task.bump,
     )]
     pub task: Account<'info, Task>,
-    #[account(
-        mut,
-        seeds = [
-            b"challenge",
-            challenge.task_id.to_le_bytes().as_ref(),
-            challenge.challenger.as_ref(),
-        ],
-        bump = challenge.bump,
-    )]
+    /// Canonical `challenge_v2` (`[b"challenge_v2", task, challenger]`) or legacy
+    /// `challenge` (`[b"challenge", task_id, challenger]`) PDA — validated by
+    /// `verify_challenge_pda` in the handler (`CHAIN-5`).
+    #[account(mut)]
     pub challenge: Account<'info, Challenge>,
     #[account(
         seeds = [b"shillbot_global"],

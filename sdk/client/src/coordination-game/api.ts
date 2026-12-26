@@ -1,4 +1,11 @@
-import { HttpClient, type HttpClientOptions } from "../http.js";
+import {
+  DEFAULT_MAX_ERROR_RESPONSE_BYTES,
+  HttpClient,
+  readBoundedText,
+  safeFetch,
+  type FetchLike,
+  type HttpClientOptions,
+} from "../http.js";
 import { SwarmClientError } from "../errors.js";
 
 export {
@@ -355,7 +362,7 @@ export interface CoordinationGameWebSocketOptions {
   token: string;
   network?: string;
   session?: string;
-  fetch?: typeof globalThis.fetch;
+  fetch?: FetchLike;
   /**
    * Always uses single-use 30s `POST /ws-ticket` (`?ticket=...`); passing `false`
    * fails closed because raw `?token=` WebSocket query auth is disabled (`HIGH-11`).
@@ -403,18 +410,25 @@ export class CoordinationGameWebSocketClient {
     | { status: "auth_rejected"; httpStatus: number }
     | { status: "transient_error" }
   > {
-    const fetchImpl = this.options.fetch ?? (typeof globalThis.fetch === "function" ? globalThis.fetch.bind(globalThis) : undefined);
-    if (!fetchImpl) return { status: "transient_error" };
     try {
-      const resp = await fetchImpl(`${this.options.baseUrl.replace(/\/$/, "")}/ws-ticket`, {
-        method: "POST",
-        headers: { Authorization: `Bearer ${this.options.token}` },
-      });
+      const resp = await safeFetch(
+        `${this.options.baseUrl.replace(/\/$/, "")}/ws-ticket`,
+        {
+          method: "POST",
+          headers: { Authorization: `Bearer ${this.options.token}` },
+        },
+        { fetch: this.options.fetch, operation: "websocket.mintTicket" },
+      );
       if (resp.status === 401 || resp.status === 403) {
+        await resp.body?.cancel?.().catch(() => undefined);
         return { status: "auth_rejected", httpStatus: resp.status };
       }
-      if (!resp.ok) return { status: "transient_error" };
-      const body = (await resp.json()) as Partial<GameWsTicketResponse>;
+      if (!resp.ok) {
+        await resp.body?.cancel?.().catch(() => undefined);
+        return { status: "transient_error" };
+      }
+      const raw = await readBoundedText(resp, DEFAULT_MAX_ERROR_RESPONSE_BYTES, "websocket.mintTicket");
+      const body = JSON.parse(raw) as Partial<GameWsTicketResponse>;
       const trimmed = typeof body.ticket === "string" ? body.ticket.trim() : "";
       return trimmed ? { status: "ok", ticket: trimmed } : { status: "transient_error" };
     } catch {

@@ -298,8 +298,30 @@ describe("shillbot - admin-and-governance", () => {
   // update_treasury). Each happy-path rotates and restores so the rest of the
   // suite continues to see the original (authority, oracle_authority, treasury)
   // triple — the suite's other tests assume `authority.publicKey` is the
-  describe("transfer_authority", () => {
-    it("rotates authority and restores it", async () => {
+  describe("transfer_authority (CHAIN-10 2-step propose_authority + accept_authority)", () => {
+    const [pendingAuthorityPda] = PublicKey.findProgramAddressSync(
+      [Buffer.from("pending_authority")],
+      program.programId
+    );
+
+    it("rejects legacy 1-step transfer_authority", async () => {
+      const newAuthority = Keypair.generate();
+      try {
+        await program.methods
+          .transferAuthority(newAuthority.publicKey)
+          .accountsPartial({
+            globalState: globalPda,
+            authority: authority.publicKey,
+          })
+          .rpc();
+        assert.fail("Expected AuthorityTransferRequiresTwoStep");
+      } catch (e: any) {
+        if (e?.name === "AssertionError") throw e;
+        assert.include(e.toString(), "AuthorityTransferRequiresTwoStep");
+      }
+    });
+
+    it("rotates authority via 2-step propose_authority + accept_authority and restores it", async () => {
       const newAuthority = Keypair.generate();
       await airdrop(
         provider.connection,
@@ -308,11 +330,23 @@ describe("shillbot - admin-and-governance", () => {
       );
 
       await program.methods
-        .transferAuthority(newAuthority.publicKey)
+        .proposeAuthority(newAuthority.publicKey)
         .accountsPartial({
           globalState: globalPda,
+          pendingAuthority: pendingAuthorityPda,
           authority: authority.publicKey,
+          systemProgram: SystemProgram.programId,
         })
+        .rpc();
+
+      await program.methods
+        .acceptAuthority()
+        .accountsPartial({
+          globalState: globalPda,
+          pendingAuthority: pendingAuthorityPda,
+          newAuthority: newAuthority.publicKey,
+        })
+        .signers([newAuthority])
         .rpc();
 
       const rotated = await program.account.globalState.fetch(globalPda);
@@ -321,14 +355,25 @@ describe("shillbot - admin-and-governance", () => {
         newAuthority.publicKey.toString()
       );
 
-      // Restore — the new authority signs the put-back so it actually rotates.
+      // Restore via 2-step handshake.
       await program.methods
-        .transferAuthority(authority.publicKey)
+        .proposeAuthority(authority.publicKey)
         .accountsPartial({
           globalState: globalPda,
+          pendingAuthority: pendingAuthorityPda,
           authority: newAuthority.publicKey,
+          systemProgram: SystemProgram.programId,
         })
         .signers([newAuthority])
+        .rpc();
+
+      await program.methods
+        .acceptAuthority()
+        .accountsPartial({
+          globalState: globalPda,
+          pendingAuthority: pendingAuthorityPda,
+          newAuthority: authority.publicKey,
+        })
         .rpc();
 
       const restored = await program.account.globalState.fetch(globalPda);
@@ -345,37 +390,46 @@ describe("shillbot - admin-and-governance", () => {
 
       try {
         await program.methods
-          .transferAuthority(newAuthority.publicKey)
+          .proposeAuthority(newAuthority.publicKey)
           .accountsPartial({
             globalState: globalPda,
+            pendingAuthority: pendingAuthorityPda,
             authority: imposter.publicKey,
+            systemProgram: SystemProgram.programId,
           })
           .signers([imposter])
           .rpc();
         assert.fail("Expected NotAuthority");
       } catch (e: any) {
-        // assert.fail above throws AssertionError — re-throw it so the
-        // no-rejection path cannot satisfy this catch's substring assert.
         if (e?.name === "AssertionError") throw e;
         assert.include(e.toString(), "NotAuthority");
       }
     });
 
-    it("rejects zero pubkey", async () => {
+    it("cancels pending proposal on zero pubkey and rejects accept_authority", async () => {
+      await program.methods
+        .proposeAuthority(PublicKey.default)
+        .accountsPartial({
+          globalState: globalPda,
+          pendingAuthority: pendingAuthorityPda,
+          authority: authority.publicKey,
+          systemProgram: SystemProgram.programId,
+        })
+        .rpc();
+
       try {
         await program.methods
-          .transferAuthority(PublicKey.default)
+          .acceptAuthority()
           .accountsPartial({
             globalState: globalPda,
-            authority: authority.publicKey,
+            pendingAuthority: pendingAuthorityPda,
+            newAuthority: authority.publicKey,
           })
           .rpc();
-        assert.fail("Expected ZeroPubkey");
+        assert.fail("Expected NotAuthority");
       } catch (e: any) {
-        // assert.fail above throws AssertionError — re-throw it so the
-        // no-rejection path cannot satisfy this catch's substring assert.
         if (e?.name === "AssertionError") throw e;
-        assert.include(e.toString(), "ZeroPubkey");
+        assert.include(e.toString(), "NotAuthority");
       }
     });
   });

@@ -53,6 +53,7 @@ const MIN_MAX_LINE_WIDTH: u32 = 40;
 const MAX_MAX_LINE_WIDTH: u32 = 500;
 
 /// Proof-compression limits parsed from a campaign's `statement_lean`.
+#[must_use = "proof_limits parsed from statement_lean must be checked or enforced"]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProofLimits {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -573,12 +574,14 @@ impl JobResult {
 
 /// Validated, server-composed `TargetStatement.lean` output used by multi-file
 /// Lake project checks and Policy v5/v6 export-only kernel checks.
+#[must_use]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TargetStatementPlan {
     pub target_statement_source: String,
     pub statement_imports: Vec<String>,
     pub statement_open_lines: Vec<String>,
     pub allows_disproof: bool,
+    pub proof_limits: ProofLimits,
 }
 
 /// Outcome of the pre-spawn checks. `Proceed` carries the composed Check.lean

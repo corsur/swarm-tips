@@ -14,6 +14,84 @@ export type Shillbot = {
   },
   "instructions": [
     {
+      "name": "acceptAuthority",
+      "discriminator": [
+        107,
+        86,
+        198,
+        91,
+        33,
+        12,
+        107,
+        160
+      ],
+      "accounts": [
+        {
+          "name": "globalState",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  115,
+                  104,
+                  105,
+                  108,
+                  108,
+                  98,
+                  111,
+                  116,
+                  95,
+                  103,
+                  108,
+                  111,
+                  98,
+                  97,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "pendingAuthority",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  112,
+                  101,
+                  110,
+                  100,
+                  105,
+                  110,
+                  103,
+                  95,
+                  97,
+                  117,
+                  116,
+                  104,
+                  111,
+                  114,
+                  105,
+                  116,
+                  121
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "newAuthority",
+          "signer": true
+        }
+      ],
+      "args": []
+    },
+    {
       "name": "approveTask",
       "discriminator": [
         81,
@@ -150,6 +228,118 @@ export type Shillbot = {
                 "kind": "account",
                 "path": "task.task_id",
                 "account": "task"
+              },
+              {
+                "kind": "account",
+                "path": "challenger"
+              }
+            ]
+          }
+        },
+        {
+          "name": "challenger",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "systemProgram",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": []
+    },
+    {
+      "name": "challengeTaskV2",
+      "discriminator": [
+        131,
+        205,
+        108,
+        167,
+        35,
+        219,
+        107,
+        139
+      ],
+      "accounts": [
+        {
+          "name": "task",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  116,
+                  97,
+                  115,
+                  107
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "task.task_id",
+                "account": "task"
+              },
+              {
+                "kind": "account",
+                "path": "task.client",
+                "account": "task"
+              }
+            ]
+          }
+        },
+        {
+          "name": "globalState",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  115,
+                  104,
+                  105,
+                  108,
+                  108,
+                  98,
+                  111,
+                  116,
+                  95,
+                  103,
+                  108,
+                  111,
+                  98,
+                  97,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "challenge",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  99,
+                  104,
+                  97,
+                  108,
+                  108,
+                  101,
+                  110,
+                  103,
+                  101,
+                  95,
+                  118,
+                  50
+                ]
+              },
+              {
+                "kind": "account",
+                "path": "task"
               },
               {
                 "kind": "account",
@@ -1045,6 +1235,93 @@ export type Shillbot = {
       "args": []
     },
     {
+      "name": "proposeAuthority",
+      "discriminator": [
+        20,
+        148,
+        236,
+        198,
+        76,
+        119,
+        99,
+        142
+      ],
+      "accounts": [
+        {
+          "name": "globalState",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  115,
+                  104,
+                  105,
+                  108,
+                  108,
+                  98,
+                  111,
+                  116,
+                  95,
+                  103,
+                  108,
+                  111,
+                  98,
+                  97,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "pendingAuthority",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  112,
+                  101,
+                  110,
+                  100,
+                  105,
+                  110,
+                  103,
+                  95,
+                  97,
+                  117,
+                  116,
+                  104,
+                  111,
+                  114,
+                  105,
+                  116,
+                  121
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "authority",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "systemProgram",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": [
+        {
+          "name": "newAuthority",
+          "type": "pubkey"
+        }
+      ]
+    },
+    {
       "name": "registerIdentity",
       "discriminator": [
         164,
@@ -1129,35 +1406,7 @@ export type Shillbot = {
         },
         {
           "name": "challenge",
-          "writable": true,
-          "pda": {
-            "seeds": [
-              {
-                "kind": "const",
-                "value": [
-                  99,
-                  104,
-                  97,
-                  108,
-                  108,
-                  101,
-                  110,
-                  103,
-                  101
-                ]
-              },
-              {
-                "kind": "account",
-                "path": "challenge.task_id",
-                "account": "challenge"
-              },
-              {
-                "kind": "account",
-                "path": "challenge.challenger",
-                "account": "challenge"
-              }
-            ]
-          }
+          "writable": true
         },
         {
           "name": "globalState",
@@ -1256,35 +1505,7 @@ export type Shillbot = {
         },
         {
           "name": "challenge",
-          "writable": true,
-          "pda": {
-            "seeds": [
-              {
-                "kind": "const",
-                "value": [
-                  99,
-                  104,
-                  97,
-                  108,
-                  108,
-                  101,
-                  110,
-                  103,
-                  101
-                ]
-              },
-              {
-                "kind": "account",
-                "path": "challenge.task_id",
-                "account": "challenge"
-              },
-              {
-                "kind": "account",
-                "path": "challenge.challenger",
-                "account": "challenge"
-              }
-            ]
-          }
+          "writable": true
         },
         {
           "name": "globalState",
@@ -2257,6 +2478,19 @@ export type Shillbot = {
       ]
     },
     {
+      "name": "pendingAuthority",
+      "discriminator": [
+        108,
+        91,
+        208,
+        174,
+        216,
+        189,
+        207,
+        93
+      ]
+    },
+    {
       "name": "platformIdentity",
       "discriminator": [
         18,
@@ -2308,6 +2542,19 @@ export type Shillbot = {
         194,
         162,
         133
+      ]
+    },
+    {
+      "name": "authorityProposed",
+      "discriminator": [
+        244,
+        117,
+        94,
+        112,
+        53,
+        151,
+        35,
+        89
       ]
     },
     {
@@ -2917,6 +3164,11 @@ export type Shillbot = {
       "code": 6063,
       "name": "strikeCooldownActive",
       "msg": "Agent is in cooldown after a score-0 reopened submission"
+    },
+    {
+      "code": 6064,
+      "name": "authorityTransferRequiresTwoStep",
+      "msg": "Authority transfer requires 2-step propose_authority + accept_authority"
     }
   ],
   "types": [
@@ -2971,6 +3223,22 @@ export type Shillbot = {
         "fields": [
           {
             "name": "agent",
+            "type": "pubkey"
+          }
+        ]
+      }
+    },
+    {
+      "name": "authorityProposed",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "currentAuthority",
+            "type": "pubkey"
+          },
+          {
+            "name": "pendingAuthority",
             "type": "pubkey"
           }
         ]
@@ -3342,6 +3610,22 @@ export type Shillbot = {
           {
             "name": "payoutTo",
             "type": "pubkey"
+          }
+        ]
+      }
+    },
+    {
+      "name": "pendingAuthority",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "pendingAuthority",
+            "type": "pubkey"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
           }
         ]
       }

@@ -16,7 +16,7 @@ pub enum SweepTarget {
     /// Creditable primary `recipient` (standard 4-account ABI, zero extra accounts).
     Primary,
     /// Verified `extension-registry` `treasury` in `remaining_accounts` when `recipient`
-    /// is executable/forbidden (or empty System account below 0-byte rent floor).
+    /// is executable or permanently uncreditable (`RedirectToFallback`).
     RemainingTreasury(usize),
 }
 
@@ -25,8 +25,9 @@ pub enum SweepTarget {
 ///   lock on an honest EOA to divert swept funds to treasury).
 /// - Executable / permanently uncreditable `recipient` routes to verified
 ///   `[extension_global, treasury]` in `remaining_accounts`.
-/// - Empty System account receiving sub-rent dust routes to verified treasury if
-///   supplied, otherwise retains cleanly (`Skip`) without reverting.
+/// - Empty System account receiving sub-rent dust ALWAYS retains cleanly (`Skip`)
+///   without diverting to treasury (`CHAIN-9`): permissionless crankers must never
+///   confiscate a healthy EOA's dust to treasury just because its balance is 0.
 pub fn plan_sweep_delivery(
     recipient_ai: &AccountInfo,
     remaining_accounts: &[AccountInfo],
@@ -55,10 +56,7 @@ pub fn plan_sweep_delivery(
             let idx = treasury_idx.ok_or(ExtensionCreditError::InvalidRecipient)?;
             Ok(SweepTarget::RemainingTreasury(idx))
         }
-        CreditabilityDisposition::RetainSubRentDust => match treasury_idx {
-            Some(idx) => Ok(SweepTarget::RemainingTreasury(idx)),
-            None => Ok(SweepTarget::Skip),
-        },
+        CreditabilityDisposition::RetainSubRentDust => Ok(SweepTarget::Skip),
     }
 }
 
@@ -259,7 +257,9 @@ mod tests {
             SweepTarget::RemainingTreasury(1)
         );
 
-        // 5) Empty 0-lamport System recipient + sub-rent dust: Skip without treasury, RemainingTreasury(1) with treasury.
+        // 5) CHAIN-9: Empty 0-lamport System recipient + sub-rent dust MUST ALWAYS Skip,
+        //    even when verified treasury is supplied — permissionless crankers must never
+        //    divert a healthy empty EOA's sub-rent dust to treasury.
         let mut dust_lamports = 0u64;
         let mut dust_data = vec![];
         let dust_recip = AccountInfo::new(
@@ -278,7 +278,7 @@ mod tests {
         );
         assert_eq!(
             plan_sweep_delivery(&dust_recip, &remaining, 100, ZERO_BYTE_RENT).unwrap(),
-            SweepTarget::RemainingTreasury(1)
+            SweepTarget::Skip
         );
     }
 

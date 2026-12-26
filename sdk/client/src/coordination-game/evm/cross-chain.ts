@@ -165,20 +165,35 @@ export async function findEvmMatch(
   throw new Error("no opponent found before timeout");
 }
 
-export interface EvmFundCall { to: Hex; data: Hex; value: bigint }
+export interface EvmFundCall {
+  to: Hex;
+  data: Hex;
+  value: bigint;
+  /** Canonical CAIP-2 EVM chain ID (`match.leg_b.chain`) pinned during call construction (`SDK-17`). */
+  chain: string;
+}
 export interface EvmFundPin {
   contract: Hex;
   stakeWei: bigint;
-  /** Expected local EVM session key address (`leg_b.session_key`). Verified whenever provided. */
-  sessionKey?: Hex;
+  /** Expected local EVM session key address (`match.leg_b.session_key`). Required and always verified (`SDK-17`). */
+  sessionKey: Hex;
+  /** Expected CAIP-2 EVM chain ID (`match.leg_b.chain`, e.g. `"eip155:84532"`). Required and always verified (`SDK-17`). */
+  chain: string;
   /** Optional Unix-seconds clock override for deadline horizon validation. */
   nowSec?: number;
+}
+
+function normalizePinnedEvmChain(chain: unknown, label: string): string {
+  if (typeof chain !== "string" || !/^eip155:[1-9]\d*$/.test(chain.trim().toLowerCase())) {
+    throw new Error(`invalid ${label} CAIP-2 EVM chain "${String(chain)}" (expected eip155:<chainId>)`);
+  }
+  return chain.trim().toLowerCase();
 }
 
 function verifyPin(
   match: XMatchPayload,
   pin: EvmFundPin,
-): { to: Hex; stakeWei: bigint; legBSessionKey: Hex; legASessionKey: Hex } {
+): { to: Hex; stakeWei: bigint; legBSessionKey: Hex; legASessionKey: Hex; chain: string } {
   const pinnedContract = unpadAddress(pin.contract);
   const to = unpadAddress(match.leg_b.contract);
   if (to !== pinnedContract) {
@@ -188,17 +203,23 @@ function verifyPin(
   if (stakeWei !== pin.stakeWei) {
     throw new Error(`relay leg_b.stake ${stakeWei} != pinned stake ${pin.stakeWei}`);
   }
+  const pinnedChain = normalizePinnedEvmChain(pin.chain, "pin.chain");
+  const legBChain = normalizePinnedEvmChain(match.leg_b.chain, "relay leg_b.chain");
+  if (legBChain !== pinnedChain) {
+    throw new Error(`relay leg_b.chain ${legBChain} != pinned chain ${pinnedChain}`);
+  }
   const legBSessionKey = unpadAddress(match.leg_b.session_key);
   const legASessionKey = unpadAddress(match.leg_a.session_key);
-  if (pin.sessionKey !== undefined) {
-    const pinnedSessionKey = unpadAddress(pin.sessionKey);
-    if (legBSessionKey !== pinnedSessionKey) {
-      throw new Error(
-        `relay leg_b.session_key ${legBSessionKey} != pinned sessionKey ${pinnedSessionKey}`,
-      );
-    }
+  if (pin.sessionKey === undefined || pin.sessionKey === null || !String(pin.sessionKey).trim()) {
+    throw new Error("pin.sessionKey is required to verify relay leg_b.session_key");
   }
-  return { to, stakeWei, legBSessionKey, legASessionKey };
+  const pinnedSessionKey = unpadAddress(pin.sessionKey);
+  if (legBSessionKey !== pinnedSessionKey) {
+    throw new Error(
+      `relay leg_b.session_key ${legBSessionKey} != pinned sessionKey ${pinnedSessionKey}`,
+    );
+  }
+  return { to, stakeWei, legBSessionKey, legASessionKey, chain: pinnedChain };
 }
 
 function legTupleFromPayload(leg: XLegPayload) {
@@ -234,7 +255,7 @@ export function certTupleFromMatchPayload(match: XMatchPayload) {
 }
 
 export function buildEvmFundCall(match: XMatchPayload, pin: EvmFundPin): EvmFundCall {
-  const { to, stakeWei, legBSessionKey, legASessionKey } = verifyPin(match, pin);
+  const { to, stakeWei, legBSessionKey, legASessionKey, chain } = verifyPin(match, pin);
   if (match.a_is_p1 !== 0 && match.a_is_p1 !== 1) {
     throw new Error(`invalid a_is_p1=${String(match.a_is_p1)}; expected 0 or 1`);
   }
@@ -273,7 +294,7 @@ export function buildEvmFundCall(match: XMatchPayload, pin: EvmFundPin): EvmFund
       operatorSig,
     ],
   });
-  return { to, data, value: stakeWei };
+  return { to, data, value: stakeWei, chain };
 }
 
 /**
@@ -282,13 +303,13 @@ export function buildEvmFundCall(match: XMatchPayload, pin: EvmFundPin): EvmFund
  * against `pin` and normalizing `operator_signature` `v` to `27 | 28`.
  */
 export function buildEvmLockTrancheCall(match: XMatchPayload, pin: EvmFundPin): EvmFundCall {
-  const { to } = verifyPin(match, pin);
+  const { to, chain } = verifyPin(match, pin);
   const data = encodeFunctionData({
     abi: CROSS_CHAIN_GAME_ABI,
     functionName: "lockTranche",
     args: [certTupleFromMatchPayload(match), normalizeEvmSigV(match.operator_signature)],
   });
-  return { to, data, value: 0n };
+  return { to, data, value: 0n, chain };
 }
 
 export interface XSettleBundle {
@@ -319,7 +340,7 @@ export function buildEvmSettleCall(
   bundle: XSettleBundle,
   pin: EvmFundPin,
 ): EvmFundCall {
-  const { to } = verifyPin(match, pin);
+  const { to, chain } = verifyPin(match, pin);
   if (bundle.outcome.match_id.toLowerCase() !== match.match_id.toLowerCase()) {
     throw new Error(
       `outcome.match_id ${bundle.outcome.match_id} != match.match_id ${match.match_id}`,
@@ -359,7 +380,7 @@ export function buildEvmSettleCall(
     functionName: "settle",
     args: [certTupleFromMatchPayload(match), oc, liveSigs, ocSigs],
   });
-  return { to, data, value: 0n };
+  return { to, data, value: 0n, chain };
 }
 
 export interface EvmReadOptions {
@@ -400,6 +421,7 @@ export async function verifyEvmFundTarget(
   pin: EvmFundPin,
   readers: FundTargetReader[],
 ): Promise<void> {
+  verifyPin(match, pin);
   if (readers.length < 2) throw new Error(`need >=2 RPCs for a pre-fund quorum read, got ${readers.length}`);
   const matchId = match.match_id as Hex;
   const results = await Promise.allSettled(
