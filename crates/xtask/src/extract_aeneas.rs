@@ -209,6 +209,9 @@ pub const EXTRACT_TARGETS: &[ExtractTarget] = &[
             "xchain_core::step_claim_deadline",
             "xchain_core::late_mirror_rebuttal_deadline",
             "xchain_core::dispute_close_deadline",
+            "xchain_core::effective_dispute_close_deadline",
+            "xchain_core::effective_rebuttal_close_deadline",
+            "xchain_core::effective_late_mirror_open_deadline",
             "xchain_core::claim_window_end",
             "xchain_core::compute_refund_timeout_opens_at",
             "xchain_core::can_lock_xtranche",
@@ -1233,7 +1236,7 @@ end protocol_math
         assert!(all[3]
             .start_from
             .contains(&"extension_credit_core::is_default_mature"));
-        assert_eq!(all[4].start_from.len(), 49);
+        assert_eq!(all[4].start_from.len(), 52);
         assert_eq!(all[5].start_from.len(), 22);
 
         let expected = [

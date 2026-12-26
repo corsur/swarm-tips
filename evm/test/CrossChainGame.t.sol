@@ -830,7 +830,7 @@ contract CrossChainGameTest is Test {
 
     function testFuzz_conservation_acrossAllOutcomes(uint8 rawKind, bool playerIsP1, uint128 trancheSeed) public {
         uint8 kind = rawKind % 9; // 0..8 valid outcome kinds
-        uint128 tranche = uint128(bound(trancheSeed, 0, MAX_TRANCHE));
+        uint128 tranche = uint128(bound(trancheSeed, 1, MAX_TRANCHE));
         bytes32 id = keccak256(abi.encode(rawKind, playerIsP1, trancheSeed));
 
         _fund(id, playerIsP1);
@@ -1989,7 +1989,6 @@ contract CrossChainGameTest is Test {
         // 2. Daily tranche cap exhausted (step 1 already locked 2*STAKE == MAX_TRANCHE):
         //    outside exclusive mirror window non-op AND lockOp revert DailyTrancheCapExceeded;
         //    inside exclusive mirror window lockOp SUCCEEDS and updates trancheLockedInWindow!
-        //    (Keep maxTrancheWei == MAX_TRANCHE to respect F-04 quiescence while poolLocked > 0.)
         {
             vm.prank(owner);
             game.setConfig(operatorSigner, treasury, SPLIT_BPS, STAKE, MAX_TRANCHE, MAX_TRANCHE, CLAIM_WINDOW, SKEW);
@@ -2405,9 +2404,15 @@ contract CrossChainGameTest is Test {
         uint64 md3 = t3 + 2 days;
         bytes32 idZero = keccak256("chain3-zero-tranche-nonop");
         _fundWithDeadlines(idZero, true, fd3, md3);
+        // L-01: signedTranche == 0 always reverts BadConfig().
         CertLib.MatchLiveCert memory certZero = _certMd(idZero, true, 0, t3, md3);
-        vm.expectRevert(CrossChainGame.PoolInsufficient.selector);
+        vm.expectRevert(CrossChainGame.BadConfig.selector);
         game.lockTranche(certZero, _sign(operatorPk, CertLib.matchLiveDigest(certZero)));
+
+        // Non-operator 1-wei lock while poolFree < totalShortfallWei reverts PoolInsufficient.
+        CertLib.MatchLiveCert memory certOneWei = _certMd(idZero, true, 1, t3, md3);
+        vm.expectRevert(CrossChainGame.PoolInsufficient.selector);
+        game.lockTranche(certOneWei, _sign(operatorPk, CertLib.matchLiveDigest(certOneWei)));
     }
 
     /// CHAIN-4: `createMatch` snapshots `matchMaxClaimWindowSecs` alongside
@@ -2939,9 +2944,11 @@ contract CrossChainGameTest is Test {
         game.supersedeClaim(certNL, cp4NL, _cpSigs(cp4NL));
     }
 
-    /// F-04 (MEDIUM): `setConfig` forbids rotating `operatorSigner_` or reducing
-    /// `maxTrancheWei_` while `poolLocked > 0`, and succeeds once quiescent.
-    function test_F04_setConfigQuiescence_blocksWhilePoolLocked() public {
+    /// F-04 superseded by N1 / A1 / A2 per-match snapshots: `setConfig` allows
+    /// immediate `operatorSigner` rotation and `maxTrancheWei` reduction even
+    /// while `poolLocked > 0`, and the in-flight locked match settles cleanly
+    /// against its snapshotted signer.
+    function test_F04_setConfigAllowsImmediateRotationAndCutWhilePoolLocked() public {
         address newOpSigner = makeAddr("newOperatorSigner");
 
         bytes32 idLocked = keccak256("f04-pool-locked");
@@ -2949,35 +2956,25 @@ contract CrossChainGameTest is Test {
         _lock(idLocked, STAKE);
         assertEq(game.poolLocked(), STAKE);
         assertEq(game.totalPendingShortfallWei(), 0);
+        assertEq(game.matchOperatorSigner(idLocked), operatorSigner);
+        assertEq(game.matchMaxTrancheWei(idLocked), MAX_TRANCHE);
 
-        vm.prank(owner);
-        vm.expectRevert(CrossChainGame.BadConfig.selector);
-        game.setConfig(newOpSigner, treasury, SPLIT_BPS, STAKE, MAX_TRANCHE, DAILY_CAP, CLAIM_WINDOW, SKEW);
-
-        vm.prank(owner);
-        vm.expectRevert(CrossChainGame.BadConfig.selector);
-        game.setConfig(operatorSigner, treasury, SPLIT_BPS, STAKE, MAX_TRANCHE - 1, DAILY_CAP, CLAIM_WINDOW, SKEW);
-
-        // Unchanged operatorSigner + non-decreasing maxTrancheWei succeeds while poolLocked > 0.
-        vm.prank(owner);
-        game.setConfig(operatorSigner, treasury, SPLIT_BPS, STAKE, MAX_TRANCHE + 1, DAILY_CAP, CLAIM_WINDOW, SKEW);
-        assertEq(game.maxTrancheWei(), MAX_TRANCHE + 1);
-
-        _settle(idLocked, true, STAKE, CertLib.HETERO_P1_WINS);
-        assertEq(game.poolLocked(), 0);
-        assertEq(game.totalPendingShortfallWei(), 0);
-
-        // Once quiescent, rotating operatorSigner and reducing maxTrancheWei succeed.
         vm.prank(owner);
         game.setConfig(newOpSigner, treasury, SPLIT_BPS, STAKE, STAKE, DAILY_CAP, CLAIM_WINDOW, SKEW);
         assertEq(game.operatorSigner(), newOpSigner);
         assertEq(game.maxTrancheWei(), STAKE);
+
+        // In-flight locked match still settles cleanly with the snapshotted old signer.
+        _settle(idLocked, true, STAKE, CertLib.HETERO_P1_WINS);
+        assertEq(game.poolLocked(), 0);
+        assertEq(game.totalPendingShortfallWei(), 0);
     }
 
-    /// F-04 (MEDIUM): `setConfig` forbids rotating `operatorSigner_` or reducing
-    /// `maxTrancheWei_` while `poolLocked == 0 && totalPendingShortfallWei > 0`,
-    /// and succeeds once the clamped match resolves.
-    function test_F04_setConfigQuiescence_blocksWhilePendingShortfall() public {
+    /// F-04 superseded by N1 / A1 / A2 per-match snapshots: `setConfig` allows
+    /// immediate `operatorSigner` rotation and `maxTrancheWei` reduction even
+    /// while `poolLocked == 0 && totalPendingShortfallWei > 0`, and the clamped
+    /// match resolves cleanly against its snapshotted signer.
+    function test_F04_setConfigAllowsImmediateRotationAndCutWhilePendingShortfall() public {
         address newOpSigner = makeAddr("newOperatorSignerPending");
         vm.prank(owner);
         game.setLockOperator(lockOp);
@@ -3000,22 +2997,368 @@ contract CrossChainGameTest is Test {
         assertEq(game.totalPendingShortfallWei(), STAKE, "pending shortfall > 0");
 
         vm.prank(owner);
-        vm.expectRevert(CrossChainGame.BadConfig.selector);
-        game.setConfig(newOpSigner, treasury, SPLIT_BPS, STAKE, MAX_TRANCHE, DAILY_CAP, CLAIM_WINDOW, SKEW);
-
-        vm.prank(owner);
-        vm.expectRevert(CrossChainGame.BadConfig.selector);
-        game.setConfig(operatorSigner, treasury, SPLIT_BPS, STAKE, MAX_TRANCHE - 1, DAILY_CAP, CLAIM_WINDOW, SKEW);
+        game.setConfig(newOpSigner, treasury, SPLIT_BPS, STAKE, STAKE, DAILY_CAP, CLAIM_WINDOW, SKEW);
+        assertEq(game.operatorSigner(), newOpSigner);
+        assertEq(game.maxTrancheWei(), STAKE);
 
         CertLib.OutcomeCert memory ocP = _outcome(idPending, ldP, CertLib.HETERO_P1_WINS);
         game.settle(certP, ocP, _liveSigs(certP), _ocSigs(ocP));
         assertEq(game.poolLocked(), 0);
         assertEq(game.totalPendingShortfallWei(), 0);
+        assertEq(game.shortfallOwed(player), STAKE);
+    }
 
+    // --- External PR #98 Audit Regressions: N2, N1, A1/A2, B1 ------------
+
+    /// @dev Helper: rewrite a locked match's `claimWindowEnd` and `timeoutOpensAt`
+    ///      in storage to exact pre-upgrade 7-window values (`D + 7*W` and
+    ///      `D + 7*W + 2*S`), mimicking an in-flight match locked before PR #98.
+    function _simulatePreUpgradeSevenWindowLock(bytes32 matchId, uint64 matchDeadline) internal {
+        bytes32 baseSlot = keccak256(abi.encode(matchId, uint256(5)));
+        bytes32 word4Slot = bytes32(uint256(baseSlot) + 4);
+        uint256 word4 = uint256(vm.load(address(game), word4Slot));
+        uint64 preUpgradeEnd = matchDeadline + 7 * CLAIM_WINDOW;
+        word4 = (word4 & type(uint192).max) | (uint256(preUpgradeEnd) << 192);
+        vm.store(address(game), word4Slot, bytes32(word4));
+
+        bytes32 word6Slot = bytes32(uint256(baseSlot) + 6);
+        uint256 word6 = uint256(vm.load(address(game), word6Slot));
+        uint64 preUpgradeTimeout = preUpgradeEnd + 2 * SKEW;
+        word6 = (word6 & ~(uint256(type(uint64).max) << 16)) | (uint256(preUpgradeTimeout) << 16);
+        vm.store(address(game), word6Slot, bytes32(word6));
+
+        (,,,,,,,,,, uint64 md,, uint64 claimEnd,,,, uint64 timeoutOpens) = game.matches(matchId);
+        assertEq(md, matchDeadline, "matchDeadline preserved");
+        assertEq(claimEnd, preUpgradeEnd, "pre-upgrade claimWindowEnd == D + 7*W");
+        assertEq(timeoutOpens, preUpgradeTimeout, "pre-upgrade timeoutOpensAt == D + 7*W + 2*S");
+    }
+
+    /// N2 (MEDIUM): Pre-upgrade in-flight legs (`claimWindowEnd == D + 7*W`)
+    /// derive per-match effective dispute (`D + 6*W`) and rebuttal (`D + 5*W`)
+    /// deadlines from `m.claimWindowEnd`, preserving a full `W > 2*S` gap before
+    /// `settleClaim` opens at `D + 7*W + 1` and defeating late-equivocation double payout.
+    function test_N2_preUpgradeInFlightLegsPreserveFullGapAndRejectLateEquivocation() public {
+        uint64 t0 = uint64(vm.getBlockTimestamp());
+        uint64 fd = t0 + 1 days;
+        uint64 md = t0 + 2 days;
+
+        bytes32 winId = keccak256("n2-pre-upgrade-win-leg");
+        bytes32 loseId = keccak256("n2-pre-upgrade-lose-leg");
+        _fundWithDeadlines(winId, true, fd, md);
+        _fundWithDeadlines(loseId, true, fd, md);
+
+        CertLib.MatchLiveCert memory winCert = _certMd(winId, true, STAKE, t0, md);
+        CertLib.MatchLiveCert memory loseCert = _certMd(loseId, true, STAKE, t0, md);
+        bytes32 winLd = CertLib.matchLiveDigest(winCert);
+        bytes32 loseLd = CertLib.matchLiveDigest(loseCert);
+        game.lockTranche(winCert, _sign(operatorPk, winLd));
+        game.lockTranche(loseCert, _sign(operatorPk, loseLd));
+
+        _simulatePreUpgradeSevenWindowLock(winId, md);
+        _simulatePreUpgradeSevenWindowLock(loseId, md);
+
+        vm.warp(md + CLAIM_WINDOW);
+        CertLib.Checkpoint memory winCp = _checkpoint(winLd, 1, 255, 255, 1); // local P1 wins
+        CertLib.Checkpoint memory loseCp = _checkpoint(loseLd, 1, 255, 255, 2); // local P1 loses
+        game.openClaim(winCert, winCp, _liveSigs(winCert), _cpSigs(winCp));
+        game.openClaim(loseCert, loseCp, _liveSigs(loseCert), _cpSigs(loseCp));
+
+        uint256 snapOpen = vm.snapshotState();
+
+        // (1) Past D + 6*W (both at D + 6*W + 1 and at D + 7*W), submitEquivocationProof,
+        //     supersedeClaim, and non-LoseAll settle MUST revert DeadlinePassed!
+        CertLib.Checkpoint memory eqA = _checkpoint(loseLd, 1, 255, 255, 1);
+        eqA.transcriptHash = keccak256("n2-eq-a");
+        CertLib.Checkpoint memory eqB = _checkpoint(loseLd, 1, 255, 255, 1);
+        eqB.transcriptHash = keccak256("n2-eq-b");
+        bytes memory eqSigA = _sign(counterSessionPk, CertLib.checkpointDigest(eqA));
+        bytes memory eqSigB = _sign(counterSessionPk, CertLib.checkpointDigest(eqB));
+
+        vm.warp(md + 6 * CLAIM_WINDOW + 1);
+        vm.expectRevert(CrossChainGame.DeadlinePassed.selector);
+        game.submitEquivocationProof(loseCert, eqA, eqB, eqSigA, eqSigB);
+
+        CertLib.Checkpoint memory downgradeCp = _checkpoint(winLd, 2, 255, 255, 1);
+        vm.expectRevert(CrossChainGame.DeadlinePassed.selector);
+        game.supersedeClaim(winCert, downgradeCp, _cpSigs(downgradeCp));
+
+        CertLib.OutcomeCert memory winOc = _outcome(loseId, loseLd, CertLib.HETERO_P1_WINS);
+        vm.expectRevert(CrossChainGame.DeadlinePassed.selector);
+        game.settle(loseCert, winOc, _liveSigs(loseCert), _ocSigs(winOc));
+
+        // At D + 7*W (the exact external PoC timestamp), counter-equivocation STILL reverts!
+        vm.warp(md + 7 * CLAIM_WINDOW);
+        vm.expectRevert(CrossChainGame.DeadlinePassed.selector);
+        game.submitEquivocationProof(loseCert, eqA, eqB, eqSigA, eqSigB);
+
+        // Local LoseAll settle() (100% pool reimbursement) remains allowed past D + 6*W.
+        CertLib.OutcomeCert memory loseOc = _outcome(winId, winLd, CertLib.HETERO_P2_WINS);
+        game.settle(winCert, loseOc, _liveSigs(winCert), _ocSigs(loseOc));
+        assertEq(uint8(_status(winId)), uint8(CrossChainGame.Status.Settled));
+
+        // (2) At the last valid second D + 6*W, submitEquivocationProof succeeds on loseLeg,
+        //     and winLeg CANNOT settleClaim until D + 7*W + 1 — preserving a FULL W gap
+        //     for the watchtower to submit proveLocalEquivocation on winLeg!
+        vm.revertToState(snapOpen);
+        vm.warp(md + 6 * CLAIM_WINDOW);
+        game.submitEquivocationProof(loseCert, eqA, eqB, eqSigA, eqSigB);
+
+        vm.warp(md + 6 * CLAIM_WINDOW + 1);
+        vm.expectRevert(CrossChainGame.DeadlineNotReached.selector);
+        game.settleClaim(winId);
+
+        CertLib.Checkpoint memory localEqA = _checkpoint(winLd, 1, 255, 255, 1);
+        localEqA.transcriptHash = keccak256("n2-local-eq-a");
+        CertLib.Checkpoint memory localEqB = _checkpoint(winLd, 1, 255, 255, 1);
+        localEqB.transcriptHash = keccak256("n2-local-eq-b");
+        game.proveLocalEquivocation(
+            winId,
+            localEqA,
+            localEqB,
+            _sign(localSessionPk, CertLib.checkpointDigest(localEqA)),
+            _sign(localSessionPk, CertLib.checkpointDigest(localEqB))
+        );
+        (,,,,,,,,,,,,,,, uint8 winBest,) = game.matches(winId);
+        assertEq(winBest, CertLib.TIMEOUT_P2_WINS, "winning leg forfeits during full W gap");
+
+        // (3) Pre-upgrade late-mirror rebuttal closes at D + 5*W (preserving full W before D + 6*W).
+        vm.revertToState(snapOpen);
+        bytes32 lateId = keccak256("n2-pre-upgrade-late-mirror");
+        vm.warp(t0);
+        _fundWithDeadlines(lateId, false, fd, md);
+        CertLib.MatchLiveCert memory lateCert = _certMd(lateId, false, STAKE, t0, md);
+        bytes32 lateLd = CertLib.matchLiveDigest(lateCert);
+        game.lockTranche(lateCert, _sign(operatorPk, lateLd));
+        _simulatePreUpgradeSevenWindowLock(lateId, md);
+
+        vm.warp(md + 4 * CLAIM_WINDOW + 1);
+        CertLib.Checkpoint memory cp3Lose = _checkpoint(lateLd, 3, 1, 255, 1); // local P2 loses
+        game.openClaim(lateCert, cp3Lose, _liveSigs(lateCert), _cpSigs(cp3Lose));
+        assertTrue(game.lateMirrorClaim(lateId));
+
+        vm.warp(md + 5 * CLAIM_WINDOW + 1);
+        CertLib.Checkpoint memory cp4Rebuttal = _checkpoint(lateLd, 4, 0, 1, 1);
+        vm.expectRevert(CrossChainGame.DeadlinePassed.selector);
+        game.supersedeClaim(lateCert, cp4Rebuttal, _cpSigs(cp4Rebuttal));
+    }
+
+    /// N1 (MEDIUM): `createMatch` caps `fundDeadline <= now + 7 days` and
+    /// `matchDeadline <= now + 14 days`, AND owner can immediately rotate a
+    /// compromised `operatorSigner` via `setConfig` even while matches are
+    /// `Locked` (blocking new matches from the leaked key while existing matches
+    /// settle cleanly against their snapshotted signer).
+    function test_N1_createMatchCapsDeadlinesAndOwnerRotatesCompromisedSignerImmediately() public {
+        uint64 t0 = uint64(vm.getBlockTimestamp());
+        uint64 validFd = t0 + 1 days;
+
+        // (1) Centuries-long matchDeadline (exact N1 PoC vector) reverts BadConfig.
+        bytes32 idCentury = keccak256("n1-1000-year");
+        uint64 centuryMd = t0 + uint64(1000 * 365 days);
+        bytes memory centurySig =
+            _createMatchSig(idCentury, player, localSession, counterSession, true, validFd, centuryMd);
+        vm.prank(player);
+        vm.expectRevert(CrossChainGame.BadConfig.selector);
+        game.createMatch{value: STAKE}(idCentury, localSession, counterSession, true, validFd, centuryMd, centurySig);
+
+        // (2) Exact cap + 1 reverts BadConfig for both fundDeadline (> 7d) and matchDeadline (> 14d).
+        bytes32 idBadFd = keccak256("n1-bad-fd");
+        uint64 overFd = t0 + 7 days + 1;
+        uint64 okMd = t0 + 14 days;
+        bytes memory badFdSig = _createMatchSig(idBadFd, player, localSession, counterSession, true, overFd, okMd);
+        vm.prank(player);
+        vm.expectRevert(CrossChainGame.BadConfig.selector);
+        game.createMatch{value: STAKE}(idBadFd, localSession, counterSession, true, overFd, okMd, badFdSig);
+
+        bytes32 idBadMd = keccak256("n1-bad-md");
+        uint64 overMd = t0 + 14 days + 1;
+        bytes memory badMdSig = _createMatchSig(idBadMd, player, localSession, counterSession, true, validFd, overMd);
+        vm.prank(player);
+        vm.expectRevert(CrossChainGame.BadConfig.selector);
+        game.createMatch{value: STAKE}(idBadMd, localSession, counterSession, true, validFd, overMd, badMdSig);
+
+        // (3) Exact upper bounds (fd = now + 7d, md = now + 14d) succeed, and a
+        //     1-wei locked match CANNOT block emergency operatorSigner rotation!
+        bytes32 idEdge = keccak256("n1-exact-cap-locked");
+        uint64 maxFd = t0 + 7 days;
+        uint64 maxMd = t0 + 14 days;
+        _fundWithDeadlines(idEdge, true, maxFd, maxMd);
+        CertLib.MatchLiveCert memory certEdge = _certMd(idEdge, true, 1, t0, maxMd);
+        bytes32 ldEdge = CertLib.matchLiveDigest(certEdge);
+        game.lockTranche(certEdge, _sign(operatorPk, ldEdge));
+        assertEq(game.poolLocked(), 1);
+
+        uint256 newOpPk = 0xBEEF1;
+        address newOp = vm.addr(newOpPk);
         vm.prank(owner);
-        game.setConfig(newOpSigner, treasury, SPLIT_BPS, STAKE, STAKE, DAILY_CAP, CLAIM_WINDOW, SKEW);
-        assertEq(game.operatorSigner(), newOpSigner);
-        assertEq(game.maxTrancheWei(), STAKE);
+        game.setConfig(newOp, treasury, SPLIT_BPS, STAKE, MAX_TRANCHE, DAILY_CAP, CLAIM_WINDOW, SKEW);
+        assertEq(game.operatorSigner(), newOp, "compromised key rotated out immediately");
+
+        // (4) Leaked old key can NO LONGER create any new match.
+        bytes32 idLeakedNew = keccak256("n1-leaked-blocked");
+        bytes memory leakedSig =
+            _createMatchSig(idLeakedNew, player, localSession, counterSession, true, t0 + 1 days, t0 + 2 days);
+        vm.prank(player);
+        vm.expectRevert(CrossChainGame.BadSignature.selector);
+        game.createMatch{value: STAKE}(
+            idLeakedNew, localSession, counterSession, true, t0 + 1 days, t0 + 2 days, leakedSig
+        );
+
+        // (5) Fresh key creates new matches cleanly, AND the pre-rotation locked match
+        //     still settles cleanly using its snapshotted matchOperatorSigner!
+        bytes32 idFresh = keccak256("n1-fresh-key-works");
+        bytes32 freshDigest = keccak256(
+            abi.encode(
+                vm.getChainId(),
+                address(game),
+                idFresh,
+                player,
+                localSession,
+                counterSession,
+                true,
+                t0 + 1 days,
+                t0 + 2 days
+            )
+        );
+        vm.prank(player);
+        game.createMatch{value: STAKE}(
+            idFresh, localSession, counterSession, true, t0 + 1 days, t0 + 2 days, _sign(newOpPk, freshDigest)
+        );
+        assertEq(game.matchOperatorSigner(idFresh), newOp);
+
+        CertLib.OutcomeCert memory ocEdge = _outcome(idEdge, ldEdge, CertLib.HETERO_P1_WINS);
+        game.settle(certEdge, ocEdge, _liveSigs(certEdge), _ocSigs(ocEdge));
+        assertEq(uint8(_status(idEdge)), uint8(CrossChainGame.Status.Settled), "pre-rotation match settled cleanly");
+        assertEq(game.poolLocked(), 0);
+    }
+
+    /// A1 / A2 (LOW-MEDIUM): `setConfig` cutting `maxTrancheWei` and rotating
+    /// `operatorSigner` NEVER orphans in-flight `Funded` or `Locked` matches,
+    /// because each match snapshots `matchMaxTrancheWei` and `matchOperatorSigner`
+    /// at `createMatch`.
+    function test_A1_A2_setConfigMaxTrancheCutAndSignerRotationNeverOrphanFundedOrLockedMatches() public {
+        vm.prank(owner);
+        game.setLockOperator(lockOp);
+
+        uint64 t0 = uint64(vm.getBlockTimestamp());
+        uint64 fd = t0 + 1 days;
+        uint64 md = t0 + 2 days;
+
+        bytes32 idFundedA1 = keccak256("a1-funded-mirror-lock");
+        bytes32 idFundedA2 = keccak256("a2-funded-normal-lock-and-claim");
+        bytes32 idLocked = keccak256("a2-already-locked");
+
+        _fundWithDeadlines(idFundedA1, true, fd, md);
+        _fundWithDeadlines(idFundedA2, true, fd, md);
+        _fundWithDeadlines(idLocked, true, fd, md);
+
+        assertEq(game.matchOperatorSigner(idFundedA1), operatorSigner);
+        assertEq(game.matchMaxTrancheWei(idFundedA1), MAX_TRANCHE);
+
+        CertLib.MatchLiveCert memory certA1 = _certMd(idFundedA1, true, MAX_TRANCHE, t0, md);
+        CertLib.MatchLiveCert memory certA2 = _certMd(idFundedA2, true, MAX_TRANCHE, t0, md);
+        CertLib.MatchLiveCert memory certLocked = _certMd(idLocked, true, MAX_TRANCHE, t0, md);
+        bytes32 ldA1 = CertLib.matchLiveDigest(certA1);
+        bytes32 ldA2 = CertLib.matchLiveDigest(certA2);
+        bytes32 ldLocked = CertLib.matchLiveDigest(certLocked);
+
+        game.lockTranche(certLocked, _sign(operatorPk, ldLocked));
+
+        // Owner cuts stakeWei/maxTrancheWei (0.005 -> 0.004 ETH) AND rotates operatorSigner!
+        uint256 newOpPk = 0xBEEF2;
+        address newOp = vm.addr(newOpPk);
+        uint128 newStake = 0.002 ether;
+        uint128 newMaxTranche = 0.004 ether;
+        vm.prank(owner);
+        game.setConfig(newOp, treasury, SPLIT_BPS, newStake, newMaxTranche, DAILY_CAP, CLAIM_WINDOW, SKEW);
+
+        // (1) Normal lock on pre-rotation Funded match idFundedA2 succeeds at old MAX_TRANCHE with old signer!
+        game.lockTranche(certA2, _sign(operatorPk, ldA2));
+        assertEq(uint8(_status(idFundedA2)), uint8(CrossChainGame.Status.Locked));
+
+        // (2) Exclusive mirror-lock on pre-rotation Funded match idFundedA1 succeeds at old MAX_TRANCHE with old signer!
+        vm.warp(fd - SKEW);
+        vm.prank(lockOp);
+        game.lockTranche(certA1, _sign(operatorPk, ldA1));
+        assertEq(uint8(_status(idFundedA1)), uint8(CrossChainGame.Status.Locked));
+
+        // (3) Pre-rotation matches openClaim and settle cleanly with old signer!
+        CertLib.Checkpoint memory cpA2 = _checkpoint(ldA2, 1, 255, 255, 1);
+        game.openClaim(certA2, cpA2, _liveSigs(certA2), _cpSigs(cpA2));
+        assertEq(uint8(_status(idFundedA2)), uint8(CrossChainGame.Status.Claiming));
+
+        CertLib.OutcomeCert memory ocLocked = _outcome(idLocked, ldLocked, CertLib.HETERO_P1_WINS);
+        game.settle(certLocked, ocLocked, _liveSigs(certLocked), _ocSigs(ocLocked));
+        assertEq(uint8(_status(idLocked)), uint8(CrossChainGame.Status.Settled));
+
+        CertLib.OutcomeCert memory ocA1 = _outcome(idFundedA1, ldA1, CertLib.HETERO_P2_WINS);
+        game.settle(certA1, ocA1, _liveSigs(certA1), _ocSigs(ocA1));
+        assertEq(uint8(_status(idFundedA1)), uint8(CrossChainGame.Status.Settled));
+
+        // (4) New match created after setConfig enforces the NEW maxTrancheWei (0.004) and NEW signer!
+        uint64 t1 = uint64(vm.getBlockTimestamp());
+        uint64 fd1 = t1 + 1 days;
+        uint64 md1 = t1 + 2 days;
+        bytes32 idPost = keccak256("a1-a2-post-config-match");
+        bytes32 postCreateDigest = keccak256(
+            abi.encode(vm.getChainId(), address(game), idPost, player, localSession, counterSession, true, fd1, md1)
+        );
+        vm.prank(player);
+        game.createMatch{value: newStake}(
+            idPost, localSession, counterSession, true, fd1, md1, _sign(newOpPk, postCreateDigest)
+        );
+        assertEq(game.matchOperatorSigner(idPost), newOp);
+        assertEq(game.matchMaxTrancheWei(idPost), newMaxTranche);
+
+        CertLib.MatchLiveCert memory certOverNewMax = _certMd(idPost, true, MAX_TRANCHE, t1, md1);
+        certOverNewMax.legB.stake = newStake;
+        vm.expectRevert(CrossChainGame.TrancheTooLarge.selector);
+        game.lockTranche(certOverNewMax, _sign(newOpPk, CertLib.matchLiveDigest(certOverNewMax)));
+
+        // Old signer cannot lock the post-rotation match either.
+        CertLib.MatchLiveCert memory certOkNew = _certMd(idPost, true, newMaxTranche, t1, md1);
+        certOkNew.legB.stake = newStake;
+        vm.expectRevert(CrossChainGame.BadSignature.selector);
+        game.lockTranche(certOkNew, _sign(operatorPk, CertLib.matchLiveDigest(certOkNew)));
+
+        // New signer with newMaxTranche locks cleanly.
+        game.lockTranche(certOkNew, _sign(newOpPk, CertLib.matchLiveDigest(certOkNew)));
+        assertEq(uint8(_status(idPost)), uint8(CrossChainGame.Status.Locked));
+    }
+
+    /// B1 (LOW): `upgradeToAndCall(newImpl, abi.encodeCall(setLockOperator, (watchtower)))`
+    /// atomically upgrades the proxy AND configures `lockOperator` in a single
+    /// transaction, leaving zero post-upgrade window without a watchtower.
+    function test_B1_upgradeToAndCallSetsLockOperatorAtomically() public {
+        address watchtower = makeAddr("b1Watchtower");
+        assertEq(game.lockOperator(), address(0), "starts with unset lockOperator");
+
+        uint64 t0 = uint64(vm.getBlockTimestamp());
+        uint64 fd = t0 + 1 days;
+        uint64 md = t0 + 2 days;
+        bytes32 id = keccak256("b1-in-flight-mirror-lock");
+        _fundWithDeadlines(id, true, fd, md);
+        CertLib.MatchLiveCert memory cert = _certMd(id, true, STAKE, t0, md);
+        bytes memory sig = _sign(operatorPk, CertLib.matchLiveDigest(cert));
+
+        // Warp into exclusive mirror window, then upgrade + configure lockOperator in ONE tx.
+        vm.warp(fd - SKEW);
+        CrossChainGameV2Probe newImpl = new CrossChainGameV2Probe();
+        vm.prank(owner);
+        game.upgradeToAndCall(address(newImpl), abi.encodeCall(CrossChainGame.setLockOperator, (watchtower)));
+
+        assertEq(game.lockOperator(), watchtower, "lockOperator set atomically during upgrade");
+        assertEq(CrossChainGameV2Probe(payable(address(game))).versionTag(), "v2");
+
+        // Watchtower immediately mirror-locks the in-flight match without any gap!
+        vm.prank(watchtower);
+        game.lockTranche(cert, sig);
+        assertEq(uint8(_status(id)), uint8(CrossChainGame.Status.Locked));
+
+        // Subsequent upgrade with empty initData preserves the existing lockOperator.
+        CrossChainGame newImpl2 = new CrossChainGame();
+        vm.prank(owner);
+        game.upgradeToAndCall(address(newImpl2), "");
+        assertEq(game.lockOperator(), watchtower, "empty-calldata upgrade preserves lockOperator");
     }
 }
 

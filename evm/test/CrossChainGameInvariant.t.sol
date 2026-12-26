@@ -52,7 +52,8 @@ contract RevertingCrossChainPlayer {
 ///      - `settle` across all 9 outcome kinds before and after `D + 7*W` and `D + 8*W`
 ///        (actively asserting non-`LoseAll` reverts `DeadlinePassed` past `D + 7*W`),
 ///      - `settleClaim`, `refundNoCert`, `refundTimeout`,
-///      - `claimShortfall`, `setConfig` (including F-04 quiescence guard checks),
+///      - `claimShortfall`, `setConfig` (including live `operatorSigner` rotation
+///        and `maxTrancheWei` reduction while matches are `Funded`/`Locked`),
 ///        `pause`/`unpause`, `withdraw`, `withdrawPrizePool`,
 ///      - both player seats (`playerIsP1` true/false) and a reverting ETH receiver.
 contract Handler is Test {
@@ -80,6 +81,8 @@ contract Handler is Test {
         uint32 claimWindowSecs;
         uint32 skewAtCreate;
         uint128 tranche;
+        uint256 operatorPkAtCreate;
+        uint128 maxTrancheAtCreate;
     }
 
     bytes32[] public openMatches;
@@ -91,7 +94,6 @@ contract Handler is Test {
     uint256 public ghost_poolWithdrawBypassedShortfall;
     uint256 public ghost_nonOpLockStarvedShortfall;
     uint256 public ghost_operatorSignerBypassedLockGuard;
-    uint256 public ghost_setConfigBypassedQuiescence;
 
     constructor(CrossChainGame game_, address owner_, address treasury_, address lockOperator_) {
         game = game_;
@@ -167,12 +169,22 @@ contract Handler is Test {
     function _createFunded(bool useHostile, bool playerIsP1) internal returns (bytes32 id) {
         id = keccak256(abi.encode("inv", createdCount));
         createdCount++;
+        MatchMeta storage m = meta[id];
         address playerAddr = useHostile ? address(hostilePlayer) : player;
         uint64 nowTs = uint64(vm.getBlockTimestamp());
         uint64 fundDeadline = nowTs + 1 days;
         uint64 matchDeadline = nowTs + 2 days;
-        uint32 maxW = game.maxClaimWindowSecs();
-        uint32 skewNow = game.skewMarginSecs();
+        m.playerAddr = playerAddr;
+        m.playerIsP1 = playerIsP1;
+        m.quoteTimestamp = nowTs;
+        m.fundDeadline = fundDeadline;
+        m.matchDeadline = matchDeadline;
+        m.claimWindowSecs = game.maxClaimWindowSecs();
+        m.skewAtCreate = game.skewMarginSecs();
+        m.tranche = 0;
+        m.operatorPkAtCreate = operatorPk;
+        m.maxTrancheAtCreate = game.maxTrancheWei();
+
         bytes32 createDigest = keccak256(
             abi.encode(
                 vm.getChainId(),
@@ -197,16 +209,6 @@ contract Handler is Test {
                 id, vm.addr(localPk), vm.addr(counterPk), playerIsP1, fundDeadline, matchDeadline, sig
             );
         }
-        meta[id] = MatchMeta({
-            playerAddr: playerAddr,
-            playerIsP1: playerIsP1,
-            quoteTimestamp: nowTs,
-            fundDeadline: fundDeadline,
-            matchDeadline: matchDeadline,
-            claimWindowSecs: maxW,
-            skewAtCreate: skewNow,
-            tranche: 0
-        });
         openMatches.push(id);
     }
 
@@ -217,7 +219,7 @@ contract Handler is Test {
 
     function createAndLock(uint128 trancheSeed, bool useHostile, bool playerIsP1) external {
         if (game.paused()) return;
-        uint128 tranche = uint128(bound(trancheSeed, 0, MAX_TRANCHE));
+        uint128 tranche = uint128(bound(trancheSeed, 1, game.maxTrancheWei()));
         bool newWindow = vm.getBlockTimestamp() >= uint256(game.trancheWindowStart()) + 1 days;
         uint256 windowLocked = newWindow ? 0 : game.trancheLockedInWindow();
         if (windowLocked + tranche > game.dailyTrancheCapWei()) return;
@@ -225,7 +227,7 @@ contract Handler is Test {
         bytes32 id = _createFunded(useHostile, playerIsP1);
         meta[id].tranche = tranche;
         CertLib.MatchLiveCert memory cert = _cert(id);
-        bytes memory opSig = _sign(operatorPk, CertLib.matchLiveDigest(cert));
+        bytes memory opSig = _sign(meta[id].operatorPkAtCreate, CertLib.matchLiveDigest(cert));
 
         uint256 poolFreeBefore = game.poolFree();
         uint256 owedBefore = game.totalShortfallWei();
@@ -262,14 +264,14 @@ contract Handler is Test {
                 || nowTs + 2 * uint256(matchSkew) > fundDeadline || nowTs >= matchDeadline
         ) return;
 
-        uint128 tranche = uint128(bound(trancheSeed, 0, MAX_TRANCHE));
+        uint128 tranche = uint128(bound(trancheSeed, 1, mm.maxTrancheAtCreate));
         bool newWindow = nowTs >= uint256(game.trancheWindowStart()) + 1 days;
         uint256 windowLocked = newWindow ? 0 : game.trancheLockedInWindow();
         if (windowLocked + tranche > game.dailyTrancheCapWei()) return;
 
         mm.tranche = tranche;
         CertLib.MatchLiveCert memory cert = _cert(id);
-        bytes memory opSig = _sign(operatorPk, CertLib.matchLiveDigest(cert));
+        bytes memory opSig = _sign(mm.operatorPkAtCreate, CertLib.matchLiveDigest(cert));
         if (game.poolFree() < uint256(tranche) + game.totalShortfallWei()) {
             try game.lockTranche(cert, opSig) {
                 ghost_nonOpLockStarvedShortfall++;
@@ -301,7 +303,7 @@ contract Handler is Test {
         // If we are still before the exclusive mirror window and pause, daily cap,
         // or pool availability requires exclusive mirror-lock exemptions, advance
         // into `(fundDeadline - 2*matchSkew, fundDeadline]`!
-        uint128 tranche = uint128(bound(trancheSeed, 1, MAX_TRANCHE));
+        uint128 tranche = uint128(bound(trancheSeed, 1, mm.maxTrancheAtCreate));
         uint256 exclusiveStart = uint256(fundDeadline) - 2 * uint256(matchSkew) + 1;
         if (nowTs < exclusiveStart) {
             uint256 avail = game.poolFree() > game.totalShortfallWei() ? game.poolFree() - game.totalShortfallWei() : 0;
@@ -317,12 +319,12 @@ contract Handler is Test {
 
         mm.tranche = tranche;
         CertLib.MatchLiveCert memory cert = _cert(id);
-        bytes memory opSig = _sign(operatorPk, CertLib.matchLiveDigest(cert));
+        bytes memory opSig = _sign(mm.operatorPkAtCreate, CertLib.matchLiveDigest(cert));
 
         // F-02: inside exclusive mirror window, compromised `operatorSigner()` MUST
         // NEVER succeed (must revert EnforcedPause, StaleQuote, or DeadlinePassed).
         if (vm.getBlockTimestamp() + 2 * uint256(matchSkew) > uint256(fundDeadline)) {
-            vm.prank(vm.addr(operatorPk));
+            vm.prank(game.operatorSigner());
             try game.lockTranche(cert, opSig) {
                 ghost_operatorSignerBypassedLockGuard++;
                 return;
@@ -362,9 +364,10 @@ contract Handler is Test {
             transcriptHash: bytes32(0)
         });
         bytes[3] memory liveSigs =
-            [_sign(counterPk, liveDigest), _sign(localPk, liveDigest), _sign(operatorPk, liveDigest)];
+            [_sign(counterPk, liveDigest), _sign(localPk, liveDigest), _sign(mm.operatorPkAtCreate, liveDigest)];
         bytes32 ocDigest = CertLib.outcomeDigest(oc);
-        bytes[3] memory ocSigs = [_sign(counterPk, ocDigest), _sign(localPk, ocDigest), _sign(operatorPk, ocDigest)];
+        bytes[3] memory ocSigs =
+            [_sign(counterPk, ocDigest), _sign(localPk, ocDigest), _sign(mm.operatorPkAtCreate, ocDigest)];
 
         uint256 disputeClose = uint256(matchDeadline) + 7 * uint256(mm.claimWindowSecs);
         if (!isLoseAll && vm.getBlockTimestamp() > disputeClose) {
@@ -429,7 +432,7 @@ contract Handler is Test {
         }
         bytes32 cpDigest = CertLib.checkpointDigest(cp);
         bytes[3] memory liveSigs =
-            [_sign(counterPk, liveDigest), _sign(localPk, liveDigest), _sign(operatorPk, liveDigest)];
+            [_sign(counterPk, liveDigest), _sign(localPk, liveDigest), _sign(mm.operatorPkAtCreate, liveDigest)];
         bytes[2] memory cpSigs = [_sign(counterPk, cpDigest), _sign(localPk, cpDigest)];
         game.openClaim(cert, cp, liveSigs, cpSigs);
     }
@@ -577,27 +580,26 @@ contract Handler is Test {
         game.claimShortfall(target);
     }
 
-    /// @dev Mutate live `treasurySplitBps`, `maxClaimWindowSecs`, `skewMarginSecs`,
-    ///      and `dailyTrancheCapWei` within valid bounds to prove CHAIN-4 snapshot
-    ///      isolation protects all Funded/Locked matches, and actively assert F-04
-    ///      quiescence blocks `operatorSigner` rotation / `maxTrancheWei` reduction
-    ///      whenever `poolLocked > 0 || totalPendingShortfallWei > 0`.
-    function setConfigOne(uint16 splitSeed, uint32 skewSeed, uint32 windowExtraSeed) external {
+    /// @dev Mutate live `operatorSigner`, `maxTrancheWei`, `treasurySplitBps`,
+    ///      `maxClaimWindowSecs`, `skewMarginSecs`, and `dailyTrancheCapWei`
+    ///      within valid bounds — INCLUDING while `Funded`/`Locked` matches are
+    ///      live — to prove CHAIN-4 + A1/A2/N1 per-match snapshotting isolates
+    ///      every in-flight match from live config updates and signer rotations.
+    function setConfigOne(
+        uint16 splitSeed,
+        uint32 skewSeed,
+        uint32 windowExtraSeed,
+        uint128 maxTrancheSeed,
+        uint8 signerSlot
+    ) external {
         uint16 splitBps = uint16(bound(splitSeed, 2000, 8000));
         uint32 newSkew = uint32(bound(skewSeed, 60, 1800));
         uint32 newMaxWindow = uint32(bound(windowExtraSeed, 2 * newSkew + 60, 7200));
-        if (game.poolLocked() > 0 || game.totalPendingShortfallWei() > 0) {
-            vm.prank(owner);
-            try game.setConfig(
-                vm.addr(operatorPk), treasury, splitBps, STAKE, MAX_TRANCHE - 1, 100 ether, newMaxWindow, newSkew
-            ) {
-                ghost_setConfigBypassedQuiescence++;
-            } catch (bytes memory err) {
-                assertEq(bytes4(err), CrossChainGame.BadConfig.selector, "expected BadConfig on live maxTranche drop");
-            }
-        }
+        uint128 newMaxTranche = uint128(bound(maxTrancheSeed, STAKE, MAX_TRANCHE));
+        uint256 nextOpPk = 0xA11CE + uint256(signerSlot % 4);
         vm.prank(owner);
-        game.setConfig(vm.addr(operatorPk), treasury, splitBps, STAKE, MAX_TRANCHE, 100 ether, newMaxWindow, newSkew);
+        game.setConfig(vm.addr(nextOpPk), treasury, splitBps, STAKE, newMaxTranche, 100 ether, newMaxWindow, newSkew);
+        operatorPk = nextOpPk;
     }
 
     function togglePause() external {
@@ -675,8 +677,9 @@ contract Handler is Test {
 ///         6) Every `Locked`/`Claiming` match preserves `timeoutOpensAt >= claimWindowEnd + 2*matchSkew`.
 ///         7) Zero late non-`LoseAll` `settle()` past `D + 7*W`, zero `poolWithdraw`
 ///            bypass while shortfalls exist, zero non-operator shortfall starvation,
-///            zero `operatorSigner()` exclusive mirror-lock bypass, and zero F-04
-///            quiescence bypass in `setConfig`.
+///            and zero `operatorSigner()` exclusive mirror-lock bypass.
+///         8) Per-match `matchOperatorSigner` and `matchMaxTrancheWei` snapshots
+///            remain immutable across live `setConfig` rotations/cuts (A1/A2/N1).
 contract CrossChainGameInvariantTest is Test {
     CrossChainGame internal game;
     Handler internal handler;
@@ -838,10 +841,19 @@ contract CrossChainGameInvariantTest is Test {
             0,
             "operatorSigner() must NEVER bypass exclusive mirror-lock separation"
         );
-        assertEq(
-            handler.ghost_setConfigBypassedQuiescence(),
-            0,
-            "setConfig must NEVER reduce maxTrancheWei while live matches exist"
-        );
+    }
+
+    /// Per-match signer and maxTranche snapshots remain pinned to creation-time
+    /// values across arbitrary live `setConfig` rotations and cuts (A1 / A2 / N1).
+    function invariant_perMatchSignerAndTrancheSnapshotsImmutable() public view {
+        uint256 n = handler.createdCount();
+        for (uint256 i = 0; i < n; i++) {
+            bytes32 id = keccak256(abi.encode("inv", i));
+            (,,,,,,,, uint256 opPkAtCreate, uint128 maxTrancheAtCreate) = handler.meta(id);
+            assertEq(
+                game.matchOperatorSigner(id), vm.addr(opPkAtCreate), "matchOperatorSigner snapshot must stay pinned"
+            );
+            assertEq(game.matchMaxTrancheWei(id), maxTrancheAtCreate, "matchMaxTrancheWei snapshot must stay pinned");
+        }
     }
 }
