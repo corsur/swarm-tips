@@ -88,7 +88,10 @@ jobs:
           key: cargo-machete-${{ runner.os }}-0.9.2
       - name: Install cargo-machete
         if: steps.cache-machete.outputs.cache-hit != 'true'
-        run: cargo install --locked cargo-machete --version 0.9.2
+        run: |
+          if ! cargo machete --version 2>/dev/null | grep -q '0\.9\.2'; then
+            cargo install --locked --force cargo-machete --version 0.9.2
+          fi
       - name: Ratchet 0 unused Rust workspace dependencies (cargo-machete)
         run: cargo machete
       - name: Ratchet 0 high/critical npm prod vulnerabilities (pnpm audit)
@@ -115,7 +118,10 @@ jobs:
           key: cargo-audit-${{ runner.os }}-0.22.1
       - name: Install pinned cargo-audit
         if: steps.cache-cargo-audit.outputs.cache-hit != 'true'
-        run: cargo install --locked cargo-audit --version 0.22.1
+        run: |
+          if ! cargo audit --version 2>/dev/null | grep -q '0\.22\.1'; then
+            cargo install --locked --force cargo-audit --version 0.22.1
+          fi
       - name: Audit Cargo.lock against RustSec (zero new advisories)
         # Triaged transitive baseline pinned by Anchor/solana-sdk 2.3.1 & k256 0.13.4:
         # - RUSTSEC-2026-0387: crypto-bigint 0.5.5 via k256 0.13.4 / alloy-primitives
