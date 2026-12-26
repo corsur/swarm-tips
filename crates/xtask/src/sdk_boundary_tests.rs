@@ -584,9 +584,7 @@ fn ci_security_and_hygiene_audit_invariants() {
     assert_eq!(ext["cash_bounty_eligible"].as_bool(), Some(true));
     assert_eq!(ext["approved_by"].as_str(), Some("corsur"));
     assert!(
-        ext["audit_commit"]
-            .as_str()
-            .is_some_and(|s| s.len() == 40),
+        ext["audit_commit"].as_str().is_some_and(|s| s.len() == 40),
         "promoted extension-programs-solana must pin a full 40-char audit_commit"
     );
     let notes = ext["notes"].as_str().expect("notes string");
