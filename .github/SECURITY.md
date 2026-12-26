@@ -64,6 +64,7 @@ Canonical machine-readable allowlist: [`policies/bounty-scope.json`](../policies
 - See [`https://swarm.tips/reputation#bug-bounty`](https://swarm.tips/reputation#bug-bounty) for current payout policy and EigenTrust standing.
 - Verified fixes in explicitly **`in_scope`** (`prod_code`) components earn EigenTrust weight (`low` `1.0`, `medium` `2.0`, `high` `3.5`, `critical` `5.0`), `Reputable` tier standing, and SOL payout settled via `shillbot_admin` (`docs/payouts.md`).
 - Findings in **`pre_audit`**, **`out_of_scope`**, **`example`**, or **`doc`** components are **not eligible for cash SOL bug bounties** (`0 SOL`; helpful private reports may receive non-weighted badge provenance `weight: 0.0`).
+- Unmerged pull requests, feature branches, and commits not yet deployed to live Mainnet are strictly ineligible for cash SOL bug bounties (`0 SOL`).
 - Publicly disclosed issues without prior private coordination are ineligible for bug-bounty SOL payouts or EigenTrust credit.
 
 ## Good-Faith Security Research Safe Harbor (Disclose.io / CFAA / DMCA)
