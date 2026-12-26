@@ -643,8 +643,41 @@ mod tests {
 
         // 1. Executable P1 wins 2S while executable P2 receives 0 -> P1's 2S redirects to treasury,
         //    P2 (0 payout) is skipped cleanly, total lamports strictly conserved.
-        let mut game_l = 102_000_000u64;
-        let mut game_d = vec![0u8; 64];
+        //    Use Solana-layout-aligned backing for `game_ai` because `close_pda` calls
+        //    `AccountInfo::resize(0)` which reads `*(key - 4)` and writes `*(data - 8)`.
+        #[repr(C, align(8))]
+        struct ResizableAccountBacking {
+            _pad: u32,
+            original_data_len: u32,
+            key: Pubkey,
+            owner: Pubkey,
+            lamports: u64,
+            data_len_prefix: u64,
+            data: [u8; 64],
+        }
+        assert_eq!(
+            std::mem::offset_of!(ResizableAccountBacking, key).checked_sub(std::mem::offset_of!(
+                ResizableAccountBacking,
+                original_data_len
+            )),
+            Some(4)
+        );
+        assert_eq!(
+            std::mem::offset_of!(ResizableAccountBacking, data).checked_sub(std::mem::offset_of!(
+                ResizableAccountBacking,
+                data_len_prefix
+            )),
+            Some(8)
+        );
+        let mut game_backing = ResizableAccountBacking {
+            _pad: 0,
+            original_data_len: 64,
+            key: game_key,
+            owner: prog_owner,
+            lamports: 102_000_000u64,
+            data_len_prefix: 64,
+            data: [0u8; 64],
+        };
         let mut p1_l = 1_141_440u64;
         let mut p1_d = vec![1u8; 36];
         let mut p2_l = 1_141_440u64;
@@ -655,12 +688,12 @@ mod tests {
         let mut tn_d = vec![0u8; 64];
 
         let game_ai = AccountInfo::new(
-            &game_key,
+            &game_backing.key,
             false,
             true,
-            &mut game_l,
-            &mut game_d,
-            &prog_owner,
+            &mut game_backing.lamports,
+            &mut game_backing.data[..],
+            &game_backing.owner,
             false,
             0,
         );

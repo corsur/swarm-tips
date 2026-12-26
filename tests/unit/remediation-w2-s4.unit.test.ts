@@ -312,10 +312,10 @@ describe("Wave-2 S4 security remediation regressions", () => {
       for (const valid of [
         "2qqVk7kUqffnahiJpcQJCsSd8ErbEUgKTgCn1zYsw64P",
         "2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi",
-        // Live mainnet extension programs restored to allowlist (P0-05) so security upgrades can deploy
-        "H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j",
-        "Ec628D7GH3hwgnVf1gqrUh83qcZprYjmTzvtdHHEr7oh",
         "V4_PROXY_BASE",
+        "V4_PROXY_ETHEREUM",
+        "XCHAIN_PROXY_BASE",
+        "XCHAIN_PROXY_ETHEREUM",
       ]) {
         const res = spawnSync("bash", [allowlistScript, valid], {
           encoding: "utf8",
@@ -328,6 +328,9 @@ describe("Wave-2 S4 security remediation regressions", () => {
       }
 
       for (const malicious of [
+        // Pre-audit extension programs must stay excluded until promoted to in_scope
+        "H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j",
+        "Ec628D7GH3hwgnVf1gqrUh83qcZprYjmTzvtdHHEr7oh",
         // Un-allowlisted program IDs must remain excluded from mainnet auto-deploy
         "11111111111111111111111111111111",
         "UnAllowlistedProgramId1111111111111111111111",

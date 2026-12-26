@@ -72,7 +72,7 @@ jobs:
           enable-cache: true
       - name: Run Python VOW verifier & shared wire-vector suite
         working-directory: sdk/vow-verifier-py
-        run: uv run pytest
+        run: uv run --extra dev pytest
 
   publish:
     name: Publish @swarm-tips/client & Sync MCP Registry

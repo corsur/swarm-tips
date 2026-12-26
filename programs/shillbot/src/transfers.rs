@@ -141,6 +141,66 @@ pub fn close_pda_with_fallback(
     }
 }
 
+/// Host unit-test backing layout matching Solana's BPF `AccountInfo::resize` /
+/// `original_data_len` pointer offsets (`*(key - 4) as u32` and `*(data - 8) as u64`)
+/// so calling `close_pda` -> `AccountInfo::resize(0)` in native `cargo test` never
+/// writes before a heap `Vec<u8>` allocation (which corrupts glibc malloc metadata).
+#[cfg(test)]
+#[repr(C, align(8))]
+pub(crate) struct ResizableAccountBacking {
+    _pad: u32,
+    original_data_len: u32,
+    key: Pubkey,
+    owner: Pubkey,
+    lamports: u64,
+    data_len_prefix: u64,
+    data: [u8; 1024],
+    init_len: usize,
+}
+
+#[cfg(test)]
+impl ResizableAccountBacking {
+    pub(crate) fn new(key: Pubkey, owner: Pubkey, lamports: u64, payload: &[u8]) -> Self {
+        assert!(payload.len() <= 1024, "test payload exceeds backing buffer");
+        assert_eq!(
+            std::mem::offset_of!(Self, key)
+                .checked_sub(std::mem::offset_of!(Self, original_data_len)),
+            Some(4)
+        );
+        assert_eq!(
+            std::mem::offset_of!(Self, data)
+                .checked_sub(std::mem::offset_of!(Self, data_len_prefix)),
+            Some(8)
+        );
+        let mut data = [0u8; 1024];
+        data[..payload.len()].copy_from_slice(payload);
+        Self {
+            _pad: 0,
+            original_data_len: u32::try_from(payload.len()).expect("len fits u32"),
+            key,
+            owner,
+            lamports,
+            data_len_prefix: u64::try_from(payload.len()).expect("len fits u64"),
+            data,
+            init_len: payload.len(),
+        }
+    }
+
+    pub(crate) fn account_info(&mut self, is_signer: bool, is_writable: bool) -> AccountInfo<'_> {
+        let len = self.init_len;
+        AccountInfo::new(
+            &self.key,
+            is_signer,
+            is_writable,
+            &mut self.lamports,
+            &mut self.data[..len],
+            &self.owner,
+            false,
+            0,
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,23 +316,14 @@ mod tests {
         let sys_owner = anchor_lang::system_program::ID;
         let loader_owner = anchor_lang::solana_program::bpf_loader_upgradeable::ID;
 
-        let mut pda_lamports = 12_500_000u64;
-        let mut pda_data = vec![0xABu8; 64];
+        let mut pda_backing =
+            ResizableAccountBacking::new(pda_key, prog_owner, 12_500_000u64, &[0xABu8; 64]);
         let mut client_lamports = 1_141_440u64;
         let mut client_data = vec![0u8; 36];
         let mut treasury_lamports = 3_000_000u64;
         let mut treasury_data = vec![];
 
-        let pda_info = AccountInfo::new(
-            &pda_key,
-            false,
-            true,
-            &mut pda_lamports,
-            &mut pda_data,
-            &prog_owner,
-            false,
-            0,
-        );
+        let pda_info = pda_backing.account_info(false, true);
         // Executable client demoted to read-only (`is_writable: false, executable: true`).
         let client_info = AccountInfo::new(
             &client_key,

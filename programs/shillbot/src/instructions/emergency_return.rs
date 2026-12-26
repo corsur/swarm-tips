@@ -467,22 +467,17 @@ mod tests {
         // 1) Normal writable client: closes PDA, truncates to 0 bytes (F1-9), returns all lamports.
         {
             let task = sample_task(7, client_key, agent_key, TaskState::Claimed);
-            let mut task_lamports = 12_500_000u64;
-            let mut task_data = serialize_task(&task);
+            let task_data = serialize_task(&task);
+            let mut task_backing = crate::transfers::ResizableAccountBacking::new(
+                task_key,
+                crate::ID,
+                12_500_000u64,
+                &task_data,
+            );
             let mut client_lamports = 1_000_000u64;
             let mut client_data = vec![];
 
-            let prog_owner = crate::ID;
-            let task_info = AccountInfo::new(
-                &task_key,
-                false,
-                true,
-                &mut task_lamports,
-                &mut task_data,
-                &prog_owner,
-                false,
-                0,
-            );
+            let task_info = task_backing.account_info(false, true);
             let client_info = AccountInfo::new(
                 &client_key,
                 false,
@@ -506,24 +501,19 @@ mod tests {
         // 2) Executable read-only client: fails without treasury fallback, succeeds with treasury.
         {
             let task = sample_task(8, client_key, Pubkey::default(), TaskState::Open);
-            let mut task_lamports = 12_500_000u64;
-            let mut task_data = serialize_task(&task);
+            let task_data = serialize_task(&task);
+            let mut task_backing = crate::transfers::ResizableAccountBacking::new(
+                task_key,
+                crate::ID,
+                12_500_000u64,
+                &task_data,
+            );
             let mut exec_lamports = 1_141_440u64;
             let mut exec_data = vec![1u8; 36];
             let mut treasury_lamports = 5_000_000u64;
             let mut treasury_data = vec![];
 
-            let prog_owner = crate::ID;
-            let task_info = AccountInfo::new(
-                &task_key,
-                false,
-                true,
-                &mut task_lamports,
-                &mut task_data,
-                &prog_owner,
-                false,
-                0,
-            );
+            let task_info = task_backing.account_info(false, true);
             let exec_client = AccountInfo::new(
                 &client_key,
                 false,
@@ -571,24 +561,19 @@ mod tests {
         // 3) Anti-grief: normal creditable client passed read-only MUST revert even if treasury is present.
         {
             let task = sample_task(9, client_key, Pubkey::default(), TaskState::Open);
-            let mut task_lamports = 12_500_000u64;
-            let mut task_data = serialize_task(&task);
+            let task_data = serialize_task(&task);
+            let mut task_backing = crate::transfers::ResizableAccountBacking::new(
+                task_key,
+                crate::ID,
+                12_500_000u64,
+                &task_data,
+            );
             let mut ro_client_lamports = 2_000_000u64;
             let mut ro_client_data = vec![];
             let mut treasury_lamports = 5_000_000u64;
             let mut treasury_data = vec![];
 
-            let prog_owner = crate::ID;
-            let task_info = AccountInfo::new(
-                &task_key,
-                false,
-                true,
-                &mut task_lamports,
-                &mut task_data,
-                &prog_owner,
-                false,
-                0,
-            );
+            let task_info = task_backing.account_info(false, true);
             let ro_client = AccountInfo::new(
                 &client_key,
                 false,
