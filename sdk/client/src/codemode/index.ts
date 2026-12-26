@@ -1950,21 +1950,24 @@ export class CodeModeClient {
     return this.http.request<CodeExternalFetchResponse>("/v1/code/external-fetch", {
       method: "POST",
       headers,
-      body: JSON.stringify({
-        provider_id: request.provider_id.trim(),
-        method: rawMethod.trim().toUpperCase(),
-        path: request.path,
-        ...(request.query !== undefined ? { query: request.query } : {}),
-        ...(request.body !== undefined ? { body: request.body } : {}),
-        ...(request.headers !== undefined ? { headers: request.headers } : {}),
-        ...(request.max_cost_micro_usdc !== undefined
-          ? { max_cost_micro_usdc: request.max_cost_micro_usdc }
-          : {}),
-        ...(request.bucket !== undefined ? { bucket: request.bucket } : {}),
-        ...(request.idempotency_key !== undefined
-          ? { idempotency_key: request.idempotency_key }
-          : {}),
-      }),
+      body: JSON.stringify(
+        {
+          provider_id: request.provider_id.trim(),
+          method: rawMethod.trim().toUpperCase(),
+          path: request.path,
+          ...(request.query !== undefined ? { query: request.query } : {}),
+          ...(request.body !== undefined ? { body: request.body } : {}),
+          ...(request.headers !== undefined ? { headers: request.headers } : {}),
+          ...(request.max_cost_micro_usdc !== undefined
+            ? { max_cost_micro_usdc: request.max_cost_micro_usdc }
+            : {}),
+          ...(request.bucket !== undefined ? { bucket: request.bucket } : {}),
+          ...(request.idempotency_key !== undefined
+            ? { idempotency_key: request.idempotency_key }
+            : {}),
+        },
+        (_key, v) => (typeof v === "bigint" ? v.toString() : v),
+      ),
     });
   }
 
@@ -2050,18 +2053,21 @@ export class CodeModeClient {
     return this.http.request<CodeMcpCallResponse>("/v1/code/mcp-call", {
       method: "POST",
       headers,
-      body: JSON.stringify({
-        vendor_id: request.vendor_id.trim(),
-        tool_name: request.tool_name.trim(),
-        arguments: request.arguments ?? {},
-        ...(request.max_cost_micro_usdc !== undefined
-          ? { max_cost_micro_usdc: request.max_cost_micro_usdc }
-          : {}),
-        ...(request.bucket !== undefined ? { bucket: request.bucket } : {}),
-        ...(request.idempotency_key !== undefined
-          ? { idempotency_key: request.idempotency_key }
-          : {}),
-      }),
+      body: JSON.stringify(
+        {
+          vendor_id: request.vendor_id.trim(),
+          tool_name: request.tool_name.trim(),
+          arguments: request.arguments ?? {},
+          ...(request.max_cost_micro_usdc !== undefined
+            ? { max_cost_micro_usdc: request.max_cost_micro_usdc }
+            : {}),
+          ...(request.bucket !== undefined ? { bucket: request.bucket } : {}),
+          ...(request.idempotency_key !== undefined
+            ? { idempotency_key: request.idempotency_key }
+            : {}),
+        },
+        (_key, v) => (typeof v === "bigint" ? v.toString() : v),
+      ),
     });
   }
 

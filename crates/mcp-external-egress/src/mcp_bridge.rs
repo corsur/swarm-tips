@@ -41,6 +41,12 @@ pub const SCHEMA_CACHE_MAX_ENTRIES: usize = 256;
 pub const MAX_SCHEMA_DEPTH: usize = 16;
 /// Maximum total JSON nodes permitted inside a single 3P tool schema (`MCP-4`).
 pub const MAX_SCHEMA_NODES: usize = 512;
+/// Maximum total expanded schema nodes after resolving acyclic local `$ref` DAGs (`EG-1`).
+pub const MAX_SCHEMA_EXPANDED_NODES: usize = 1024;
+/// Maximum total expanded local `$ref` dereferences / path multiplicity from root (`EG-1`).
+pub const MAX_SCHEMA_REF_EXPANSIONS: usize = 128;
+/// Maximum expanded nesting depth across resolved local `$ref` chains (`EG-1`).
+pub const MAX_SCHEMA_EXPANDED_DEPTH: usize = 32;
 /// Maximum regex patterns (`pattern` + `patternProperties`) permitted per schema (`MCP-4`).
 pub const MAX_SCHEMA_REGEX_COUNT: usize = 16;
 /// Maximum byte length of any single regex pattern inside a schema (`MCP-4`).
@@ -51,6 +57,9 @@ pub const MAX_SCHEMA_REGEX_REPEAT: usize = 256;
 pub const MAX_CONCURRENT_SCHEMA_CPU_TASKS: usize = 8;
 /// Maximum time a request waits for a `spawn_blocking` schema CPU permit (`MCP-4`).
 const SCHEMA_CPU_PERMIT_TIMEOUT: Duration = Duration::from_secs(2);
+/// Hard wall-clock execution timeout for a single `spawn_blocking` schema compilation or
+/// validation job (`EG-1`).
+pub const SCHEMA_CPU_EXEC_TIMEOUT: Duration = Duration::from_secs(1);
 /// Maximum distinct 3P vendor bulkheads retained in memory.
 pub const MAX_VENDOR_BULKHEADS: usize = 4_096;
 /// Maximum optional server-side vendor auth headers attached to an outbound 3P call.
@@ -249,8 +258,28 @@ pub fn validate_linear_regex_pattern(pattern: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn escape_json_pointer_segment(seg: &str) -> String {
-    seg.replace('~', "~0").replace('/', "~1")
+fn unescape_json_pointer_segment(raw: &str, pointer: &str) -> Result<String, String> {
+    if !raw.contains('~') {
+        return Ok(raw.to_string());
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        if c == '~' {
+            match chars.next() {
+                Some('0') => out.push('~'),
+                Some('1') => out.push('/'),
+                _ => {
+                    return Err(format!(
+                        "invalid JSON Pointer escape sequence in local JSON Schema $ref `{pointer}`"
+                    ));
+                }
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
 }
 
 fn resolve_local_json_pointer<'a>(
@@ -262,6 +291,11 @@ fn resolve_local_json_pointer<'a>(
             "external JSON Schema $ref `{pointer}` is disabled in offline mode"
         ));
     };
+    if rest.contains('%') {
+        return Err(format!(
+            "percent-encoded local JSON Schema $ref `{pointer}` is disallowed"
+        ));
+    }
     if rest.is_empty() {
         return Ok(root);
     }
@@ -270,7 +304,7 @@ fn resolve_local_json_pointer<'a>(
     };
     let mut cur = root;
     for raw_seg in path.split('/') {
-        let seg = raw_seg.replace("~1", "/").replace("~0", "~");
+        let seg = unescape_json_pointer_segment(raw_seg, pointer)?;
         match cur {
             serde_json::Value::Object(map) => {
                 cur = map
@@ -278,6 +312,16 @@ fn resolve_local_json_pointer<'a>(
                     .ok_or_else(|| format!("unresolvable local JSON Schema $ref `{pointer}`"))?;
             }
             serde_json::Value::Array(arr) => {
+                // RFC 6901 §4 canonical array index: "0" or non-zero-prefixed ASCII digits.
+                let canonical_index = seg == "0"
+                    || (!seg.is_empty()
+                        && !seg.starts_with('0')
+                        && seg.bytes().all(|b| b.is_ascii_digit()));
+                if !canonical_index {
+                    return Err(format!(
+                        "invalid array index in JSON Schema $ref `{pointer}`"
+                    ));
+                }
                 let idx = seg
                     .parse::<usize>()
                     .map_err(|_| format!("invalid array index in JSON Schema $ref `{pointer}`"))?;
@@ -293,24 +337,24 @@ fn resolve_local_json_pointer<'a>(
     Ok(cur)
 }
 
-fn is_same_or_descendant_pointer(ptr: &str, ancestor: &str) -> bool {
-    if ancestor == "#" {
-        return true;
-    }
-    ptr == ancestor
-        || ptr
-            .strip_prefix(ancestor)
-            .is_some_and(|rest| rest.starts_with('/'))
+fn is_legacy_json_schema_draft(root: &serde_json::Value) -> bool {
+    root.as_object()
+        .and_then(|map| map.get("$schema"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| {
+            let lower = s.to_ascii_lowercase();
+            lower.contains("draft-04") || lower.contains("draft-03")
+        })
 }
 
 fn walk_schema_ast(
     root: &serde_json::Value,
     node: &serde_json::Value,
     depth: usize,
-    pointer: &str,
+    is_legacy_draft: bool,
     nodes: &mut usize,
     regex_count: &mut usize,
-    refs: &mut Vec<(String, String)>,
+    has_refs: &mut bool,
 ) -> Result<(), String> {
     if depth > MAX_SCHEMA_DEPTH {
         return Err(format!(
@@ -328,6 +372,19 @@ fn walk_schema_ast(
             if map.contains_key("$dynamicRef") || map.contains_key("$recursiveRef") {
                 return Err(
                     "dynamic/recursive JSON Schema $ref keywords are disallowed".to_string()
+                );
+            }
+            // Reject embedded subschema resource re-scoping (`$id` / `$schema` at depth > 0, or
+            // Draft-04/03 `id` at depth > 0) so `#/...` JSON Pointers always resolve strictly
+            // against the document root in both our AST auditor and `jsonschema`.
+            if depth > 0
+                && (matches!(map.get("$id"), Some(serde_json::Value::String(_)))
+                    || matches!(map.get("$schema"), Some(serde_json::Value::String(_)))
+                    || (is_legacy_draft
+                        && matches!(map.get("id"), Some(serde_json::Value::String(_)))))
+            {
+                return Err(
+                    "embedded subschema $id/$schema resource re-scoping is disallowed".to_string(),
                 );
             }
             if let Some(serde_json::Value::String(pat)) = map.get("pattern") {
@@ -352,17 +409,31 @@ fn walk_schema_ast(
             }
             if let Some(serde_json::Value::String(ref_str)) = map.get("$ref") {
                 let _ = resolve_local_json_pointer(root, ref_str)?;
-                refs.push((pointer.to_string(), ref_str.clone()));
+                *has_refs = true;
             }
-            for (k, v) in map {
-                let child_ptr = format!("{pointer}/{}", escape_json_pointer_segment(k));
-                walk_schema_ast(root, v, depth + 1, &child_ptr, nodes, regex_count, refs)?;
+            for v in map.values() {
+                walk_schema_ast(
+                    root,
+                    v,
+                    depth + 1,
+                    is_legacy_draft,
+                    nodes,
+                    regex_count,
+                    has_refs,
+                )?;
             }
         }
         serde_json::Value::Array(arr) => {
-            for (idx, item) in arr.iter().enumerate() {
-                let child_ptr = format!("{pointer}/{idx}");
-                walk_schema_ast(root, item, depth + 1, &child_ptr, nodes, regex_count, refs)?;
+            for item in arr {
+                walk_schema_ast(
+                    root,
+                    item,
+                    depth + 1,
+                    is_legacy_draft,
+                    nodes,
+                    regex_count,
+                    has_refs,
+                )?;
             }
         }
         _ => {}
@@ -370,89 +441,137 @@ fn walk_schema_ast(
     Ok(())
 }
 
-/// Pre-compilation JSON Schema AST budget & acyclic local `$ref` validator (`MCP-4`):
-/// - Max nesting depth `16`
-/// - Max total JSON nodes `512`
+#[derive(Clone, Copy, Debug)]
+struct ExpandedNodeCost {
+    expanded_nodes: usize,
+    ref_expansions: usize,
+    expanded_depth: usize,
+}
+
+/// Exact memoized DP over the resolved local JSON Pointer `$ref` graph (`EG-1`).
+///
+/// Keyed by immutable node pointer identity (`std::ptr::from_ref(node)`) so every vertex in the
+/// schema (<= `MAX_SCHEMA_NODES`) is evaluated at most once in `O(|V| + |E|)` time while
+/// computing exact saturating expanded node cost, `$ref` expansion multiplicity, expanded depth,
+/// and active-stack cycle detection.
+fn compute_expanded_cost<'a>(
+    root: &'a serde_json::Value,
+    node: &'a serde_json::Value,
+    visiting: &mut std::collections::HashSet<*const serde_json::Value>,
+    memo: &mut HashMap<*const serde_json::Value, ExpandedNodeCost>,
+) -> Result<ExpandedNodeCost, String> {
+    let key = std::ptr::from_ref(node);
+    if let Some(&cached) = memo.get(&key) {
+        return Ok(cached);
+    }
+    if !visiting.insert(key) {
+        return Err("cyclic local JSON Schema $ref detected".to_string());
+    }
+
+    let mut expanded_nodes: usize = 1;
+    let mut ref_expansions: usize = 0;
+    let mut expanded_depth: usize = 0;
+
+    match node {
+        serde_json::Value::Object(map) => {
+            if let Some(serde_json::Value::String(ref_str)) = map.get("$ref") {
+                let target = resolve_local_json_pointer(root, ref_str)?;
+                let target_key = std::ptr::from_ref(target);
+                if visiting.contains(&target_key) {
+                    return Err(format!(
+                        "cyclic local JSON Schema $ref detected (`{ref_str}`)"
+                    ));
+                }
+                let target_cost = compute_expanded_cost(root, target, visiting, memo)?;
+                expanded_nodes = expanded_nodes
+                    .saturating_add(1)
+                    .saturating_add(target_cost.expanded_nodes);
+                ref_expansions = ref_expansions
+                    .saturating_add(1)
+                    .saturating_add(target_cost.ref_expansions);
+                expanded_depth = expanded_depth.max(target_cost.expanded_depth.saturating_add(1));
+            }
+            for (k, v) in map {
+                if k == "$ref" && v.is_string() {
+                    continue;
+                }
+                let child_cost = compute_expanded_cost(root, v, visiting, memo)?;
+                expanded_nodes = expanded_nodes.saturating_add(child_cost.expanded_nodes);
+                ref_expansions = ref_expansions.saturating_add(child_cost.ref_expansions);
+                expanded_depth = expanded_depth.max(child_cost.expanded_depth.saturating_add(1));
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                let child_cost = compute_expanded_cost(root, item, visiting, memo)?;
+                expanded_nodes = expanded_nodes.saturating_add(child_cost.expanded_nodes);
+                ref_expansions = ref_expansions.saturating_add(child_cost.ref_expansions);
+                expanded_depth = expanded_depth.max(child_cost.expanded_depth.saturating_add(1));
+            }
+        }
+        _ => {}
+    }
+
+    visiting.remove(&key);
+
+    if expanded_nodes > MAX_SCHEMA_EXPANDED_NODES {
+        return Err(format!(
+            "SchemaBudgetExceeded: JSON schema expanded $ref DAG exceeds maximum expanded node budget of {MAX_SCHEMA_EXPANDED_NODES} (computed {expanded_nodes})"
+        ));
+    }
+    if ref_expansions > MAX_SCHEMA_REF_EXPANSIONS {
+        return Err(format!(
+            "SchemaBudgetExceeded: JSON schema expanded $ref DAG exceeds maximum $ref expansion budget of {MAX_SCHEMA_REF_EXPANSIONS} (computed {ref_expansions})"
+        ));
+    }
+    if expanded_depth > MAX_SCHEMA_EXPANDED_DEPTH {
+        return Err(format!(
+            "SchemaBudgetExceeded: JSON schema expanded $ref depth exceeds maximum depth of {MAX_SCHEMA_EXPANDED_DEPTH} (computed {expanded_depth})"
+        ));
+    }
+
+    let cost = ExpandedNodeCost {
+        expanded_nodes,
+        ref_expansions,
+        expanded_depth,
+    };
+    memo.insert(key, cost);
+    Ok(cost)
+}
+
+/// Pre-compilation JSON Schema AST budget & acyclic local `$ref` DAG validator (`MCP-4`, `EG-1`):
+/// - Max raw nesting depth `16` and max raw AST nodes `512`
+/// - Exact memoized DP over resolved local `#/...` `$ref` DAGs enforcing:
+///   - Zero `$ref` cycles (active-stack detection across all AST + `$ref` edges)
+///   - Max expanded node weight `1024` (`MAX_SCHEMA_EXPANDED_NODES`)
+///   - Max `$ref` expansion multiplicity `128` (`MAX_SCHEMA_REF_EXPANSIONS`)
+///   - Max expanded depth `32` (`MAX_SCHEMA_EXPANDED_DEPTH`)
 /// - Max regex patterns (`pattern` + `patternProperties`) `16`, each `<= 256` bytes and
 ///   linear-time DFA/NFA safe
-/// - Disallows external `$ref`, `$dynamicRef`, `$recursiveRef`, and cyclic local `$ref`s
+/// - Disallows external/unresolvable/percent-encoded `$ref`, `$dynamicRef`, `$recursiveRef`,
+///   and embedded subschema `$id`/`$schema` re-scoping
 pub fn validate_schema_ast_budget(schema: &serde_json::Value) -> Result<(), String> {
     let mut nodes = 0usize;
     let mut regex_count = 0usize;
-    let mut refs: Vec<(String, String)> = Vec::new();
+    let mut has_refs = false;
+    let is_legacy_draft = is_legacy_json_schema_draft(schema);
     walk_schema_ast(
         schema,
         schema,
         0,
-        "#",
+        is_legacy_draft,
         &mut nodes,
         &mut regex_count,
-        &mut refs,
+        &mut has_refs,
     )?;
 
-    if refs.is_empty() {
+    if !has_refs {
         return Ok(());
     }
 
-    // 1. Reject direct self-references and ancestor references (including `$ref: "#"`).
-    for (src, dst) in &refs {
-        if is_same_or_descendant_pointer(src, dst) {
-            return Err(format!(
-                "cyclic local JSON Schema $ref detected (`{src}` -> `{dst}`)"
-            ));
-        }
-    }
-
-    // 2. Reject multi-hop cycles across local `$ref` targets via DFS over target pointers.
-    let mut targets: Vec<&str> = refs.iter().map(|(_, dst)| dst.as_str()).collect();
-    targets.sort_unstable();
-    targets.dedup();
-
-    let mut adj: HashMap<&str, Vec<&str>> = HashMap::with_capacity(targets.len());
-    for &t in &targets {
-        let mut out = Vec::new();
-        for (src, dst) in &refs {
-            if is_same_or_descendant_pointer(src, t) {
-                out.push(dst.as_str());
-            }
-        }
-        adj.insert(t, out);
-    }
-
-    fn dfs_cycle<'a>(
-        node: &'a str,
-        adj: &HashMap<&'a str, Vec<&'a str>>,
-        stack: &mut Vec<&'a str>,
-        done: &mut std::collections::HashSet<&'a str>,
-    ) -> Result<(), String> {
-        if done.contains(node) {
-            return Ok(());
-        }
-        stack.push(node);
-        if let Some(neighbors) = adj.get(node) {
-            for &next in neighbors {
-                if stack.iter().any(|&anc| {
-                    is_same_or_descendant_pointer(anc, next)
-                        || is_same_or_descendant_pointer(next, anc)
-                }) {
-                    return Err(format!(
-                        "cyclic local JSON Schema $ref detected (`{node}` -> `{next}`)"
-                    ));
-                }
-                dfs_cycle(next, adj, stack, done)?;
-            }
-        }
-        stack.pop();
-        done.insert(node);
-        Ok(())
-    }
-
-    let mut stack = Vec::new();
-    let mut done = std::collections::HashSet::new();
-    for &t in &targets {
-        dfs_cycle(t, &adj, &mut stack, &mut done)?;
-    }
-
+    let mut visiting = std::collections::HashSet::with_capacity(nodes.min(MAX_SCHEMA_NODES));
+    let mut memo = HashMap::with_capacity(nodes.min(MAX_SCHEMA_NODES));
+    let _ = compute_expanded_cost(schema, schema, &mut visiting, &mut memo)?;
     Ok(())
 }
 
@@ -481,6 +600,8 @@ pub(crate) struct SchemaValidatorCache {
     max_entries: usize,
     entries: std::sync::Mutex<HashMap<[u8; 32], CachedSchemaEntry>>,
     cpu_permits: Arc<Semaphore>,
+    exec_timeout: Duration,
+    exec_timeout_count: AtomicU64,
 }
 
 impl std::fmt::Debug for CachedSchemaEntry {
@@ -497,7 +618,25 @@ impl SchemaValidatorCache {
             max_entries: max_entries.max(1),
             entries: std::sync::Mutex::new(HashMap::new()),
             cpu_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_SCHEMA_CPU_TASKS)),
+            exec_timeout: SCHEMA_CPU_EXEC_TIMEOUT,
+            exec_timeout_count: AtomicU64::new(0),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_exec_timeout(mut self, timeout: Duration) -> Self {
+        self.exec_timeout = timeout;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn exec_timeout_count(&self) -> u64 {
+        self.exec_timeout_count.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn available_cpu_permits(&self) -> usize {
+        self.cpu_permits.available_permits()
     }
 
     pub(crate) fn get_or_compile(
@@ -547,9 +686,58 @@ impl SchemaValidatorCache {
         Ok(validator)
     }
 
-    /// Compile (or fetch cached) JSON Schema validator inside a semaphore-bounded
-    /// `tokio::task::spawn_blocking` pool so CPU-bound schema compilation never blocks
-    /// Tokio async worker threads (`MCP-4`).
+    /// Execute a CPU-bound schema task inside the semaphore-bounded `spawn_blocking` pool under a
+    /// hard wall-clock timeout (`SCHEMA_CPU_EXEC_TIMEOUT`, `EG-1`).
+    ///
+    /// Keeps the semaphore permit owned inside the blocking closure so a timed-out blocking task
+    /// cannot release its slot early and allow unbounded extra blocking threads beyond
+    /// `MAX_CONCURRENT_SCHEMA_CPU_TASKS`.
+    pub(crate) async fn run_blocking_cpu_task<T, F>(
+        self: &Arc<Self>,
+        phase: &'static str,
+        task: F,
+    ) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let permit = tokio::time::timeout(
+            SCHEMA_CPU_PERMIT_TIMEOUT,
+            Arc::clone(&self.cpu_permits).acquire_owned(),
+        )
+        .await
+        .map_err(|_| "schema validation worker pool busy".to_string())?
+        .map_err(|_| "schema validation worker pool closed".to_string())?;
+
+        let exec_timeout = self.exec_timeout;
+        let join = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            task()
+        });
+
+        match tokio::time::timeout(exec_timeout, join).await {
+            Ok(Ok(result)) => Ok(result),
+            Ok(Err(e)) => Err(format!("schema {phase} task failed: {e}")),
+            Err(_) => {
+                let count = self.exec_timeout_count.fetch_add(1, Ordering::Relaxed) + 1;
+                tracing::error!(
+                    metric = "egress_schema_cpu_exec_timeout_total",
+                    phase,
+                    timeout_ms = exec_timeout.as_millis() as u64,
+                    timeout_count = count,
+                    "schema CPU spawn_blocking task exceeded hard wall-clock timeout"
+                );
+                Err(format!(
+                    "schema {phase} execution timed out after {}ms",
+                    exec_timeout.as_millis()
+                ))
+            }
+        }
+    }
+
+    /// Compile (or fetch cached) JSON Schema validator inside a semaphore-bounded,
+    /// wall-clock-timed `tokio::task::spawn_blocking` pool so CPU-bound schema compilation never
+    /// blocks Tokio async worker threads or hangs callers (`MCP-4`, `EG-1`).
     pub(crate) async fn get_or_compile_async(
         self: &Arc<Self>,
         schema: serde_json::Value,
@@ -570,44 +758,22 @@ impl SchemaValidatorCache {
             }
         }
 
-        let permit = tokio::time::timeout(
-            SCHEMA_CPU_PERMIT_TIMEOUT,
-            Arc::clone(&self.cpu_permits).acquire_owned(),
-        )
-        .await
-        .map_err(|_| "schema validation worker pool busy".to_string())?
-        .map_err(|_| "schema validation worker pool closed".to_string())?;
-
         let cache = Arc::clone(self);
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            cache.get_or_compile(&schema)
-        })
-        .await
-        .map_err(|e| format!("schema compilation task failed: {e}"))?
+        self.run_blocking_cpu_task("compilation", move || cache.get_or_compile(&schema))
+            .await?
     }
 
-    /// Validate a JSON instance against a compiled `Validator` inside the semaphore-bounded
-    /// `tokio::task::spawn_blocking` pool (`MCP-4`).
+    /// Validate a JSON instance against a compiled `Validator` inside the semaphore-bounded,
+    /// wall-clock-timed `tokio::task::spawn_blocking` pool (`MCP-4`, `EG-1`).
     pub(crate) async fn validate_async(
         self: &Arc<Self>,
         validator: Arc<Validator>,
         value: serde_json::Value,
     ) -> Result<Option<String>, String> {
-        let permit = tokio::time::timeout(
-            SCHEMA_CPU_PERMIT_TIMEOUT,
-            Arc::clone(&self.cpu_permits).acquire_owned(),
-        )
-        .await
-        .map_err(|_| "schema validation worker pool busy".to_string())?
-        .map_err(|_| "schema validation worker pool closed".to_string())?;
-
-        tokio::task::spawn_blocking(move || {
-            let _permit = permit;
+        self.run_blocking_cpu_task("validation", move || {
             summarize_schema_errors(&validator, &value)
         })
         .await
-        .map_err(|e| format!("schema validation task failed: {e}"))
     }
 }
 
@@ -974,7 +1140,33 @@ fn compute_mcp_request_hash(
     out
 }
 
-fn build_3p_endpoint_policy(
+/// Server-side vendor auth headers explicitly permitted in `vendor_headers` even though
+/// `safe_http_fetch::is_forbidden_caller_header` strips them from untrusted buyer requests.
+const ALLOWED_VENDOR_AUTH_HEADERS: &[&str] = &["authorization", "x-api-key"];
+
+/// Streamable HTTP MCP framing headers that `vendor_headers` must never override (`EG-2`).
+const FORBIDDEN_VENDOR_FRAMING_HEADERS: &[&str] = &["content-type", "accept"];
+
+/// Returns `true` if `name` is forbidden as a 3P `vendor_headers` key (`EG-2`).
+///
+/// Reuses `safe_http_fetch::is_forbidden_caller_header` to fail-closed against hop-by-hop,
+/// framing, smuggling, proxy, metadata, session (`mcp-session-id`, `cookie`), compression
+/// (`accept-encoding`), and internal platform headers, while explicitly permitting server-side
+/// vendor auth headers (`authorization`, `x-api-key`) and additionally blocking MCP framing
+/// overrides (`content-type`, `accept`).
+pub(crate) fn is_forbidden_vendor_header(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    if ALLOWED_VENDOR_AUTH_HEADERS.contains(&lower.as_str()) {
+        return false;
+    }
+    FORBIDDEN_VENDOR_FRAMING_HEADERS.contains(&lower.as_str())
+        || safe_http_fetch::is_forbidden_caller_header(&lower)
+}
+
+pub(crate) fn build_3p_endpoint_policy(
     endpoint_url: &str,
     timeout: Duration,
     max_response_bytes: usize,
@@ -1016,6 +1208,8 @@ fn build_3p_endpoint_policy(
             format!("vendor_headers exceeds maximum of {MAX_3P_VENDOR_HEADERS}"),
         ));
     }
+    let mut seen_vendor_headers: std::collections::HashSet<String> =
+        std::collections::HashSet::with_capacity(vendor_headers.len());
     for (k, v) in vendor_headers {
         let k_trim = k.trim();
         let v_trim = v.trim();
@@ -1029,6 +1223,21 @@ fn build_3p_endpoint_policy(
                 StatusCode::BAD_REQUEST,
                 "invalid_header",
                 format!("invalid vendor header {k:?}"),
+            ));
+        }
+        if is_forbidden_vendor_header(k_trim) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "forbidden_header",
+                format!("vendor header {k_trim:?} is forbidden"),
+            ));
+        }
+        let lower = k_trim.to_ascii_lowercase();
+        if !seen_vendor_headers.insert(lower) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "invalid_header",
+                format!("duplicate vendor header {k_trim:?} is not allowed"),
             ));
         }
         policy = policy.with_injected_header(k_trim.to_string(), v_trim.to_string());

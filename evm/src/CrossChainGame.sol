@@ -137,16 +137,21 @@ contract CrossChainGame is
     uint32 private constant MIN_WINDOW_SECS = 60; // 1 minute
     uint32 private constant MAX_WINDOW_SECS = 30 days;
     uint128 private constant MAX_TRANCHE_MULTIPLE = 10; // maxTranche <= 10x stake
+    // Fixed global late-mirror rebuttal multiplier (in multiples of
+    // `claimWindowSecs` after `matchDeadline`): step `k ∈ 0..=4` closes at
+    // `D + (k + 1) * W`; late-mirror `LoseAll` opens/supersedes close at
+    // `min(D + (k + 2) * W, D + 6 * W)`; rebuttals on a `lateMirrorClaim` leg
+    // close at `D + 6 * W`, leaving a full `W` for opposite-leg downgrades.
+    uint256 private constant LATE_MIRROR_REBUTTAL_WINDOW_MULTIPLIER = 6;
     // Fixed global dispute-close multiplier (in multiples of `claimWindowSecs`
-    // after `matchDeadline`): step `k ∈ 0..=4` closes at `D + (k + 1) * W`;
-    // late-mirror `LoseAll` supersedes and counter-equivocation proofs close at
-    // `D + 6 * W`.
-    uint256 private constant DISPUTE_CLOSE_WINDOW_MULTIPLIER = 6;
+    // after `matchDeadline`): `WinAll -> non-WinAll` downgrades, non-`LoseAll`
+    // `settle()`, and counter-equivocation proofs close at `D + 7 * W`.
+    uint256 private constant DISPUTE_CLOSE_WINDOW_MULTIPLIER = 7;
     // Fixed global settlement-open multiplier (in multiples of `claimWindowSecs`
     // after `matchDeadline`): un-equivocated `settleClaim` opens strictly after
-    // `D + 7 * W`, separated from `D + 6 * W` by a full `W > 2 * skewMarginSecs`
+    // `D + 8 * W`, separated from `D + 7 * W` by a full `W > 2 * skewMarginSecs`
     // so neither leg can ever settle while the opposite leg still accepts mutations.
-    uint256 private constant MAX_CLAIM_WINDOW_MULTIPLIER = 7;
+    uint256 private constant MAX_CLAIM_WINDOW_MULTIPLIER = 8;
 
     event MatchCreated(bytes32 indexed matchId, address indexed player, uint128 stakeWei);
     event TrancheLocked(bytes32 indexed matchId, uint128 trancheWei);
@@ -168,6 +173,7 @@ contract CrossChainGame is
     /// attributable cause.
     event PrizePoolWithdrawn(address indexed to, uint256 amount);
     event ConfigUpdated();
+    event LockOperatorUpdated(address indexed lockOperator);
 
     error InvalidStatus();
     error BadSignature();
@@ -357,18 +363,28 @@ contract CrossChainGame is
         Match storage m = matches[cert.matchId];
         if (m.status != Status.Funded) revert InvalidStatus();
 
-        // Split lock window (W2-CRIT-1 / E1-1 / F2-1 / F3-1 / F-P0-02):
-        // - Operator/watchtower (`operatorSigner()` or `owner()`) gets an exclusive
-        //   mirror-lock grace window `(fundDeadline - 2*skew, fundDeadline]` up to
-        //   `block.timestamp <= m.fundDeadline`, bypassing `whenNotPaused`,
-        //   `quoteValidUntil`, the `2*skew` player buffer, `dailyTrancheCapWei`,
-        //   and `PoolInsufficient` (clamping to available `poolFree` for strict
-        //   solvency) so an incident pause or cap/float saturation can never orphan
-        //   an already-locked opposite leg while `refundNoCert` remains unpaused.
-        // - Non-operator callers remain strictly gated by `whenNotPaused`,
-        //   `quoteValidUntil`, `2*skew`, `poolFree >= trancheWei`, and `dailyTrancheCapWei`.
-        bool isOperator = msg.sender == operatorSigner() || msg.sender == owner();
-        if (!isOperator) _requireNotPaused();
+        // Split lock window (W2-CRIT-1 / E1-1 / F2-1 / F3-1 / F-P0-02 / F-02):
+        // - Dedicated `lockOperator` (distinct from `operatorSigner()`) or `owner()`
+        //   gets an exclusive mirror-lock grace window `(fundDeadline - 2*skew, fundDeadline]`
+        //   up to `block.timestamp <= m.fundDeadline`, where ONLY `isOperator &&
+        //   inExclusiveMirrorWindow` bypasses `whenNotPaused`, `dailyTrancheCapWei`,
+        //   and `PoolInsufficient` (clamping to available `poolFree` net of
+        //   `totalShortfallWei`) so an incident pause or cap/float saturation can
+        //   never orphan an already-locked opposite leg while `refundNoCert` remains
+        //   unpaused.
+        // - Outside `inExclusiveMirrorWindow` (normal locks), EVERY caller — including
+        //   `operatorSigner()`, `lockOperator`, and `owner()` — is strictly bound by
+        //   `whenNotPaused`, `dailyTrancheCapWei`, and `poolFree >= totalShortfallWei + trancheWei`.
+        // - Non-operator callers (including `operatorSigner()`) are additionally bound
+        //   by `quoteValidUntil` and the `2*skew` player buffer.
+        bool isOperator = msg.sender == owner() || (lockOperator != address(0) && msg.sender == lockOperator);
+        uint32 matchSkew = matchSkewMarginSecs[cert.matchId];
+        if (matchSkew == 0) matchSkew = skewMarginSecs;
+        uint64 matchMaxClaimWindow = matchMaxClaimWindowSecs[cert.matchId];
+        if (matchMaxClaimWindow == 0) matchMaxClaimWindow = maxClaimWindowSecs;
+        bool inExclusiveMirrorWindow = uint256(block.timestamp) + 2 * uint256(matchSkew) > uint256(m.fundDeadline);
+        bool isExclusiveMirrorLock = isOperator && inExclusiveMirrorWindow;
+        if (!isExclusiveMirrorLock) _requireNotPaused();
 
         CertLib.Leg calldata leg = cert.legB; // leg B is ALWAYS the EVM leg
         // Bind the cert to the funded match — identical to _verifyMatchLive
@@ -379,11 +395,6 @@ contract CrossChainGame is
                 || cert.legA.sessionKey != m.counterSessionKey || leg.stake != m.stakeWei
                 || cert.matchDeadline != m.matchDeadline || cert.aIsP1 > 1 || (cert.aIsP1 == 1) == m.playerIsP1
         ) revert CertMismatch();
-        uint32 matchSkew = matchSkewMarginSecs[cert.matchId];
-        if (matchSkew == 0) matchSkew = skewMarginSecs;
-        uint64 matchMaxClaimWindow = matchMaxClaimWindowSecs[cert.matchId];
-        if (matchMaxClaimWindow == 0) matchMaxClaimWindow = maxClaimWindowSecs;
-        bool inExclusiveMirrorWindow = uint256(block.timestamp) + 2 * uint256(matchSkew) > uint256(m.fundDeadline);
 
         if (isOperator) {
             if (block.timestamp > m.fundDeadline || block.timestamp >= m.matchDeadline) {
@@ -412,28 +423,29 @@ contract CrossChainGame is
             // revert `PoolInsufficient`; operator exclusive mirror-locks clamp to
             // `availForLock` (poolFree net of `totalShortfallWei`) and track the
             // unsettled deficit in `totalPendingShortfallWei`.
-            if (!isOperator || !inExclusiveMirrorWindow) revert PoolInsufficient();
+            if (!isExclusiveMirrorLock) revert PoolInsufficient();
             trancheWei = uint128(availForLock);
             uint128 shortfall = signedTranche - trancheWei;
             mirrorLockClamped[cert.matchId] = true;
             matchShortfallWei[cert.matchId] = shortfall;
             totalPendingShortfallWei += shortfall;
             emit MirrorLockClamped(cert.matchId, signedTranche, trancheWei);
-        } else if (!isOperator && poolFree < totalShortfallWei) {
-            // Non-operator locks strictly require poolFree >= trancheWei + totalShortfallWei
+        } else if (!isExclusiveMirrorLock && poolFree < totalShortfallWei) {
+            // Normal locks strictly require poolFree >= trancheWei + totalShortfallWei
             // even for a zero tranche so waiting shortfall claimants are never starved.
             revert PoolInsufficient();
         }
 
-        // M6: enforce the rolling-24h aggregate tranche-lock cap for non-operators,
-        // while exempting `isOperator` mirror-locks from reverting so unsynchronized
-        // cross-chain cap rollovers can never orphan an already-locked opposite leg.
-        // Operator mirror-locks still accrue into `trancheLockedInWindow` (saturating
-        // at uint128.max) so permissionless locks remain strictly bounded.
+        // M6 / F-02: enforce the rolling-24h aggregate tranche-lock cap for ALL
+        // callers outside `inExclusiveMirrorWindow` (including `operatorSigner()`,
+        // `lockOperator`, and `owner()`), exempting ONLY `isOperator &&
+        // inExclusiveMirrorWindow` so unsynchronized cross-chain cap rollovers can
+        // never orphan an already-locked opposite leg. Exclusive mirror-locks still
+        // accrue into `trancheLockedInWindow` (saturating at uint128.max).
         bool newWindow = block.timestamp >= uint256(trancheWindowStart) + TRANCHE_WINDOW_SECS;
         uint256 windowLocked = newWindow ? 0 : trancheLockedInWindow;
         uint256 nextWindowLocked = windowLocked + trancheWei;
-        if (!isOperator && nextWindowLocked > dailyTrancheCapWei) revert DailyTrancheCapExceeded();
+        if (!isExclusiveMirrorLock && nextWindowLocked > dailyTrancheCapWei) revert DailyTrancheCapExceeded();
 
         poolFree -= trancheWei;
         poolLocked += trancheWei;
@@ -445,9 +457,9 @@ contract CrossChainGame is
         // (with fallback to live config for pre-upgrade funded matches), so a
         // later setConfig that lowers maxClaimWindowSecs/skew cannot orphan an
         // already-funded match or pull opensAt ahead of an open claim's window.
-        // Multiplying by MAX_CLAIM_WINDOW_MULTIPLIER (7) covers the worst-case
-        // extension chain on the opposite leg (initial + open + 4 supersedes +
-        // 1 counter-equivocation = 7 windows, SF1), preserving the cross-leg
+        // Multiplying by MAX_CLAIM_WINDOW_MULTIPLIER (8) covers the unified
+        // 8-window dispute schedule (`D + 6*W` late-mirror rebuttal, `D + 7*W`
+        // dispute close, `D + 8*W` settleClaim open), preserving the cross-leg
         // no-race inequality even while this leg remains Locked.
         uint256 timeoutOpensAt256 = uint256(m.matchDeadline) + MAX_CLAIM_WINDOW_MULTIPLIER
             * uint256(matchMaxClaimWindow) + 2 * uint256(matchSkew);
@@ -501,11 +513,11 @@ contract CrossChainGame is
             revert BadOutcome();
         }
         // CRIT-1 / CHAIN-1: Gate all non-LoseAll settle() outcomes (WinAll,
-        // KeepStake, HalfBack, ForfeitToTreasury) to D + 6*W so watchtowers
+        // KeepStake, HalfBack, ForfeitToTreasury) to D + 7*W so watchtowers
         // always get >= W - S to mirror LoseAll settle() before settleClaim()
-        // opens at D + 7*W, and colluding certs can never override
-        // Claiming(LoseAll) past D + 6*W; local LoseAll (100% float
-        // reimbursement) remains allowed past D + 6*W.
+        // opens at D + 8*W, and colluding certs can never override
+        // Claiming(LoseAll) past D + 7*W; local LoseAll (100% float
+        // reimbursement) remains allowed past D + 7*W.
         if (
             outcomeResult != Result.LoseAll
                 && block.timestamp > _disputeCloseDeadline(m.matchDeadline, cert.claimWindowSecs)
@@ -600,8 +612,19 @@ contract CrossChainGame is
         return uint64(end256);
     }
 
-    /// @dev Fixed global late-mirror `openClaim` cap `min(D + (k + 2) * W, D + 6 * W)`
-    ///      (HIGH-01): strictly `<= _disputeCloseDeadline`, never `timeoutOpensAt`.
+    /// @dev Fixed global late-mirror rebuttal deadline `matchDeadline + 6 * claimWindowSecs`,
+    ///      capping both late-mirror `LoseAll` opens/supersedes and honest rebuttals
+    ///      on a `lateMirrorClaim` leg so opposite-leg `WinAll -> non-WinAll`
+    ///      downgrades retain a full `>= claimWindowSecs` window before `D + 7 * W`.
+    function _lateMirrorRebuttalDeadline(uint64 matchDeadline, uint32 claimWindowSecs) private pure returns (uint64) {
+        uint256 end256 = uint256(matchDeadline) + LATE_MIRROR_REBUTTAL_WINDOW_MULTIPLIER * uint256(claimWindowSecs);
+        if (end256 > type(uint64).max) revert BadConfig();
+        return uint64(end256);
+    }
+
+    /// @dev Fixed global late-mirror `openClaim` / `LoseAll` supersede cap
+    ///      `min(D + (k + 2) * W, D + 6 * W)` (HIGH-01 / F-03): strictly
+    ///      `<= _lateMirrorRebuttalDeadline` (`D + 6 * W`), never `timeoutOpensAt`.
     function _lateMirrorOpenDeadline(uint64 matchDeadline, uint32 claimWindowSecs, uint8 stepCount)
         private
         pure
@@ -609,28 +632,29 @@ contract CrossChainGame is
     {
         if (stepCount > CertLib.TERMINAL_STEP_COUNT) revert BadOutcome();
         uint256 stepPlusTwo = uint256(matchDeadline) + (uint256(stepCount) + 2) * uint256(claimWindowSecs);
-        uint256 disputeClose = uint256(_disputeCloseDeadline(matchDeadline, claimWindowSecs));
-        uint256 cap = stepPlusTwo < disputeClose ? stepPlusTwo : disputeClose;
+        uint256 lateRebuttalClose = uint256(_lateMirrorRebuttalDeadline(matchDeadline, claimWindowSecs));
+        uint256 cap = stepPlusTwo < lateRebuttalClose ? stepPlusTwo : lateRebuttalClose;
         if (cap > type(uint64).max) revert BadConfig();
         return uint64(cap);
     }
 
-    /// @dev Fixed global dispute-close deadline `matchDeadline + 6 * claimWindowSecs`,
-    ///      after which neither leg may accept `supersedeClaim` or `submitEquivocationProof`.
+    /// @dev Fixed global dispute-close deadline `matchDeadline + 7 * claimWindowSecs`,
+    ///      after which neither leg may accept `supersedeClaim`, non-`LoseAll`
+    ///      `settle()`, or `submitEquivocationProof`.
     function _disputeCloseDeadline(uint64 matchDeadline, uint32 claimWindowSecs) private pure returns (uint64) {
         uint256 end256 = uint256(matchDeadline) + DISPUTE_CLOSE_WINDOW_MULTIPLIER * uint256(claimWindowSecs);
         if (end256 > type(uint64).max) revert BadConfig();
         return uint64(end256);
     }
 
-    /// @dev Fixed global settlement-open boundary `matchDeadline + 7 * claimWindowSecs`
+    /// @dev Fixed global settlement-open boundary `matchDeadline + 8 * claimWindowSecs`
     ///      (identical on both legs and never mutated by local `block.timestamp`).
     ///      Enforces `2 * matchSkew < claimWindowSecs <= matchMaxClaimWindow` using
     ///      the create-time snapshotted bounds (fallback to live config for
-    ///      pre-upgrade matches) so neither leg can ever settle (`> D + 7*W`) while
-    ///      the opposite leg can still accept mutations (`<= D + 6*W`), even under
+    ///      pre-upgrade matches) so neither leg can ever settle (`> D + 8*W`) while
+    ///      the opposite leg can still accept mutations (`<= D + 7*W`), even under
     ///      max clock skew `S`, and the refundTimeout backstop
-    ///      (`D + 7 * matchMaxClaimWindow + 2 * matchSkew`) strictly follows.
+    ///      (`D + 8 * matchMaxClaimWindow + 2 * matchSkew`) strictly follows.
     function _claimWindowEnd(uint64 matchDeadline, uint32 claimWindowSecs, uint64 matchMaxClaimWindow, uint32 matchSkew)
         private
         pure
@@ -644,11 +668,18 @@ contract CrossChainGame is
     }
 
     /// @notice Replace the best claim with a strictly more complete checkpoint
-    ///         (reveals supersede commits) under the fixed global schedule:
-    ///         - Any non-`LoseAll` outcome MUST land `<= D + (stepCount + 1) * W`.
-    ///         - Strict local `LoseAll` (mirroring an opposite-leg `WinAll`) is
-    ///           accepted up to `D + 6 * W`, leaving `>= W - S` margin before
-    ///           un-equivocated settlement opens on both chains at `D + 7 * W`.
+    ///         (reveals supersede commits) under the unified 8-window global schedule:
+    ///         - Inside `<= D + (stepCount + 1) * W`: any valid checkpoint is accepted.
+    ///         - Past `D + (stepCount + 1) * W` (up to `_disputeCloseDeadline = D + 7 * W`):
+    ///           - Branch A (F-01): `WinAll -> non-WinAll` downgrade is accepted up to
+    ///             `D + 7 * W` so an opposite-leg terminal/timeout checkpoint can always
+    ///             downgrade a stale `WinAll` claim and protect float solvency.
+    ///           - Branch B: Late-mirror `LoseAll` supersede is capped at
+    ///             `min(D + (stepCount + 2) * W, D + 6 * W)` and sets `lateMirrorClaim`.
+    ///           - Branch C (F-03): Rebuttal on a `lateMirrorClaim` leg is accepted up
+    ///             to `D + 6 * W` (leaving `[D + 6 * W, D + 7 * W]` for opposite-leg
+    ///             downgrade, and capping any `WinAll` to `KeepStake`).
+    ///           - Branch D: Any other late supersede reverts `DeadlinePassed()`.
     function supersedeClaim(
         CertLib.MatchLiveCert calldata cert,
         CertLib.Checkpoint calldata cp,
@@ -669,11 +700,32 @@ contract CrossChainGame is
         _verifyMatchupBinding(cp, cert.matchupCommitment);
 
         uint8 capped = _capLateMirrorOutcome(cert.matchId, CertLib.deriveClaimOutcome(cp), m.playerIsP1);
-        if (
-            _classify(capped, m.playerIsP1) != Result.LoseAll
-                && block.timestamp > _stepClaimDeadline(m.matchDeadline, cert.claimWindowSecs, cp.stepCount)
-        ) {
-            revert DeadlinePassed();
+        uint64 stepEnd = _stepClaimDeadline(m.matchDeadline, cert.claimWindowSecs, cp.stepCount);
+        Result prevResult = _classify(m.bestOutcomeKind, m.playerIsP1);
+        Result newResult = _classify(capped, m.playerIsP1);
+        bool isWinAllDowngrade = (prevResult == Result.WinAll && newResult != Result.WinAll);
+
+        if (block.timestamp > stepEnd) {
+            if (isWinAllDowngrade) {
+                // Branch A (F-01): WinAll -> non-WinAll downgrade allowed up to
+                // _disputeCloseDeadline (D + 7 * W, already checked above).
+            } else if (newResult == Result.LoseAll) {
+                // Branch B: Late-mirror LoseAll supersede capped at
+                // _lateMirrorOpenDeadline(D, W, cp.stepCount) = min(D + (k + 2)*W, D + 6*W).
+                if (block.timestamp > _lateMirrorOpenDeadline(m.matchDeadline, cert.claimWindowSecs, cp.stepCount)) {
+                    revert DeadlinePassed();
+                }
+                lateMirrorClaim[cert.matchId] = true;
+            } else if (lateMirrorClaim[cert.matchId]) {
+                // Branch C (F-03): Rebuttal on a late-mirrored leg allowed up to
+                // _lateMirrorRebuttalDeadline (D + 6 * W).
+                if (block.timestamp > _lateMirrorRebuttalDeadline(m.matchDeadline, cert.claimWindowSecs)) {
+                    revert DeadlinePassed();
+                }
+            } else {
+                // Branch D: No late supersede allowed.
+                revert DeadlinePassed();
+            }
         }
 
         m.bestStepCount = cp.stepCount;
@@ -688,7 +740,7 @@ contract CrossChainGame is
     ///         claim outcome: local-only → local forfeits; counter-only →
     ///         local wins; both → both forfeit. Executable at most once per
     ///         match (`!m.counterEquivocated`) up to the fixed global
-    ///         dispute-close deadline (`D + 6 * W`).
+    ///         dispute-close deadline (`D + 7 * W`).
     function submitEquivocationProof(
         CertLib.MatchLiveCert calldata cert,
         CertLib.Checkpoint calldata cpA,
@@ -701,7 +753,7 @@ contract CrossChainGame is
         if (m.counterEquivocated) revert InvalidStatus();
 
         // Bind the cert to this match and enforce the fixed global dispute-close
-        // deadline (`D + 6 * W`) using the digest-pinned `cert.claimWindowSecs`.
+        // deadline (`D + 7 * W`) using the digest-pinned `cert.claimWindowSecs`.
         bytes32 liveDigest = cert.matchLiveDigest();
         if (cert.matchDeadline != m.matchDeadline) revert CertMismatch();
         // Unconditionally bind to the operator-signed cert digest snapshotted
@@ -900,6 +952,17 @@ contract CrossChainGame is
         emit PrizePoolWithdrawn(to, amount);
     }
 
+    /// @notice Delegate exclusive mirror-lock privileges to a dedicated watchtower
+    ///         address distinct from `operatorSigner()` and `treasury` (F-02).
+    ///         Pass `address(0)` to revoke delegation (leaving `owner()` only).
+    function setLockOperator(address lockOperator_) external onlyOwner {
+        if (lockOperator_ != address(0) && (lockOperator_ == operatorSigner() || lockOperator_ == treasury)) {
+            revert BadConfig();
+        }
+        lockOperator = lockOperator_;
+        emit LockOperatorUpdated(lockOperator_);
+    }
+
     function setConfig(
         address operatorSigner_,
         address treasury_,
@@ -921,6 +984,18 @@ contract CrossChainGame is
             maxClaimWindowSecs_,
             skewMarginSecs_
         );
+        // F-02: preserve key separation between lockOperator and operatorSigner/treasury.
+        if (lockOperator != address(0) && (operatorSigner_ == lockOperator || treasury_ == lockOperator)) {
+            revert BadConfig();
+        }
+        // F-04 (mirrors Solana CHAIN-6): forbid operatorSigner rotation or
+        // maxTrancheWei reduction while any tranche or pending shortfall is live.
+        if (
+            (operatorSigner_ != operatorSigner() || maxTrancheWei_ < maxTrancheWei)
+                && (poolLocked > 0 || totalPendingShortfallWei > 0)
+        ) {
+            revert BadConfig();
+        }
         _setAuthorizedSigner(operatorSigner_);
         treasury = treasury_;
         treasurySplitBps = treasurySplitBps_;
@@ -1198,6 +1273,10 @@ contract CrossChainGame is
     ///         `timeoutOpensAt` earlier before `lockTranche` lands (CHAIN-4).
     mapping(bytes32 => uint64) public matchMaxClaimWindowSecs;
 
-    /// @dev Reserved storage gap for future UUPS upgrades (decremented 42 -> 40 for slots 21..22).
-    uint256[40] private __gap;
+    /// @notice Dedicated watchtower address authorized for exclusive mirror-locks
+    ///         (slot 23, distinct from `operatorSigner()` and `treasury`, F-02).
+    address public lockOperator;
+
+    /// @dev Reserved storage gap for future UUPS upgrades (decremented 40 -> 39 for slot 23).
+    uint256[39] private __gap;
 }

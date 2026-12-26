@@ -28,14 +28,15 @@ pub fn verify_task(
     let oracle_authorized_and_signed =
         is_authorized_oracle_pubkey(global, &ctx.accounts.switchboard_feed.key())
             && ctx.accounts.switchboard_feed.is_signer;
-    let oracle_is_task_agent = ctx.accounts.switchboard_feed.key() == task.agent;
+    let arms_length_violation =
+        is_arms_length_violation(task, global, &ctx.accounts.switchboard_feed.key());
     let plan = shillbot_core::plan_verify_oracle(
         task.to_core_state(),
         global.to_core_params(),
         composite_score,
         verification_hash != [0u8; 32],
         oracle_authorized_and_signed,
-        oracle_is_task_agent,
+        arms_length_violation,
         clock.unix_timestamp,
     )
     .map_err(|err| error!(ShillbotError::from(err)))?;
@@ -179,6 +180,25 @@ pub(crate) fn commit_verify_plan(
 
 fn is_authorized_oracle_pubkey(global: &GlobalState, key: &Pubkey) -> bool {
     *key != Pubkey::default() && (*key == global.oracle_authority || *key == global.authority)
+}
+
+/// L-02: Arms-length verification guard shared by `verify_task` and
+/// `verify_task_attested`. Blocks any self-dealing or cross-role verification
+/// where `task.agent` or an explicit `task.payout_to` matches the signing
+/// verifier, `global.authority`, or `global.oracle_authority`.
+pub(crate) fn is_arms_length_violation(
+    task: &Task,
+    global: &GlobalState,
+    verifier: &Pubkey,
+) -> bool {
+    let agent_conflict = task.agent == *verifier
+        || task.agent == global.authority
+        || task.agent == global.oracle_authority;
+    let payout_conflict = task.payout_to != Pubkey::default()
+        && (task.payout_to == *verifier
+            || task.payout_to == global.authority
+            || task.payout_to == global.oracle_authority);
+    agent_conflict || payout_conflict
 }
 
 /// Compute (payment_amount, fee_amount) for the verification using the
@@ -524,7 +544,7 @@ mod tests {
             800_000,
             true,
             true,
-            oracle_authority == task_self_oracle.agent,
+            is_arms_length_violation(&task_self_oracle, &global, &oracle_authority),
             2_500,
         )
         .unwrap_err();
@@ -533,6 +553,22 @@ mod tests {
             ShillbotError::from(err),
             ShillbotError::ArmsLengthViolation
         ));
+
+        // L-02 cross-role: authority signing a task where task.agent == oracle_authority -> ArmsLengthViolation.
+        let err_cross_auth = shillbot_core::plan_verify_oracle(
+            task_self_oracle.to_core_state(),
+            global.to_core_params(),
+            800_000,
+            true,
+            true,
+            is_arms_length_violation(&task_self_oracle, &global, &authority),
+            2_500,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_cross_auth,
+            shillbot_core::CoreError::ArmsLengthViolation
+        );
 
         // Authority signing a task where authority == task.agent -> ArmsLengthViolation.
         let task_self_auth = make_task(authority);
@@ -543,7 +579,7 @@ mod tests {
             800_000,
             true,
             true,
-            authority == task_self_auth.agent,
+            is_arms_length_violation(&task_self_auth, &global, &authority),
             2_500,
         )
         .unwrap_err();
@@ -553,16 +589,76 @@ mod tests {
             ShillbotError::ArmsLengthViolation
         ));
 
-        // Distinct honest agent passes.
+        // L-02 cross-role: oracle_authority signing a task where task.agent == authority -> ArmsLengthViolation.
+        let err_cross_oracle = shillbot_core::plan_verify_oracle(
+            task_self_auth.to_core_state(),
+            global.to_core_params(),
+            800_000,
+            true,
+            true,
+            is_arms_length_violation(&task_self_auth, &global, &oracle_authority),
+            2_500,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err_cross_oracle,
+            shillbot_core::CoreError::ArmsLengthViolation
+        );
+
+        // L-02 payout_to redirect: distinct agent routing payout_to to authority or oracle_authority -> ArmsLengthViolation.
         let honest_agent = Pubkey::new_unique();
-        let task_honest = make_task(honest_agent);
+        let mut task_payout_auth = make_task(honest_agent);
+        task_payout_auth.payout_to = authority;
+        assert_eq!(
+            shillbot_core::plan_verify_oracle(
+                task_payout_auth.to_core_state(),
+                global.to_core_params(),
+                800_000,
+                true,
+                true,
+                is_arms_length_violation(&task_payout_auth, &global, &oracle_authority),
+                2_500,
+            )
+            .unwrap_err(),
+            shillbot_core::CoreError::ArmsLengthViolation
+        );
+
+        let mut task_payout_oracle = make_task(honest_agent);
+        task_payout_oracle.payout_to = oracle_authority;
+        assert_eq!(
+            shillbot_core::plan_verify_oracle(
+                task_payout_oracle.to_core_state(),
+                global.to_core_params(),
+                800_000,
+                true,
+                true,
+                is_arms_length_violation(&task_payout_oracle, &global, &authority),
+                2_500,
+            )
+            .unwrap_err(),
+            shillbot_core::CoreError::ArmsLengthViolation
+        );
+
+        // Distinct honest agent (default payout_to or distinct payout_to) passes.
+        let mut task_honest = make_task(honest_agent);
         assert!(shillbot_core::plan_verify_oracle(
             task_honest.to_core_state(),
             global.to_core_params(),
             800_000,
             true,
             true,
-            oracle_authority == task_honest.agent,
+            is_arms_length_violation(&task_honest, &global, &oracle_authority),
+            2_500,
+        )
+        .is_ok());
+        task_honest.payout_to = Pubkey::new_unique();
+        assert!(shillbot_core::plan_verify_oracle(
+            task_honest.to_core_state(),
+            global.to_core_params(),
+            800_000,
+            true,
+            true,
+            is_arms_length_violation(&task_honest, &global, &oracle_authority),
             2_500,
         )
         .is_ok());

@@ -19,6 +19,8 @@ export interface ParsedProgramDataEvent {
   readonly programId: string;
   readonly depth: number;
   readonly topLevelIndex: number;
+  /** 0-based sequential CPI invocation ordinal for `programId` within `topLevelIndex` when `depth >= 2`. */
+  readonly cpiOrdinal?: number;
   readonly data: Uint8Array;
 }
 
@@ -52,6 +54,8 @@ export function parseProgramLogEvents(
   }
 
   const stack: string[] = [];
+  const frameCpiOrdinal: number[] = [];
+  const cpiOrdinalByProgram = new Map<string, number>();
   const events: ParsedProgramDataEvent[] = [];
   let topLevelIndex = -1;
 
@@ -79,6 +83,12 @@ export function parseProgramLogEvents(
       stack.push(programId);
       if (stack.length === 1) {
         topLevelIndex += 1;
+        cpiOrdinalByProgram.clear();
+        frameCpiOrdinal.push(-1);
+      } else {
+        const ord = cpiOrdinalByProgram.get(programId) ?? 0;
+        cpiOrdinalByProgram.set(programId, ord + 1);
+        frameCpiOrdinal.push(ord);
       }
       continue;
     }
@@ -94,6 +104,7 @@ export function parseProgramLogEvents(
         };
       }
       stack.pop();
+      frameCpiOrdinal.pop();
       continue;
     }
 
@@ -108,6 +119,7 @@ export function parseProgramLogEvents(
         };
       }
       stack.pop();
+      frameCpiOrdinal.pop();
       continue;
     }
 
@@ -123,10 +135,12 @@ export function parseProgramLogEvents(
       if (targetProgramId === undefined || activeProgram === targetProgramId) {
         const b64 = line.slice(PROGRAM_DATA_PREFIX.length).trim();
         const bytes = new Uint8Array(Buffer.from(b64, "base64"));
+        const cpiOrd = frameCpiOrdinal[frameCpiOrdinal.length - 1];
         events.push({
           programId: activeProgram,
           depth: stack.length,
           topLevelIndex,
+          ...(cpiOrd !== undefined && cpiOrd >= 0 ? { cpiOrdinal: cpiOrd } : {}),
           data: bytes,
         });
       }
@@ -152,6 +166,7 @@ export const SHILLBOT_EVENT_DISCRIMINATORS = {
   TaskCreated: anchorEventDiscriminator("TaskCreated"),
   WorkSubmitted: anchorEventDiscriminator("WorkSubmitted"),
   TaskVerified: anchorEventDiscriminator("TaskVerified"),
+  TaskReopened: anchorEventDiscriminator("TaskReopened"),
   TaskFinalized: anchorEventDiscriminator("TaskFinalized"),
   ChallengeResolved: anchorEventDiscriminator("ChallengeResolved"),
   ChallengeDefaultResolved: anchorEventDiscriminator("ChallengeDefaultResolved"),
@@ -177,6 +192,12 @@ export interface TaskVerifiedEvent {
   readonly composite_score: bigint;
   readonly payment_amount: bigint;
   readonly fee_amount: bigint;
+  readonly verification_hash: string;
+}
+
+export interface TaskReopenedEvent {
+  readonly task_id: bigint;
+  readonly prev_agent: string;
   readonly verification_hash: string;
 }
 
@@ -248,6 +269,19 @@ export function decodeTaskVerifiedEvent(data: Uint8Array): TaskVerifiedEvent | n
     payment_amount: view.getBigUint64(24, true),
     fee_amount: view.getBigUint64(32, true),
     verification_hash: bytesToHexLower(data.subarray(40, 72)),
+  };
+}
+
+/** Decode `TaskReopened` (`events.rs:163-168`): 8B disc + u64 + 32B pubkey + 32B hash = 80 bytes. */
+export function decodeTaskReopenedEvent(data: Uint8Array): TaskReopenedEvent | null {
+  if (data.length !== 80 || !hasDisc(data, SHILLBOT_EVENT_DISCRIMINATORS.TaskReopened)) {
+    return null;
+  }
+  const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+  return {
+    task_id: view.getBigUint64(8, true),
+    prev_agent: bs58.encode(data.subarray(16, 48)),
+    verification_hash: bytesToHexLower(data.subarray(48, 80)),
   };
 }
 

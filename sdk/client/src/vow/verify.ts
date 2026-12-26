@@ -40,12 +40,15 @@ import {
   decodeTaskCreatedEvent,
   decodeTaskExpiredEvent,
   decodeTaskFinalizedEvent,
+  decodeTaskReopenedEvent,
   decodeTaskVerifiedEvent,
   decodeVerifyTaskInstruction,
   decodeWorkSubmittedEvent,
   parseProgramLogEvents,
   type LifecycleBreakingInstructionKind,
+  type ParsedProgramDataEvent,
   type TaskVerifiedEvent,
+  type WorkSubmittedEvent,
 } from "./events.js";
 import {
   SOLANA_CAIP2_BY_NETWORK,
@@ -120,7 +123,8 @@ const DEFAULT_VOW_SOLANA_RPC: Readonly<Record<"mainnet" | "devnet", string>> = {
 };
 
 const CONTINUITY_PAGE_SIZE = 100;
-const CONTINUITY_MAX_PAGES = 5;
+const DEFAULT_CONTINUITY_MAX_PAGES = 20;
+const CONTINUITY_TX_CONCURRENCY = 8;
 const SHILLBOT_PLATFORM_MAX = 11;
 const SHILLBOT_PLATFORM_LEAN_PROOF = 10;
 const SHILLBOT_PLATFORM_ONCHAIN_ACTION = 11;
@@ -141,6 +145,11 @@ export interface VerifyV2Options {
   statementBytes?: Uint8Array;
   /** Optional raw artifact bytes (`--artifact <file>`) verified via SHA-256 against `artifact_hash`. */
   artifactBytes?: Uint8Array;
+  /**
+   * Maximum number of `getSignaturesForAddress` pages (100 signatures/page) scanned
+   * during finalized VOW v2 continuity walks. Defaults to `20` (2,000 signatures).
+   */
+  maxContinuityPages?: number;
 }
 
 export interface VerifyVowOptions extends FetchVowOptions {
@@ -153,6 +162,11 @@ export interface VerifyVowOptions extends FetchVowOptions {
   statementBytes?: Uint8Array;
   /** Optional raw artifact bytes (`--artifact <file>`) verified via SHA-256. */
   artifactBytes?: Uint8Array;
+  /**
+   * Maximum number of `getSignaturesForAddress` pages (100 signatures/page) scanned
+   * during finalized VOW v2 continuity walks. Defaults to `20` (2,000 signatures).
+   */
+  maxContinuityPages?: number;
 }
 
 /**
@@ -286,6 +300,7 @@ export async function verifyVow(
       expectedNetwork,
       statementBytes: opts?.statementBytes,
       artifactBytes: opts?.artifactBytes,
+      maxContinuityPages: opts?.maxContinuityPages,
     });
   }
 
@@ -763,7 +778,13 @@ export async function verifyV2(
   }
 
   // Step 3b — Tier 2: Finalized Tx-Anchored (`finalized` | `resolved_agent_won`).
-  const txFail = await verifyV2FinalizedTxAnchored(a, rpc, globalStatePda, checks);
+  const txFail = await verifyV2FinalizedTxAnchored(
+    a,
+    rpc,
+    globalStatePda,
+    checks,
+    opts?.maxContinuityPages,
+  );
   if (txFail) {
     return {
       valid: false,
@@ -1008,6 +1029,7 @@ async function verifyV2LivePda(
         minTopLevel: verifyRes.verifyIxIndex,
         maxTopLevelExclusive: fetched.tx.parsed.instructions.length,
         skipTopLevelIndex: verifyRes.verifyIxIndex,
+        checkTaskReopened: true,
       },
     );
     if (postVerifyBreak !== null) {
@@ -1321,7 +1343,10 @@ function validateVerifyTransaction(
   let matchedIxIndex = -1;
   let decodedIx: ReturnType<typeof decodeVerifyTaskInstruction> = null;
 
-  for (let ixIdx = 0; ixIdx < tx.parsed.instructions.length; ixIdx++) {
+  // Scan in reverse execution order so a multi-instruction tx containing an earlier
+  // score-0 TaskReopened + re-submit + later winning verify_task* binds to the latest
+  // verify_task* targeting a.account (VOW-1).
+  for (let ixIdx = tx.parsed.instructions.length - 1; ixIdx >= 0; ixIdx--) {
     const ix = tx.parsed.instructions[ixIdx];
     if (ix.program_id !== a.program_id) continue;
     const dec = decodeVerifyTaskInstruction(ix.data);
@@ -1429,62 +1454,51 @@ function validateVerifyTransaction(
     return { ok: false, reason: "field_mismatch:verified_at" };
   }
 
-  // M2 single-tx bundle check: require a top-level submit_work / submit_work_session
-  // instruction targeting a.account & globalStatePda with valid signer at subIxIdx < matchedIxIndex,
-  // and bind WorkSubmitted strictly to ev.topLevelIndex === subIxIdx.
-  let workSubmittedVerifiedAgent = false;
-  let subIxIdx = -1;
+  // M2 / bundled submission check before matchedIxIndex (top-level AND CPI, reverse-aware
+  // with TaskReopened boundary enforcement, VOW-1 & VOW-3). If a create_task for a.account
+  // precedes matchedIxIndex in the same tx, restrict submission search to strictly after it.
+  let minBundledSubmitIdx = 0;
   for (let i = matchedIxIndex - 1; i >= 0; i--) {
     const ix = tx.parsed.instructions[i];
-    if (ix.program_id !== a.program_id) continue;
-    const subDec = decodeSubmitWorkInstruction(ix.data);
-    if (!subDec) continue;
-    const minAccounts = subDec.kind === "submit_work_session" ? 5 : 4;
-    if (ix.accounts.length < minAccounts) continue;
-    if (ix.accounts[0] !== a.account || ix.accounts[1] !== globalStatePda) continue;
-    const signerPos = subDec.kind === "submit_work_session" ? 4 : 3;
-    const signerKeyIdx = ix.accountKeyIndexes[signerPos];
     if (
-      signerKeyIdx === undefined ||
-      signerKeyIdx >= tx.parsed.header.numRequiredSignatures
+      ix.program_id === a.program_id &&
+      ix.accounts.length >= 4 &&
+      ix.accounts[1] === a.account &&
+      decodeCreateTaskInstruction(ix.data) !== null
     ) {
-      continue;
+      minBundledSubmitIdx = i + 1;
+      break;
     }
-    subIxIdx = i;
-    break;
   }
 
-  if (subIxIdx >= 0) {
-    const submitDepth1Events = logRes.events.filter(
-      (ev) =>
-        ev.depth === 1 &&
-        ev.programId === a.program_id &&
-        ev.topLevelIndex === subIxIdx,
+  let workSubmittedVerifiedAgent = false;
+  const bundledActions = extractSubmissionEpochActionsInRange(
+    tx,
+    a,
+    expectedTaskId,
+    globalStatePda,
+    logRes.events,
+    {
+      minTopLevel: minBundledSubmitIdx,
+      maxTopLevelExclusive: matchedIxIndex,
+    },
+  );
+  if (bundledActions.length > 0) {
+    const lastAction = bundledActions[bundledActions.length - 1];
+    if (lastAction.kind === "reopen") {
+      return { ok: false, reason: "pda_lifecycle_discontinuous" };
+    }
+    const subCheck = validateSubmitAction(
+      a,
+      tx,
+      expectedTaskId,
+      lastAction,
+      logRes.events,
+      null,
+      tx.slot,
     );
-    const workSubmittedEvents = submitDepth1Events
-      .map((ev) => decodeWorkSubmittedEvent(ev.data))
-      .filter(
-        (ev): ev is NonNullable<ReturnType<typeof decodeWorkSubmittedEvent>> =>
-          ev !== null,
-      );
-    if (workSubmittedEvents.length === 0) {
-      return { ok: false, reason: "event_not_found" };
-    }
-    const ws =
-      workSubmittedEvents.find((ev) => ev.task_id === expectedTaskId) ??
-      workSubmittedEvents[0];
-    if (ws.task_id !== expectedTaskId) {
-      return { ok: false, reason: "field_mismatch:task_id" };
-    }
-    if (ws.agent !== a.agent) {
-      return { ok: false, reason: "field_mismatch:agent" };
-    }
-    if (
-      a.content_id_hash !== null &&
-      a.content_id_hash !== undefined &&
-      ws.content_id_hash !== a.content_id_hash
-    ) {
-      return { ok: false, reason: "field_mismatch:content_id_hash" };
+    if (!subCheck.ok) {
+      return { ok: false, reason: subCheck.reason };
     }
     workSubmittedVerifiedAgent = true;
   }
@@ -1735,6 +1749,31 @@ function txInvokesProgram(tx: NormalizedSolanaTx, programId: string): boolean {
   );
 }
 
+/**
+ * Solana Sealevel runtime invariant: NO instruction (top-level or CPI at any depth)
+ * can mutate, create, reopen, or close `account` unless `account` is write-locked in
+ * the top-level transaction message (static writable header slice or ALT writable).
+ */
+function isAccountWritableInTx(tx: NormalizedSolanaTx, account: string): boolean {
+  const staticKeys = tx.parsed.accountKeysBase58;
+  const {
+    numRequiredSignatures,
+    numReadonlySignedAccounts,
+    numReadonlyUnsignedAccounts,
+  } = tx.parsed.header;
+  const writableSignedEnd = numRequiredSignatures - numReadonlySignedAccounts;
+  const writableUnsignedEnd = staticKeys.length - numReadonlyUnsignedAccounts;
+
+  for (let i = 0; i < staticKeys.length; i++) {
+    if (staticKeys[i] === account) {
+      if (i < writableSignedEnd) return true;
+      if (i >= numRequiredSignatures && i < writableUnsignedEnd) return true;
+    }
+  }
+  const loadedWritable = tx.meta?.loadedAddresses?.writable ?? [];
+  return loadedWritable.includes(account);
+}
+
 function txHasCreateTaskForAccount(
   tx: NormalizedSolanaTx,
   programId: string,
@@ -1749,18 +1788,233 @@ function txHasCreateTaskForAccount(
   );
 }
 
-function txHasSubmitWorkForAccount(
+type TxSubmissionEpochAction =
+  | {
+      readonly kind: "submit";
+      readonly topLevelIndex: number;
+      readonly isCpi: boolean;
+      readonly cpiOrdinal?: number;
+      readonly eventFromLogsOnly?: WorkSubmittedEvent;
+    }
+  | {
+      readonly kind: "reopen";
+      readonly topLevelIndex: number;
+      readonly isCpi: boolean;
+    };
+
+/**
+ * Extract all submission-epoch actions (`submit_work`/`submit_work_session` and
+ * `TaskReopened`/score-0 `verify_task*`) targeting `a.account` within `[minTopLevel, maxTopLevelExclusive)`
+ * in exact Solana execution order across BOTH top-level instructions and CPI inner instructions
+ * (VOW-1 & VOW-3).
+ */
+function extractSubmissionEpochActionsInRange(
   tx: NormalizedSolanaTx,
-  programId: string,
-  account: string,
-): boolean {
-  return tx.parsed.instructions.some(
-    (ix) =>
-      ix.program_id === programId &&
-      ix.accounts.length >= 4 &&
-      ix.accounts[0] === account &&
-      decodeSubmitWorkInstruction(ix.data) !== null,
-  );
+  a: VowV2Attestation,
+  expectedTaskId: bigint,
+  globalStatePda: string,
+  logEvents: readonly ParsedProgramDataEvent[],
+  opts?: {
+    minTopLevel?: number;
+    maxTopLevelExclusive?: number;
+    skipTopLevelIndex?: number;
+  },
+): TxSubmissionEpochAction[] {
+  if (!isAccountWritableInTx(tx, a.account) || !txInvokesProgram(tx, a.program_id)) {
+    return [];
+  }
+  const minIdx = opts?.minTopLevel ?? 0;
+  const maxIdxExcl = opts?.maxTopLevelExclusive ?? tx.parsed.instructions.length;
+  const skipIdx = opts?.skipTopLevelIndex;
+  const actions: TxSubmissionEpochAction[] = [];
+
+  for (
+    let topLevelIdx = minIdx;
+    topLevelIdx < maxIdxExcl && topLevelIdx < tx.parsed.instructions.length;
+    topLevelIdx++
+  ) {
+    if (topLevelIdx !== skipIdx) {
+      const ix = tx.parsed.instructions[topLevelIdx];
+      if (ix.program_id === a.program_id) {
+        const subDec = decodeSubmitWorkInstruction(ix.data);
+        if (subDec) {
+          const minAccounts = subDec.kind === "submit_work_session" ? 5 : 4;
+          if (
+            ix.accounts.length >= minAccounts &&
+            ix.accounts[0] === a.account &&
+            ix.accounts[1] === globalStatePda
+          ) {
+            const signerPos = subDec.kind === "submit_work_session" ? 4 : 3;
+            const signerKeyIdx = ix.accountKeyIndexes[signerPos];
+            if (
+              signerKeyIdx !== undefined &&
+              signerKeyIdx < tx.parsed.header.numRequiredSignatures
+            ) {
+              actions.push({
+                kind: "submit",
+                topLevelIndex: topLevelIdx,
+                isCpi: false,
+              });
+            }
+          }
+        } else {
+          const verDec = decodeVerifyTaskInstruction(ix.data);
+          if (
+            verDec &&
+            ix.accounts.length >= 3 &&
+            ix.accounts[0] === a.account &&
+            ix.accounts[1] === globalStatePda
+          ) {
+            const hasDepth1ReopenEvent = logEvents.some(
+              (ev) =>
+                ev.depth === 1 &&
+                ev.programId === a.program_id &&
+                ev.topLevelIndex === topLevelIdx &&
+                decodeTaskReopenedEvent(ev.data)?.task_id === expectedTaskId,
+            );
+            if (verDec.score === 0n || hasDepth1ReopenEvent) {
+              actions.push({
+                kind: "reopen",
+                topLevelIndex: topLevelIdx,
+                isCpi: false,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    if (tx.innerInstructionsByTopLevel !== null) {
+      const innerIxs = tx.innerInstructionsByTopLevel.get(topLevelIdx) ?? [];
+      let shillbotCpiOrd = 0;
+      for (const innerIx of innerIxs) {
+        if (innerIx.program_id !== a.program_id) continue;
+        const cpiOrd = shillbotCpiOrd++;
+        const subDec = decodeSubmitWorkInstruction(innerIx.data);
+        if (subDec) {
+          const minAccounts = subDec.kind === "submit_work_session" ? 5 : 4;
+          if (
+            innerIx.accounts.length >= minAccounts &&
+            innerIx.accounts[0] === a.account &&
+            innerIx.accounts[1] === globalStatePda
+          ) {
+            actions.push({
+              kind: "submit",
+              topLevelIndex: topLevelIdx,
+              isCpi: true,
+              cpiOrdinal: cpiOrd,
+            });
+          }
+          continue;
+        }
+        const verDec = decodeVerifyTaskInstruction(innerIx.data);
+        if (
+          verDec &&
+          innerIx.accounts.length >= 3 &&
+          innerIx.accounts[0] === a.account &&
+          innerIx.accounts[1] === globalStatePda
+        ) {
+          const hasCpiReopenEvent = logEvents.some(
+            (ev) =>
+              ev.depth >= 2 &&
+              ev.programId === a.program_id &&
+              ev.topLevelIndex === topLevelIdx &&
+              ev.cpiOrdinal === cpiOrd &&
+              decodeTaskReopenedEvent(ev.data)?.task_id === expectedTaskId,
+          );
+          if (verDec.score === 0n || hasCpiReopenEvent) {
+            actions.push({
+              kind: "reopen",
+              topLevelIndex: topLevelIdx,
+              isCpi: true,
+            });
+          }
+        }
+      }
+    } else {
+      // Stripped / legacy RPC without meta.innerInstructions: a.account is ALREADY verified
+      // writable in this tx, so fail closed on depth >= 2 WorkSubmitted / TaskReopened events
+      // matching expectedTaskId in exact log execution order.
+      for (const ev of logEvents) {
+        if (
+          ev.programId !== a.program_id ||
+          ev.depth < 2 ||
+          ev.topLevelIndex !== topLevelIdx
+        ) {
+          continue;
+        }
+        const tr = decodeTaskReopenedEvent(ev.data);
+        if (tr !== null && tr.task_id === expectedTaskId) {
+          actions.push({
+            kind: "reopen",
+            topLevelIndex: topLevelIdx,
+            isCpi: true,
+          });
+          continue;
+        }
+        const ws = decodeWorkSubmittedEvent(ev.data);
+        if (ws !== null && ws.task_id === expectedTaskId) {
+          actions.push({
+            kind: "submit",
+            topLevelIndex: topLevelIdx,
+            isCpi: true,
+            eventFromLogsOnly: ws,
+          });
+        }
+      }
+    }
+  }
+
+  return actions;
+}
+
+function validateSubmitAction(
+  a: VowV2Attestation,
+  tx: NormalizedSolanaTx,
+  expectedTaskId: bigint,
+  action: Extract<TxSubmissionEpochAction, { kind: "submit" }>,
+  logEvents: readonly ParsedProgramDataEvent[],
+  minSlot: number | null,
+  maxSlot: number,
+): { ok: true; submitIxIndex: number } | { ok: false; reason: FailureReason } {
+  if (tx.slot > maxSlot || (minSlot !== null && tx.slot < minSlot)) {
+    return { ok: false, reason: "tx_order_invalid" };
+  }
+  let ws: WorkSubmittedEvent;
+  if (action.eventFromLogsOnly) {
+    ws = action.eventFromLogsOnly;
+  } else {
+    const matchedEvents = logEvents.filter((ev) => {
+      if (ev.programId !== a.program_id || ev.topLevelIndex !== action.topLevelIndex) {
+        return false;
+      }
+      if (!action.isCpi) {
+        return ev.depth === 1;
+      }
+      return ev.depth >= 2 && ev.cpiOrdinal === action.cpiOrdinal;
+    });
+    const wsEvents = matchedEvents
+      .map((ev) => decodeWorkSubmittedEvent(ev.data))
+      .filter((ev): ev is WorkSubmittedEvent => ev !== null);
+    if (wsEvents.length === 0) {
+      return { ok: false, reason: "event_not_found" };
+    }
+    ws = wsEvents.find((ev) => ev.task_id === expectedTaskId) ?? wsEvents[0];
+  }
+  if (ws.task_id !== expectedTaskId) {
+    return { ok: false, reason: "field_mismatch:task_id" };
+  }
+  if (ws.agent !== a.agent) {
+    return { ok: false, reason: "field_mismatch:agent" };
+  }
+  if (
+    a.content_id_hash !== null &&
+    a.content_id_hash !== undefined &&
+    ws.content_id_hash !== a.content_id_hash
+  ) {
+    return { ok: false, reason: "field_mismatch:content_id_hash" };
+  }
+  return { ok: true, submitIxIndex: action.topLevelIndex };
 }
 
 function validateCreateTransaction(
@@ -1867,40 +2121,10 @@ function validateSubmitTransaction(
   minSlot: number | null,
   maxSlot: number,
   globalStatePda: string,
+  rangeOpts?: { minTopLevel?: number; maxTopLevelExclusive?: number },
 ): { ok: true; submitIxIndex: number } | { ok: false; reason: FailureReason } {
   if (tx.slot > maxSlot || (minSlot !== null && tx.slot < minSlot)) {
     return { ok: false, reason: "tx_order_invalid" };
-  }
-
-  let matchedIx: ParsedWireSolanaTx["instructions"][number] | null = null;
-  let matchedIxIndex = -1;
-  let decodedIx: ReturnType<typeof decodeSubmitWorkInstruction> = null;
-  for (let ixIdx = 0; ixIdx < tx.parsed.instructions.length; ixIdx++) {
-    const ix = tx.parsed.instructions[ixIdx];
-    if (ix.program_id !== a.program_id) continue;
-    const dec = decodeSubmitWorkInstruction(ix.data);
-    if (!dec) continue;
-    const minAccounts = dec.kind === "submit_work_session" ? 5 : 4;
-    if (ix.accounts.length >= minAccounts && ix.accounts[0] === a.account) {
-      matchedIx = ix;
-      matchedIxIndex = ixIdx;
-      decodedIx = dec;
-      break;
-    }
-  }
-  if (!matchedIx || !decodedIx || matchedIxIndex < 0) {
-    return { ok: false, reason: "instruction_not_found" };
-  }
-  if (matchedIx.accounts[1] !== globalStatePda) {
-    return { ok: false, reason: "instruction_not_found" };
-  }
-  const signerPos = decodedIx.kind === "submit_work_session" ? 4 : 3;
-  const signerKeyIdx = matchedIx.accountKeyIndexes[signerPos];
-  if (
-    signerKeyIdx === undefined ||
-    signerKeyIdx >= tx.parsed.header.numRequiredSignatures
-  ) {
-    return { ok: false, reason: "instruction_not_found" };
   }
 
   const logRes = parseProgramLogEvents(tx.meta?.logMessages, a.program_id);
@@ -1908,37 +2132,109 @@ function validateSubmitTransaction(
     return { ok: false, reason: "logs_truncated" };
   }
   const expectedTaskId = BigInt(a.task_id);
-  const depth1Events = logRes.events.filter(
-    (ev) =>
-      ev.depth === 1 &&
-      ev.programId === a.program_id &&
-      ev.topLevelIndex === matchedIxIndex,
+  const actions = extractSubmissionEpochActionsInRange(
+    tx,
+    a,
+    expectedTaskId,
+    globalStatePda,
+    logRes.events,
+    rangeOpts,
   );
-  const wsEvents = depth1Events
-    .map((ev) => decodeWorkSubmittedEvent(ev.data))
-    .filter(
-      (ev): ev is NonNullable<ReturnType<typeof decodeWorkSubmittedEvent>> =>
-        ev !== null,
-    );
-  if (wsEvents.length === 0) {
-    return { ok: false, reason: "event_not_found" };
+  if (actions.length === 0) {
+    return { ok: false, reason: "instruction_not_found" };
   }
-  const ws = wsEvents.find((ev) => ev.task_id === expectedTaskId) ?? wsEvents[0];
-  if (ws.task_id !== expectedTaskId) {
-    return { ok: false, reason: "field_mismatch:task_id" };
+  // Bind strictly to the latest submission-epoch action in execution order (VOW-1):
+  // if a TaskReopened / score-0 verify_task* follows submit_work with no later submit_work,
+  // reject fail-closed as pda_lifecycle_discontinuous.
+  const lastAction = actions[actions.length - 1];
+  if (lastAction.kind === "reopen") {
+    return { ok: false, reason: "pda_lifecycle_discontinuous" };
   }
-  if (ws.agent !== a.agent) {
-    return { ok: false, reason: "field_mismatch:agent" };
+  return validateSubmitAction(
+    a,
+    tx,
+    expectedTaskId,
+    lastAction,
+    logRes.events,
+    minSlot,
+    maxSlot,
+  );
+}
+
+function handlePreVerifySubmitOrReopen(
+  sig: string,
+  midTx: NormalizedSolanaTx,
+  a: VowV2Attestation,
+  expectedTaskId: bigint,
+  globalStatePda: string,
+  minSlot: number | null,
+  verifySlot: number,
+  submitSig: string | null,
+  state: {
+    seenExplicitSubmit: boolean;
+    checkedLatestSubmit: boolean;
+    workSubmittedVerifiedAgent: boolean;
+  },
+  rangeOpts?: { minTopLevel?: number; maxTopLevelExclusive?: number },
+): { ok: true } | { ok: false; reason: FailureReason } {
+  const logRes = parseProgramLogEvents(midTx.meta?.logMessages, a.program_id);
+  if (!logRes.ok) {
+    return { ok: false, reason: "logs_truncated" };
   }
-  if (
-    a.content_id_hash !== null &&
-    a.content_id_hash !== undefined &&
-    ws.content_id_hash !== a.content_id_hash
-  ) {
-    return { ok: false, reason: "field_mismatch:content_id_hash" };
+  const actions = extractSubmissionEpochActionsInRange(
+    midTx,
+    a,
+    expectedTaskId,
+    globalStatePda,
+    logRes.events,
+    rangeOpts,
+  );
+  if (actions.length === 0) {
+    if (submitSig !== null && sig === submitSig) {
+      return { ok: false, reason: "tx_order_invalid" };
+    }
+    return { ok: true };
   }
 
-  return { ok: true, submitIxIndex: matchedIxIndex };
+  if (state.checkedLatestSubmit) {
+    // Winning submission already bound in a later tx (or verify_tx). Earlier TaskReopened
+    // and earlier submit_work from a prior submission epoch are allowed, UNLESS the caller
+    // explicitly pointed submit_tx_signature to this stale pre-reopen tx!
+    if (submitSig !== null && sig === submitSig) {
+      return { ok: false, reason: "pda_lifecycle_discontinuous" };
+    }
+    return { ok: true };
+  }
+
+  const lastAction = actions[actions.length - 1];
+  if (lastAction.kind === "reopen") {
+    // Crossed a TaskReopened / score-0 verify boundary backwards before finding any winning submission.
+    return { ok: false, reason: "pda_lifecycle_discontinuous" };
+  }
+
+  if (submitSig !== null && sig !== submitSig) {
+    // Caller's explicit submit_tx_signature is NOT the latest submission before verify_tx.
+    return { ok: false, reason: "pda_lifecycle_discontinuous" };
+  }
+
+  const validated = validateSubmitAction(
+    a,
+    midTx,
+    expectedTaskId,
+    lastAction,
+    logRes.events,
+    minSlot,
+    verifySlot,
+  );
+  if (!validated.ok) {
+    return { ok: false, reason: validated.reason };
+  }
+  state.workSubmittedVerifiedAgent = true;
+  state.checkedLatestSubmit = true;
+  if (submitSig !== null && sig === submitSig) {
+    state.seenExplicitSubmit = true;
+  }
+  return { ok: true };
 }
 
 function instructionTargetsTaskPda(
@@ -1977,12 +2273,20 @@ function scanTxRangeForLifecycleBreak(
     maxTopLevelExclusive?: number;
     skipTopLevelIndex?: number;
     ignoreCreateTask?: boolean;
+    checkTaskReopened?: boolean;
   },
 ): FailureReason | null {
+  // Sealevel runtime invariant (VOW-2): if a.account is not write-locked in this tx
+  // (or a.program_id is never referenced), no instruction or CPI can mutate/close/reopen a.account.
+  if (!isAccountWritableInTx(tx, a.account) || !txInvokesProgram(tx, a.program_id)) {
+    return null;
+  }
+
   const minIdx = opts?.minTopLevel ?? 0;
   const maxIdxExcl = opts?.maxTopLevelExclusive ?? tx.parsed.instructions.length;
   const skipIdx = opts?.skipTopLevelIndex;
   const ignoreCreateTask = opts?.ignoreCreateTask ?? false;
+  const checkTaskReopened = opts?.checkTaskReopened ?? false;
   const breakingTopLevelIndexes = new Set<number>();
 
   for (let ixIdx = minIdx; ixIdx < maxIdxExcl && ixIdx < tx.parsed.instructions.length; ixIdx++) {
@@ -1990,10 +2294,24 @@ function scanTxRangeForLifecycleBreak(
     const ix = tx.parsed.instructions[ixIdx];
     if (ix.program_id !== a.program_id) continue;
     const breaking = classifyLifecycleBreakingInstruction(ix.data);
-    if (breaking === null) continue;
-    if (ignoreCreateTask && breaking === "create_task") continue;
-    if (instructionTargetsTaskPda(breaking, ix, a.account, globalStatePda)) {
-      breakingTopLevelIndexes.add(ixIdx);
+    if (breaking !== null) {
+      if (ignoreCreateTask && breaking === "create_task") continue;
+      if (instructionTargetsTaskPda(breaking, ix, a.account, globalStatePda)) {
+        breakingTopLevelIndexes.add(ixIdx);
+      }
+      continue;
+    }
+    if (checkTaskReopened) {
+      const verDec = decodeVerifyTaskInstruction(ix.data);
+      if (
+        verDec &&
+        verDec.score === 0n &&
+        ix.accounts.length >= 3 &&
+        ix.accounts[0] === a.account &&
+        ix.accounts[1] === globalStatePda
+      ) {
+        breakingTopLevelIndexes.add(ixIdx);
+      }
     }
   }
 
@@ -2003,10 +2321,24 @@ function scanTxRangeForLifecycleBreak(
       for (const innerIx of innerIxs) {
         if (innerIx.program_id !== a.program_id) continue;
         const breaking = classifyLifecycleBreakingInstruction(innerIx.data);
-        if (breaking === null) continue;
-        if (ignoreCreateTask && breaking === "create_task") continue;
-        if (instructionTargetsTaskPda(breaking, innerIx, a.account, globalStatePda)) {
-          breakingTopLevelIndexes.add(topLevelIdx);
+        if (breaking !== null) {
+          if (ignoreCreateTask && breaking === "create_task") continue;
+          if (instructionTargetsTaskPda(breaking, innerIx, a.account, globalStatePda)) {
+            breakingTopLevelIndexes.add(topLevelIdx);
+          }
+          continue;
+        }
+        if (checkTaskReopened) {
+          const verDec = decodeVerifyTaskInstruction(innerIx.data);
+          if (
+            verDec &&
+            verDec.score === 0n &&
+            innerIx.accounts.length >= 3 &&
+            innerIx.accounts[0] === a.account &&
+            innerIx.accounts[1] === globalStatePda
+          ) {
+            breakingTopLevelIndexes.add(topLevelIdx);
+          }
         }
       }
     }
@@ -2033,6 +2365,10 @@ function scanTxRangeForLifecycleBreak(
     const rcd = tc || tf || rc ? null : decodeChallengeDefaultResolvedEvent(ev.data);
     const te = tc || tf || rc || rcd ? null : decodeTaskExpiredEvent(ev.data);
     const er = tc || tf || rc || rcd || te ? null : decodeEmergencyReturnEvent(ev.data);
+    const tr =
+      !checkTaskReopened || tc || tf || rc || rcd || te || er
+        ? null
+        : decodeTaskReopenedEvent(ev.data);
 
     const isBreakingTaskCreated =
       !ignoreCreateTask &&
@@ -2045,7 +2381,8 @@ function scanTxRangeForLifecycleBreak(
       (rc !== null && rc.task_id === expectedTaskId) ||
       (rcd !== null && rcd.task_id === expectedTaskId) ||
       (te !== null && te.task_id === expectedTaskId) ||
-      (er !== null && er.task_ids.includes(expectedTaskId));
+      (er !== null && er.task_ids.includes(expectedTaskId)) ||
+      (tr !== null && tr.task_id === expectedTaskId);
 
     if (!isBreakingTaskCreated && !isOtherBreakingEvent) {
       continue;
@@ -2060,9 +2397,8 @@ function scanTxRangeForLifecycleBreak(
         return "pda_lifecycle_discontinuous";
       }
     } else {
-      // Legacy fixture / stripped RPC without meta.innerInstructions: fail closed
-      // on non-TaskCreated breaking CPI events matching expectedTaskId, and on
-      // TaskCreated matching expectedTaskId && client === a.client.
+      // Legacy fixture / stripped RPC without meta.innerInstructions (a.account is ALREADY
+      // verified writable above): fail closed on breaking CPI events matching expectedTaskId.
       return "pda_lifecycle_discontinuous";
     }
   }
@@ -2075,18 +2411,20 @@ function checkProgramTxForLifecycleBreak(
   expectedTaskId: bigint,
   globalStatePda: string,
   ignoreCreateTask = false,
+  checkTaskReopened = false,
 ): FailureReason | null {
   return scanTxRangeForLifecycleBreak(tx, a, expectedTaskId, globalStatePda, {
     ignoreCreateTask,
+    checkTaskReopened,
   });
 }
 
 /**
- * Paginated, `program_id`-filtered history walker (P1-02): walks up to
- * `CONTINUITY_MAX_PAGES` pages × `CONTINUITY_PAGE_SIZE` signatures (500 raw
- * signatures) from `beforeSig` down to `untilSig` (or until `onProgramTx`
- * signals `"stop"`), skipping failed txs and pure third-party transactions
- * (e.g. Memo spam) that do not invoke `a.program_id`.
+ * Paginated, `program_id`- and write-lock-filtered history walker (P1-02, VOW-2):
+ * walks up to `maxContinuityPages` (default 20 × 100 = 2,000 raw signatures) from
+ * `beforeSig` down to `untilSig` (or until `onProgramTx` signals `"stop"`), skipping
+ * failed txs without RPC `getTransaction` calls, fetching candidate txs in bounded
+ * concurrent batches, and ignoring non-program / read-only spam transactions.
  */
 async function walkPaginatedProgramHistory(
   rpc: VowRpcConnection,
@@ -2100,12 +2438,19 @@ async function walkPaginatedProgramHistory(
     | { action: "continue" }
     | { action: "stop" }
     | { action: "fail"; reason: FailureReason; hint?: string },
+  maxContinuityPages?: number,
 ): Promise<{ ok: true; stoppedEarly: boolean } | { ok: false; reason: FailureReason; hint?: string }> {
+  const maxPages =
+    maxContinuityPages !== undefined &&
+    Number.isInteger(maxContinuityPages) &&
+    maxContinuityPages >= 1
+      ? maxContinuityPages
+      : DEFAULT_CONTINUITY_MAX_PAGES;
   let cursorBefore: string | undefined = beforeSig;
   const seenSigs = new Set<string>([beforeSig]);
   let exhausted = false;
 
-  for (let page = 0; page < CONTINUITY_MAX_PAGES; page++) {
+  for (let page = 0; page < maxPages; page++) {
     const batch = await rpc.getSignaturesForAddress!(
       asSolanaPublicKey(a.account),
       {
@@ -2123,6 +2468,7 @@ async function walkPaginatedProgramHistory(
     }
 
     let madeProgress = false;
+    const candidateSigs: string[] = [];
     for (const sigInfo of batch) {
       if (untilSig && sigInfo.signature === untilSig) {
         exhausted = true;
@@ -2138,26 +2484,40 @@ async function walkPaginatedProgramHistory(
       if (sigInfo.err !== null && sigInfo.err !== undefined) {
         continue;
       }
+      candidateSigs.push(sigInfo.signature);
+    }
 
-      const midTxRes = await fetchTxOrPruned(rpc, sigInfo.signature, "finalized");
-      if (!midTxRes.ok) {
-        if (midTxRes.reason === "rpc_history_pruned") {
-          return { ok: false, reason: midTxRes.reason, hint: midTxRes.hint };
+    for (let i = 0; i < candidateSigs.length; i += CONTINUITY_TX_CONCURRENCY) {
+      const chunk = candidateSigs.slice(i, i + CONTINUITY_TX_CONCURRENCY);
+      const fetchedChunk = await Promise.all(
+        chunk.map((sig) => fetchTxOrPruned(rpc, sig, "finalized")),
+      );
+      for (let j = 0; j < chunk.length; j++) {
+        const sig = chunk[j];
+        const midTxRes = fetchedChunk[j];
+        if (!midTxRes.ok) {
+          if (midTxRes.reason === "rpc_history_pruned") {
+            return { ok: false, reason: midTxRes.reason, hint: midTxRes.hint };
+          }
+          return { ok: false, reason: "pda_lifecycle_discontinuous" };
         }
-        return { ok: false, reason: "pda_lifecycle_discontinuous" };
-      }
 
-      // Filter strictly for transactions that invoke a.program_id (immune to Memo/SOL transfer spam).
-      if (!txInvokesProgram(midTxRes.tx, a.program_id)) {
-        continue;
-      }
+        // Filter strictly for transactions that BOTH invoke a.program_id AND write-lock
+        // a.account (immune to Memo/SOL spam and read-only remaining_account spoofs).
+        if (
+          !txInvokesProgram(midTxRes.tx, a.program_id) ||
+          !isAccountWritableInTx(midTxRes.tx, a.account)
+        ) {
+          continue;
+        }
 
-      const decision = onProgramTx(sigInfo.signature, midTxRes.tx);
-      if (decision.action === "fail") {
-        return { ok: false, reason: decision.reason, hint: decision.hint };
-      }
-      if (decision.action === "stop") {
-        return { ok: true, stoppedEarly: true };
+        const decision = onProgramTx(sig, midTxRes.tx);
+        if (decision.action === "fail") {
+          return { ok: false, reason: decision.reason, hint: decision.hint };
+        }
+        if (decision.action === "stop") {
+          return { ok: true, stoppedEarly: true };
+        }
       }
     }
 
@@ -2185,6 +2545,7 @@ async function verifyV2FinalizedTxAnchored(
   rpc: VowRpcConnection,
   globalStatePda: string,
   checks: VowVerificationChecks,
+  maxContinuityPages?: number,
 ): Promise<{ reason: FailureReason; hint?: string } | null> {
   if (
     typeof rpc.getTransaction !== "function" ||
@@ -2223,7 +2584,21 @@ async function verifyV2FinalizedTxAnchored(
     return { reason: "tx_order_invalid" };
   }
 
-  let workSubmittedVerifiedAgent = verifyRes.workSubmittedVerifiedAgent;
+  const submitState = {
+    seenExplicitSubmit: submitSig === null || submitSig === verifySig,
+    checkedLatestSubmit: verifyRes.workSubmittedVerifiedAgent,
+    workSubmittedVerifiedAgent: verifyRes.workSubmittedVerifiedAgent,
+  };
+
+  if (submitSig === verifySig && !verifyRes.workSubmittedVerifiedAgent) {
+    return { reason: "instruction_not_found" };
+  }
+  if (submitSig !== null && submitSig !== verifySig && verifyRes.workSubmittedVerifiedAgent) {
+    // verify_tx itself bundled a newer submit_work before verifyIxIndex, so any separate
+    // explicit submit_tx_signature is stale / from an earlier epoch (VOW-1).
+    return { reason: "pda_lifecycle_discontinuous" };
+  }
+
   let createVerified = false;
   let createSlot: number | null = null;
   let resolvedCreateSig: string | null = null;
@@ -2238,21 +2613,37 @@ async function verifyV2FinalizedTxAnchored(
     if (!(cr.createIxIndex < verifyRes.verifyIxIndex)) {
       return { reason: "tx_order_invalid" };
     }
-    // Scan verify_tx from createIxIndex onward (skipping top-level createIxIndex) to catch
-    // any bundled expire/recreate/finalize between create and verify or after verify.
-    const sameTxBreak = scanTxRangeForLifecycleBreak(
+    // Scan between createIxIndex and verifyIxIndex for PDA lifecycle breaks,
+    // and at/after verifyIxIndex for BOTH PDA lifecycle breaks and TaskReopened.
+    const preVerifySameTxBreak = scanTxRangeForLifecycleBreak(
       fetchedVerify.tx,
       a,
       expectedTaskId,
       globalStatePda,
       {
         minTopLevel: cr.createIxIndex,
-        maxTopLevelExclusive: fetchedVerify.tx.parsed.instructions.length,
+        maxTopLevelExclusive: verifyRes.verifyIxIndex,
         skipTopLevelIndex: cr.createIxIndex,
+        checkTaskReopened: false,
       },
     );
-    if (sameTxBreak !== null) {
-      return { reason: sameTxBreak };
+    if (preVerifySameTxBreak !== null) {
+      return { reason: preVerifySameTxBreak };
+    }
+    const postVerifySameTxBreak = scanTxRangeForLifecycleBreak(
+      fetchedVerify.tx,
+      a,
+      expectedTaskId,
+      globalStatePda,
+      {
+        minTopLevel: verifyRes.verifyIxIndex,
+        maxTopLevelExclusive: fetchedVerify.tx.parsed.instructions.length,
+        skipTopLevelIndex: verifyRes.verifyIxIndex,
+        checkTaskReopened: true,
+      },
+    );
+    if (postVerifySameTxBreak !== null) {
+      return { reason: postVerifySameTxBreak };
     }
     createVerified = true;
     createSlot = verifySlot;
@@ -2260,25 +2651,48 @@ async function verifyV2FinalizedTxAnchored(
     resolvedCreateIxIndex = cr.createIxIndex;
     checks.create_slot = verifySlot;
   } else {
-    // Separate create_tx & verify_tx: verify_tx MUST NOT bundle any lifecycle-breaking
-    // instruction (before OR after verifyIxIndex, top-level or CPI) targeting a.account.
-    const verifyTxBreak = scanTxRangeForLifecycleBreak(
+    // Separate create_tx & verify_tx: verify_tx MUST NOT bundle any PDA lifecycle-breaking
+    // instruction before verifyIxIndex, nor any lifecycle-breaking OR TaskReopened after verifyIxIndex.
+    const preVerifyBreak = scanTxRangeForLifecycleBreak(
       fetchedVerify.tx,
       a,
       expectedTaskId,
       globalStatePda,
+      {
+        minTopLevel: 0,
+        maxTopLevelExclusive: verifyRes.verifyIxIndex,
+        checkTaskReopened: false,
+      },
     );
-    if (verifyTxBreak !== null) {
-      return { reason: verifyTxBreak };
+    if (preVerifyBreak !== null) {
+      return { reason: preVerifyBreak };
+    }
+    const postVerifyBreak = scanTxRangeForLifecycleBreak(
+      fetchedVerify.tx,
+      a,
+      expectedTaskId,
+      globalStatePda,
+      {
+        minTopLevel: verifyRes.verifyIxIndex,
+        maxTopLevelExclusive: fetchedVerify.tx.parsed.instructions.length,
+        skipTopLevelIndex: verifyRes.verifyIxIndex,
+        checkTaskReopened: true,
+      },
+    );
+    if (postVerifyBreak !== null) {
+      return { reason: postVerifyBreak };
     }
   }
 
   // 2. Anchor `a.platform` and `a.content_hash` via `create_tx` (`TaskCreated`) and,
-  //    when `submit_work` was not bundled inside `verify_tx`, bind `a.agent` via
-  //    `submit_tx` (`WorkSubmitted`) — closing P1-02 gaps (a) & (b).
+  //    when `submit_work` was not bundled inside `verify_tx`, bind `a.agent` & `a.content_id_hash`
+  //    strictly to the latest post-TaskReopened `submit_work*` (top-level OR CPI, VOW-1 & VOW-3).
   let explicitSubmitTx: NormalizedSolanaTx | null = null;
   let explicitSubmitIxIndex = -1;
   if (submitSig !== null && submitSig !== verifySig) {
+    if (createVerified && resolvedCreateSig === verifySig) {
+      return { reason: "pda_lifecycle_discontinuous" };
+    }
     const fetchedSubmit = await fetchTxOrPruned(rpc, submitSig, "finalized");
     if (!fetchedSubmit.ok) {
       return { reason: fetchedSubmit.reason, hint: fetchedSubmit.hint };
@@ -2295,7 +2709,6 @@ async function verifyV2FinalizedTxAnchored(
     }
     explicitSubmitTx = fetchedSubmit.tx;
     explicitSubmitIxIndex = subRes.submitIxIndex;
-    workSubmittedVerifiedAgent = true;
   }
 
   if (!createVerified) {
@@ -2324,6 +2737,7 @@ async function verifyV2FinalizedTxAnchored(
           minTopLevel: createRes.createIxIndex,
           maxTopLevelExclusive: fetchedCreate.tx.parsed.instructions.length,
           skipTopLevelIndex: createRes.createIxIndex,
+          checkTaskReopened: false,
         },
       );
       if (createTxBreak !== null) {
@@ -2337,59 +2751,71 @@ async function verifyV2FinalizedTxAnchored(
         return { reason: "tx_order_invalid" };
       }
 
-      // Check lifecycle continuity in (create_tx, verify_tx) and also bind the most recent
-      // WorkSubmitted when submit_work was not bundled in verify_tx.
-      let seenExplicitSubmit = submitSig === null || submitSig === verifySig || submitSig === createSig;
-      let checkedLatestSubmit = verifyRes.workSubmittedVerifiedAgent;
+      // Walk (create_tx, verify_tx) backwards: check PDA lifecycle breaks AND bind the
+      // unique latest post-TaskReopened submit_work (top-level or CPI).
       const preWalk = await walkPaginatedProgramHistory(
         rpc,
         a,
         verifySig,
         createSig,
         (sig, midTx) => {
-          const breakReason = checkProgramTxForLifecycleBreak(midTx, a, expectedTaskId, globalStatePda, false);
+          const breakReason = checkProgramTxForLifecycleBreak(
+            midTx,
+            a,
+            expectedTaskId,
+            globalStatePda,
+            false,
+            false,
+          );
           if (breakReason !== null) {
             return { action: "fail", reason: breakReason };
           }
-          if (submitSig !== null && sig === submitSig) {
-            seenExplicitSubmit = true;
-            checkedLatestSubmit = true;
-          } else if (
-            !checkedLatestSubmit &&
-            txHasSubmitWorkForAccount(midTx, a.program_id, a.account)
-          ) {
-            const subRes = validateSubmitTransaction(
-              a,
-              midTx,
-              createSlot,
-              verifySlot,
-              globalStatePda,
-            );
-            if (!subRes.ok) {
-              return { action: "fail", reason: subRes.reason };
-            }
-            workSubmittedVerifiedAgent = true;
-            checkedLatestSubmit = true;
+          const subDecision = handlePreVerifySubmitOrReopen(
+            sig,
+            midTx,
+            a,
+            expectedTaskId,
+            globalStatePda,
+            createSlot,
+            verifySlot,
+            submitSig,
+            submitState,
+          );
+          if (!subDecision.ok) {
+            return { action: "fail", reason: subDecision.reason };
           }
           return { action: "continue" };
         },
+        maxContinuityPages,
       );
       if (!preWalk.ok) {
         return { reason: preWalk.reason, hint: preWalk.hint };
       }
-      if (
-        explicitSubmitTx !== null &&
-        !seenExplicitSubmit &&
-        (explicitSubmitTx.slot === createSlot || explicitSubmitTx.slot === verifySlot)
-      ) {
+
+      // Check post-create instructions in create_tx for bundled submit_work / TaskReopened.
+      const createSubDecision = handlePreVerifySubmitOrReopen(
+        createSig,
+        fetchedCreate.tx,
+        a,
+        expectedTaskId,
+        globalStatePda,
+        createSlot,
+        verifySlot,
+        submitSig,
+        submitState,
+        { minTopLevel: createRes.createIxIndex + 1 },
+      );
+      if (!createSubDecision.ok) {
+        return { reason: createSubDecision.reason };
+      }
+
+      if (explicitSubmitTx !== null && !submitState.seenExplicitSubmit) {
         return { reason: "pda_lifecycle_discontinuous" };
       }
       createVerified = true;
     } else {
       // No explicit create_tx_signature: discover the current lifecycle's create_task backwards
       // from verify_tx so an attacker cannot bypass platform/content_hash checks by omitting it.
-      let seenExplicitSubmit = submitSig === null || submitSig === verifySig;
-      let checkedLatestSubmit = verifyRes.workSubmittedVerifiedAgent;
       const discoverWalk = await walkPaginatedProgramHistory(
         rpc,
         a,
@@ -2415,14 +2841,26 @@ async function verifyV2FinalizedTxAnchored(
                 minTopLevel: createRes.createIxIndex,
                 maxTopLevelExclusive: midTx.parsed.instructions.length,
                 skipTopLevelIndex: createRes.createIxIndex,
+                checkTaskReopened: false,
               },
             );
             if (createTxBreak !== null) {
               return { action: "fail", reason: createTxBreak };
             }
-            if (submitSig !== null && sig === submitSig) {
-              seenExplicitSubmit = true;
-              checkedLatestSubmit = true;
+            const createSubDecision = handlePreVerifySubmitOrReopen(
+              sig,
+              midTx,
+              a,
+              expectedTaskId,
+              globalStatePda,
+              midTx.slot,
+              verifySlot,
+              submitSig,
+              submitState,
+              { minTopLevel: createRes.createIxIndex + 1 },
+            );
+            if (!createSubDecision.ok) {
+              return { action: "fail", reason: createSubDecision.reason };
             }
             createSlot = midTx.slot;
             resolvedCreateSig = sig;
@@ -2432,33 +2870,35 @@ async function verifyV2FinalizedTxAnchored(
             return { action: "stop" };
           }
 
-          const breakReason = checkProgramTxForLifecycleBreak(midTx, a, expectedTaskId, globalStatePda, false);
+          const breakReason = checkProgramTxForLifecycleBreak(
+            midTx,
+            a,
+            expectedTaskId,
+            globalStatePda,
+            false,
+            false,
+          );
           if (breakReason !== null) {
             return { action: "fail", reason: breakReason };
           }
 
-          if (submitSig !== null && sig === submitSig) {
-            seenExplicitSubmit = true;
-            checkedLatestSubmit = true;
-          } else if (
-            !checkedLatestSubmit &&
-            txHasSubmitWorkForAccount(midTx, a.program_id, a.account)
-          ) {
-            const subRes = validateSubmitTransaction(
-              a,
-              midTx,
-              null,
-              verifySlot,
-              globalStatePda,
-            );
-            if (!subRes.ok) {
-              return { action: "fail", reason: subRes.reason };
-            }
-            workSubmittedVerifiedAgent = true;
-            checkedLatestSubmit = true;
+          const subDecision = handlePreVerifySubmitOrReopen(
+            sig,
+            midTx,
+            a,
+            expectedTaskId,
+            globalStatePda,
+            null,
+            verifySlot,
+            submitSig,
+            submitState,
+          );
+          if (!subDecision.ok) {
+            return { action: "fail", reason: subDecision.reason };
           }
           return { action: "continue" };
         },
+        maxContinuityPages,
       );
       if (!discoverWalk.ok) {
         return { reason: discoverWalk.reason, hint: discoverWalk.hint };
@@ -2470,10 +2910,7 @@ async function verifyV2FinalizedTxAnchored(
         if (explicitSubmitTx.slot < createSlot) {
           return { reason: "tx_order_invalid" };
         }
-        if (
-          !seenExplicitSubmit &&
-          (explicitSubmitTx.slot === createSlot || explicitSubmitTx.slot === verifySlot)
-        ) {
+        if (!submitState.seenExplicitSubmit) {
           return { reason: "pda_lifecycle_discontinuous" };
         }
       }
@@ -2491,6 +2928,7 @@ async function verifyV2FinalizedTxAnchored(
         a,
         expectedTaskId,
         globalStatePda,
+        { checkTaskReopened: false },
       );
       if (submitTxBreak !== null) {
         return { reason: submitTxBreak };
@@ -2504,7 +2942,7 @@ async function verifyV2FinalizedTxAnchored(
     fetchedFinalize.tx,
     verifySlot,
     verifyRes.taskVerified,
-    workSubmittedVerifiedAgent,
+    submitState.workSubmittedVerifiedAgent,
     globalStatePda,
   );
   if (!finalizeRes.ok) {
@@ -2519,6 +2957,7 @@ async function verifyV2FinalizedTxAnchored(
       minTopLevel: 0,
       maxTopLevelExclusive: finalizeRes.finalizeIxIndex + 1,
       skipTopLevelIndex: finalizeRes.finalizeIxIndex,
+      checkTaskReopened: true,
     },
   );
   if (finalizeTxBreak !== null) {
@@ -2526,19 +2965,27 @@ async function verifyV2FinalizedTxAnchored(
   }
   checks.finalize_slot = fetchedFinalize.tx.slot;
 
-  // 4. Paginated, program_id-filtered anti-PDA-reuse continuity check between `verify_tx` and `finalize_tx`.
+  // 4. Paginated, program_id- & write-lock-filtered anti-PDA-reuse continuity check between `verify_tx` and `finalize_tx`.
   const postWalk = await walkPaginatedProgramHistory(
     rpc,
     a,
     finalizeSig,
     verifySig,
     (_sig, midTx) => {
-      const breakReason = checkProgramTxForLifecycleBreak(midTx, a, expectedTaskId, globalStatePda, false);
+      const breakReason = checkProgramTxForLifecycleBreak(
+        midTx,
+        a,
+        expectedTaskId,
+        globalStatePda,
+        false,
+        true,
+      );
       if (breakReason !== null) {
         return { action: "fail", reason: breakReason };
       }
       return { action: "continue" };
     },
+    maxContinuityPages,
   );
   if (!postWalk.ok) {
     return { reason: postWalk.reason, hint: postWalk.hint };

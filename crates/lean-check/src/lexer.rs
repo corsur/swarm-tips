@@ -1,26 +1,62 @@
 use crate::types::{MAX_COLD_RFQ_IDENT_CHARS, MAX_COLD_RFQ_STATEMENT_BYTES};
 
 /// Attribute names that MUST be rejected anywhere inside `@[...]` brackets
-/// regardless of multi-attribute lists (`@[simp, linter]`), newlines, inline
+/// regardless of multi-attribute lists (`@[simp, linter]`), dotted qualifiers
+/// (`@[simp, Lean.macro foo]`, `@[simp, _root_.Lean.init]`), newlines, inline
 /// comments (`@[simp, /- c -/ init]`), or scope modifiers (`@[local linter]`)
-/// (`LEAN-7`).
+/// (`LEAN-7` / `SW-2`).
 pub(crate) const FORBIDDEN_ATTR_NAMES: &[(&str, &str)] = &[
+    ("extern", "@[extern"),
+    ("implemented_by", "@[implemented_by"),
+    ("csimp", "@[csimp"),
+    ("tactic", "@[tactic"),
+    ("init", "@[init"),
     ("linter", "@[linter"),
     ("builtin_linter", "@[builtin_linter"),
+    ("env_linter", "@[env_linter"),
     ("widget_module", "@[widget_module"),
     ("rpc_export", "@[rpc_export"),
-    ("init", "@[init"),
+    ("macro", "macro"),
+    ("builtin_macro", "builtin_macro"),
+    ("elab", "elab"),
+    ("simproc", "simproc"),
+    ("dsimproc", "dsimproc"),
+    ("cbv_simproc", "cbv_simproc"),
+    ("builtin_simproc", "builtin_simproc"),
+    ("builtin_dsimproc", "builtin_dsimproc"),
+    ("seval", "seval"),
+    ("builtin_seval", "builtin_seval"),
+    ("cbv_eval", "cbv_eval"),
+    ("builtin_app_unexpander", "builtin_app_unexpander"),
+    ("app_unexpander", "app_unexpander"),
+    ("unexpander", "unexpander"),
+    ("cmd_parser", "cmd_parser"),
+    ("term_parser", "term_parser"),
+    ("tactic_parser", "tactic_parser"),
+    ("command_elab", "command_elab"),
+    ("builtin_command_elab", "builtin_command_elab"),
+    ("term_elab", "term_elab"),
+    ("builtin_term_elab", "builtin_term_elab"),
+    ("tactic_alt", "tactic_alt"),
+    ("builtin_tactic", "builtin_tactic"),
+    ("builtin_init", "builtin_init"),
+    ("delab", "delab"),
+    ("app_delab", "app_delab"),
+    ("builtin_delab", "builtin_delab"),
+    ("deriving_handler", "deriving_handler"),
+    ("builtin_deriving_handler", "builtin_deriving_handler"),
 ];
 
 /// Metaprogramming, attribute-registration, and environment-mutation escape
 /// tokens shared between [`STATEMENT_FORBIDDEN`], [`PROOF_FORBIDDEN`],
 /// [`PROOF_FORBIDDEN_TWO_STAGE`], and `spec_wall::FORBIDDEN_CATEGORY_GROUPS`
-/// (`S05-P0-02`).
+/// (`S05-P0-02` / `SW-2`).
 pub(crate) const FORBIDDEN_META_ESCAPE_TOKENS: &[&str] = &[
     "@[tactic",
     "@[init",
     "@[linter",
     "@[builtin_linter",
+    "@[env_linter",
     "@[widget_module",
     "@[rpc_export",
     "#eval",
@@ -33,9 +69,25 @@ pub(crate) const FORBIDDEN_META_ESCAPE_TOKENS: &[&str] = &[
     "elab",
     "elab_rules",
     "macro",
+    "builtin_macro",
     "macro_rules",
     "syntax",
     "declare_syntax_cat",
+    "notation",
+    "infix",
+    "infixl",
+    "infixr",
+    "prefix",
+    "postfix",
+    "env_linter",
+    "seval",
+    "builtin_seval",
+    "cbv_eval",
+    "builtin_app_unexpander",
+    "cmd_parser",
+    "term_parser",
+    "tactic_parser",
+    "quotPrecheck",
     "simproc",
     "dsimproc",
     "cbv_simproc",
@@ -145,6 +197,7 @@ pub const STATEMENT_FORBIDDEN: &[&str] = &[
     "@[init",
     "@[linter",
     "@[builtin_linter",
+    "@[env_linter",
     "@[widget_module",
     "@[rpc_export",
     "axiom",
@@ -153,7 +206,20 @@ pub const STATEMENT_FORBIDDEN: &[&str] = &[
     "admit",
     "native_decide",
     "ofReduceBool",
+    "ofReduceNat",
+    "reduceNat",
+    "reduceBool",
     "trustCompiler",
+    "debug.skipKernelTC",
+    "skipKernelTC",
+    "debug.proofAsSorry",
+    "proofAsSorry",
+    "debug.byAsSorry",
+    "byAsSorry",
+    "debug.terminalTacticsAsSorry",
+    "terminalTacticsAsSorry",
+    "compiler.extract_closed",
+    "quotPrecheck",
     "#eval",
     "#guard_msgs",
     "#guard",
@@ -164,9 +230,24 @@ pub const STATEMENT_FORBIDDEN: &[&str] = &[
     "elab",
     "elab_rules",
     "macro",
+    "builtin_macro",
     "macro_rules",
     "syntax",
     "declare_syntax_cat",
+    "notation",
+    "infix",
+    "infixl",
+    "infixr",
+    "prefix",
+    "postfix",
+    "env_linter",
+    "seval",
+    "builtin_seval",
+    "cbv_eval",
+    "builtin_app_unexpander",
+    "cmd_parser",
+    "term_parser",
+    "tactic_parser",
     "simproc",
     "dsimproc",
     "cbv_simproc",
@@ -249,6 +330,9 @@ pub const STATEMENT_FORBIDDEN: &[&str] = &[
     "Lean.initSearchPath",
     "Lean.findSysroot",
     "Lean.ofReduceBool",
+    "Lean.ofReduceNat",
+    "Lean.reduceNat",
+    "Lean.reduceBool",
     "Lean.trustCompiler",
     "setEnv",
     "modifyEnv",
@@ -272,10 +356,10 @@ pub const STATEMENT_FORBIDDEN: &[&str] = &[
 
 /// Tokens rejected in the PROOF source. Rejects unsound axioms (`axiom`,
 /// `constant`, `sorry`, `sorryAx`, `admit`, `native_decide`, `ofReduceBool`,
-/// `trustCompiler`), FFI/runtime overrides (`@[extern`, `@[implemented_by`,
-/// `@[csimp`, `unsafe`, `partial`, `opaque`), elaboration/meta commands,
-/// notation overrides, section `variable` injection, namespace shadowing, and
-/// host process/filesystem namespaces.
+/// `ofReduceNat`, `reduceNat`, `reduceBool`, `trustCompiler`), FFI/runtime
+/// overrides (`@[extern`, `@[implemented_by`, `@[csimp`, `unsafe`, `partial`,
+/// `opaque`), elaboration/meta commands, notation overrides, section `variable`
+/// injection, namespace shadowing, and host process/filesystem namespaces.
 pub const PROOF_FORBIDDEN: &[&str] = &[
     "@[extern",
     "@[implemented_by",
@@ -284,6 +368,7 @@ pub const PROOF_FORBIDDEN: &[&str] = &[
     "@[init",
     "@[linter",
     "@[builtin_linter",
+    "@[env_linter",
     "@[widget_module",
     "@[rpc_export",
     "axiom",
@@ -293,7 +378,20 @@ pub const PROOF_FORBIDDEN: &[&str] = &[
     "admit",
     "native_decide",
     "ofReduceBool",
+    "ofReduceNat",
+    "reduceNat",
+    "reduceBool",
     "trustCompiler",
+    "debug.skipKernelTC",
+    "skipKernelTC",
+    "debug.proofAsSorry",
+    "proofAsSorry",
+    "debug.byAsSorry",
+    "byAsSorry",
+    "debug.terminalTacticsAsSorry",
+    "terminalTacticsAsSorry",
+    "compiler.extract_closed",
+    "quotPrecheck",
     "#eval",
     "#guard_msgs",
     "#guard",
@@ -308,6 +406,7 @@ pub const PROOF_FORBIDDEN: &[&str] = &[
     "elab",
     "elab_rules",
     "macro",
+    "builtin_macro",
     "macro_rules",
     "syntax",
     "declare_syntax_cat",
@@ -319,6 +418,14 @@ pub const PROOF_FORBIDDEN: &[&str] = &[
     "infixr",
     "prefix",
     "postfix",
+    "env_linter",
+    "seval",
+    "builtin_seval",
+    "cbv_eval",
+    "builtin_app_unexpander",
+    "cmd_parser",
+    "term_parser",
+    "tactic_parser",
     "simproc",
     "dsimproc",
     "cbv_simproc",
@@ -407,6 +514,9 @@ pub const PROOF_FORBIDDEN: &[&str] = &[
     "Lean.initSearchPath",
     "Lean.findSysroot",
     "Lean.ofReduceBool",
+    "Lean.ofReduceNat",
+    "Lean.reduceNat",
+    "Lean.reduceBool",
     "Lean.trustCompiler",
     "setEnv",
     "modifyEnv",
@@ -453,6 +563,7 @@ pub const PROOF_FORBIDDEN_TWO_STAGE: &[&str] = &[
     "@[init",
     "@[linter",
     "@[builtin_linter",
+    "@[env_linter",
     "@[widget_module",
     "@[rpc_export",
     "axiom",
@@ -461,7 +572,20 @@ pub const PROOF_FORBIDDEN_TWO_STAGE: &[&str] = &[
     "admit",
     "native_decide",
     "ofReduceBool",
+    "ofReduceNat",
+    "reduceNat",
+    "reduceBool",
     "trustCompiler",
+    "debug.skipKernelTC",
+    "skipKernelTC",
+    "debug.proofAsSorry",
+    "proofAsSorry",
+    "debug.byAsSorry",
+    "byAsSorry",
+    "debug.terminalTacticsAsSorry",
+    "terminalTacticsAsSorry",
+    "compiler.extract_closed",
+    "quotPrecheck",
     "#eval",
     "#guard_msgs",
     "#guard",
@@ -472,6 +596,7 @@ pub const PROOF_FORBIDDEN_TWO_STAGE: &[&str] = &[
     "elab",
     "elab_rules",
     "macro",
+    "builtin_macro",
     "macro_rules",
     "syntax",
     "declare_syntax_cat",
@@ -481,6 +606,14 @@ pub const PROOF_FORBIDDEN_TWO_STAGE: &[&str] = &[
     "infixr",
     "prefix",
     "postfix",
+    "env_linter",
+    "seval",
+    "builtin_seval",
+    "cbv_eval",
+    "builtin_app_unexpander",
+    "cmd_parser",
+    "term_parser",
+    "tactic_parser",
     "simproc",
     "dsimproc",
     "cbv_simproc",
@@ -565,6 +698,9 @@ pub const PROOF_FORBIDDEN_TWO_STAGE: &[&str] = &[
     "Lean.initSearchPath",
     "Lean.findSysroot",
     "Lean.ofReduceBool",
+    "Lean.ofReduceNat",
+    "Lean.reduceNat",
+    "Lean.reduceBool",
     "Lean.trustCompiler",
     "setEnv",
     "modifyEnv",
@@ -1740,6 +1876,27 @@ const MATHLIB_ECOSYSTEM_IMPORT_ROOTS: &[&str] = &[
     "ProofWidgets",
 ];
 
+/// Module subtrees that are unconditionally blocked from being imported even
+/// when a broader parent root (`Init`, `Std`) is in the ecosystem allowlist
+/// (`SW-2`).
+pub(crate) const ALWAYS_FORBIDDEN_IMPORT_ROOTS: &[&str] = &[
+    "Lean",
+    "Lake",
+    "System",
+    "IO",
+    "Init.System",
+    "Std.Internal.UV",
+    "Std.Net",
+    "Std.Http",
+    "_root_",
+];
+
+pub(crate) fn is_always_forbidden_import(module: &str) -> bool {
+    ALWAYS_FORBIDDEN_IMPORT_ROOTS
+        .iter()
+        .any(|root| module_matches_root(module, root))
+}
+
 pub(crate) fn module_matches_root_bytes(module: &[u8], root: &[u8]) -> bool {
     module == root
         || module
@@ -1754,8 +1911,12 @@ pub(crate) fn module_matches_root(module: &str, root: &str) -> bool {
 /// A module is allowed if it equals an allow-list entry or is a submodule of one
 /// (`Mathlib` allows `Mathlib` and `Mathlib.Data.Nat.Prime`, plus standard
 /// Mathlib ecosystem roots `Std`, `Init`, `Batteries`, `Aesop`, `Qq`,
-/// `ProofWidgets`; never `Mathlibbad` or `Lean.*`).
+/// `ProofWidgets`; never `Mathlibbad`, `Lean.*`, `Init.System.*`, or
+/// `Std.Internal.UV.*`).
 pub(crate) fn import_allowed(module: &str, allowlist: &[String]) -> bool {
+    if is_always_forbidden_import(module) {
+        return false;
+    }
     if allowlist
         .iter()
         .any(|allowed| module_matches_root(module, allowed))
@@ -1814,21 +1975,48 @@ fn is_valid_lean_namespace_ident(s: &str) -> bool {
 
 /// Unsound / compiler-trust / FFI / meta identifiers that must NEVER be
 /// exempted by a leading `.` (e.g., `_root_.sorryAx`, `.sorryAx`,
-/// `Foo.unsafeBaseIO`), unlike benign field/submodule names such as
-/// `List.init`, `LSeries.notation`, or `Foo.opaque`.
+/// `Foo.unsafeBaseIO`, `Lean.macro`), unlike benign field/submodule names such
+/// as `List.init`, `LSeries.notation`, or `Foo.opaque`.
 const DOT_PREFIX_FORBIDDEN_TOKENS: &[&str] = &[
     "sorry",
     "sorryAx",
     "admit",
     "native_decide",
     "ofReduceBool",
+    "ofReduceNat",
+    "reduceNat",
+    "reduceBool",
+    "Lean.ofReduceNat",
+    "Lean.reduceNat",
+    "Lean.reduceBool",
     "trustCompiler",
+    "skipKernelTC",
+    "proofAsSorry",
+    "byAsSorry",
+    "terminalTacticsAsSorry",
+    "quotPrecheck",
     "unsafeBaseIO",
     "unsafeIO",
     "unsafeEIO",
     "extern",
     "implemented_by",
     "csimp",
+    "IO",
+    "macro",
+    "builtin_macro",
+    "simproc",
+    "dsimproc",
+    "export",
+    "elab",
+    "attribute",
+    "env_linter",
+    "seval",
+    "builtin_seval",
+    "cbv_eval",
+    "builtin_app_unexpander",
+    "cmd_parser",
+    "term_parser",
+    "tactic_parser",
     "command_elab",
     "builtin_command_elab",
     "term_elab",
@@ -1900,8 +2088,9 @@ fn is_safe_directive_ident(ident: &str, two_stage: bool, allow_swarm_proofs_open
     }
     !segments.any(|seg| {
         RESERVED_ROOTS.contains(&seg)
-            || STATEMENT_FORBIDDEN.contains(&seg)
             || DOT_PREFIX_FORBIDDEN_TOKENS.contains(&seg)
+            || (STATEMENT_FORBIDDEN.contains(&seg)
+                && !TWO_STAGE_COMMAND_ONLY_FORBIDDEN.contains(&seg))
     })
 }
 
@@ -2703,6 +2892,307 @@ pub(crate) fn is_in_two_stage_command_position(cleaned: &str, abs: usize) -> boo
     !is_provably_expression_position(seg)
 }
 
+/// Detect any disallowed `open` directive (such as `open Lean`, `open System`,
+/// `open IO`, `open Lake`, `open _root_.Lean`, `open SwarmVerifyTarget`, bare
+/// `open SwarmProofs`, or `open Nat renaming ...`) in a statement, witness, or
+/// proof (`SW-2`).
+pub(crate) fn forbidden_open_directive_with_line(source: &str) -> Option<(String, usize)> {
+    let cleaned = strip_lean_comments(source);
+    let stripped = strip_allowed_open_directives(&cleaned, true);
+    let mut offset = 0usize;
+    while let Some(pos) = stripped[offset..].find("open") {
+        let abs = offset + pos;
+        let prev_char = stripped[..abs].chars().next_back();
+        let before_ok = prev_char.is_none_or(|c| !is_lean_ident_continue(c) && c != '.');
+        let after = stripped[abs.saturating_add("open".len())..].chars().next();
+        let after_ok = after.is_none_or(|c| !is_lean_ident_continue(c));
+        if before_ok && after_ok {
+            let line_no = stripped[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
+            let rest = &stripped[abs..];
+            let end = rest.find(['\n', ';']).unwrap_or(rest.len()).min(80);
+            let snippet = rest[..end].trim().to_string();
+            return Some((snippet, line_no));
+        }
+        offset = abs.saturating_add("open".len());
+    }
+    None
+}
+
+fn parse_lean_nat_literal(raw: &str) -> Option<u64> {
+    let cleaned: String = raw.chars().filter(|&c| c != '_').collect();
+    if cleaned.is_empty() {
+        return None;
+    }
+    if let Some(hex) = cleaned
+        .strip_prefix("0x")
+        .or_else(|| cleaned.strip_prefix("0X"))
+    {
+        if hex.is_empty() || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            return None;
+        }
+        return u64::from_str_radix(hex, 16).ok();
+    }
+    if let Some(bin) = cleaned
+        .strip_prefix("0b")
+        .or_else(|| cleaned.strip_prefix("0B"))
+    {
+        if bin.is_empty() || !bin.chars().all(|c| matches!(c, '0' | '1')) {
+            return None;
+        }
+        return u64::from_str_radix(bin, 2).ok();
+    }
+    if let Some(oct) = cleaned
+        .strip_prefix("0o")
+        .or_else(|| cleaned.strip_prefix("0O"))
+    {
+        if oct.is_empty() || !oct.chars().all(|c| ('0'..='7').contains(&c)) {
+            return None;
+        }
+        return u64::from_str_radix(oct, 8).ok();
+    }
+    if !cleaned.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    cleaned.parse::<u64>().ok()
+}
+
+fn read_next_set_option_token(s: &str, start: usize) -> Option<(&str, usize)> {
+    let bytes = s.as_bytes();
+    let mut i = start;
+    while i < bytes.len() && s[i..].chars().next().is_some_and(char::is_whitespace) {
+        i += s[i..].chars().next()?.len_utf8();
+    }
+    if i >= bytes.len() {
+        return None;
+    }
+    let ch = s[i..].chars().next()?;
+    if ch == '(' {
+        let mut depth = 0usize;
+        let tok_start = i;
+        while i < bytes.len() {
+            let c = s[i..].chars().next()?;
+            match c {
+                '(' => depth = depth.saturating_add(1),
+                ')' => {
+                    depth = depth.saturating_sub(1);
+                    i += 1;
+                    if depth == 0 {
+                        return Some((&s[tok_start..i], i));
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            i += c.len_utf8();
+        }
+        return Some((&s[tok_start..], bytes.len()));
+    }
+    if ch == '"' {
+        let tok_start = i;
+        i += 1;
+        while i < bytes.len() {
+            let c = s[i..].chars().next()?;
+            i += c.len_utf8();
+            if c == '"' {
+                return Some((&s[tok_start..i], i));
+            }
+        }
+        return Some((&s[tok_start..], bytes.len()));
+    }
+    let tok_start = i;
+    while i < bytes.len() {
+        let c = s[i..].chars().next()?;
+        if c.is_whitespace() || matches!(c, ';' | '(' | ')' | '[' | ']' | '{' | '}') {
+            break;
+        }
+        i += c.len_utf8();
+    }
+    Some((&s[tok_start..i], i))
+}
+
+fn unwrap_paren_str(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim();
+        if let Some(inner) = trimmed.strip_prefix('(').and_then(|r| r.strip_suffix(')')) {
+            let mut depth = 0i32;
+            let mut balanced = true;
+            for c in inner.chars() {
+                if c == '(' {
+                    depth += 1;
+                } else if c == ')' {
+                    depth -= 1;
+                    if depth < 0 {
+                        balanced = false;
+                        break;
+                    }
+                }
+            }
+            if balanced && depth == 0 {
+                s = inner;
+                continue;
+            }
+        }
+        return trimmed;
+    }
+}
+
+fn is_allowed_set_option(opt_name: &str, raw_val: &str) -> bool {
+    const MAX_ALLOWED_HEARTBEATS: u64 = 10_000_000;
+    const MAX_ALLOWED_REC_DEPTH: u64 = 100_000;
+
+    if opt_name.is_empty() || !is_valid_lean_namespace_ident(opt_name) {
+        return false;
+    }
+    if opt_name.split('.').any(|seg| {
+        matches!(
+            seg,
+            "debug"
+                | "skipKernelTC"
+                | "proofAsSorry"
+                | "byAsSorry"
+                | "terminalTacticsAsSorry"
+                | "compiler"
+                | "extract_closed"
+                | "quotPrecheck"
+                | "diagnostics"
+                | "trace"
+                | "elab"
+                | "profiler"
+                | "unsafe"
+                | "extern"
+                | "Lean"
+                | "_root_"
+        )
+    }) {
+        return false;
+    }
+
+    let val = unwrap_paren_str(raw_val);
+    if val.is_empty() {
+        return false;
+    }
+    match opt_name {
+        "autoImplicit" | "relaxedAutoImplicit" => val == "false",
+        "warningAsError" => matches!(val, "true" | "false"),
+        "maxHeartbeats" | "synthInstance.maxHeartbeats" => {
+            parse_lean_nat_literal(val).is_some_and(|n| (1..=MAX_ALLOWED_HEARTBEATS).contains(&n))
+        }
+        "maxRecDepth" | "synthInstance.maxSize" => {
+            parse_lean_nat_literal(val).is_some_and(|n| (1..=MAX_ALLOWED_REC_DEPTH).contains(&n))
+        }
+        _ if opt_name.starts_with("linter.")
+            || opt_name.starts_with("weak.linter.")
+            || opt_name.starts_with("pp.")
+            || opt_name.starts_with("format.") =>
+        {
+            matches!(val, "true" | "false")
+                || parse_lean_nat_literal(val).is_some()
+                || (val.starts_with('"') && val.ends_with('"') && val.len() >= 2)
+        }
+        _ => false,
+    }
+}
+
+/// Validate every `set_option <option> <value>` directive against a strict safe
+/// allowlist (`autoImplicit false`, `relaxedAutoImplicit false`, `pp.*`,
+/// `linter.*`, `weak.linter.*`, `format.*`, `warningAsError`, and bounded
+/// positive `maxHeartbeats` / `synthInstance.maxHeartbeats` / `maxRecDepth` /
+/// `synthInstance.maxSize`). Unconditionally rejects `debug.*` (including
+/// `debug.skipKernelTC`, `debug.proofAsSorry`), `compiler.*`, `quotPrecheck`,
+/// `diagnostics`, `trace.*`, `elab.*`, `maxHeartbeats 0`, and any unrecognized
+/// option (`SW-1`).
+pub(crate) fn forbidden_set_option_with_line(source: &str) -> Option<(String, usize)> {
+    let cleaned = strip_lean_comments(source);
+    let mut offset = 0usize;
+    while let Some(pos) = cleaned[offset..].find("set_option") {
+        let abs = offset + pos;
+        let prev_char = cleaned[..abs].chars().next_back();
+        let before_ok = prev_char.is_none_or(|c| !is_lean_ident_continue(c) && c != '.');
+        let after_kw = abs.saturating_add("set_option".len());
+        let after = cleaned[after_kw..].chars().next();
+        let after_ok = after.is_none_or(|c| !is_lean_ident_continue(c));
+        if before_ok && after_ok {
+            let line_no = cleaned[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
+            let Some((opt_name, after_opt)) = read_next_set_option_token(&cleaned, after_kw) else {
+                return Some(("set_option <missing option>".to_string(), line_no));
+            };
+            let Some((raw_val, _)) = read_next_set_option_token(&cleaned, after_opt) else {
+                return Some((format!("set_option {opt_name} <missing value>"), line_no));
+            };
+            if !is_allowed_set_option(opt_name, raw_val) {
+                return Some((format!("set_option {opt_name} {raw_val}"), line_no));
+            }
+        }
+        offset = after_kw;
+    }
+    None
+}
+
+/// Scan every `@[...]` attribute block in `cleaned` (tracking nested `[` / `]`)
+/// and check EVERY dotted identifier inside it against `attr_name`, matching
+/// both the full qualified name AND its last dot-separated segment (so
+/// `@[simp, Lean.macro foo]` and `@[simp, _root_.Lean.init]` are caught) (`SW-2`).
+fn find_forbidden_attr_in_brackets(cleaned: &str, attr_name: &str) -> Option<usize> {
+    let bytes = cleaned.as_bytes();
+    let mut i = 0usize;
+    while i.saturating_add(1) < bytes.len() {
+        if bytes[i] == b'@' && bytes[i + 1] == b'[' {
+            let mut depth = 1usize;
+            i = i.saturating_add(2);
+            while i < bytes.len() && depth > 0 {
+                let Some(ch) = cleaned[i..].chars().next() else {
+                    break;
+                };
+                if ch == '[' {
+                    depth = depth.saturating_add(1);
+                    i += 1;
+                    continue;
+                }
+                if ch == ']' {
+                    depth = depth.saturating_sub(1);
+                    i += 1;
+                    continue;
+                }
+                if is_lean_ident_continue(ch) {
+                    let ident_start = i;
+                    i += ch.len_utf8();
+                    while i < bytes.len() {
+                        let Some(nc) = cleaned[i..].chars().next() else {
+                            break;
+                        };
+                        if is_lean_ident_continue(nc) {
+                            i += nc.len_utf8();
+                        } else if nc == '.'
+                            && cleaned[i + 1..]
+                                .chars()
+                                .next()
+                                .is_some_and(is_lean_ident_continue)
+                        {
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    let ident = &cleaned[ident_start..i];
+                    if ident == attr_name || ident.rsplit('.').next() == Some(attr_name) {
+                        let line_no = cleaned[..ident_start]
+                            .bytes()
+                            .filter(|&b| b == b'\n')
+                            .count()
+                            + 1;
+                        return Some(line_no);
+                    }
+                    continue;
+                }
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        i += cleaned[i..].chars().next().map_or(1, char::len_utf8);
+    }
+    None
+}
+
 /// First forbidden token found in `source` (after stripping Lean comments,
 /// normalizing `«...»` guillemets, and — when scanning proof tokens that
 /// include `"open"` — stripping allowed `open [scoped] ...` directives),
@@ -2732,29 +3222,15 @@ pub fn forbidden_token_with_line<'a>(source: &str, tokens: &[&'a str]) -> Option
             }
             continue;
         }
-        // Bracket-aware detection for dangerous Lean attribute names (`LEAN-7`):
-        // whenever `tokens` forbids `"@[<attr>"` (e.g. `"@[linter"`, `"@[init"`),
-        // also catch `<attr>` anywhere inside `@[...]` brackets (multi-attribute
-        // lists like `@[simp, linter]`, `@[simp, init]`, multiline `@[\n simp,\n linter\n]`,
-        // inline comments `@[simp, /- c -/ linter]`, or dotted `@[Lean.linter]`).
-        if let Some((attr_name, _)) = FORBIDDEN_ATTR_NAMES
-            .iter()
-            .find(|&&(_, attr_tok)| *token == attr_tok)
-        {
-            let mut attr_offset = 0usize;
-            while let Some(pos) = cleaned[attr_offset..].find(attr_name) {
-                let abs = attr_offset + pos;
-                let prev_char = cleaned[..abs].chars().next_back();
-                let before_ok = prev_char.is_none_or(|c| !is_lean_ident_continue(c));
-                let after = cleaned[abs.saturating_add(attr_name.len())..]
-                    .chars()
-                    .next();
-                let after_ok = after.is_none_or(|c| !is_lean_ident_continue(c));
-                if before_ok && after_ok && is_inside_attr_brackets(&cleaned[..abs]) {
-                    let line_no = cleaned[..abs].bytes().filter(|&b| b == b'\n').count() + 1;
+        // Bracket-aware detection for dangerous Lean attribute names (`LEAN-7` / `SW-2`):
+        // inspects every `@[...]` block and checks BOTH full qualified names AND
+        // last dot-separated segments (e.g. `@[simp, linter]`, `@[simp, Lean.macro foo]`,
+        // `@[simp, /- c -/ _root_.Lean.init]`).
+        for &(attr_name, attr_tok) in FORBIDDEN_ATTR_NAMES {
+            if *token == attr_tok || *token == attr_name {
+                if let Some(line_no) = find_forbidden_attr_in_brackets(&cleaned, attr_name) {
                     return Some((token, line_no));
                 }
-                attr_offset = abs.saturating_add(attr_name.len());
             }
         }
         let command_only =

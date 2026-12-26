@@ -117,8 +117,10 @@ pub fn initialize_xpool(
 /// `skew_margin_secs` immutable so live match deadlines (`CRIT-2`/`CHAIN-4`/`SF1`)
 /// cannot shift retroactively, requires quiescence (`locked_lamports == 0 &&
 /// total_pending_shortfall_lamports == 0`) for `operator_signer` rotation or
-/// `max_tranche_lamports` reduction, and enforces key separation from
-/// `global_config.{authority, treasury, matchmaker}`.
+/// `max_tranche_lamports` reduction, enforces key separation from
+/// `global_config.{authority, treasury, matchmaker}`, and atomically revokes any
+/// active `XLockOperator` companion PDA passed in `remaining_accounts` when
+/// `pool.operator` rotates (`L-01`).
 pub fn update_xpool_config(
     ctx: Context<UpdateXPoolConfig>,
     operator: Pubkey,
@@ -133,6 +135,7 @@ pub fn update_xpool_config(
         &ctx.accounts.global_config,
         ctx.remaining_accounts,
     )?;
+    let operator_changed = operator != ctx.accounts.pool.operator;
     let operator_signer_changed = operator_signer != ctx.accounts.pool.operator_signer;
     let next_pool = xchain_core::plan_update_xpool_config(
         ctx.accounts.pool.to_core(),
@@ -143,10 +146,22 @@ pub fn update_xpool_config(
         skew_margin_secs,
     )
     .map_err(map_xchain_core_err)?;
+    let pool_key = ctx.accounts.pool.key();
+    let revoked_stale_xlock = if operator_changed {
+        revoke_stale_xlock_operator(&pool_key, ctx.remaining_accounts)?
+    } else {
+        false
+    };
     let pool = &mut ctx.accounts.pool;
     pool.operator = operator;
     pool.operator_signer = operator_signer;
     pool.apply_core(next_pool);
+    if revoked_stale_xlock {
+        emit!(XLockOperatorUpdated {
+            pool: pool_key,
+            lock_operator: Pubkey::default(),
+        });
+    }
     emit!(XPoolConfigUpdated {
         operator,
         operator_signer,
@@ -155,6 +170,50 @@ pub fn update_xpool_config(
         skew_margin_secs: pool.skew_margin_secs,
     });
     Ok(())
+}
+
+/// Revokes an active canonical `XLockOperator` companion PDA
+/// (`[b"xlock_operator", pool_key]`) passed in `remaining_accounts` when
+/// `pool.operator` rotates via `update_xpool_config` (`L-01`), without altering
+/// the 4-account `UpdateXPoolConfig` ABI or 41-byte `XLockOperator` layout.
+///
+/// Returns `Ok(true)` if an active delegation was revoked, `Ok(false)` if no
+/// `XLockOperator` account was passed, if it is uninitialized, or if it is
+/// already revoked (`Pubkey::default()`). Rejects with `XBadConfig` if an active
+/// `XLockOperator` PDA is passed read-only or with an unexpected owner.
+pub(crate) fn revoke_stale_xlock_operator(
+    pool_key: &Pubkey,
+    remaining_accounts: &[AccountInfo],
+) -> Result<bool> {
+    if remaining_accounts.is_empty() {
+        return Ok(false);
+    }
+    let (expected_pda, _) =
+        Pubkey::find_program_address(&[b"xlock_operator", pool_key.as_ref()], &crate::ID);
+    let Some(info) = remaining_accounts
+        .iter()
+        .take(MAX_XMATCH_FALLBACK_ACCOUNTS)
+        .find(|acc| acc.key() == expected_pda)
+    else {
+        return Ok(false);
+    };
+    if info.owner == &anchor_lang::system_program::ID && info.data_is_empty() {
+        return Ok(false);
+    }
+    require!(info.owner == &crate::ID, CoordinationError::XBadConfig);
+    let mut delegate = {
+        let data = info.try_borrow_data()?;
+        XLockOperator::try_deserialize(&mut &data[..])
+            .map_err(|_| error!(CoordinationError::XBadConfig))?
+    };
+    if delegate.lock_operator == Pubkey::default() {
+        return Ok(false);
+    }
+    require!(info.is_writable, CoordinationError::XBadConfig);
+    delegate.lock_operator = Pubkey::default();
+    let mut data = info.try_borrow_mut_data()?;
+    delegate.try_serialize(&mut &mut data[..])?;
+    Ok(true)
 }
 
 pub(crate) fn validate_update_xpool_config_keys(
@@ -374,12 +433,19 @@ pub(crate) fn validate_set_xlock_operator(
     pool_operator: &Pubkey,
     lock_operator: &Pubkey,
 ) -> Result<()> {
-    // Key separation (P0-06): hot lock_operator must not equal cold pool.operator.
+    // Key separation (P0-06 / L-01): hot lock_operator must not equal cold pool.operator
+    // and must not be a forbidden runtime/program pubkey.
     // `Pubkey::default()` is allowed to revoke hot-key delegation.
     require!(
         lock_operator != pool_operator,
         CoordinationError::XBadConfig
     );
+    if *lock_operator != Pubkey::default() {
+        require!(
+            !is_forbidden_payout_pubkey(lock_operator),
+            CoordinationError::XBadConfig
+        );
+    }
     Ok(())
 }
 
@@ -934,8 +1000,8 @@ pub fn settle_xmatch(
     );
     // CHAIN-1: Gate ALL non-`LoseAll` terminal certs (`WinAll`, `KeepStake`,
     // `HalfBack`, `ForfeitToTreasury`) to `now <= dispute_close_deadline(D, W)`
-    // (`D + 6*W`); only local `LoseAll` (100% pool reimbursement) remains allowed
-    // past `D + 6*W`.
+    // (`D + 7*W`); only local `LoseAll` (100% pool reimbursement) remains allowed
+    // past `D + 7*W`.
     if !xchain_core::is_xleg_lose_all(outcome_core, local_is_p1) {
         let dispute_end = xchain_core::dispute_close_deadline(
             ctx.accounts.xmatch.match_deadline,
@@ -1194,7 +1260,7 @@ pub fn supersede_xclaim(
 /// Two distinct checkpoints at the same step signed by the counterparty session
 /// key = counterparty equivocation. Executable at most once per match
 /// (`!m.counter_equivocated`) up to the fixed global dispute-close deadline
-/// (`match_deadline + 6 * claim_window_secs`).
+/// (`match_deadline + 7 * claim_window_secs`).
 pub fn submit_equivocation_proof(
     ctx: Context<SubmitEquivocation>,
     cert: MatchLiveCertArg,
@@ -1216,7 +1282,7 @@ pub fn submit_equivocation_proof(
     );
     // Unconditionally bind `cert` to the operator-signed digest snapshotted at
     // `lock_xtranche` and enforce the fixed global dispute-close deadline
-    // (`match_deadline + 6 * claim_window_secs`, NEW-CRIT-01).
+    // (`match_deadline + 7 * claim_window_secs`, NEW-CRIT-01 / F-01 / F-03).
     require!(
         m.match_live_digest == live_digest,
         CoordinationError::XCertMismatch
@@ -1519,10 +1585,11 @@ pub fn refund_xmatch_nocert(ctx: Context<RefundXMatch>) -> Result<()> {
     Ok(())
 }
 
-/// Worst-case number of `claim_window_secs` intervals a contested leg can span:
-/// 1 initial window (`match_deadline + W`) + 1 `open_xclaim` (step 0)
-/// + 4 `supersede_xclaim` steps (`1..=TERMINAL_STEP_COUNT`)
-/// + 1 `submit_equivocation_proof` = 7.
+/// Unified 8-window settlement-open multiplier (`D + 8 * W`):
+/// steps `0..=4` close at `D + (k + 1) * W` (`D + W .. D + 5 * W`),
+/// late-mirror opens & rebuttals close at `D + 6 * W`,
+/// `WinAll -> non-WinAll` downgrades & counter-equivocation close at `D + 7 * W`,
+/// and un-equivocated `settle_xclaim` opens strictly after `D + 8 * W`.
 #[cfg(test)]
 pub(crate) const MAX_CLAIM_WINDOW_MULTIPLIER: u32 = xchain_core::MAX_CLAIM_WINDOW_MULTIPLIER;
 
@@ -2354,8 +2421,8 @@ mod chain_tag_tests {
             fund_deadline: 1_000,
             match_deadline: 2_000,
             locked_at: 1_500,
-            // Fixed global settlement-open boundary: D + 7*W = 2_000 + 7*3_600 = 27_200.
-            claim_window_end: 27_200,
+            // Fixed global settlement-open boundary: D + 8*W = 2_000 + 8*3_600 = 30_800.
+            claim_window_end: 30_800,
             claim_window_secs: 3_600,
             match_live_digest: [0x44; 32],
             best_step_count: 1,
@@ -2399,12 +2466,16 @@ mod chain_tag_tests {
             );
         }
         assert_eq!(
-            xchain_core::dispute_close_deadline(d, w).unwrap(),
+            xchain_core::late_mirror_rebuttal_deadline(d, w).unwrap(),
             d.saturating_add(6i64.saturating_mul(i64::from(w)))
         );
         assert_eq!(
-            xchain_core::claim_window_end(d, w, w).unwrap(),
+            xchain_core::dispute_close_deadline(d, w).unwrap(),
             d.saturating_add(7i64.saturating_mul(i64::from(w)))
+        );
+        assert_eq!(
+            xchain_core::claim_window_end(d, w, w).unwrap(),
+            d.saturating_add(8i64.saturating_mul(i64::from(w)))
         );
         assert_eq!(XPoolDailyWindow::SPACE, 33);
     }
@@ -2512,8 +2583,8 @@ mod chain_tag_tests {
         );
         assert_eq!(i128::from(leg_a.claim_window_end), expected_settle_open);
 
-        // Untouched Locked Leg B has the identical fixed global claim_window_end = D + 7*W,
-        // and its refund_xmatch_timeout backstop opens strictly AFTER D + 7*max_W + 2*S (SF1).
+        // Untouched Locked Leg B has the identical fixed global claim_window_end = D + 8*W,
+        // and its refund_xmatch_timeout backstop opens strictly AFTER D + 8*max_W + 2*S (SF1).
         let leg_b_timeout_opens_at = compute_refund_timeout_opens_at(
             leg_a.match_deadline,
             max_claim_window_secs,
@@ -3821,5 +3892,108 @@ mod chain_tag_tests {
         );
         assert!(validate_update_xpool_config_keys(exec_key, signer, &gc, &[exec_ai]).is_err());
         assert!(validate_update_xpool_config_keys(Pubkey::new_unique(), signer, &gc, &[]).is_ok());
+    }
+
+    #[test]
+    fn l01_update_xpool_config_revokes_stale_xlock_operator_and_blocks_forbidden_hot_key() {
+        use super::{
+            revoke_stale_xlock_operator, validate_set_xlock_operator, validate_xpool_config_params,
+            XLockOperator,
+        };
+        use anchor_lang::{prelude::AccountInfo, AccountDeserialize, AccountSerialize};
+
+        let (pool_pda, _) = Pubkey::find_program_address(&[b"xpool"], &crate::ID);
+        let (xlock_pda, xlock_bump) =
+            Pubkey::find_program_address(&[b"xlock_operator", pool_pda.as_ref()], &crate::ID);
+        let cold_operator = Pubkey::new_unique();
+        let stale_hot_key = Pubkey::new_unique();
+
+        // Zero max_tranche_lamports rejected at pool init validation (L-01).
+        assert!(
+            validate_xpool_config_params(cold_operator, [1u8; 20], 0, 3_600, 900, &[]).is_err()
+        );
+
+        // Forbidden runtime/program pubkey rejected on set_xlock_operator (while Pubkey::default() still revokes).
+        assert!(validate_set_xlock_operator(&cold_operator, &crate::ID).is_err());
+        assert!(validate_set_xlock_operator(&cold_operator, &Pubkey::default()).is_ok());
+
+        // Empty remaining_accounts is a clean no-op (preserves 4-account UpdateXPoolConfig ABI).
+        assert!(!revoke_stale_xlock_operator(&pool_pda, &[]).unwrap());
+
+        // Uninitialized System-owned PDA is a clean no-op.
+        let sys_owner = anchor_lang::system_program::ID;
+        let mut zero_l = 0u64;
+        let mut empty_d = vec![];
+        let uninit_ai = AccountInfo::new(
+            &xlock_pda,
+            false,
+            false,
+            &mut zero_l,
+            &mut empty_d,
+            &sys_owner,
+            false,
+            0,
+        );
+        assert!(!revoke_stale_xlock_operator(&pool_pda, &[uninit_ai]).unwrap());
+
+        // Active XLockOperator passed read-only MUST fail closed with XBadConfig.
+        let active_state = XLockOperator {
+            lock_operator: stale_hot_key,
+            bump: xlock_bump,
+        };
+        let mut ro_buf = vec![0u8; XLockOperator::SPACE];
+        active_state.try_serialize(&mut &mut ro_buf[..]).unwrap();
+        let mut ro_l = 2_000_000u64;
+        let prog_owner = crate::ID;
+        let ro_ai = AccountInfo::new(
+            &xlock_pda,
+            false,
+            false,
+            &mut ro_l,
+            &mut ro_buf,
+            &prog_owner,
+            false,
+            0,
+        );
+        assert_eq!(
+            revoke_stale_xlock_operator(&pool_pda, &[ro_ai]).unwrap_err(),
+            CoordinationError::XBadConfig.into()
+        );
+
+        // Active writable XLockOperator PDA is atomically cleared to Pubkey::default() (layout still 41 B).
+        assert_eq!(XLockOperator::SPACE, 41);
+        let mut rw_buf = vec![0u8; XLockOperator::SPACE];
+        active_state.try_serialize(&mut &mut rw_buf[..]).unwrap();
+        let mut rw_l = 2_000_000u64;
+        let revoked = {
+            let rw_ai = AccountInfo::new(
+                &xlock_pda,
+                false,
+                true,
+                &mut rw_l,
+                &mut rw_buf,
+                &prog_owner,
+                false,
+                0,
+            );
+            revoke_stale_xlock_operator(&pool_pda, &[rw_ai]).unwrap()
+        };
+        assert!(revoked);
+        let updated = XLockOperator::try_deserialize(&mut &rw_buf[..]).unwrap();
+        assert_eq!(updated.lock_operator, Pubkey::default());
+        assert_eq!(updated.bump, xlock_bump);
+
+        // Second call on already-revoked XLockOperator returns Ok(false) even when read-only.
+        let revoked_ro_ai = AccountInfo::new(
+            &xlock_pda,
+            false,
+            false,
+            &mut rw_l,
+            &mut rw_buf,
+            &prog_owner,
+            false,
+            0,
+        );
+        assert!(!revoke_stale_xlock_operator(&pool_pda, &[revoked_ro_ai]).unwrap());
     }
 }

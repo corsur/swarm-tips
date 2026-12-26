@@ -135,6 +135,9 @@ function sanitizeInterpolatedValue(
       message: `Step value exceeds maximum nesting depth (${MAX_SANITIZE_DEPTH})`,
     });
   }
+  if (typeof value === "bigint") {
+    return value.toString();
+  }
   if (value === null || value === undefined || typeof value !== "object") {
     return value;
   }
@@ -231,7 +234,18 @@ function resolveInterpolations(
   value: unknown,
   resultsById: ReadonlyMap<string, unknown>,
   budget: { totalBytes: number } = { totalBytes: 0 },
+  depth = 0,
 ): unknown {
+  if (depth > MAX_SANITIZE_DEPTH) {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation: "codemode.runTools",
+      message: `Step arguments exceed maximum nesting depth (${MAX_SANITIZE_DEPTH})`,
+    });
+  }
+  if (typeof value === "bigint") {
+    return value.toString();
+  }
   if (typeof value === "string") {
     const exact = STEP_REF_EXACT.exec(value.trim());
     if (exact) {
@@ -246,7 +260,12 @@ function resolveInterpolations(
         });
       }
       const rawResolved = readDotPath(resultsById.get(stepId), dotPath);
-      const resolved = sanitizeInterpolatedValue(rawResolved);
+      const resolved = sanitizeInterpolatedValue(
+        rawResolved,
+        new WeakSet(),
+        { count: 0 },
+        depth,
+      );
       const bytes = estimateSerializedBytes(resolved);
       if (typeof resolved === "string" && bytes > MAX_INTERPOLATED_STRING_BYTES) {
         throw new SwarmClientError({
@@ -352,7 +371,9 @@ function resolveInterpolations(
     return value;
   }
   if (Array.isArray(value)) {
-    return value.map((item) => resolveInterpolations(item, resultsById, budget));
+    return value.map((item) =>
+      resolveInterpolations(item, resultsById, budget, depth + 1),
+    );
   }
   if (value && typeof value === "object") {
     const out: Record<string, unknown> = {};
@@ -364,7 +385,7 @@ function resolveInterpolations(
           message: `Forbidden argument key "${k}" in step arguments`,
         });
       }
-      out[k] = resolveInterpolations(v, resultsById, budget);
+      out[k] = resolveInterpolations(v, resultsById, budget, depth + 1);
     }
     return out;
   }

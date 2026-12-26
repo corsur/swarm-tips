@@ -1861,7 +1861,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             &clean_wit,
-            "def nonvac : NonVacuityCert statementProp := Nat.zero_lt_one\nexample : True := by fail_if_success simp\n",
+            "def nonvac : NonVacuityCert statementProp := Nat.zero_lt_one\nexample : True := by fail_if_success (have _ : statementProp 1 := by simp); trivial\n",
         )
         .unwrap();
         std::fs::write(

@@ -59,4 +59,52 @@ describe("HttpClient browser-safe headers", () => {
     expect(err.code).toBe("HTTP_ERROR");
     expect(err.paymentRequired).toBe(challenge);
   });
+
+  it("X402-4: preserves Headers instances and [string, string][] tuple-array headers without dropping them", async () => {
+    const seen: Array<Record<string, string>> = [];
+    const fetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+      seen.push({ ...((init?.headers ?? {}) as Record<string, string>) });
+      return new Response(JSON.stringify({ ok: true }));
+    });
+    const client = new HttpClient({
+      baseUrl: "https://example.test",
+      fetch,
+      getToken: () => "fresh-jwt",
+    });
+
+    // 1. Headers instance with custom Content-Type and PAYMENT-SIGNATURE
+    const hdrInstance = new Headers({
+      "X-Custom-Header": "from-headers",
+      "PAYMENT-SIGNATURE": "sig-from-headers",
+      "Content-Type": "text/plain",
+      Authorization: "Bearer stale-jwt",
+    });
+    await client.requestRaw("/items", {
+      method: "POST",
+      headers: hdrInstance,
+      body: "hello",
+    });
+    expect(seen[0]).toEqual({
+      "x-custom-header": "from-headers",
+      "payment-signature": "sig-from-headers",
+      "content-type": "text/plain",
+      Authorization: "Bearer fresh-jwt",
+    });
+
+    // 2. [string, string][] tuple array
+    await client.requestRaw("/items", {
+      method: "POST",
+      headers: [
+        ["X-Custom-Tuple", "from-tuple"],
+        ["PAYMENT-SIGNATURE", "sig-from-tuple"],
+      ],
+      body: JSON.stringify({ a: 1 }),
+    });
+    expect(seen[1]).toEqual({
+      "x-custom-tuple": "from-tuple",
+      "payment-signature": "sig-from-tuple",
+      "Content-Type": "application/json",
+      Authorization: "Bearer fresh-jwt",
+    });
+  });
 });

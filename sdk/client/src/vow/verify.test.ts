@@ -1935,13 +1935,13 @@ describe("VOW v2 full hybrid two-tier verifier", () => {
       expect(spliceVerdict.failure_reason).toBe("pda_lifecycle_discontinuous");
     }
 
-    // 2. Exceeding bounded 5-page / 500-signature pagination cap -> fail closed
+    // 2. Exceeding bounded pagination cap (default 20 pages = 2,000 signatures, or custom maxContinuityPages) -> fail closed
     const rpcTruncated = makeV2MockRpc({
       txs: {
         [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: true }),
         [V2_FINALIZE_SIG]: makeStandardFinalizeTx(),
       },
-      signatures: Array.from({ length: 505 }, (_, i) => {
+      signatures: Array.from({ length: 2005 }, (_, i) => {
         const raw = new Uint8Array(64);
         raw[0] = 0x50;
         raw[1] = (i >> 8) & 0xff;
@@ -1957,6 +1957,14 @@ describe("VOW v2 full hybrid two-tier verifier", () => {
     expect(truncVerdict.valid).toBe(false);
     if (!truncVerdict.valid) {
       expect(truncVerdict.failure_reason).toBe("pda_lifecycle_discontinuous");
+    }
+    // Custom maxContinuityPages: 5 also fails closed at 505 signatures.
+    const truncCustomVerdict = await verifyV2(att, shillbotProtocol, rpcTruncated, {
+      maxContinuityPages: 5,
+    });
+    expect(truncCustomVerdict.valid).toBe(false);
+    if (!truncCustomVerdict.valid) {
+      expect(truncCustomVerdict.failure_reason).toBe("pda_lifecycle_discontinuous");
     }
 
     // 3. Failed intermediate tx (err !== null) does NOT falsely trip continuity check
@@ -3148,6 +3156,695 @@ describe("VOW v2 full hybrid two-tier verifier", () => {
         valid: false,
         failure_reason: "pda_lifecycle_discontinuous",
       });
+    });
+
+    it("[VOW-1] blocks resolved_agent_won agent attribution forgery across TaskReopened (cross-tx, CPI submit, and same-tx multi-ix) while accepting honest Agent B", async () => {
+      function encodeTaskReopenedEventLog(args: {
+        task_id: bigint;
+        prev_agent: string;
+        verification_hash: string;
+      }): string {
+        const b = new Uint8Array(80);
+        b.set(SHILLBOT_EVENT_DISCRIMINATORS.TaskReopened, 0);
+        new DataView(b.buffer).setBigUint64(8, args.task_id, true);
+        b.set(new PublicKey(args.prev_agent).toBytes(), 16);
+        b.set(hexToBytes(args.verification_hash), 48);
+        return `Program data: ${Buffer.from(b).toString("base64")}`;
+      }
+
+      const REOPEN_HASH = "f".repeat(64);
+      const SIG_SUBMIT_A = makeSig(0x81);
+      const SIG_REOPEN = makeSig(0x82);
+      const SIG_SUBMIT_B_CPI = makeSig(0x83);
+
+      const submitATx = makeStandardSubmitTx({
+        slot: 300_000_020,
+        agent: EVE_AGENT,
+        contentIdHash: EVE_CONTENT_ID_SHA,
+      });
+
+      const reopenTx = makeWireTxResponse({
+        slot: 300_000_040,
+        blockTime: V2_VERIFIED_AT_SECS - 200,
+        payer: V2_ATTESTER,
+        instructions: [
+          {
+            programId: SHILLBOT_PROGRAM_ID,
+            keys: [
+              { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+              { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+              { pubkey: V2_ATTESTER, isSigner: true, isWritable: false },
+              { pubkey: EVE_AGENT_STATE_PDA, isSigner: false, isWritable: true },
+            ],
+            data: encodeVerifyIxData("verify_task_attested", 0n, REOPEN_HASH),
+          },
+        ],
+        logMessages: encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+          encodeTaskReopenedEventLog({
+            task_id: V2_TASK_ID,
+            prev_agent: EVE_AGENT,
+            verification_hash: REOPEN_HASH,
+          }),
+        ]),
+        innerInstructions: [],
+      });
+
+      // Honest Agent B submits via smart-wallet CPI (PDA multisig signer, not tx-level signer).
+      const submitBCpiTx = makeCpiTx({
+        slot: 300_000_060,
+        payer: V2_CLIENT,
+        outerKeys: [
+          { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+          { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+          { pubkey: V2_AGENT_STATE_PDA, isSigner: false, isWritable: true },
+          { pubkey: V2_AGENT, isSigner: false, isWritable: false },
+        ],
+        innerProgramId: SHILLBOT_PROGRAM_ID,
+        innerAccountPubkeys: [V2_TASK_PDA, V2_GLOBAL_STATE_PDA, V2_AGENT_STATE_PDA, V2_AGENT],
+        innerData: encodeSubmitWorkIxData("submit_work"),
+        innerLogs: [
+          encodeWorkSubmittedEventLog({
+            task_id: V2_TASK_ID,
+            agent: V2_AGENT,
+            content_id_hash: V2_CONTENT_ID_SHA,
+          }),
+        ],
+        includeInnerInstructions: true,
+      });
+
+      const resolveTx = makeWireTxResponse({
+        slot: 300_000_250,
+        blockTime: V2_FINALIZED_AT_SECS,
+        payer: V2_AUTHORITY,
+        instructions: [
+          {
+            programId: SHILLBOT_PROGRAM_ID,
+            keys: [
+              { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+              { pubkey: V2_CHALLENGE_PDA, isSigner: false, isWritable: true },
+              { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+              { pubkey: V2_AUTHORITY, isSigner: true, isWritable: false },
+              { pubkey: V2_PAYOUT_TO, isSigner: false, isWritable: true },
+              { pubkey: V2_CLIENT, isSigner: false, isWritable: true },
+              { pubkey: V2_CHALLENGER, isSigner: false, isWritable: true },
+              { pubkey: V2_TREASURY, isSigner: false, isWritable: true },
+            ],
+            data: encodeResolveChallengeIxData(false),
+          },
+        ],
+        logMessages: encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+          encodeChallengeResolvedEventLog({
+            task_id: V2_TASK_ID,
+            challenger_won: false,
+            bond_slashed: 0n,
+          }),
+        ]),
+        innerInstructions: [],
+      });
+
+      const rpcCrossTx = makeV2MockRpc({
+        txs: {
+          [SIG_SUBMIT_A]: submitATx,
+          [SIG_REOPEN]: reopenTx,
+          [SIG_SUBMIT_B_CPI]: submitBCpiTx,
+          [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: false }),
+          [V2_FINALIZE_SIG]: resolveTx,
+        },
+        preVerifySignatures: [
+          { signature: SIG_SUBMIT_B_CPI, slot: 300_000_060, err: null },
+          { signature: SIG_REOPEN, slot: 300_000_040, err: null },
+          { signature: SIG_SUBMIT_A, slot: 300_000_020, err: null },
+        ],
+      });
+
+      // 1a. Attacker A forging receipt with explicit pre-reopen submit_tx_signature -> REJECTED!
+      const forgedExplicitA = makeV2Attestation({
+        agent: EVE_AGENT,
+        content_id_hash: EVE_CONTENT_ID_SHA,
+        state: "resolved_agent_won",
+        settlement: {
+          state: "resolved_agent_won",
+          create_tx_signature: V2_CREATE_SIG,
+          submit_tx_signature: SIG_SUBMIT_A,
+          verify_tx_signature: V2_VERIFY_SIG,
+          finalize_tx_signature: V2_FINALIZE_SIG,
+          payment_amount: "9500000",
+          fee_amount: "500000",
+          finalized_at: V2_FINALIZED_AT_ISO,
+        },
+      });
+      expect(await verifyV2(forgedExplicitA, shillbotProtocol, rpcCrossTx)).toMatchObject({
+        valid: false,
+        failure_reason: "pda_lifecycle_discontinuous",
+      });
+
+      // 1b. Attacker A forging receipt with omitted submit_tx_signature -> REJECTED (CPI submit(B) caught)!
+      const forgedOmittedA = makeV2Attestation({
+        agent: EVE_AGENT,
+        content_id_hash: EVE_CONTENT_ID_SHA,
+        state: "resolved_agent_won",
+        settlement: {
+          state: "resolved_agent_won",
+          create_tx_signature: V2_CREATE_SIG,
+          verify_tx_signature: V2_VERIFY_SIG,
+          finalize_tx_signature: V2_FINALIZE_SIG,
+          payment_amount: "9500000",
+          fee_amount: "500000",
+          finalized_at: V2_FINALIZED_AT_ISO,
+        },
+      });
+      expect(await verifyV2(forgedOmittedA, shillbotProtocol, rpcCrossTx)).toMatchObject({
+        valid: false,
+        failure_reason: "field_mismatch:agent",
+      });
+
+      // 1c. Even if submit(B) were absent and ONLY TaskReopened sat between submit(A) and verify -> REJECTED!
+      const rpcOnlyReopen = makeV2MockRpc({
+        txs: {
+          [SIG_SUBMIT_A]: submitATx,
+          [SIG_REOPEN]: reopenTx,
+          [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: false }),
+          [V2_FINALIZE_SIG]: resolveTx,
+        },
+        preVerifySignatures: [
+          { signature: SIG_REOPEN, slot: 300_000_040, err: null },
+          { signature: SIG_SUBMIT_A, slot: 300_000_020, err: null },
+        ],
+      });
+      expect(await verifyV2(forgedExplicitA, shillbotProtocol, rpcOnlyReopen)).toMatchObject({
+        valid: false,
+        failure_reason: "pda_lifecycle_discontinuous",
+      });
+
+      // 1d. Honest Agent B receipt (explicit CPI submit_tx_signature AND omitted) -> VALID!
+      const honestExplicitB = makeV2Attestation({
+        agent: V2_AGENT,
+        content_id_hash: V2_CONTENT_ID_SHA,
+        state: "resolved_agent_won",
+        settlement: {
+          state: "resolved_agent_won",
+          create_tx_signature: V2_CREATE_SIG,
+          submit_tx_signature: SIG_SUBMIT_B_CPI,
+          verify_tx_signature: V2_VERIFY_SIG,
+          finalize_tx_signature: V2_FINALIZE_SIG,
+          payment_amount: "9500000",
+          fee_amount: "500000",
+          finalized_at: V2_FINALIZED_AT_ISO,
+        },
+      });
+      expect((await verifyV2(honestExplicitB, shillbotProtocol, rpcCrossTx)).valid).toBe(true);
+
+      const honestOmittedB = makeV2Attestation({
+        agent: V2_AGENT,
+        content_id_hash: V2_CONTENT_ID_SHA,
+        state: "resolved_agent_won",
+        settlement: {
+          state: "resolved_agent_won",
+          verify_tx_signature: V2_VERIFY_SIG,
+          finalize_tx_signature: V2_FINALIZE_SIG,
+          payment_amount: "9500000",
+          fee_amount: "500000",
+          finalized_at: V2_FINALIZED_AT_ISO,
+        },
+      });
+      expect((await verifyV2(honestOmittedB, shillbotProtocol, rpcCrossTx)).valid).toBe(true);
+
+      // 2. Same-tx multi-ix `[submit(A), verify(0 -> TaskReopened), submit(B)]` binds strictly to latest submit(B)!
+      const multiIxSubmitTx = makeWireTxResponse({
+        slot: 300_000_050,
+        blockTime: V2_VERIFIED_AT_SECS - 120,
+        payer: V2_ATTESTER,
+        instructions: [
+          {
+            programId: SHILLBOT_PROGRAM_ID,
+            keys: [
+              { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+              { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+              { pubkey: EVE_AGENT_STATE_PDA, isSigner: false, isWritable: true },
+              { pubkey: EVE_AGENT, isSigner: true, isWritable: false },
+            ],
+            data: encodeSubmitWorkIxData("submit_work"),
+          },
+          {
+            programId: SHILLBOT_PROGRAM_ID,
+            keys: [
+              { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+              { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+              { pubkey: V2_ATTESTER, isSigner: true, isWritable: false },
+              { pubkey: EVE_AGENT_STATE_PDA, isSigner: false, isWritable: true },
+            ],
+            data: encodeVerifyIxData("verify_task_attested", 0n, REOPEN_HASH),
+          },
+          {
+            programId: SHILLBOT_PROGRAM_ID,
+            keys: [
+              { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+              { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+              { pubkey: V2_AGENT_STATE_PDA, isSigner: false, isWritable: true },
+              { pubkey: V2_AGENT, isSigner: true, isWritable: false },
+            ],
+            data: encodeSubmitWorkIxData("submit_work"),
+          },
+        ],
+        logMessages: [
+          ...encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+            encodeWorkSubmittedEventLog({
+              task_id: V2_TASK_ID,
+              agent: EVE_AGENT,
+              content_id_hash: EVE_CONTENT_ID_SHA,
+            }),
+          ]),
+          ...encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+            encodeTaskReopenedEventLog({
+              task_id: V2_TASK_ID,
+              prev_agent: EVE_AGENT,
+              verification_hash: REOPEN_HASH,
+            }),
+          ]),
+          ...encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+            encodeWorkSubmittedEventLog({
+              task_id: V2_TASK_ID,
+              agent: V2_AGENT,
+              content_id_hash: V2_CONTENT_ID_SHA,
+            }),
+          ]),
+        ],
+        innerInstructions: [],
+      });
+
+      const rpcMultiIx = makeV2MockRpc({
+        txs: {
+          [V2_SUBMIT_SIG]: multiIxSubmitTx,
+          [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: false }),
+          [V2_FINALIZE_SIG]: resolveTx,
+        },
+        preVerifySignatures: [{ signature: V2_SUBMIT_SIG, slot: 300_000_050, err: null }],
+      });
+
+      // Attacker A claiming multiIxSubmitTx -> REJECTED with field_mismatch:agent!
+      expect(
+        await verifyV2(
+          {
+            ...forgedExplicitA,
+            settlement: { ...forgedExplicitA.settlement, submit_tx_signature: V2_SUBMIT_SIG },
+          },
+          shillbotProtocol,
+          rpcMultiIx,
+        ),
+      ).toMatchObject({ valid: false, failure_reason: "field_mismatch:agent" });
+      // Honest Agent B -> VALID!
+      expect(
+        (
+          await verifyV2(
+            {
+              ...honestExplicitB,
+              settlement: { ...honestExplicitB.settlement, submit_tx_signature: V2_SUBMIT_SIG },
+            },
+            shillbotProtocol,
+            rpcMultiIx,
+          )
+        ).valid,
+      ).toBe(true);
+
+      // 3. Same-tx `[submit(A), verify(0 -> TaskReopened)]` (reopen at end with no later submit) -> REJECTED!
+      const submitThenReopenTx = makeWireTxResponse({
+        slot: 300_000_050,
+        blockTime: V2_VERIFIED_AT_SECS - 120,
+        payer: V2_ATTESTER,
+        instructions: [
+          {
+            programId: SHILLBOT_PROGRAM_ID,
+            keys: [
+              { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+              { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+              { pubkey: EVE_AGENT_STATE_PDA, isSigner: false, isWritable: true },
+              { pubkey: EVE_AGENT, isSigner: true, isWritable: false },
+            ],
+            data: encodeSubmitWorkIxData("submit_work"),
+          },
+          {
+            programId: SHILLBOT_PROGRAM_ID,
+            keys: [
+              { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+              { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+              { pubkey: V2_ATTESTER, isSigner: true, isWritable: false },
+              { pubkey: EVE_AGENT_STATE_PDA, isSigner: false, isWritable: true },
+            ],
+            data: encodeVerifyIxData("verify_task_attested", 0n, REOPEN_HASH),
+          },
+        ],
+        logMessages: [
+          ...encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+            encodeWorkSubmittedEventLog({
+              task_id: V2_TASK_ID,
+              agent: EVE_AGENT,
+              content_id_hash: EVE_CONTENT_ID_SHA,
+            }),
+          ]),
+          ...encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+            encodeTaskReopenedEventLog({
+              task_id: V2_TASK_ID,
+              prev_agent: EVE_AGENT,
+              verification_hash: REOPEN_HASH,
+            }),
+          ]),
+        ],
+        innerInstructions: [],
+      });
+      const rpcSubmitThenReopen = makeV2MockRpc({
+        txs: {
+          [V2_SUBMIT_SIG]: submitThenReopenTx,
+          [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: false }),
+          [V2_FINALIZE_SIG]: resolveTx,
+        },
+        preVerifySignatures: [{ signature: V2_SUBMIT_SIG, slot: 300_000_050, err: null }],
+      });
+      expect(
+        await verifyV2(
+          {
+            ...forgedExplicitA,
+            settlement: { ...forgedExplicitA.settlement, submit_tx_signature: V2_SUBMIT_SIG },
+          },
+          shillbotProtocol,
+          rpcSubmitThenReopen,
+        ),
+      ).toMatchObject({ valid: false, failure_reason: "pda_lifecycle_discontinuous" });
+
+      // 4. TaskReopened BETWEEN verify_tx and finalize_tx breaks post-verify continuity!
+      const rpcPostVerifyReopen = makeV2MockRpc({
+        txs: {
+          [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: true }),
+          [SIG_REOPEN]: reopenTx,
+          [V2_FINALIZE_SIG]: makeStandardFinalizeTx(),
+        },
+        signatures: [{ signature: SIG_REOPEN, slot: 300_000_180, err: null }],
+      });
+      expect(await verifyV2(makeV2Attestation(), shillbotProtocol, rpcPostVerifyReopen)).toMatchObject(
+        { valid: false, failure_reason: "pda_lifecycle_discontinuous" },
+      );
+
+      // 5. Same-tx bundled verify_tx `[submit(A), verify(0 -> TaskReopened), submit(B), verify(MAX)]`
+      //    reverse-scans verify_task* and binds strictly to post-reopen submit(B)!
+      const bundledReopenVerifyTx = makeWireTxResponse({
+        slot: 300_000_100,
+        blockTime: V2_VERIFIED_AT_SECS,
+        payer: V2_ATTESTER,
+        instructions: [
+          {
+            programId: SHILLBOT_PROGRAM_ID,
+            keys: [
+              { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+              { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+              { pubkey: EVE_AGENT_STATE_PDA, isSigner: false, isWritable: true },
+              { pubkey: EVE_AGENT, isSigner: true, isWritable: false },
+            ],
+            data: encodeSubmitWorkIxData("submit_work"),
+          },
+          {
+            programId: SHILLBOT_PROGRAM_ID,
+            keys: [
+              { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+              { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+              { pubkey: V2_ATTESTER, isSigner: true, isWritable: false },
+              { pubkey: EVE_AGENT_STATE_PDA, isSigner: false, isWritable: true },
+            ],
+            data: encodeVerifyIxData("verify_task_attested", 0n, REOPEN_HASH),
+          },
+          {
+            programId: SHILLBOT_PROGRAM_ID,
+            keys: [
+              { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+              { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+              { pubkey: V2_AGENT_STATE_PDA, isSigner: false, isWritable: true },
+              { pubkey: V2_AGENT, isSigner: true, isWritable: false },
+            ],
+            data: encodeSubmitWorkIxData("submit_work"),
+          },
+          {
+            programId: SHILLBOT_PROGRAM_ID,
+            keys: [
+              { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+              { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+              { pubkey: V2_ATTESTER, isSigner: true, isWritable: false },
+            ],
+            data: encodeVerifyIxData("verify_task_attested", 1_000_000n, V2_CERT_DIGEST),
+          },
+        ],
+        logMessages: [
+          ...encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+            encodeWorkSubmittedEventLog({
+              task_id: V2_TASK_ID,
+              agent: EVE_AGENT,
+              content_id_hash: EVE_CONTENT_ID_SHA,
+            }),
+          ]),
+          ...encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+            encodeTaskReopenedEventLog({
+              task_id: V2_TASK_ID,
+              prev_agent: EVE_AGENT,
+              verification_hash: REOPEN_HASH,
+            }),
+          ]),
+          ...encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+            encodeWorkSubmittedEventLog({
+              task_id: V2_TASK_ID,
+              agent: V2_AGENT,
+              content_id_hash: V2_CONTENT_ID_SHA,
+            }),
+          ]),
+          ...encodeProgramFrame(SHILLBOT_PROGRAM_ID, [
+            encodeTaskVerifiedEventLog({
+              task_id: V2_TASK_ID,
+              composite_score: 1_000_000n,
+              payment_amount: 9_500_000n,
+              fee_amount: 500_000n,
+              verification_hash: V2_CERT_DIGEST,
+            }),
+          ]),
+        ],
+        innerInstructions: [],
+      });
+      const rpcBundledVerifyReopen = makeV2MockRpc({
+        txs: {
+          [V2_VERIFY_SIG]: bundledReopenVerifyTx,
+          [V2_FINALIZE_SIG]: resolveTx,
+        },
+        preVerifySignatures: [],
+      });
+      expect(await verifyV2(forgedOmittedA, shillbotProtocol, rpcBundledVerifyReopen)).toMatchObject(
+        { valid: false, failure_reason: "field_mismatch:agent" },
+      );
+      expect((await verifyV2(honestOmittedB, shillbotProtocol, rpcBundledVerifyReopen)).valid).toBe(
+        true,
+      );
+    });
+
+    it("[VOW-2] survives 550 intervening Memo spam txs (skips failed txs) and defeats stripped-innerInstructions read-only expire_task spoof", async () => {
+      const att = makeV2Attestation();
+
+      // 1. 550 Memo spam txs + 50 failed txs between verify_tx and finalize_tx -> PASSES under default 20-page cap!
+      const spamTxs: Record<string, unknown> = {};
+      const spamSigs: Array<{ signature: string; slot: number; err: unknown }> = [];
+      let failedTxFetched = 0;
+      for (let i = 0; i < 600; i++) {
+        const raw = new Uint8Array(64);
+        raw[0] = 0x91;
+        raw[1] = (i >> 8) & 0xff;
+        raw[2] = i & 0xff;
+        const sig = bs58.encode(raw);
+        if (i % 12 === 0) {
+          // Failed tx: MUST NOT even trigger getTransaction!
+          spamSigs.push({
+            signature: sig,
+            slot: 300_000_240,
+            err: { InstructionError: [0, 1] },
+          });
+        } else {
+          spamSigs.push({ signature: sig, slot: 300_000_240, err: null });
+          spamTxs[sig] = makeMemoTx({ slot: 300_000_240, memoText: `spam-${i}` });
+        }
+      }
+
+      const baseSpamRpc = makeV2MockRpc({
+        txs: {
+          [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: true }),
+          [V2_FINALIZE_SIG]: makeStandardFinalizeTx(),
+          ...spamTxs,
+        },
+        signatures: spamSigs,
+      });
+      const origGetTx = baseSpamRpc.getTransaction!.bind(baseSpamRpc);
+      const monitoredSpamRpc: VowRpcConnection = {
+        ...baseSpamRpc,
+        async getTransaction(sig, opts) {
+          const info = spamSigs.find((s) => s.signature === sig);
+          if (info && info.err !== null) {
+            failedTxFetched += 1;
+          }
+          return origGetTx(sig, opts);
+        },
+      };
+
+      const spamVerdict = await verifyV2(att, shillbotProtocol, monitoredSpamRpc);
+      expect(spamVerdict.valid).toBe(true);
+      expect(failedTxFetched).toBe(0);
+
+      // 2. Stripped meta.innerInstructions (undefined) attacker CPI expire_task(EVE_PDA_SAME_ID)
+      //    with VICTIM_TASK_PDA passed as a read-only remaining_account -> MUST NOT DoS victim!
+      const strippedReadonlyExpireSpoof = makeCpiTx({
+        slot: 300_000_180,
+        payer: EVE_CLIENT,
+        outerKeys: [
+          { pubkey: EVE_PDA_SAME_ID, isSigner: false, isWritable: true },
+          { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+          { pubkey: EVE_CLIENT, isSigner: true, isWritable: true },
+          { pubkey: V2_TASK_PDA, isSigner: false, isWritable: false }, // read-only remaining_account!
+        ],
+        innerProgramId: SHILLBOT_PROGRAM_ID,
+        innerAccountPubkeys: [EVE_PDA_SAME_ID, V2_GLOBAL_STATE_PDA, EVE_CLIENT, V2_TASK_PDA],
+        innerData: SHILLBOT_INSTRUCTION_DISCRIMINATORS.expire_task,
+        innerLogs: [encodeTaskExpiredEventLog(V2_TASK_ID)],
+        includeInnerInstructions: false,
+      });
+      const rpcSpoof = makeV2MockRpc({
+        txs: {
+          [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: true }),
+          [V2_INTERVENING_SIG]: strippedReadonlyExpireSpoof,
+          [V2_FINALIZE_SIG]: makeStandardFinalizeTx(),
+        },
+        signatures: [{ signature: V2_INTERVENING_SIG, slot: 300_000_180, err: null }],
+      });
+      expect((await verifyV2(att, shillbotProtocol, rpcSpoof)).valid).toBe(true);
+    });
+
+    it("[VOW-3] detects CPI submit_work on finalized attestations and enforces content_id_hash (including multi-CPI ordinal disambiguation)", async () => {
+      const SIG_CPI_SUBMIT = makeSig(0x88);
+      // Wrapper program performs TWO CPI submit_work calls inside topLevelIndex=0:
+      // CPI #0 targets EVE_PDA_SAME_ID (agent=EVE, hash=EVE_CONTENT_ID_SHA),
+      // CPI #1 targets V2_TASK_PDA (agent=V2_AGENT, hash=V2_CONTENT_ID_SHA).
+      const multiCpiOuterKeys = [
+        { pubkey: EVE_PDA_SAME_ID, isSigner: false, isWritable: true },
+        { pubkey: V2_TASK_PDA, isSigner: false, isWritable: true },
+        { pubkey: V2_GLOBAL_STATE_PDA, isSigner: false, isWritable: false },
+        { pubkey: EVE_AGENT_STATE_PDA, isSigner: false, isWritable: true },
+        { pubkey: V2_AGENT_STATE_PDA, isSigner: false, isWritable: true },
+        { pubkey: EVE_AGENT, isSigner: false, isWritable: false },
+        { pubkey: V2_AGENT, isSigner: false, isWritable: false },
+        { pubkey: SHILLBOT_PROGRAM_ID, isSigner: false, isWritable: false },
+      ];
+      const wire = serializeUnsignedSolanaTransactionBytes(
+        V2_CLIENT,
+        V2_RECENT_BLOCKHASH,
+        [
+          {
+            programId: EVE_WRAPPER_PROG,
+            keys: multiCpiOuterKeys,
+            data: Uint8Array.from([0xca, 0xfe]),
+          },
+        ],
+        "legacy",
+      );
+      const parsed = decodeWireSolanaTransaction(wire);
+      const keyIdx = (pk: string) => parsed.resolvedAccountKeys.indexOf(pk);
+      const multiCpiSubmitTx = {
+        slot: 300_000_050,
+        blockTime: V2_VERIFIED_AT_SECS - 120,
+        version: "legacy" as const,
+        transaction: [Buffer.from(wire).toString("base64"), "base64"] as [string, "base64"],
+        meta: {
+          err: null,
+          logMessages: [
+            `Program ${EVE_WRAPPER_PROG} invoke [1]`,
+            `Program ${SHILLBOT_PROGRAM_ID} invoke [2]`,
+            encodeWorkSubmittedEventLog({
+              task_id: V2_TASK_ID,
+              agent: EVE_AGENT,
+              content_id_hash: EVE_CONTENT_ID_SHA,
+            }),
+            `Program ${SHILLBOT_PROGRAM_ID} success`,
+            `Program ${SHILLBOT_PROGRAM_ID} invoke [2]`,
+            encodeWorkSubmittedEventLog({
+              task_id: V2_TASK_ID,
+              agent: V2_AGENT,
+              content_id_hash: V2_CONTENT_ID_SHA,
+            }),
+            `Program ${SHILLBOT_PROGRAM_ID} success`,
+            `Program ${EVE_WRAPPER_PROG} success`,
+          ],
+          loadedAddresses: { writable: [], readonly: [] },
+          innerInstructions: [
+            {
+              index: 0,
+              instructions: [
+                {
+                  programIdIndex: keyIdx(SHILLBOT_PROGRAM_ID),
+                  accounts: [
+                    EVE_PDA_SAME_ID,
+                    V2_GLOBAL_STATE_PDA,
+                    EVE_AGENT_STATE_PDA,
+                    EVE_AGENT,
+                  ].map(keyIdx),
+                  data: bs58.encode(encodeSubmitWorkIxData("submit_work")),
+                  stackHeight: 2,
+                },
+                {
+                  programIdIndex: keyIdx(SHILLBOT_PROGRAM_ID),
+                  accounts: [
+                    V2_TASK_PDA,
+                    V2_GLOBAL_STATE_PDA,
+                    V2_AGENT_STATE_PDA,
+                    V2_AGENT,
+                  ].map(keyIdx),
+                  data: bs58.encode(encodeSubmitWorkIxData("submit_work")),
+                  stackHeight: 2,
+                },
+              ],
+            },
+          ],
+        },
+      };
+
+      const rpcCpiFinalized = makeV2MockRpc({
+        txs: {
+          [SIG_CPI_SUBMIT]: multiCpiSubmitTx,
+          [V2_VERIFY_SIG]: makeStandardVerifyTx({ m2WorkSubmitted: false }),
+          [V2_FINALIZE_SIG]: makeStandardFinalizeTx(),
+        },
+        preVerifySignatures: [{ signature: SIG_CPI_SUBMIT, slot: 300_000_050, err: null }],
+      });
+
+      // Forged content_id_hash on finalized receipt MUST fail closed even when submit_work was via CPI!
+      const forgedHashAtt = makeV2Attestation({
+        content_id_hash: EVE_CONTENT_ID_SHA,
+        state: "finalized",
+        settlement: {
+          state: "finalized",
+          verify_tx_signature: V2_VERIFY_SIG,
+          finalize_tx_signature: V2_FINALIZE_SIG,
+          payment_amount: "9500000",
+          fee_amount: "500000",
+          finalized_at: V2_FINALIZED_AT_ISO,
+        },
+      });
+      expect(await verifyV2(forgedHashAtt, shillbotProtocol, rpcCpiFinalized)).toMatchObject({
+        valid: false,
+        failure_reason: "field_mismatch:content_id_hash",
+      });
+
+      // Honest finalized receipt matching CPI #1's V2_CONTENT_ID_SHA -> VALID!
+      const honestAtt = makeV2Attestation({
+        content_id_hash: V2_CONTENT_ID_SHA,
+        state: "finalized",
+        settlement: {
+          state: "finalized",
+          verify_tx_signature: V2_VERIFY_SIG,
+          finalize_tx_signature: V2_FINALIZE_SIG,
+          payment_amount: "9500000",
+          fee_amount: "500000",
+          finalized_at: V2_FINALIZED_AT_ISO,
+        },
+      });
+      expect((await verifyV2(honestAtt, shillbotProtocol, rpcCpiFinalized)).valid).toBe(true);
     });
   });
 });

@@ -5,15 +5,17 @@
 //! so prose inside `-- ...` line comments, nested `/- ... -/` block/doc
 //! comments, and string literals never causes false positives or unsafe edits.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
 use crate::lexer::{
-    extract_imports, forbidden_token_with_line, has_unclosed_delimiters, is_lean_ident_continue,
-    mask_comments_and_strings_preserving_offsets, strip_lean_comments, FORBIDDEN_HOST_IO_TOKENS,
-    FORBIDDEN_META_ESCAPE_TOKENS,
+    extract_imports, forbidden_open_directive_with_line, forbidden_set_option_with_line,
+    forbidden_token_with_line, has_unclosed_delimiters, is_always_forbidden_import,
+    is_lean_ident_continue, mask_comments_and_strings_preserving_offsets, module_matches_root,
+    reserved_namespace_violation, reserved_qualified_declaration_violation, strip_lean_comments,
+    FORBIDDEN_HOST_IO_TOKENS, FORBIDDEN_META_ESCAPE_TOKENS,
 };
 use crate::types::ALWAYS_FORBIDDEN_AXIOMS;
 
@@ -163,7 +165,17 @@ pub struct SpecMutant {
     pub mutated_source: String,
 }
 
+const CANONICAL_COMPARATOR_KEYS: &[&str] = &[
+    "challenge_module",
+    "solution_module",
+    "theorem_names",
+    "definition_names",
+    "permitted_axioms",
+    "enable_nanoda",
+];
+
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawComparatorConfig {
     #[serde(default)]
     challenge_module: Option<String>,
@@ -174,6 +186,68 @@ struct RawComparatorConfig {
     definition_names: Vec<String>,
     #[serde(default)]
     permitted_axioms: Option<Vec<String>>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    enable_nanoda: Option<bool>,
+}
+
+fn is_valid_lean_module_name(name: &str) -> bool {
+    if name.is_empty() || name.len() > MAX_COMPARATOR_IDENT_BYTES {
+        return false;
+    }
+    name.split('.').all(|seg| {
+        let mut bytes = seg.bytes();
+        let Some(first) = bytes.next() else {
+            return false;
+        };
+        (first.is_ascii_alphabetic() || first == b'_')
+            && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
+fn validate_comparator_modules(
+    challenge_module: Option<&str>,
+    solution_module: Option<&str>,
+) -> Result<(), SpecWallError> {
+    if let Some(ch) = challenge_module {
+        if !is_valid_lean_module_name(ch) {
+            return Err(SpecWallError::InvalidEntry {
+                field: "challenge_module".to_string(),
+                detail: format!(
+                    "invalid Lean module name `{ch}` (expected dot-separated [A-Za-z_][A-Za-z0-9_]* segments)"
+                ),
+            });
+        }
+    }
+    if let Some(sol) = solution_module {
+        if !is_valid_lean_module_name(sol) {
+            return Err(SpecWallError::InvalidEntry {
+                field: "solution_module".to_string(),
+                detail: format!(
+                    "invalid Lean module name `{sol}` (expected dot-separated [A-Za-z_][A-Za-z0-9_]* segments)"
+                ),
+            });
+        }
+    }
+    match (challenge_module, solution_module) {
+        (Some(ch), Some(sol)) if ch == sol => Err(SpecWallError::InvalidEntry {
+            field: "solution_module".to_string(),
+            detail: format!(
+                "solution_module `{sol}` must differ from challenge_module `{ch}` to prevent self-comparison bypass"
+            ),
+        }),
+        (Some(_), None) => Err(SpecWallError::InvalidEntry {
+            field: "solution_module".to_string(),
+            detail: "solution_module must be explicitly set when challenge_module is specified"
+                .to_string(),
+        }),
+        (None, Some(_)) => Err(SpecWallError::InvalidEntry {
+            field: "challenge_module".to_string(),
+            detail: "challenge_module must be explicitly set when solution_module is specified"
+                .to_string(),
+        }),
+        _ => Ok(()),
+    }
 }
 
 fn validate_comparator_ident_list(field: &str, items: &[String]) -> Result<(), SpecWallError> {
@@ -243,6 +317,7 @@ fn check_comparator_critical_aux_fields(
         "theoremNames",
         "allowSorry",
         "enableSorry",
+        "enableNanoda",
     ] {
         if obj.contains_key(key) {
             return Err(SpecWallError::InvalidEntry {
@@ -346,6 +421,10 @@ pub fn validate_comparator_json(raw: &str) -> Result<ComparatorAudit, SpecWallEr
         });
     };
     validate_permitted_axioms(axioms)?;
+    validate_comparator_modules(
+        cfg.challenge_module.as_deref(),
+        cfg.solution_module.as_deref(),
+    )?;
     nanoda_check?;
 
     Ok(ComparatorAudit {
@@ -480,6 +559,43 @@ fn audit_comparator_aux_findings(
                 findings,
                 "comparator_invalid_json",
                 format!("comparator.json `{key}` must be a string or null"),
+            );
+        }
+    }
+    let ch_mod = obj
+        .get("challenge_module")
+        .and_then(serde_json::Value::as_str);
+    let sol_mod = obj
+        .get("solution_module")
+        .and_then(serde_json::Value::as_str);
+    if let Err(err) = validate_comparator_modules(ch_mod, sol_mod) {
+        let code = if ch_mod.is_some() && ch_mod == sol_mod {
+            "comparator_same_module"
+        } else {
+            "comparator_invalid_module"
+        };
+        push_comparator_finding(findings, code, err.to_string());
+    }
+    for key in obj.keys() {
+        let k = key.as_str();
+        let already_reported_sorry = matches!(k, "allow_sorry" | "enable_sorry" | "sorry")
+            && obj.get(k) != Some(&serde_json::Value::Bool(false));
+        if !CANONICAL_COMPARATOR_KEYS.contains(&k)
+            && !already_reported_sorry
+            && !matches!(
+                k,
+                "definitionNames"
+                    | "permittedAxioms"
+                    | "theoremNames"
+                    | "allowSorry"
+                    | "enableSorry"
+                    | "enableNanoda"
+            )
+        {
+            push_comparator_finding(
+                findings,
+                "comparator_unknown_field",
+                format!("unknown key `{k}` is disallowed in comparator.json"),
             );
         }
     }
@@ -734,6 +850,9 @@ fn tokenize_with_lines(cleaned: &str) -> Vec<LexToken<'_>> {
             || rest.starts_with("=>")
             || rest.starts_with("->")
             || rest.starts_with("==")
+            || rest.starts_with("<=")
+            || rest.starts_with(">=")
+            || rest.starts_with("!=")
             || rest.starts_with("/\\")
             || rest.starts_with("\\/")
             || rest.starts_with("||")
@@ -809,21 +928,40 @@ fn find_top_level_any(tokens: &[LexToken<'_>], targets: &[&str]) -> Option<usize
     None
 }
 
-fn is_enat_type_tokens(ty: &[LexToken<'_>]) -> bool {
+fn is_canonical_enat_token(tok: &str, enat_shadowed: bool) -> bool {
+    tok == "_root_.ENat" || (!enat_shadowed && tok == "ENat")
+}
+
+fn is_canonical_withtop_token(tok: &str) -> bool {
+    matches!(tok, "WithTop" | "_root_.WithTop")
+}
+
+fn is_canonical_nat_token(tok: &str) -> bool {
+    matches!(tok, "ℕ" | "Nat" | "_root_.Nat")
+}
+
+fn is_enat_type_tokens(ty: &[LexToken<'_>], enat_shadowed: bool) -> bool {
     let inner = strip_outer_parens(ty);
-    match inner {
-        [a] => token_tail_matches(a.text, "ENat"),
-        [a, b] => {
-            (a.text == "ℕ" && b.text == "∞")
-                || (token_tail_matches(a.text, "WithTop") && matches!(b.text, "ℕ" | "Nat"))
-        }
-        _ => false,
+    if inner.len() == 1 {
+        return is_canonical_enat_token(inner[0].text, enat_shadowed);
     }
+    if inner.len() == 2 && inner[0].text == "ℕ" && inner[1].text == "∞" {
+        return true;
+    }
+    if inner.len() >= 2 && is_canonical_withtop_token(inner[0].text) {
+        let arg = strip_outer_parens(&inner[1..]);
+        return arg.len() == 1 && is_canonical_nat_token(arg[0].text);
+    }
+    false
 }
 
 fn is_bare_analytic_top_token(tok: &str) -> bool {
     tok == "⊤"
         || tok == "ω"
+        || tok == "none"
+        || tok == "Option.none"
+        || tok == "_root_.Option.none"
+        || tok.ends_with(".Option.none")
         || tok == "WithTop.top"
         || tok.ends_with(".WithTop.top")
         || tok == "OrderTop.top"
@@ -832,7 +970,14 @@ fn is_bare_analytic_top_token(tok: &str) -> bool {
         || tok.ends_with(".Top.top")
 }
 
-fn expr_is_analytic_top(expr: &[LexToken<'_>]) -> bool {
+fn expr_contains_unguarded_analytic_top(
+    expr: &[LexToken<'_>],
+    enat_shadowed: bool,
+    depth: usize,
+) -> bool {
+    if depth >= MAX_ANALYTIC_UNWRAP_STEPS {
+        return false;
+    }
     let mut slice = expr;
     for _ in 0..MAX_ANALYTIC_UNWRAP_STEPS {
         slice = strip_outer_parens(slice);
@@ -841,7 +986,7 @@ fn expr_is_analytic_top(expr: &[LexToken<'_>]) -> bool {
         };
         let lhs = &slice[..colon_pos];
         let ty = &slice[colon_pos.saturating_add(1)..];
-        if is_enat_type_tokens(ty) {
+        if is_enat_type_tokens(ty, enat_shadowed) {
             return false;
         }
         slice = lhs;
@@ -857,15 +1002,74 @@ fn expr_is_analytic_top(expr: &[LexToken<'_>]) -> bool {
         let ty_arg = slice.get(2..).unwrap_or(&[]);
         if ty_arg.first().is_some_and(|t| t.text == "(") {
             let end = skip_balanced_group(ty_arg, 0);
-            return !is_enat_type_tokens(&ty_arg[..end]);
+            return !is_enat_type_tokens(&ty_arg[..end], enat_shadowed);
         }
         let is_enat = ty_arg
             .first()
-            .is_some_and(|t| token_tail_matches(t.text, "ENat"))
+            .is_some_and(|t| is_canonical_enat_token(t.text, enat_shadowed))
             || (ty_arg.len() >= 2 && ty_arg[0].text == "ℕ" && ty_arg[1].text == "∞");
         return !is_enat;
     }
+
+    let mut i = 0usize;
+    while i < slice.len() {
+        let tok = &slice[i];
+        if tok.text == "(" {
+            let end = skip_balanced_group(slice, i);
+            if expr_contains_unguarded_analytic_top(
+                &slice[i..end],
+                enat_shadowed,
+                depth.saturating_add(1),
+            ) {
+                return true;
+            }
+            i = end;
+            continue;
+        }
+        if tok.text == "@"
+            && slice
+                .get(i.saturating_add(1))
+                .is_some_and(|t| is_bare_analytic_top_token(t.text))
+        {
+            let ty_arg = slice.get(i.saturating_add(2)..).unwrap_or(&[]);
+            if ty_arg.first().is_some_and(|t| t.text == "(") {
+                let end = skip_balanced_group(ty_arg, 0);
+                if !is_enat_type_tokens(&ty_arg[..end], enat_shadowed) {
+                    return true;
+                }
+                i = i.saturating_add(2).saturating_add(end);
+                continue;
+            }
+            if ty_arg
+                .first()
+                .is_some_and(|t| is_canonical_enat_token(t.text, enat_shadowed))
+            {
+                i = i.saturating_add(3);
+                continue;
+            }
+            if ty_arg.len() >= 2 && ty_arg[0].text == "ℕ" && ty_arg[1].text == "∞" {
+                i = i.saturating_add(4);
+                continue;
+            }
+            return true;
+        }
+        if is_bare_analytic_top_token(tok.text) {
+            return true;
+        }
+        i = i.saturating_add(1);
+    }
     false
+}
+
+fn expr_is_analytic_top(expr: &[LexToken<'_>], enat_shadowed: bool) -> bool {
+    expr_contains_unguarded_analytic_top(expr, enat_shadowed, 0)
+}
+
+fn is_contdiff_head_token(tok: &str) -> bool {
+    token_tail_matches(tok, "ContDiff")
+        || token_tail_matches(tok, "ContDiffOn")
+        || token_tail_matches(tok, "ContDiffAt")
+        || token_tail_matches(tok, "ContDiffWithinAt")
 }
 
 fn is_contdiff_arg_terminator(tok: &str) -> bool {
@@ -891,10 +1095,13 @@ fn is_contdiff_arg_terminator(tok: &str) -> bool {
                 | "="
                 | "=="
                 | "≠"
+                | "!="
                 | "<"
                 | ">"
                 | "≤"
+                | "<="
                 | "≥"
+                | ">="
                 | "where"
                 | "by"
                 | "in"
@@ -923,8 +1130,14 @@ fn is_contdiff_arg_terminator(tok: &str) -> bool {
         )
 }
 
-fn contdiff_has_analytic_top_arg(tokens: &[LexToken<'_>], idx: usize) -> bool {
-    let is_at_app = idx > 0 && tokens[idx.saturating_sub(1)].text == "@";
+fn contdiff_has_analytic_top_arg(
+    tokens: &[LexToken<'_>],
+    idx: usize,
+    default_n_pos: usize,
+    is_direct_contdiff: bool,
+    enat_shadowed: bool,
+) -> bool {
+    let is_at_app = is_direct_contdiff && idx > 0 && tokens[idx.saturating_sub(1)].text == "@";
     let mut cur = idx.saturating_add(1);
     let mut pos_idx = 0usize;
     let mut saw_named_field = false;
@@ -939,10 +1152,10 @@ fn contdiff_has_analytic_top_arg(tokens: &[LexToken<'_>], idx: usize) -> bool {
         }
         let target_n_pos = if is_at_app {
             8
-        } else if saw_named_field {
+        } else if is_direct_contdiff && saw_named_field {
             0
         } else {
-            1
+            default_n_pos
         };
         if tok.text == "(" {
             let end = skip_balanced_group(tokens, cur);
@@ -950,16 +1163,16 @@ fn contdiff_has_analytic_top_arg(tokens: &[LexToken<'_>], idx: usize) -> bool {
             if inner.len() >= 3 && inner[1].text == ":=" {
                 if inner[0].text == "n" {
                     saw_named_n = true;
-                    if expr_is_analytic_top(&inner[2..]) {
+                    if expr_is_analytic_top(&inner[2..], enat_shadowed) {
                         return true;
                     }
-                } else if inner[0].text == "𝕜" {
+                } else if is_direct_contdiff && inner[0].text == "𝕜" {
                     saw_named_field = true;
                 }
             } else {
                 if !saw_named_n
                     && pos_idx == target_n_pos
-                    && expr_is_analytic_top(&tokens[cur..end])
+                    && expr_is_analytic_top(&tokens[cur..end], enat_shadowed)
                 {
                     return true;
                 }
@@ -977,7 +1190,7 @@ fn contdiff_has_analytic_top_arg(tokens: &[LexToken<'_>], idx: usize) -> bool {
         }
         if !saw_named_n
             && pos_idx == target_n_pos
-            && expr_is_analytic_top(&tokens[cur..cur.saturating_add(1)])
+            && expr_is_analytic_top(&tokens[cur..cur.saturating_add(1)], enat_shadowed)
         {
             return true;
         }
@@ -985,6 +1198,241 @@ fn contdiff_has_analytic_top_arg(tokens: &[LexToken<'_>], idx: usize) -> bool {
         cur = cur.saturating_add(1);
     }
     false
+}
+
+fn push_explicit_binder_names(group: &[LexToken<'_>], out: &mut Vec<String>) {
+    let inner = strip_outer_parens(group);
+    let stop = find_top_level_any(inner, &[":"]).unwrap_or(inner.len());
+    for tok in &inner[..stop] {
+        if is_lean_ident_continue(tok.text.chars().next().unwrap_or(' ')) {
+            out.push(tok.text.to_string());
+        }
+    }
+}
+
+/// Collect single-step `def`/`abbrev` aliases of `ContDiff*` (e.g.,
+/// `abbrev Smooth := ContDiff ℝ`, `abbrev MyCD := ContDiff`,
+/// `def Smooth (n : WithTop ℕ∞) (f : ℝ → ℝ) := ContDiff ℝ n f`,
+/// `abbrev Smooth := fun n f => ContDiff ℝ n f`) mapping alias name -> 0-based
+/// positional index of the smoothness argument `n` (`SW-3`).
+fn collect_contdiff_aliases(tokens: &[LexToken<'_>]) -> HashMap<String, usize> {
+    let mut aliases = HashMap::new();
+    let mut depth = 0usize;
+
+    for (idx, tok) in tokens.iter().enumerate() {
+        match tok.text {
+            "(" | "{" | "[" => {
+                depth = depth.saturating_add(1);
+                continue;
+            }
+            ")" | "}" | "]" => {
+                depth = depth.saturating_sub(1);
+                continue;
+            }
+            _ => {}
+        }
+        if depth != 0 || !matches!(tok.text, "def" | "abbrev") {
+            continue;
+        }
+        let Some(name_tok) = tokens.get(idx.saturating_add(1)) else {
+            continue;
+        };
+        if !is_lean_ident_continue(name_tok.text.chars().next().unwrap_or(' ')) {
+            continue;
+        }
+
+        let mut explicit_params = Vec::new();
+        let mut cur = idx.saturating_add(2);
+        let limit = tokens.len().min(idx.saturating_add(128));
+        let mut saw_ret_colon = false;
+        let mut assign_idx = None;
+        while cur < limit {
+            let t = tokens[cur].text;
+            if is_decl_keyword(t) {
+                break;
+            }
+            if t == ":=" {
+                assign_idx = Some(cur);
+                break;
+            }
+            if t == ":" {
+                saw_ret_colon = true;
+                cur = cur.saturating_add(1);
+                continue;
+            }
+            if t == "(" {
+                let end = skip_balanced_group(tokens, cur);
+                if !saw_ret_colon {
+                    push_explicit_binder_names(&tokens[cur..end], &mut explicit_params);
+                }
+                cur = end;
+                continue;
+            }
+            if matches!(t, "{" | "[") {
+                cur = skip_balanced_group(tokens, cur);
+                continue;
+            }
+            if !saw_ret_colon && is_lean_ident_continue(t.chars().next().unwrap_or(' ')) {
+                explicit_params.push(t.to_string());
+            }
+            cur = cur.saturating_add(1);
+        }
+        let Some(rhs_start) = assign_idx.map(|p| p.saturating_add(1)) else {
+            continue;
+        };
+        let mut rhs_end = tokens.len().min(rhs_start.saturating_add(64));
+        let mut rhs_depth = 0usize;
+        for (rel, rt) in tokens[rhs_start..rhs_end].iter().enumerate() {
+            match rt.text {
+                "(" | "{" | "[" => rhs_depth = rhs_depth.saturating_add(1),
+                ")" | "}" | "]" => rhs_depth = rhs_depth.saturating_sub(1),
+                t if rhs_depth == 0 && (is_decl_boundary_keyword(t) || t == "where") => {
+                    rhs_end = rhs_start.saturating_add(rel);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        let mut rhs = strip_outer_parens(&tokens[rhs_start..rhs_end]);
+        while rhs.first().is_some_and(|t| matches!(t.text, "fun" | "λ")) {
+            let Some(arrow) = find_top_level_any(&rhs[1..], &["=>"]) else {
+                break;
+            };
+            let params_slice = &rhs[1..1 + arrow];
+            let mut p = 0usize;
+            while p < params_slice.len() {
+                match params_slice[p].text {
+                    "(" => {
+                        let end = skip_balanced_group(params_slice, p);
+                        push_explicit_binder_names(&params_slice[p..end], &mut explicit_params);
+                        p = end;
+                    }
+                    "{" | "[" => p = skip_balanced_group(params_slice, p),
+                    t if is_lean_ident_continue(t.chars().next().unwrap_or(' ')) => {
+                        explicit_params.push(t.to_string());
+                        p = p.saturating_add(1);
+                    }
+                    _ => p = p.saturating_add(1),
+                }
+            }
+            rhs = strip_outer_parens(&rhs[arrow.saturating_add(2)..]);
+        }
+
+        let head_idx = if rhs.first().is_some_and(|t| t.text == "@") {
+            1
+        } else {
+            0
+        };
+        if !rhs
+            .get(head_idx)
+            .is_some_and(|t| is_contdiff_head_token(t.text))
+        {
+            continue;
+        }
+        let mut pos_args: Vec<&[LexToken<'_>]> = Vec::new();
+        let mut saw_named_n = false;
+        let mut a = head_idx.saturating_add(1);
+        while a < rhs.len() && pos_args.len() < 4 {
+            let at = rhs[a].text;
+            if is_contdiff_arg_terminator(at) {
+                break;
+            }
+            if at == "(" {
+                let end = skip_balanced_group(rhs, a);
+                let inner = &rhs[a + 1..end.saturating_sub(1)];
+                if inner.len() >= 3 && inner[1].text == ":=" {
+                    if inner[0].text == "n" {
+                        saw_named_n = true;
+                        let rhs_val = strip_outer_parens(&inner[2..]);
+                        if rhs_val.len() == 1 {
+                            if let Some(pidx) =
+                                explicit_params.iter().position(|p| p == rhs_val[0].text)
+                            {
+                                aliases.insert(name_tok.text.to_string(), pidx);
+                                if let Some(tail) = name_tok.text.rsplit('.').next() {
+                                    aliases.entry(tail.to_string()).or_insert(pidx);
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    pos_args.push(&rhs[a..end]);
+                }
+                a = end;
+                continue;
+            }
+            if matches!(at, "{" | "[") {
+                a = skip_balanced_group(rhs, a);
+                continue;
+            }
+            pos_args.push(&rhs[a..a + 1]);
+            a = a.saturating_add(1);
+        }
+        if saw_named_n {
+            continue;
+        }
+        let mapped_n_pos = match pos_args.len() {
+            0 => Some(1usize),
+            1 => Some(0usize),
+            _ => {
+                let n_arg = strip_outer_parens(pos_args[1]);
+                if n_arg.len() == 1 {
+                    explicit_params.iter().position(|p| p == n_arg[0].text)
+                } else {
+                    None
+                }
+            }
+        };
+        if let Some(n_pos) = mapped_n_pos {
+            if aliases.len() < MAX_STMT_IDENTS {
+                aliases.insert(name_tok.text.to_string(), n_pos);
+                if let Some(tail) = name_tok.text.rsplit('.').next() {
+                    if tail != name_tok.text && aliases.len() < MAX_STMT_IDENTS {
+                        aliases.entry(tail.to_string()).or_insert(n_pos);
+                    }
+                }
+            }
+        }
+    }
+    aliases
+}
+
+fn audit_shadowed_enat_decls(tokens: &[LexToken<'_>], findings: &mut Vec<SpecFinding>) -> bool {
+    let mut enat_shadowed = false;
+    let mut depth = 0usize;
+    for (idx, tok) in tokens.iter().enumerate() {
+        match tok.text {
+            "(" | "{" | "[" => depth = depth.saturating_add(1),
+            ")" | "}" | "]" => depth = depth.saturating_sub(1),
+            t if depth == 0
+                && matches!(t, "def" | "abbrev" | "structure" | "class" | "inductive") =>
+            {
+                let Some(name_tok) = tokens.get(idx.saturating_add(1)) else {
+                    continue;
+                };
+                let tail = name_tok.text.rsplit('.').next().unwrap_or(name_tok.text);
+                if matches!(tail, "ENat" | "WithTop") {
+                    if tail == "ENat" {
+                        enat_shadowed = true;
+                    }
+                    push_finding(
+                        findings,
+                        SpecFinding {
+                            severity: Severity::Error,
+                            code: "shadowed_enat_type".to_string(),
+                            message: format!(
+                                "statement shadows smoothness order type `{}` (`{tail}`); redefining `ENat`/`WithTop` can bypass `ContDiff` analytic C^ω checks",
+                                name_tok.text
+                            ),
+                            line: Some(name_tok.line),
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    enat_shadowed
 }
 
 fn push_finding(findings: &mut Vec<SpecFinding>, finding: SpecFinding) {
@@ -1025,8 +1473,14 @@ const FORBIDDEN_CATEGORY_GROUPS: &[(&str, &[&str], &str)] = &[
             "@[extern",
             "extern",
             "ofReduceBool",
+            "ofReduceNat",
+            "reduceNat",
+            "reduceBool",
             "trustCompiler",
             "Lean.ofReduceBool",
+            "Lean.ofReduceNat",
+            "Lean.reduceNat",
+            "Lean.reduceBool",
             "Lean.trustCompiler",
             "unsafe",
             "unsafeBaseIO",
@@ -1034,6 +1488,22 @@ const FORBIDDEN_CATEGORY_GROUPS: &[(&str, &[&str], &str)] = &[
             "unsafeEIO",
         ],
         "uses unsafe FFI or compiler-trust primitive",
+    ),
+    (
+        "unsound_set_option",
+        &[
+            "debug.skipKernelTC",
+            "skipKernelTC",
+            "debug.proofAsSorry",
+            "proofAsSorry",
+            "debug.byAsSorry",
+            "byAsSorry",
+            "debug.terminalTacticsAsSorry",
+            "terminalTacticsAsSorry",
+            "compiler.extract_closed",
+            "quotPrecheck",
+        ],
+        "uses kernel/elaboration-disabling compiler option",
     ),
     (
         "forbidden_opaque_or_partial",
@@ -1068,23 +1538,141 @@ fn audit_forbidden_categories(src: &str, findings: &mut Vec<SpecFinding>, scope:
     }
 }
 
+fn find_import_module_line(cleaned: &str, module: &str) -> Option<usize> {
+    for (idx, line) in cleaned.lines().enumerate() {
+        let trimmed = line.trim_start();
+        let after_vis = trimmed
+            .strip_prefix("public ")
+            .or_else(|| trimmed.strip_prefix("private "))
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        if let Some(rest) = after_vis.strip_prefix("import") {
+            if rest.starts_with(char::is_whitespace) && rest.split_whitespace().any(|m| m == module)
+            {
+                return Some(idx.saturating_add(1));
+            }
+        }
+    }
+    None
+}
+
+fn audit_spec_security_directives(
+    src: &str,
+    cleaned: &str,
+    findings: &mut Vec<SpecFinding>,
+    scope: &str,
+) {
+    if let Some((opt, line_no)) = forbidden_set_option_with_line(src) {
+        push_finding(
+            findings,
+            SpecFinding {
+                severity: Severity::Error,
+                code: "forbidden_set_option".to_string(),
+                message: format!("{scope} uses disallowed compiler option (`{opt}`)"),
+                line: Some(line_no),
+            },
+        );
+    }
+    if let Some((bad_ns, line_no)) = reserved_namespace_violation(cleaned) {
+        push_finding(
+            findings,
+            SpecFinding {
+                severity: Severity::Error,
+                code: "reserved_namespace".to_string(),
+                message: format!("{scope} opens reserved or invalid `namespace {bad_ns}`"),
+                line: Some(line_no),
+            },
+        );
+    }
+    if let Some((bad_decl, line_no)) = reserved_qualified_declaration_violation(cleaned) {
+        push_finding(
+            findings,
+            SpecFinding {
+                severity: Severity::Error,
+                code: "reserved_declaration".to_string(),
+                message: format!("{scope} declares reserved symbol `{bad_decl}`"),
+                line: Some(line_no),
+            },
+        );
+    }
+    if let Some((open_clause, line_no)) = forbidden_open_directive_with_line(src) {
+        push_finding(
+            findings,
+            SpecFinding {
+                severity: Severity::Error,
+                code: "forbidden_open".to_string(),
+                message: format!("{scope} uses disallowed open directive (`{open_clause}`)"),
+                line: Some(line_no),
+            },
+        );
+    }
+    let (imports, body) = extract_imports(src);
+    for module in &imports {
+        if is_always_forbidden_import(module)
+            || module == "Compiler.SolidityImport"
+            || module_matches_root(module, "Compiler.SolidityImport.Import")
+        {
+            push_finding(
+                findings,
+                SpecFinding {
+                    severity: Severity::Error,
+                    code: "forbidden_import".to_string(),
+                    message: format!("{scope} imports forbidden module `{module}`"),
+                    line: find_import_module_line(cleaned, module),
+                },
+            );
+        }
+    }
+    if let Some((_, line_no)) = forbidden_token_with_line(&body, &["import"]) {
+        push_finding(
+            findings,
+            SpecFinding {
+                severity: Severity::Error,
+                code: "forbidden_import".to_string(),
+                message: format!(
+                    "{scope} contains disallowed `meta import`, `import all`, or non-header `import`"
+                ),
+                line: Some(line_no),
+            },
+        );
+    }
+}
+
 fn audit_analytic_top_trap(tokens: &[LexToken<'_>], findings: &mut Vec<SpecFinding>) {
+    let enat_shadowed = audit_shadowed_enat_decls(tokens, findings);
+    let aliases = collect_contdiff_aliases(tokens);
     for (idx, tok) in tokens.iter().enumerate() {
-        let is_contdiff = token_tail_matches(tok.text, "ContDiff")
-            || token_tail_matches(tok.text, "ContDiffOn")
-            || token_tail_matches(tok.text, "ContDiffAt")
-            || token_tail_matches(tok.text, "ContDiffWithinAt");
-        if !is_contdiff {
+        let is_decl_name = idx > 0
+            && matches!(
+                tokens[idx.saturating_sub(1)].text,
+                "def" | "abbrev" | "theorem" | "lemma" | "structure" | "class" | "inductive"
+            );
+        if is_decl_name {
             continue;
         }
-        if contdiff_has_analytic_top_arg(tokens, idx) {
+        let direct = is_contdiff_head_token(tok.text);
+        let alias_n_pos = if direct {
+            None
+        } else {
+            aliases.get(tok.text).copied().or_else(|| {
+                tok.text
+                    .rsplit('.')
+                    .next()
+                    .and_then(|tail| aliases.get(tail).copied())
+            })
+        };
+        if !direct && alias_n_pos.is_none() {
+            continue;
+        }
+        let default_n_pos = alias_n_pos.unwrap_or(1);
+        if contdiff_has_analytic_top_arg(tokens, idx, default_n_pos, direct, enat_shadowed) {
             push_finding(
                 findings,
                 SpecFinding {
                     severity: Severity::Error,
                     code: "contdiff_analytic_top".to_string(),
                     message: format!(
-                        "`{} _ ⊤` / `ω` specifies real-analytic C^ω in Mathlib; use `∞` or `(⊤ : ℕ∞)` for smooth C^∞",
+                        "`{}` specifies real-analytic C^ω (`⊤` / `ω` / `none`) in Mathlib; use `∞` or `(⊤ : ℕ∞)` for smooth C^∞",
                         tok.text
                     ),
                     line: Some(tok.line),
@@ -1102,6 +1690,10 @@ fn is_bochner_integral_token(cleaned: &str, tok: &LexToken<'_>) -> bool {
     tok.text == "integral"
         || tok.text == "MeasureTheory.integral"
         || tok.text.ends_with(".MeasureTheory.integral")
+        || tok.text == "intervalIntegral"
+        || tok.text == "intervalIntegral.integral"
+        || tok.text.ends_with(".intervalIntegral")
+        || tok.text.ends_with(".intervalIntegral.integral")
         || token_tail_matches(tok.text, "bochnerIntegral")
 }
 
@@ -1118,6 +1710,47 @@ fn is_integrability_guard_token(tok: &str) -> bool {
         "HasFiniteIntegral",
     ];
     GUARD_NAMES.iter().any(|g| token_tail_matches(tok, g))
+}
+
+fn audit_shadowed_integrability_guards(
+    tokens: &[LexToken<'_>],
+    findings: &mut Vec<SpecFinding>,
+) -> HashSet<String> {
+    let mut shadowed = HashSet::new();
+    let mut depth = 0usize;
+    for (idx, tok) in tokens.iter().enumerate() {
+        match tok.text {
+            "(" | "{" | "[" => depth = depth.saturating_add(1),
+            ")" | "}" | "]" => depth = depth.saturating_sub(1),
+            t if depth == 0
+                && matches!(t, "def" | "abbrev" | "structure" | "class" | "inductive") =>
+            {
+                let Some(name_tok) = tokens.get(idx.saturating_add(1)) else {
+                    continue;
+                };
+                if is_integrability_guard_token(name_tok.text) {
+                    shadowed.insert(name_tok.text.to_string());
+                    if let Some(tail) = name_tok.text.rsplit('.').next() {
+                        shadowed.insert(tail.to_string());
+                    }
+                    push_finding(
+                        findings,
+                        SpecFinding {
+                            severity: Severity::Error,
+                            code: "shadowed_integrability_guard".to_string(),
+                            message: format!(
+                                "statement shadows Bochner integrability guard `{}`",
+                                name_tok.text
+                            ),
+                            line: Some(name_tok.line),
+                        },
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    shadowed
 }
 
 fn is_decl_boundary_keyword(tok: &str) -> bool {
@@ -1211,18 +1844,218 @@ fn slice_theorem_signature<'a>(segment: &'a [LexToken<'a>]) -> &'a [LexToken<'a>
     segment
 }
 
-fn audit_bochner_segment(cleaned: &str, segment: &[LexToken<'_>], findings: &mut Vec<SpecFinding>) {
+fn is_valid_integrability_guard_at(
+    scan_slice: &[LexToken<'_>],
+    idx: usize,
+    shadowed_guards: &HashSet<String>,
+) -> bool {
+    let tok = &scan_slice[idx];
+    let tail = tok.text.rsplit('.').next().unwrap_or(tok.text);
+    if shadowed_guards.contains(tok.text) || shadowed_guards.contains(tail) {
+        return false;
+    }
+
+    // 1. Reject declaration / binder names: `∀ Integrable ...`, `fun Integrable =>`,
+    //    `let Integrable := ...`, `(Integrable : ...)`, `{Integrable : ...}`,
+    //    `(x Integrable : ...)`, `(Integrable := ...)`.
+    if idx > 0
+        && matches!(
+            scan_slice[idx.saturating_sub(1)].text,
+            "∀" | "forall"
+                | "∃"
+                | "exists"
+                | "fun"
+                | "λ"
+                | "let"
+                | "letI"
+                | "have"
+                | "haveI"
+                | "def"
+                | "abbrev"
+                | "theorem"
+                | "lemma"
+                | "structure"
+                | "class"
+                | "inductive"
+        )
+    {
+        return false;
+    }
+    if scan_slice
+        .get(idx.saturating_add(1))
+        .is_some_and(|next| matches!(next.text, ":" | ":=" | "=>"))
+    {
+        return false;
+    }
+
+    // Walk backward to check enclosing `(...)` / `{...}` binders AND enclosing `¬ (...)` / `Not (...)`.
+    let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut enclosing_open: Option<(usize, &str)> = None;
+    let mut j = idx;
+    while j > 0 {
+        j -= 1;
+        match scan_slice[j].text {
+            ")" => paren_depth = paren_depth.saturating_add(1),
+            "}" => brace_depth = brace_depth.saturating_add(1),
+            "]" => bracket_depth = bracket_depth.saturating_add(1),
+            "(" => {
+                if paren_depth == 0 {
+                    if enclosing_open.is_none() {
+                        enclosing_open = Some((j, ")"));
+                    }
+                    if j > 0
+                        && matches!(
+                            scan_slice[j.saturating_sub(1)].text,
+                            "¬" | "Not" | "_root_.Not"
+                        )
+                    {
+                        return false;
+                    }
+                } else {
+                    paren_depth = paren_depth.saturating_sub(1);
+                }
+            }
+            "{" => {
+                if brace_depth == 0 && enclosing_open.is_none() {
+                    enclosing_open = Some((j, "}"));
+                } else {
+                    brace_depth = brace_depth.saturating_sub(1);
+                }
+            }
+            "[" => {
+                bracket_depth = bracket_depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    if let Some((_, close_delim)) = enclosing_open {
+        let mut inner_depth = 0usize;
+        for next in &scan_slice[idx.saturating_add(1)..] {
+            match next.text {
+                "(" | "{" | "[" => inner_depth = inner_depth.saturating_add(1),
+                ")" | "}" | "]" => {
+                    if inner_depth == 0 {
+                        if next.text == close_delim {
+                            break;
+                        }
+                        break;
+                    }
+                    inner_depth = inner_depth.saturating_sub(1);
+                }
+                ":" | ":=" if inner_depth == 0 => return false,
+                _ => {}
+            }
+        }
+    }
+
+    // 2. Reject directly negated guard (`¬ Integrable ...`, `¬ MeasureTheory.Integrable ...`,
+    //    `Not Integrable ...`, `¬ @Integrable ...`).
+    let mut prev_i = idx;
+    while prev_i > 0 && matches!(scan_slice[prev_i - 1].text, "@" | "(") {
+        prev_i -= 1;
+    }
+    if prev_i > 0 && matches!(scan_slice[prev_i - 1].text, "¬" | "Not" | "_root_.Not") {
+        return false;
+    }
+
+    // 3. Reject implication-encoded negation (`Integrable u volume → False` / `-> False`).
+    let mut k = idx.saturating_add(1);
+    while k < scan_slice.len() {
+        let t = scan_slice[k].text;
+        if matches!(t, "(" | "{" | "[") {
+            k = skip_balanced_group(scan_slice, k);
+            continue;
+        }
+        if matches!(
+            t,
+            ")" | "}" | "]" | "," | ";" | ":=" | "∧" | "∨" | "↔" | "<->" | "where"
+        ) {
+            break;
+        }
+        if matches!(t, "→" | "->") {
+            let rhs_start = k.saturating_add(1);
+            let mut rhs_end = rhs_start;
+            while rhs_end < scan_slice.len() {
+                let rt = scan_slice[rhs_end].text;
+                if matches!(rt, "(" | "{" | "[") {
+                    rhs_end = skip_balanced_group(scan_slice, rhs_end);
+                    continue;
+                }
+                if matches!(
+                    rt,
+                    ")" | "}"
+                        | "]"
+                        | ","
+                        | ";"
+                        | ":="
+                        | "→"
+                        | "->"
+                        | "∧"
+                        | "∨"
+                        | "↔"
+                        | "<->"
+                        | "where"
+                ) {
+                    break;
+                }
+                rhs_end = rhs_end.saturating_add(1);
+            }
+            let rhs = strip_outer_parens(&scan_slice[rhs_start..rhs_end]);
+            if rhs.len() == 1 && rhs[0].text == "False" {
+                return false;
+            }
+            break;
+        }
+        k = k.saturating_add(1);
+    }
+
+    true
+}
+
+fn audit_bochner_segment(
+    cleaned: &str,
+    segment: &[LexToken<'_>],
+    shadowed_guards: &HashSet<String>,
+    findings: &mut Vec<SpecFinding>,
+) {
     let scan_slice = slice_theorem_signature(segment);
     let mut first_integral_line: Option<usize> = None;
     let mut has_guard = false;
 
-    for tok in scan_slice {
+    let mut i = 0usize;
+    while i < scan_slice.len() {
+        let tok = &scan_slice[i];
+        // Skip attribute blocks `@[...]` completely so metadata such as
+        // `@[simp, deprecated Integrable]` never satisfies an integrability guard (`SW-3`).
+        if tok.text == "@" && scan_slice.get(i + 1).is_some_and(|n| n.text == "[") {
+            i = skip_balanced_group(scan_slice, i + 1);
+            continue;
+        }
+        // Skip header directive lines (`import`/`open`/`namespace`/`end`) so
+        // `open intervalIntegral` never triggers a false positive.
+        if matches!(tok.text, "import" | "open" | "namespace" | "end") {
+            let dir_line = tok.line;
+            i = i.saturating_add(1);
+            while i < scan_slice.len()
+                && scan_slice[i].line == dir_line
+                && scan_slice[i].text != "in"
+                && !is_decl_boundary_keyword(scan_slice[i].text)
+            {
+                i = i.saturating_add(1);
+            }
+            continue;
+        }
         if first_integral_line.is_none() && is_bochner_integral_token(cleaned, tok) {
             first_integral_line = Some(tok.line);
         }
-        if is_integrability_guard_token(tok.text) {
+        if is_integrability_guard_token(tok.text)
+            && is_valid_integrability_guard_at(scan_slice, i, shadowed_guards)
+        {
             has_guard = true;
         }
+        i = i.saturating_add(1);
     }
 
     if let Some(line) = first_integral_line {
@@ -1247,15 +2080,28 @@ fn audit_bochner_integrals_by_decl(
     tokens: &[LexToken<'_>],
     findings: &mut Vec<SpecFinding>,
 ) {
+    let shadowed_guards = audit_shadowed_integrability_guards(tokens, findings);
     let mut depth = 0usize;
     let mut seg_start = 0usize;
     for (idx, tok) in tokens.iter().enumerate() {
+        if depth == 0 && tok.text == "@" && tokens.get(idx + 1).is_some_and(|n| n.text == "[") {
+            if idx > seg_start {
+                audit_bochner_segment(cleaned, &tokens[seg_start..idx], &shadowed_guards, findings);
+            }
+            seg_start = idx;
+            continue;
+        }
         match tok.text {
             "(" | "{" | "[" => depth = depth.saturating_add(1),
             ")" | "}" | "]" => depth = depth.saturating_sub(1),
             t if depth == 0 && is_decl_boundary_keyword(t) => {
                 if idx > seg_start {
-                    audit_bochner_segment(cleaned, &tokens[seg_start..idx], findings);
+                    audit_bochner_segment(
+                        cleaned,
+                        &tokens[seg_start..idx],
+                        &shadowed_guards,
+                        findings,
+                    );
                 }
                 seg_start = idx;
             }
@@ -1263,7 +2109,7 @@ fn audit_bochner_integrals_by_decl(
         }
     }
     if seg_start < tokens.len() {
-        audit_bochner_segment(cleaned, &tokens[seg_start..], findings);
+        audit_bochner_segment(cleaned, &tokens[seg_start..], &shadowed_guards, findings);
     }
 }
 
@@ -1343,22 +2189,138 @@ fn unwrap_lambda_and_forall<'a>(mut slice: &'a [LexToken<'a>]) -> &'a [LexToken<
     strip_outer_parens(slice)
 }
 
-fn is_base_trivial_true(slice: &[LexToken<'_>]) -> bool {
+fn eval_ground_int(tokens: &[LexToken<'_>], depth: usize) -> Option<i128> {
+    if depth >= 16 {
+        return None;
+    }
+    let slice = strip_outer_parens(tokens);
+    if slice.is_empty() {
+        return None;
+    }
+    // Strip numeric type ascription `(1 : ℕ)` / `(0 : Nat)` / `(1 : ℤ)` / `(1 : ℝ)`
+    if let Some(colon_pos) = find_top_level_any(slice, &[":"]) {
+        let ty = strip_outer_parens(&slice[colon_pos.saturating_add(1)..]);
+        if ty.len() == 1 && matches!(ty[0].text, "ℕ" | "Nat" | "ℤ" | "Int" | "ℝ" | "Real") {
+            return eval_ground_int(&slice[..colon_pos], depth.saturating_add(1));
+        }
+        return None;
+    }
+    if slice.len() == 1 {
+        let cleaned: String = slice[0].text.chars().filter(|&c| c != '_').collect();
+        if !cleaned.is_empty() && cleaned.chars().all(|c| c.is_ascii_digit()) {
+            return cleaned.parse::<i128>().ok();
+        }
+        return None;
+    }
+
+    // Binary `+` / `-` (right-to-left scan for left-associative evaluation, skipping unary `-`)
+    let mut paren_depth = 0usize;
+    let mut add_sub_pos = None;
+    for (idx, tok) in slice.iter().enumerate() {
+        match tok.text {
+            "(" | "{" | "[" => paren_depth = paren_depth.saturating_add(1),
+            ")" | "}" | "]" => paren_depth = paren_depth.saturating_sub(1),
+            "+" | "-" if paren_depth == 0 && idx > 0 => {
+                let prev = slice[idx - 1].text;
+                if !matches!(prev, "+" | "-" | "*") {
+                    add_sub_pos = Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(pos) = add_sub_pos {
+        let lv = eval_ground_int(&slice[..pos], depth.saturating_add(1))?;
+        let rv = eval_ground_int(&slice[pos.saturating_add(1)..], depth.saturating_add(1))?;
+        return match slice[pos].text {
+            "+" => lv.checked_add(rv),
+            "-" => lv.checked_sub(rv),
+            _ => None,
+        };
+    }
+
+    // Binary `*`
+    paren_depth = 0;
+    let mut mul_pos = None;
+    for (idx, tok) in slice.iter().enumerate() {
+        match tok.text {
+            "(" | "{" | "[" => paren_depth = paren_depth.saturating_add(1),
+            ")" | "}" | "]" => paren_depth = paren_depth.saturating_sub(1),
+            "*" if paren_depth == 0 && idx > 0 => mul_pos = Some(idx),
+            _ => {}
+        }
+    }
+    if let Some(pos) = mul_pos {
+        let lv = eval_ground_int(&slice[..pos], depth.saturating_add(1))?;
+        let rv = eval_ground_int(&slice[pos.saturating_add(1)..], depth.saturating_add(1))?;
+        return lv.checked_mul(rv);
+    }
+
+    // Unary `-`
+    if slice[0].text == "-" {
+        let v = eval_ground_int(&slice[1..], depth.saturating_add(1))?;
+        return v.checked_neg();
+    }
+    None
+}
+
+fn eval_ground_relation(slice: &[LexToken<'_>]) -> Option<bool> {
+    let op_pos = find_top_level_any(
+        slice,
+        &["=", "==", "≤", "<=", "≥", ">=", "<", ">", "≠", "!="],
+    )?;
+    let lv = eval_ground_int(&slice[..op_pos], 0)?;
+    let rv = eval_ground_int(&slice[op_pos.saturating_add(1)..], 0)?;
+    Some(match slice[op_pos].text {
+        "=" | "==" => lv == rv,
+        "≤" | "<=" => lv <= rv,
+        "≥" | ">=" => lv >= rv,
+        "<" => lv < rv,
+        ">" => lv > rv,
+        "≠" | "!=" => lv != rv,
+        _ => return None,
+    })
+}
+
+fn is_base_trivial_true(slice: &[LexToken<'_>], tauts: &HashSet<String>) -> bool {
     if slice.len() == 1 {
         return matches!(
             slice[0].text,
-            "True" | "rfl" | "Eq.refl" | "trivial" | "True.intro"
-        );
+            "True"
+                | "rfl"
+                | "Eq.refl"
+                | "trivial"
+                | "True.intro"
+                | "le_refl"
+                | "le_rfl"
+                | "ge_rfl"
+                | "Iff.rfl"
+        ) || tauts.contains(slice[0].text);
     }
-    if slice
-        .first()
-        .is_some_and(|t| matches!(t.text, "rfl" | "Eq.refl"))
+    if slice.first().is_some_and(|t| {
+        matches!(
+            t.text,
+            "rfl" | "Eq.refl" | "le_refl" | "le_rfl" | "ge_rfl" | "Iff.rfl"
+        )
+    }) {
+        return true;
+    }
+    // Application of an already-known tautological predicate alias (e.g., `p1 x`, `p1 0 y`)
+    if slice.first().is_some_and(|t| tauts.contains(t.text))
+        && find_top_level_any(
+            &slice[1..],
+            &[
+                "→", "->", "↔", "<->", "∧", "/\\", "∨", "\\/", "=", "==", "≠", "!=", "<", ">", "≤",
+                "<=", "≥", ">=", ":",
+            ],
+        )
+        .is_none()
     {
         return true;
     }
     if slice
         .first()
-        .is_some_and(|t| token_tail_matches(t.text, "Eq"))
+        .is_some_and(|t| token_tail_matches(t.text, "Eq") || token_tail_matches(t.text, "le"))
     {
         if slice.len() == 3 && slice[1].text == slice[2].text {
             return true;
@@ -1367,10 +2329,14 @@ fn is_base_trivial_true(slice: &[LexToken<'_>]) -> bool {
             return true;
         }
     }
-    if let Some(op_pos) = find_top_level_any(slice, &["=", "==", "↔", "<->"]) {
+    if let Some(op_pos) = find_top_level_any(slice, &["=", "==", "↔", "<->", "≤", "<=", "≥", ">="])
+    {
         if tokens_eq_stripped(&slice[..op_pos], &slice[op_pos.saturating_add(1)..]) {
             return true;
         }
+    }
+    if eval_ground_relation(slice) == Some(true) {
+        return true;
     }
     false
 }
@@ -1379,14 +2345,48 @@ fn is_base_trivial_false(slice: &[LexToken<'_>]) -> bool {
     if slice.len() == 1 {
         return slice[0].text == "False";
     }
-    if let Some(op_pos) = find_top_level_any(slice, &["=", "=="]) {
-        let lhs = strip_outer_parens(&slice[..op_pos]);
-        let rhs = strip_outer_parens(&slice[op_pos.saturating_add(1)..]);
-        if lhs.len() == 1
-            && rhs.len() == 1
-            && matches!((lhs[0].text, rhs[0].text), ("0", "1") | ("1", "0"))
-        {
+    if eval_ground_relation(slice) == Some(false) {
+        return true;
+    }
+    false
+}
+
+fn is_negation_of(neg: &[LexToken<'_>], target: &[LexToken<'_>]) -> bool {
+    let n = strip_outer_parens(neg);
+    n.first()
+        .is_some_and(|t| matches!(t.text, "¬" | "Not" | "_root_.Not"))
+        && n.len() >= 2
+        && tokens_eq_stripped(&n[1..], target)
+}
+
+fn forall_binder_matches_body(slice: &[LexToken<'_>]) -> bool {
+    let s = strip_outer_parens(slice);
+    if !s.first().is_some_and(|t| matches!(t.text, "∀" | "forall")) {
+        return false;
+    }
+    let Some(comma) = find_top_level_any(&s[1..], &[","]) else {
+        return false;
+    };
+    let binders = &s[1..1 + comma];
+    let body = &s[comma.saturating_add(2)..];
+    if let Some(colon) = find_top_level_any(binders, &[":"]) {
+        if tokens_eq_stripped(&binders[colon.saturating_add(1)..], body) {
             return true;
+        }
+    }
+    let mut i = 0usize;
+    while i < binders.len() {
+        if matches!(binders[i].text, "(" | "{") {
+            let end = skip_balanced_group(binders, i);
+            let inner = &binders[i + 1..end.saturating_sub(1)];
+            if let Some(colon) = find_top_level_any(inner, &[":"]) {
+                if tokens_eq_stripped(&inner[colon.saturating_add(1)..], body) {
+                    return true;
+                }
+            }
+            i = end;
+        } else {
+            i = i.saturating_add(1);
         }
     }
     false
@@ -1406,11 +2406,15 @@ fn push_clause_branch<'a>(
 
 fn expand_trivial_true_step<'a>(
     slice: &'a [LexToken<'a>],
+    tauts: &HashSet<String>,
     conj: &mut Vec<(PropCheckKind, &'a [LexToken<'a>])>,
     clauses: &mut Vec<Vec<(PropCheckKind, &'a [LexToken<'a>])>>,
 ) -> bool {
+    if forall_binder_matches_body(slice) {
+        return true;
+    }
     let body = unwrap_lambda_and_forall(slice);
-    if is_base_trivial_true(body) {
+    if is_base_trivial_true(body, tauts) {
         return true;
     }
     if body.first().is_some_and(|t| matches!(t.text, "¬" | "Not")) && body.len() >= 2 {
@@ -1442,6 +2446,9 @@ fn expand_trivial_true_step<'a>(
     if let Some(pos) = find_top_level_any(body, &["∨", "\\/"]) {
         let lhs = &body[..pos];
         let rhs = &body[pos.saturating_add(1)..];
+        if is_negation_of(lhs, rhs) || is_negation_of(rhs, lhs) {
+            return true;
+        }
         push_clause_branch(clauses, conj, &[(PropCheckKind::IsTrue, rhs)]);
         conj.push((PropCheckKind::IsTrue, lhs));
         return true;
@@ -1486,7 +2493,7 @@ fn expand_trivial_false_step<'a>(
     false
 }
 
-fn is_tautology_lambda_tokens(expr: &[LexToken<'_>]) -> bool {
+fn is_tautology_lambda_tokens_with_tauts(expr: &[LexToken<'_>], tauts: &HashSet<String>) -> bool {
     let mut clauses: Vec<Vec<(PropCheckKind, &[LexToken<'_>])>> =
         vec![vec![(PropCheckKind::IsTrue, expr)]];
     let mut steps = 0usize;
@@ -1499,7 +2506,9 @@ fn is_tautology_lambda_tokens(expr: &[LexToken<'_>]) -> bool {
             }
             steps = steps.saturating_add(1);
             let ok = match kind {
-                PropCheckKind::IsTrue => expand_trivial_true_step(sub, &mut conj, &mut clauses),
+                PropCheckKind::IsTrue => {
+                    expand_trivial_true_step(sub, tauts, &mut conj, &mut clauses)
+                }
                 PropCheckKind::IsFalse => expand_trivial_false_step(sub, &mut conj, &mut clauses),
             };
             if !ok {
@@ -1515,7 +2524,7 @@ fn is_tautology_lambda_tokens(expr: &[LexToken<'_>]) -> bool {
 }
 
 fn collect_tautological_preds(tokens: &[LexToken<'_>]) -> HashSet<String> {
-    let mut tauts = HashSet::new();
+    let mut candidates: Vec<(String, &[LexToken<'_>])> = Vec::new();
     for (idx, tok) in tokens.iter().enumerate() {
         if !matches!(tok.text, "def" | "abbrev" | "let") {
             continue;
@@ -1528,7 +2537,7 @@ fn collect_tautological_preds(tokens: &[LexToken<'_>]) -> HashSet<String> {
         }
         let mut depth = 0usize;
         let mut eq_idx = None;
-        let limit = tokens.len().min(idx.saturating_add(48));
+        let limit = tokens.len().min(idx.saturating_add(64));
         for (j, cur) in tokens[idx + 2..limit].iter().enumerate() {
             let abs_j = idx + 2 + j;
             if is_decl_keyword(cur.text) && depth == 0 {
@@ -1547,34 +2556,77 @@ fn collect_tautological_preds(tokens: &[LexToken<'_>]) -> HashSet<String> {
         let Some(rhs_start) = eq_idx.map(|p| p.saturating_add(1)) else {
             continue;
         };
-        let mut rhs_end = tokens.len().min(rhs_start.saturating_add(32));
+        let mut rhs_end = tokens.len().min(rhs_start.saturating_add(64));
+        let mut rhs_depth = 0usize;
         for (k, cur) in tokens[rhs_start..rhs_end].iter().enumerate() {
-            if is_decl_keyword(cur.text) || matches!(cur.text, "let" | "in" | "where") {
-                rhs_end = rhs_start.saturating_add(k);
-                break;
+            match cur.text {
+                "(" | "{" | "[" => rhs_depth = rhs_depth.saturating_add(1),
+                ")" | "}" | "]" => rhs_depth = rhs_depth.saturating_sub(1),
+                t if rhs_depth == 0
+                    && (is_decl_keyword(t) || matches!(t, "let" | "in" | "where")) =>
+                {
+                    rhs_end = rhs_start.saturating_add(k);
+                    break;
+                }
+                _ => {}
             }
         }
-        if is_tautology_lambda_tokens(&tokens[rhs_start..rhs_end]) && tauts.len() < MAX_TAUT_PREDS {
-            tauts.insert(name_tok.text.to_string());
+        if candidates.len() < MAX_TAUT_PREDS.saturating_mul(4) {
+            candidates.push((name_tok.text.to_string(), &tokens[rhs_start..rhs_end]));
+        }
+    }
+
+    // Fixed-point transitive closure (bounded by candidate count) so multi-hop
+    // aliases (`def p1 := fun _ => True; def p2 := p1; def p3 := p2`) are caught (`SW-5`).
+    let mut tauts = HashSet::new();
+    let max_iters = candidates.len().min(MAX_TAUT_PREDS);
+    for _ in 0..max_iters {
+        let mut changed = false;
+        for (name, rhs) in &candidates {
+            if tauts.len() >= MAX_TAUT_PREDS {
+                break;
+            }
+            if !tauts.contains(name) && is_tautology_lambda_tokens_with_tauts(rhs, &tauts) {
+                tauts.insert(name.clone());
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
         }
     }
     tauts
 }
 
+fn strip_outer_parens_or_braces<'a>(mut slice: &'a [LexToken<'a>]) -> &'a [LexToken<'a>] {
+    let mut steps = 0usize;
+    while steps < MAX_ANALYTIC_UNWRAP_STEPS
+        && slice.len() >= 2
+        && slice.first().is_some_and(|t| matches!(t.text, "(" | "{"))
+        && skip_balanced_group(slice, 0) == slice.len()
+    {
+        slice = &slice[1..slice.len().saturating_sub(1)];
+        steps = steps.saturating_add(1);
+    }
+    slice
+}
+
 fn cert_arg_is_degenerate(arg: &[LexToken<'_>], tauts: &HashSet<String>) -> bool {
-    let inner = strip_outer_parens(arg);
+    let inner = strip_outer_parens_or_braces(arg);
     if inner.is_empty() {
         return false;
     }
-    if is_tautology_lambda_tokens(inner) {
+    if is_tautology_lambda_tokens_with_tauts(inner, tauts) {
         return true;
     }
     if inner.len() == 1 && tauts.contains(inner[0].text) {
         return true;
     }
     if let Some(assign_pos) = find_top_level_any(inner, &[":="]) {
-        let rhs = strip_outer_parens(&inner[assign_pos.saturating_add(1)..]);
-        if is_tautology_lambda_tokens(rhs) || (rhs.len() == 1 && tauts.contains(rhs[0].text)) {
+        let rhs = strip_outer_parens_or_braces(&inner[assign_pos.saturating_add(1)..]);
+        if is_tautology_lambda_tokens_with_tauts(rhs, tauts)
+            || (rhs.len() == 1 && tauts.contains(rhs[0].text))
+        {
             return true;
         }
     }
@@ -1587,19 +2639,32 @@ fn check_degenerate_cert_arg(
     tauts: &HashSet<String>,
 ) -> bool {
     let mut cur = cert_idx.saturating_add(1);
-    for _ in 0..4 {
+    for _ in 0..MAX_DECL_SCAN_TOKENS {
         let Some(tok) = tokens.get(cur) else {
             break;
         };
         if is_decl_keyword(tok.text)
             || matches!(
                 tok.text,
-                ":=" | "where" | "by" | ")" | "]" | "}" | "," | ";"
+                ":=" | "where"
+                    | "by"
+                    | ")"
+                    | "]"
+                    | "}"
+                    | ","
+                    | ";"
+                    | "→"
+                    | "->"
+                    | "∧"
+                    | "∨"
+                    | "↔"
+                    | "<->"
+                    | "|"
             )
         {
             break;
         }
-        if tok.text == "(" {
+        if matches!(tok.text, "(" | "{") {
             let end = skip_balanced_group(tokens, cur);
             if cert_arg_is_degenerate(&tokens[cur..end], tauts) {
                 return true;
@@ -1607,12 +2672,12 @@ fn check_degenerate_cert_arg(
             cur = end;
             continue;
         }
-        if matches!(tok.text, "{" | "[") {
+        if tok.text == "[" {
             cur = skip_balanced_group(tokens, cur);
             continue;
         }
         if matches!(tok.text, "fun" | "λ") {
-            let mut end = tokens.len().min(cur.saturating_add(32));
+            let mut end = tokens.len().min(cur.saturating_add(64));
             let mut depth = 0usize;
             for (offset, next_tok) in tokens[cur..end].iter().enumerate() {
                 match next_tok.text {
@@ -1633,9 +2698,11 @@ fn check_degenerate_cert_arg(
                     _ => {}
                 }
             }
-            return is_tautology_lambda_tokens(&tokens[cur..end]);
+            return is_tautology_lambda_tokens_with_tauts(&tokens[cur..end], tauts);
         }
-        if tauts.contains(tok.text) || is_tautology_lambda_tokens(&tokens[cur..cur + 1]) {
+        if tauts.contains(tok.text)
+            || is_tautology_lambda_tokens_with_tauts(&tokens[cur..cur + 1], tauts)
+        {
             return true;
         }
         cur = cur.saturating_add(1);
@@ -1643,20 +2710,227 @@ fn check_degenerate_cert_arg(
     false
 }
 
-fn has_check4_triviality_probe(tokens: &[LexToken<'_>]) -> bool {
+fn tokens_reference_statement(slice: &[LexToken<'_>], stmt_idents: &HashSet<String>) -> bool {
+    slice.iter().any(|t| {
+        t.text == "TargetStatement"
+            || t.text.starts_with("TargetStatement.")
+            || token_tail_matches(t.text, "statementProp")
+            || stmt_idents.contains(t.text)
+            || t.text
+                .rsplit('.')
+                .next()
+                .is_some_and(|tail| stmt_idents.contains(tail))
+    })
+}
+
+fn is_identity_proof_body(body: &[LexToken<'_>]) -> bool {
+    let mut slice = strip_outer_parens(body);
+    if slice.first().is_some_and(|t| t.text == "by") {
+        slice = strip_outer_parens(&slice[1..]);
+    }
+    if slice.first().is_some_and(|t| t.text == "exact") {
+        slice = strip_outer_parens(&slice[1..]);
+    }
+    if slice.len() == 1 {
+        return matches!(
+            slice[0].text,
+            "id" | "_root_.id" | "Function.id" | "Iff.rfl" | "tauto"
+        );
+    }
+    // `fun h => h`, `fun (h : _) => h`, `λ h => h`
+    if slice.first().is_some_and(|t| matches!(t.text, "fun" | "λ")) {
+        if let Some(arrow) = find_top_level_any(&slice[1..], &["=>"]) {
+            let params_slice = &slice[1..1 + arrow];
+            let rhs = strip_outer_parens(&slice[arrow.saturating_add(2)..]);
+            if rhs.len() == 1 {
+                let mut param_names = Vec::new();
+                let mut p = 0usize;
+                while p < params_slice.len() {
+                    if matches!(params_slice[p].text, "(" | "{") {
+                        let end = skip_balanced_group(params_slice, p);
+                        push_explicit_binder_names(&params_slice[p..end], &mut param_names);
+                        p = end;
+                    } else if is_lean_ident_continue(
+                        params_slice[p].text.chars().next().unwrap_or(' '),
+                    ) {
+                        param_names.push(params_slice[p].text.to_string());
+                        p = p.saturating_add(1);
+                    } else {
+                        p = p.saturating_add(1);
+                    }
+                }
+                if param_names.iter().any(|p| p == rhs[0].text) {
+                    return true;
+                }
+            }
+        }
+    }
+    // `intro h; exact h` or `intro h; assumption` or `intro h exact h`
+    if slice.first().is_some_and(|t| t.text == "intro") && slice.len() >= 3 {
+        let param = slice[1].text;
+        let rest: Vec<&str> = slice[2..]
+            .iter()
+            .map(|t| t.text)
+            .filter(|&t| t != ";")
+            .collect();
+        if rest == ["exact", param] || rest == ["assumption"] {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns `true` if a witness declaration is a tautological / vacuous proof
+/// (e.g. `theorem w : statementProp → statementProp := id`,
+/// `example : P → P := fun h => h`, `theorem w (h : statementProp) : statementProp := h`,
+/// `theorem w : statementProp ↔ statementProp := Iff.rfl`,
+/// `theorem w : statementProp ∨ ¬ statementProp := Classical.em _`) (`SW-5`).
+fn is_tautological_witness_decl(decl: &[LexToken<'_>], tauts: &HashSet<String>) -> bool {
+    let Some(assign_pos) = find_top_level_any(decl, &[":=", "where"]) else {
+        return false;
+    };
+    let sig = &decl[..assign_pos];
+    let body = &decl[assign_pos.saturating_add(1)..];
+
+    if is_identity_proof_body(body) {
+        return true;
+    }
+
+    let sig_start = if sig.first().is_some_and(|t| t.text == "example") {
+        1
+    } else {
+        2
+    };
+    if sig_start < sig.len() {
+        if let Some(rel_colon) = find_top_level_any(&sig[sig_start..], &[":"]) {
+            let colon_pos = sig_start.saturating_add(rel_colon);
+            let binders = &sig[sig_start..colon_pos];
+            let ret_ty = &sig[colon_pos.saturating_add(1)..];
+
+            if is_tautology_lambda_tokens_with_tauts(ret_ty, tauts) {
+                return true;
+            }
+            // Check `(h : P) : P` (binder type matches return type)
+            let mut b = 0usize;
+            while b < binders.len() {
+                if matches!(binders[b].text, "(" | "{") {
+                    let end = skip_balanced_group(binders, b);
+                    let inner = &binders[b + 1..end.saturating_sub(1)];
+                    if let Some(bc) = find_top_level_any(inner, &[":"]) {
+                        if tokens_eq_stripped(&inner[bc.saturating_add(1)..], ret_ty) {
+                            return true;
+                        }
+                    }
+                    b = end;
+                } else {
+                    b = b.saturating_add(1);
+                }
+            }
+            // `def w : Prop := <tautology>`
+            let ret_stripped = strip_outer_parens(ret_ty);
+            if matches!(decl.first().map(|t| t.text), Some("def" | "abbrev"))
+                && ret_stripped.len() == 1
+                && ret_stripped[0].text == "Prop"
+                && is_tautology_lambda_tokens_with_tauts(body, tauts)
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_check4_triviality_probe(
+    tokens: &[LexToken<'_>],
+    tauts: &HashSet<String>,
+    stmt_idents: &HashSet<String>,
+) -> bool {
     const PROBE_TACTICS: &[&str] = &["simp", "simp_all", "dsimp", "norm_num", "aesop", "grind"];
+
+    let mut depth = 0usize;
     for (idx, tok) in tokens.iter().enumerate() {
-        if tok.text != "fail_if_success" {
+        match tok.text {
+            "(" | "{" | "[" => {
+                depth = depth.saturating_add(1);
+                continue;
+            }
+            ")" | "}" | "]" => {
+                depth = depth.saturating_sub(1);
+                continue;
+            }
+            _ => {}
+        }
+        if depth != 0
+            || !matches!(
+                tok.text,
+                "theorem" | "lemma" | "example" | "def" | "abbrev" | "instance"
+            )
+        {
             continue;
         }
-        let end = tokens.len().min(idx.saturating_add(32));
-        for probe_tok in &tokens[idx.saturating_add(1)..end] {
-            if is_decl_keyword(probe_tok.text) {
-                break;
+        let mut end = tokens.len().min(idx.saturating_add(MAX_DECL_SCAN_TOKENS));
+        let mut inner_depth = 0usize;
+        for (j, next_tok) in tokens[idx.saturating_add(1)..end].iter().enumerate() {
+            match next_tok.text {
+                "(" | "{" | "[" => inner_depth = inner_depth.saturating_add(1),
+                ")" | "}" | "]" => inner_depth = inner_depth.saturating_sub(1),
+                t if inner_depth == 0 && is_decl_boundary_keyword(t) => {
+                    end = idx.saturating_add(1).saturating_add(j);
+                    break;
+                }
+                _ => {}
             }
-            if PROBE_TACTICS
+        }
+        let decl = &tokens[idx..end];
+        let sig_links_nontaut_stmt = find_top_level_any(decl, &[":=", "where"]).is_some_and(|ap| {
+            let sig = &decl[..ap];
+            let sig_start = if sig.first().is_some_and(|t| t.text == "example") {
+                1
+            } else {
+                2
+            };
+            sig_start < sig.len()
+                && find_top_level_any(&sig[sig_start..], &[":"]).is_some_and(|rc| {
+                    let ret_ty = &sig[sig_start + rc + 1..];
+                    tokens_reference_statement(&sig[sig_start..], stmt_idents)
+                        && !is_tautology_lambda_tokens_with_tauts(ret_ty, tauts)
+                })
+        });
+
+        for (f_idx, dtok) in decl.iter().enumerate() {
+            if dtok.text != "fail_if_success" {
+                continue;
+            }
+            let probe_slice = if decl.get(f_idx + 1).is_some_and(|n| n.text == "(") {
+                let p_end = skip_balanced_group(decl, f_idx + 1);
+                &decl[f_idx + 1..p_end]
+            } else {
+                let cap = decl.len().min(f_idx.saturating_add(33));
+                let mut p_end = cap;
+                let mut p_depth = 0usize;
+                for (rel, pt) in decl[f_idx + 1..cap].iter().enumerate() {
+                    match pt.text {
+                        "(" | "{" | "[" => p_depth = p_depth.saturating_add(1),
+                        ")" | "}" | "]" => p_depth = p_depth.saturating_sub(1),
+                        ";" if p_depth == 0 => {
+                            p_end = f_idx + 1 + rel;
+                            break;
+                        }
+                        t if p_depth == 0 && is_decl_keyword(t) => {
+                            p_end = f_idx + 1 + rel;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                &decl[f_idx + 1..p_end]
+            };
+
+            let has_tactic = probe_slice
                 .iter()
-                .any(|t| token_tail_matches(probe_tok.text, t))
+                .any(|pt| PROBE_TACTICS.iter().any(|t| token_tail_matches(pt.text, t)));
+            if has_tactic
+                && (tokens_reference_statement(probe_slice, stmt_idents) || sig_links_nontaut_stmt)
             {
                 return true;
             }
@@ -1710,25 +2984,17 @@ fn decl_references_statement(decl: &[LexToken<'_>], stmt_idents: &HashSet<String
     let Some(body) = decl.get(body_start..) else {
         return false;
     };
-    body.iter().any(|t| {
-        t.text == "TargetStatement"
-            || t.text.starts_with("TargetStatement.")
-            || token_tail_matches(t.text, "statementProp")
-            || stmt_idents.contains(t.text)
-            || t.text
-                .rsplit('.')
-                .next()
-                .is_some_and(|tail| stmt_idents.contains(tail))
-    })
+    tokens_reference_statement(body, stmt_idents)
 }
 
 fn analyze_witness_declarations(
     tokens: &[LexToken<'_>],
     tauts: &HashSet<String>,
     stmt_idents: &HashSet<String>,
-) -> (bool, bool) {
+) -> (bool, bool, bool) {
     let mut has_any_concrete = false;
     let mut has_linked_concrete = false;
+    let mut saw_tautological_linked = false;
     let mut depth = 0usize;
 
     for (idx, tok) in tokens.iter().enumerate() {
@@ -1772,6 +3038,12 @@ fn analyze_witness_declarations(
         if is_probe_only {
             continue;
         }
+        if is_tautological_witness_decl(decl, tauts) {
+            if decl_references_statement(decl, stmt_idents) {
+                saw_tautological_linked = true;
+            }
+            continue;
+        }
         let is_nonvac_cert = decl
             .iter()
             .any(|t| token_tail_matches(t.text, "NonVacuityCert"));
@@ -1789,7 +3061,11 @@ fn analyze_witness_declarations(
             }
         }
     }
-    (has_any_concrete, has_linked_concrete)
+    (
+        has_any_concrete,
+        has_linked_concrete,
+        saw_tautological_linked,
+    )
 }
 
 fn check_source_basics(
@@ -1851,6 +3127,7 @@ fn audit_statement_part(statement_src: &str, findings: &mut Vec<SpecFinding>) ->
     }
     audit_forbidden_categories(statement_src, findings, "statement");
     let cleaned = strip_lean_comments(statement_src);
+    audit_spec_security_directives(statement_src, &cleaned, findings, "statement");
     let tokens = tokenize_with_lines(&cleaned);
     audit_analytic_top_trap(&tokens, findings);
     audit_bochner_integrals_by_decl(&cleaned, &tokens, findings);
@@ -1917,12 +3194,24 @@ fn audit_witness_part(
     }
     audit_forbidden_categories(witness_src, findings, "witness");
     let cleaned = strip_lean_comments(witness_src);
+    audit_spec_security_directives(witness_src, &cleaned, findings, "witness");
     let tokens = tokenize_with_lines(&cleaned);
     let tauts = collect_tautological_preds(&tokens);
     let has_boundary_cert = scan_witness_certs(&tokens, &tauts, findings);
 
-    let (has_any_concrete, has_linked_concrete) =
+    let (has_any_concrete, has_linked_concrete, saw_tautological_linked) =
         analyze_witness_declarations(&tokens, &tauts, stmt_idents);
+    if !has_linked_concrete && saw_tautological_linked {
+        push_finding(
+            findings,
+            SpecFinding {
+                severity: Severity::Error,
+                code: "tautological_witness".to_string(),
+                message: "witness declaration is a tautological implication (e.g. `statementProp → statementProp` with `id` / `fun h => h`) rather than a concrete witness".to_string(),
+                line: None,
+            },
+        );
+    }
     if !has_any_concrete {
         push_finding(
             findings,
@@ -1945,14 +3234,14 @@ fn audit_witness_part(
         );
     }
 
-    let has_check4_probe = has_check4_triviality_probe(&tokens);
+    let has_check4_probe = has_check4_triviality_probe(&tokens, &tauts, stmt_idents);
     if !has_check4_probe {
         push_finding(
             findings,
             SpecFinding {
                 severity: Severity::Warning,
                 code: "missing_check4_probe".to_string(),
-                message: "no Check #4 triviality probe (`fail_if_success` with `simp`/`norm_num`/`aesop`/`grind`) detected in witness".to_string(),
+                message: "no Check #4 triviality probe (`fail_if_success` with `simp`/`norm_num`/`aesop`/`grind` referencing `statementProp` or a statement identifier) detected in witness".to_string(),
                 line: None,
             },
         );
@@ -2728,7 +4017,7 @@ import TargetStatement
 def nonvac : NonVacuityCert statementProp := ⟨1, Nat.zero_lt_one⟩
 
 theorem check4_nontrivial : True := by
-  fail_if_success simp
+  fail_if_success (have _ : statementProp 1 := by simp)
   trivial
 "#;
         let report = audit_spec_wall(stmt, Some(witness));
@@ -2851,7 +4140,7 @@ def statementProp (u : ℝ → ℝ) (hu : MemLp u 2 volume) : Prop := ∫ x, u x
         let direct_gaming = r#"
 def w : NonVacuityCert statementProp := rfl
 def b : BoundaryFailureCert (fun _ => True) := trivial
-example : True := by fail_if_success simp
+example : True := by fail_if_success (have _ : statementProp := by simp); trivial
 "#;
         let r1 = audit_spec_wall(stmt, Some(direct_gaming));
         assert!(!r1.passed);
@@ -2867,7 +4156,7 @@ example : True := by fail_if_success simp
 def P := fun _ => True
 theorem w : NonVacuityCert statementProp := rfl
 theorem b : BoundaryFailureCert P := trivial
-example : True := by fail_if_success norm_num
+example : True := by fail_if_success (have _ : statementProp := by norm_num); trivial
 "#;
         let r2 = audit_spec_wall(stmt, Some(alias_gaming));
         assert!(!r2.passed);
@@ -2894,7 +4183,7 @@ theorem b : BoundaryFailureCert (fun x : ℕ => 0 < x) := trivial
         // 4. Probe-only witness file without concrete witness fails
         let probe_only = r#"
 example : True := by
-  fail_if_success aesop
+  fail_if_success (have _ : statementProp := by aesop)
   trivial
 "#;
         let r4 = audit_spec_wall(stmt, Some(probe_only));
@@ -3045,7 +4334,7 @@ def statementProp (n : ℕ) [NeZero n] (ν : ℝ) (u : ℝ → ℝ)
         let multi_binder_cert = r#"
 theorem w : NonVacuityCert statementProp := rfl
 theorem b : BoundaryFailureCert (fun (x : ℝ) (_ : 0 ≤ x) => True) := trivial
-example : True := by fail_if_success grind
+example : True := by fail_if_success (have _ : statementProp := by grind); trivial
 "#;
         let cert_rep = audit_spec_wall(
             "def statementProp : Prop := 1 = 1\n",
@@ -3271,7 +4560,7 @@ example : True := by fail_if_success simp; trivial
         let linked_by_stmt_ident = r#"
 import TargetStatement
 example : ∃ n : ℕ, MyDomainPred n := ⟨1, Nat.zero_lt_one⟩
-example : True := by fail_if_success simp; trivial
+example : True := by fail_if_success (have _ : statementProp := by simp); trivial
 "#;
         let rep_linked = audit_spec_wall(stmt, Some(linked_by_stmt_ident));
         assert!(
@@ -3802,5 +5091,440 @@ def statementProp : Prop := my_run_cmd_helper = 0
                 "P3-2: duplicate JSON keys must report comparator_invalid_json for {raw}, got {findings:?}"
             );
         }
+    }
+
+    #[test]
+    fn sw1_rejects_reduce_nat_reduce_bool_and_dangerous_set_option_directives() {
+        for bad_stmt in [
+            "def statementProp : Prop := Lean.ofReduceNat 0 0 rfl = True\n",
+            "def statementProp : Prop := _root_.ofReduceNat 0 0 rfl = True\n",
+            "def statementProp : Prop := Lean.reduceNat 0 = 0\n",
+            "def statementProp : Prop := _root_.reduceNat 0 = 0\n",
+            "def statementProp : Prop := Lean.reduceBool true = true\n",
+            "def statementProp : Prop := _root_.reduceBool true = true\n",
+            "set_option debug.skipKernelTC true\ndef statementProp : Prop := True\n",
+            "set_option debug.proofAsSorry true\ndef statementProp : Prop := True\n",
+            "set_option debug.byAsSorry true\ndef statementProp : Prop := True\n",
+            "set_option debug.anything false\ndef statementProp : Prop := True\n",
+            "set_option compiler.extract_closed false\ndef statementProp : Prop := True\n",
+            "set_option quotPrecheck false\ndef statementProp : Prop := True\n",
+            "set_option maxHeartbeats 0\ndef statementProp : Prop := True\n",
+            "set_option maxHeartbeats (0)\ndef statementProp : Prop := True\n",
+            "set_option maxHeartbeats 0x0\ndef statementProp : Prop := True\n",
+            "set_option synthInstance.maxHeartbeats 0\ndef statementProp : Prop := True\n",
+            "set_option maxRecDepth 0\ndef statementProp : Prop := True\n",
+            "set_option diagnostics true\ndef statementProp : Prop := True\n",
+            "set_option trace.Meta.Tactic.simp true\ndef statementProp : Prop := True\n",
+            "set_option elab.async false\ndef statementProp : Prop := True\n",
+            "set_option autoImplicit true\ndef statementProp : Prop := True\n",
+        ] {
+            let rep = audit_spec_wall(bad_stmt, None);
+            assert!(
+                !rep.passed && rep.findings.iter().any(|f| f.severity == Severity::Error),
+                "SW-1: audit_spec_wall MUST reject:\n{bad_stmt}\ngot: {:?}",
+                rep.findings
+            );
+        }
+
+        // Positive: safe allowlisted options MUST still pass cleanly
+        let safe_opts = r#"
+import Mathlib.Data.Nat.Basic
+set_option autoImplicit false
+set_option relaxedAutoImplicit false
+set_option pp.all true
+set_option linter.unusedVariables false
+set_option maxHeartbeats 400000
+set_option maxRecDepth 2048
+def statementProp : Prop := ∀ n : ℕ, n = n
+"#;
+        let ok_rep = audit_spec_wall(safe_opts, None);
+        assert!(
+            ok_rep.passed && ok_rep.findings.is_empty(),
+            "SW-1: safe set_option directives must pass cleanly, got {:?}",
+            ok_rep.findings
+        );
+    }
+
+    #[test]
+    fn sw2_rejects_reserved_namespaces_forbidden_imports_opens_and_dotted_attrs_in_spec_wall() {
+        let bad_specs = [
+            // Reserved namespaces & qualified declarations
+            "namespace Lean\ndef x := 1\nend Lean\ndef statementProp : Prop := True\n",
+            "namespace System\ndef x := 1\nend System\ndef statementProp : Prop := True\n",
+            "namespace SwarmVerifyTarget\ndef statementProp : Prop := True\nend SwarmVerifyTarget\n",
+            "def SwarmProofs.Generated.Fake.p : Prop := True\ndef statementProp : Prop := True\n",
+            // Forbidden imports (including Init.System.*, Std.Internal.UV.*, meta import, non-header import)
+            "import Lean\ndef statementProp : Prop := True\n",
+            "import Lean.Elab\ndef statementProp : Prop := True\n",
+            "import Lake\ndef statementProp : Prop := True\n",
+            "import System.IO\ndef statementProp : Prop := True\n",
+            "import Init.System\ndef statementProp : Prop := True\n",
+            "import Init.System.IO\ndef statementProp : Prop := True\n",
+            "import Std.Internal.UV\ndef statementProp : Prop := True\n",
+            "import Std.Internal.UV.TCP\ndef statementProp : Prop := True\n",
+            "meta import Mathlib.Data.Nat.Basic\ndef statementProp : Prop := True\n",
+            "def helper : Nat := 1\nimport Mathlib.Data.Nat.Basic\ndef statementProp : Prop := True\n",
+            // Disallowed open directives
+            "open Lean\ndef statementProp : Prop := True\n",
+            "open System\ndef statementProp : Prop := True\n",
+            "open IO\ndef statementProp : Prop := True\n",
+            "open Lake\ndef statementProp : Prop := True\n",
+            "open _root_.Lean\ndef statementProp : Prop := True\n",
+            // Dotted attributes & newly covered meta/parser attributes & notation commands
+            "@[simp, Lean.macro foo]\ndef x := 1\ndef statementProp : Prop := True\n",
+            "@[simp, Lean.Elab.cmd_parser]\ndef x := 1\ndef statementProp : Prop := True\n",
+            "@[simp, _root_.Lean.env_linter]\ndef x := 1\ndef statementProp : Prop := True\n",
+            "@[simp, Lean.seval]\ndef x := 1\ndef statementProp : Prop := True\n",
+            "@[simp, Lean.builtin_seval]\ndef x := 1\ndef statementProp : Prop := True\n",
+            "@[simp, Lean.cbv_eval]\ndef x := 1\ndef statementProp : Prop := True\n",
+            "@[simp, Lean.builtin_macro]\ndef x := 1\ndef statementProp : Prop := True\n",
+            "@[simp, Lean.builtin_app_unexpander]\ndef x := 1\ndef statementProp : Prop := True\n",
+            "@[simp, Lean.term_parser]\ndef x := 1\ndef statementProp : Prop := True\n",
+            "@[simp, Lean.tactic_parser]\ndef x := 1\ndef statementProp : Prop := True\n",
+            "notation \"statementProp\" => True\ndef statementProp : Prop := False\n",
+            "infixl:65 \" +++ \" => Nat.add\ndef statementProp : Prop := True\n",
+            "prefix:75 \"~~~\" => Not\ndef statementProp : Prop := True\n",
+            "postfix:75 \"!!!\" => id\ndef statementProp : Prop := True\n",
+        ];
+
+        for bad in bad_specs {
+            let rep = audit_spec_wall(bad, None);
+            assert!(
+                !rep.passed && rep.findings.iter().any(|f| f.severity == Severity::Error),
+                "SW-2: audit_spec_wall MUST reject statement:\n{bad}\ngot: {:?}",
+                rep.findings
+            );
+        }
+
+        // Witness-side reserved namespace / forbidden import / open Lean MUST also be rejected
+        let clean_stmt = "def statementProp : Prop := ∀ n : Nat, n = n\n";
+        for bad_wit in [
+            "import Init.System.IO\ndef w : NonVacuityCert statementProp := rfl\n",
+            "open Lean\ndef w : NonVacuityCert statementProp := rfl\n",
+            "namespace SwarmVerifyTarget\ndef w : NonVacuityCert statementProp := rfl\nend SwarmVerifyTarget\n",
+            "@[simp, Lean.macro foo]\ndef w : NonVacuityCert statementProp := rfl\n",
+        ] {
+            let rep = audit_spec_wall(clean_stmt, Some(bad_wit));
+            assert!(
+                !rep.passed && rep.findings.iter().any(|f| f.severity == Severity::Error),
+                "SW-2: audit_spec_wall MUST reject witness:\n{bad_wit}\ngot: {:?}",
+                rep.findings
+            );
+        }
+    }
+
+    #[test]
+    fn sw3_blocks_contdiff_and_bochner_semantic_bypasses() {
+        // 1. ContDiff C^ω bypass vectors
+        let contdiff_bypasses = [
+            // Shadowed Fake.ENat
+            "def statementProp (f : ℝ → ℝ) : Prop := ContDiff ℝ (⊤ : Fake.ENat) f\n",
+            "def statementProp (f : ℝ → ℝ) : Prop := ContDiff ℝ (⊤ : MyNs.WithTop Nat) f\n",
+            // User-defined ENat shadowing
+            "abbrev ENat := WithTop ℕ∞\ndef statementProp (f : ℝ → ℝ) : Prop := ContDiff ℝ (⊤ : ENat) f\n",
+            "def ENat := WithTop ℕ∞\ndef statementProp (f : ℝ → ℝ) : Prop := True\n",
+            // Definitional none / Option.none = ⊤ : WithTop ℕ∞ = C^ω
+            "def statementProp (f : ℝ → ℝ) : Prop := ContDiff ℝ none f\n",
+            "def statementProp (f : ℝ → ℝ) : Prop := ContDiff ℝ Option.none f\n",
+            "def statementProp (f : ℝ → ℝ) : Prop := ContDiff ℝ _root_.Option.none f\n",
+            "def statementProp (f : ℝ → ℝ) : Prop := ContDiffOn ℝ (none) f Set.univ\n",
+            // Wrapped / parenthesized ⊤ or ω inside expression
+            "def statementProp (f : ℝ → ℝ) : Prop := ContDiff ℝ (id ⊤) f\n",
+            "def statementProp (f : ℝ → ℝ) : Prop := ContDiff ℝ ((⊤ : WithTop ℕ∞)) f\n",
+            "def statementProp (f : ℝ → ℝ) : Prop := ContDiff ℝ (id ω) f\n",
+            "def statementProp (f : ℝ → ℝ) : Prop := ContDiff ℝ (id none) f\n",
+            // Single-step abbrev / def aliases of ContDiff
+            "abbrev Smooth := ContDiff ℝ\ndef statementProp (f : ℝ → ℝ) : Prop := Smooth ⊤ f\n",
+            "abbrev MyCD := ContDiff\ndef statementProp (f : ℝ → ℝ) : Prop := MyCD ℝ ⊤ f\n",
+            "def Smooth (n : WithTop ℕ∞) (f : ℝ → ℝ) : Prop := ContDiff ℝ n f\ndef statementProp (f : ℝ → ℝ) : Prop := Smooth ⊤ f\n",
+            "abbrev Smooth := fun n f => ContDiff ℝ n f\ndef statementProp (f : ℝ → ℝ) : Prop := Smooth ω f\n",
+        ];
+        for exploit in contdiff_bypasses {
+            let rep = audit_spec_wall(exploit, None);
+            assert!(
+                !rep.passed
+                    && rep.findings.iter().any(|f| {
+                        f.severity == Severity::Error
+                            && matches!(
+                                f.code.as_str(),
+                                "contdiff_analytic_top" | "shadowed_enat_type"
+                            )
+                    }),
+                "SW-3 ContDiff bypass MUST fail:\n{exploit}\ngot: {:?}",
+                rep.findings
+            );
+        }
+
+        // Positive ContDiff regressions: canonical `_root_.ENat`, `WithTop ℕ`, `WithTop Nat`,
+        // `WithTop _root_.Nat`, `(id (⊤ : ℕ∞))`, and smooth alias `Smooth ∞ f` MUST PASS!
+        for valid in [
+            "def statementProp (f : ℝ → ℝ) : Prop := ContDiff ℝ (⊤ : _root_.ENat) f\n",
+            "def statementProp (f : ℝ → ℝ) : Prop := ContDiff ℝ (⊤ : WithTop ℕ) f\n",
+            "def statementProp (f : ℝ → ℝ) : Prop := ContDiff ℝ (⊤ : WithTop Nat) f\n",
+            "def statementProp (f : ℝ → ℝ) : Prop := ContDiff ℝ (⊤ : WithTop _root_.Nat) f\n",
+            "def statementProp (f : ℝ → ℝ) : Prop := ContDiff ℝ (id (⊤ : ℕ∞)) f\n",
+            "abbrev Smooth := ContDiff ℝ\ndef statementProp (f : ℝ → ℝ) : Prop := Smooth ∞ f\n",
+        ] {
+            let rep = audit_spec_wall(valid, None);
+            assert!(
+                rep.passed && rep.findings.is_empty(),
+                "SW-3 valid ContDiff spec must pass:\n{valid}\ngot: {:?}",
+                rep.findings
+            );
+        }
+
+        // 2. Bochner `∫` / `intervalIntegral` bypass vectors
+        let bochner_bypasses = [
+            // Unguarded intervalIntegral / intervalIntegral.integral / ∫ x in a..b
+            "def statementProp (f : ℝ → ℝ) : Prop := intervalIntegral f 0 1 volume ≤ 1\n",
+            "def statementProp (f : ℝ → ℝ) : Prop := intervalIntegral.integral f 0 1 volume ≤ 1\n",
+            "def statementProp (f : ℝ → ℝ) (a b : ℝ) : Prop := ∫ x in a..b, f x ≤ 1\n",
+            // Attribute bleed from NEXT declaration `@[simp, deprecated Integrable]`
+            "def statementProp (f : ℝ → ℝ) : Prop := ∫ x, f x = 0\n@[simp, deprecated Integrable]\ndef helper : Prop := True\n",
+            // Attribute on SAME declaration `@[simp, deprecated Integrable]`
+            "@[simp, deprecated Integrable]\ndef statementProp (f : ℝ → ℝ) : Prop := ∫ x, f x = 0\n",
+            // Binder named `(Integrable : ...)` or `{Integrable : ...}`
+            "def statementProp (f : ℝ → ℝ) (Integrable : Nat) : Prop := ∫ x, f x = 0\n",
+            "def statementProp (f : ℝ → ℝ) {Integrable : Prop} : Prop := ∫ x, f x = 0\n",
+            "def statementProp (f : ℝ → ℝ) (x Integrable : Nat) : Prop := ∫ x, f x = 0\n",
+            // Negated integrability guard
+            "def statementProp (f : ℝ → ℝ) (h : ¬ Integrable f volume) : Prop := ∫ x, f x = 0\n",
+            "def statementProp (f : ℝ → ℝ) (h : ¬ MeasureTheory.Integrable f volume) : Prop := ∫ x, f x = 0\n",
+            "def statementProp (f : ℝ → ℝ) (h : Not (Integrable f volume)) : Prop := ∫ x, f x = 0\n",
+            "def statementProp (f : ℝ → ℝ) (h : Integrable f volume → False) : Prop := ∫ x, f x = 0\n",
+            // Locally defined/shadowed `def Integrable` / `abbrev Integrable`
+            "def Integrable (_ : ℝ → ℝ) (_ : Nat) : Prop := True\ndef statementProp (f : ℝ → ℝ) (h : Integrable f 0) : Prop := ∫ x, f x = 0\n",
+            "abbrev IntervalIntegrable (_ : ℝ → ℝ) : Prop := True\ndef statementProp (f : ℝ → ℝ) (h : IntervalIntegrable f) : Prop := intervalIntegral f 0 1 volume = 0\n",
+        ];
+        for exploit in bochner_bypasses {
+            let rep = audit_spec_wall(exploit, None);
+            assert!(
+                !rep.passed
+                    && rep.findings.iter().any(|f| {
+                        f.severity == Severity::Error
+                            && matches!(
+                                f.code.as_str(),
+                                "bochner_integral_without_guard" | "shadowed_integrability_guard"
+                            )
+                    }),
+                "SW-3 Bochner bypass MUST fail:\n{exploit}\ngot: {:?}",
+                rep.findings
+            );
+        }
+
+        // Positive Bochner regression: `open intervalIntegral` + guarded `intervalIntegral` passes!
+        let valid_interval = r#"
+import Mathlib.MeasureTheory.Integral.IntervalIntegral.Basic
+open intervalIntegral
+def statementProp (f : ℝ → ℝ) (hf : IntervalIntegrable f volume 0 1) : Prop :=
+  intervalIntegral f 0 1 volume ≤ 1
+"#;
+        let rep_interval = audit_spec_wall(valid_interval, None);
+        assert!(
+            rep_interval.passed && rep_interval.findings.is_empty(),
+            "SW-3 valid intervalIntegral spec must pass, got {:?}",
+            rep_interval.findings
+        );
+    }
+
+    #[test]
+    fn sw4_comparator_json_denies_unknown_fields_and_validates_distinct_modules() {
+        // 1. Unknown bypass keys MUST be rejected in both validate_comparator_json and audit_comparator_json_findings
+        for unknown_payload in [
+            r#"{"theorem_names":["t"],"definition_names":[],"permitted_axioms":["propext"],"skip_kernel":true}"#,
+            r#"{"theorem_names":["t"],"definition_names":[],"permitted_axioms":["propext"],"trust_compiler":true}"#,
+            r#"{"theorem_names":["t"],"definition_names":[],"permitted_axioms":["propext"],"allow_sorry":false}"#,
+            r#"{"theorem_names":["t"],"definition_names":[],"permitted_axioms":["propext"],"extra_flag":1}"#,
+        ] {
+            assert!(
+                validate_comparator_json(unknown_payload).is_err(),
+                "SW-4: unknown field must fail validate_comparator_json: {unknown_payload}"
+            );
+            let findings = audit_comparator_json_findings(unknown_payload);
+            assert!(
+                !findings.is_empty(),
+                "SW-4: unknown field must produce error finding: {unknown_payload}"
+            );
+        }
+
+        // 2. challenge_module == solution_module self-comparison bypass MUST be rejected
+        let same_mod = r#"{
+            "challenge_module": "Challenge",
+            "solution_module": "Challenge",
+            "theorem_names": ["swarm_verify_guard"],
+            "definition_names": [],
+            "permitted_axioms": ["propext"]
+        }"#;
+        assert!(matches!(
+            validate_comparator_json(same_mod),
+            Err(SpecWallError::InvalidEntry { ref field, .. }) if field == "solution_module"
+        ));
+        assert!(audit_comparator_json_findings(same_mod)
+            .iter()
+            .any(|f| f.code == "comparator_same_module"));
+
+        // 3. Malformed / empty / path-traversal / whitespace / half-specified module names MUST be rejected
+        for bad_mod in [
+            r#"{"challenge_module":"","solution_module":"Solution","theorem_names":["t"],"definition_names":[],"permitted_axioms":["propext"]}"#,
+            r#"{"challenge_module":"Challenge","solution_module":"","theorem_names":["t"],"definition_names":[],"permitted_axioms":["propext"]}"#,
+            r#"{"challenge_module":"../Evil","solution_module":"Solution","theorem_names":["t"],"definition_names":[],"permitted_axioms":["propext"]}"#,
+            r#"{"challenge_module":"Challenge","solution_module":"Foo Bar","theorem_names":["t"],"definition_names":[],"permitted_axioms":["propext"]}"#,
+            r#"{"challenge_module":"A..B","solution_module":"Solution","theorem_names":["t"],"definition_names":[],"permitted_axioms":["propext"]}"#,
+            r#"{"challenge_module":"123Bad","solution_module":"Solution","theorem_names":["t"],"definition_names":[],"permitted_axioms":["propext"]}"#,
+            r#"{"challenge_module":"Challenge","theorem_names":["t"],"definition_names":[],"permitted_axioms":["propext"]}"#,
+            r#"{"solution_module":"Solution","theorem_names":["t"],"definition_names":[],"permitted_axioms":["propext"]}"#,
+        ] {
+            assert!(
+                matches!(
+                    validate_comparator_json(bad_mod),
+                    Err(SpecWallError::InvalidEntry { .. })
+                ),
+                "SW-4: malformed/half-specified module must fail: {bad_mod}, got {:?}",
+                validate_comparator_json(bad_mod)
+            );
+            assert!(
+                !audit_comparator_json_findings(bad_mod).is_empty(),
+                "SW-4: malformed module must report finding: {bad_mod}"
+            );
+        }
+
+        // 4. Distinct valid dotted module names pass cleanly
+        let ok_dotted = r#"{
+            "challenge_module": "Swarm.Challenge_1",
+            "solution_module": "Swarm.Solution_1",
+            "theorem_names": ["swarm_verify_guard"],
+            "definition_names": [],
+            "permitted_axioms": ["propext", "Classical.choice", "Quot.sound"],
+            "enable_nanoda": true
+        }"#;
+        let audit = validate_comparator_json(ok_dotted).expect("distinct dotted modules must pass");
+        assert_eq!(audit.challenge_module.as_deref(), Some("Swarm.Challenge_1"));
+        assert_eq!(audit.solution_module.as_deref(), Some("Swarm.Solution_1"));
+        assert!(audit_comparator_json_findings(ok_dotted).is_empty());
+    }
+
+    #[test]
+    fn sw5_blocks_transitive_tautology_reflexive_le_implicit_cert_and_fake_probes() {
+        let stmt = r#"
+def MyDomainPred (n : ℕ) : Prop := 0 < n
+def statementProp : Prop := ∀ n, MyDomainPred n → n ≠ 0
+"#;
+
+        // 1. Transitive alias chain `def p1 := fun _ => True; def p2 := p1; def p3 := p2`
+        let transitive_wit = r#"
+def p1 := fun _ : ℕ => True
+def p2 := p1
+def p3 := fun x : ℕ => p2 x
+theorem w : NonVacuityCert statementProp := rfl
+theorem b : BoundaryFailureCert p3 := trivial
+example : True := by fail_if_success (have _ : statementProp := by simp); trivial
+"#;
+        let rep_trans = audit_spec_wall(stmt, Some(transitive_wit));
+        assert!(!rep_trans.passed);
+        assert!(
+            rep_trans
+                .findings
+                .iter()
+                .any(|f| f.severity == Severity::Error && f.code == "degenerate_boundary_cert"),
+            "SW-5: transitive alias p3 must fail: {:?}",
+            rep_trans.findings
+        );
+
+        // 2. Reflexive inequalities (`x ≤ x`, `x ≥ x`, `0 ≤ 0`) and trivial ground numeral facts (`0 ≤ 1`, `1 + 1 = 2`)
+        for triv in [
+            "(fun x : ℕ => x ≤ x)",
+            "(fun x : ℕ => x >= x)",
+            "(fun _ => 0 ≤ 0)",
+            "(fun _ => 0 ≤ 1)",
+            "(fun _ => 1 + 1 = 2)",
+            "(fun _ => 2 * 3 = 6)",
+            "(fun _ => 0 < 1)",
+            "(fun _ => ¬ (1 + 1 = 3))",
+        ] {
+            let wit = format!(
+                "theorem w : NonVacuityCert statementProp := rfl\n\
+                 theorem b : BoundaryFailureCert {triv} := trivial\n\
+                 example : True := by fail_if_success (have _ : statementProp := by simp); trivial\n"
+            );
+            let rep = audit_spec_wall(stmt, Some(&wit));
+            assert!(
+                !rep.passed
+                    && rep.findings.iter().any(|f| {
+                        f.severity == Severity::Error && f.code == "degenerate_boundary_cert"
+                    }),
+                "SW-5: trivial cert `{triv}` must fail, got {:?}",
+                rep.findings
+            );
+        }
+
+        // 3. Implicit `{...}` arg AND 5th+ positional arg on BoundaryFailureCert
+        for cert_bypass in [
+            "theorem b : BoundaryFailureCert {P := fun _ => True} := trivial",
+            "theorem b : BoundaryFailureCert {fun _ => True} := trivial",
+            "theorem b : BoundaryFailureCert a b c d (fun _ => True) := trivial",
+            "theorem b : BoundaryFailureCert (a := 1) (b := 2) (c := 3) (d := 4) (P := fun x : ℕ => x ≤ x) := trivial",
+        ] {
+            let wit = format!(
+                "theorem w : NonVacuityCert statementProp := rfl\n\
+                 {cert_bypass}\n\
+                 example : True := by fail_if_success (have _ : statementProp := by simp); trivial\n"
+            );
+            let rep = audit_spec_wall(stmt, Some(&wit));
+            assert!(
+                !rep.passed
+                    && rep.findings.iter().any(|f| {
+                        f.severity == Severity::Error && f.code == "degenerate_boundary_cert"
+                    }),
+                "SW-5: implicit/5th+ arg bypass `{cert_bypass}` must fail, got {:?}",
+                rep.findings
+            );
+        }
+
+        // 4. Tautological implication witness (`statementProp → statementProp := id`, `fun h => h`, `(h : statementProp) : statementProp := h`)
+        for taut_wit in [
+            "theorem fake : statementProp → statementProp := id\nexample : True := by fail_if_success (have _ : statementProp := by simp); trivial\n",
+            "example : statementProp → statementProp := fun h => h\nexample : True := by fail_if_success (have _ : statementProp := by simp); trivial\n",
+            "theorem fake (h : statementProp) : statementProp := h\nexample : True := by fail_if_success (have _ : statementProp := by simp); trivial\n",
+            "theorem fake : statementProp ↔ statementProp := Iff.rfl\nexample : True := by fail_if_success (have _ : statementProp := by simp); trivial\n",
+            "theorem fake : statementProp ∨ ¬ statementProp := Classical.em statementProp\nexample : True := by fail_if_success (have _ : statementProp := by simp); trivial\n",
+        ] {
+            let rep = audit_spec_wall(stmt, Some(taut_wit));
+            assert!(
+                !rep.passed
+                    && rep.findings.iter().any(|f| {
+                        f.severity == Severity::Error && f.code == "tautological_witness"
+                    }),
+                "SW-5: tautological witness must fail:\n{taut_wit}\ngot: {:?}",
+                rep.findings
+            );
+        }
+
+        // 5. Unrelated Check #4 probe (`example : (0 : Nat) = 0 := by fail_if_success (have : False := by simp); rfl`) MUST NOT satisfy `has_check4_probe`!
+        let fake_probe_wit = r#"
+import TargetStatement
+example : ∃ n : ℕ, MyDomainPred n := ⟨1, Nat.zero_lt_one⟩
+example : (0 : Nat) = 0 := by fail_if_success (have : False := by simp); rfl
+"#;
+        let rep_fake_probe = audit_spec_wall(stmt, Some(fake_probe_wit));
+        assert!(
+            !rep_fake_probe.has_check4_probe,
+            "SW-5: unrelated fail_if_success probe MUST NOT set has_check4_probe=true"
+        );
+        assert!(rep_fake_probe
+            .findings
+            .iter()
+            .any(|f| f.severity == Severity::Warning && f.code == "missing_check4_probe"));
+
+        // Sneaky tautological header + unrelated False probe MUST ALSO NOT satisfy `has_check4_probe`
+        let sneaky_probe_wit = r#"
+import TargetStatement
+example : ∃ n : ℕ, MyDomainPred n := ⟨1, Nat.zero_lt_one⟩
+example : statementProp → statementProp := by fail_if_success (have : False := by simp); exact id
+"#;
+        let rep_sneaky = audit_spec_wall(stmt, Some(sneaky_probe_wit));
+        assert!(
+            !rep_sneaky.has_check4_probe,
+            "SW-5: tautological header with unrelated False probe MUST NOT set has_check4_probe=true"
+        );
     }
 }

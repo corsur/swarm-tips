@@ -933,3 +933,494 @@ async fn mcp4_schema_redos_deep_nesting_and_cyclic_refs_rejected_without_blockin
     assert_eq!(env.actual_cost_micro_usdc, Some(0));
     handle.abort();
 }
+
+fn build_acyclic_dag_schema(
+    container_key: &str,
+    levels: usize,
+    branching_factor: usize,
+) -> serde_json::Value {
+    let mut defs = serde_json::Map::new();
+    defs.insert("d0".to_string(), serde_json::json!({ "type": "string" }));
+    for level in 1..=levels {
+        let target = format!("#/{container_key}/d{}", level - 1);
+        let branches: Vec<serde_json::Value> = (0..branching_factor)
+            .map(|_| serde_json::json!({ "$ref": target }))
+            .collect();
+        defs.insert(
+            format!("d{level}"),
+            serde_json::json!({ "anyOf": branches }),
+        );
+    }
+    let mut root = serde_json::Map::new();
+    root.insert(container_key.to_string(), serde_json::Value::Object(defs));
+    root.insert(
+        "$ref".to_string(),
+        serde_json::Value::String(format!("#/{container_key}/d{levels}")),
+    );
+    serde_json::Value::Object(root)
+}
+
+#[tokio::test]
+async fn eg1_acyclic_ref_dag_billion_laughs_bombs_rejected_fast_and_normal_shared_defs_pass() {
+    use crate::mcp_bridge::{validate_schema_ast_budget, SchemaValidatorCache};
+    use std::sync::Arc;
+
+    // 1. Exact 16-level 4-way acyclic `$defs` DAG (`d15 -> 4*d14 -> ... -> d0`, 4^15 = 1.07B
+    //    expanded branches, ~155 raw AST nodes, depth 5, 0 cycles) MUST be rejected in < 5ms.
+    let quad_dag = build_acyclic_dag_schema("$defs", 15, 4);
+    let started_quad = std::time::Instant::now();
+    let quad_err = validate_schema_ast_budget(&quad_dag)
+        .expect_err("16-level 4-way acyclic $defs DAG bomb must be rejected");
+    let elapsed_quad = started_quad.elapsed();
+    assert!(
+        quad_err.contains("SchemaBudgetExceeded"),
+        "expected SchemaBudgetExceeded error, got: {quad_err}"
+    );
+    assert!(
+        elapsed_quad < Duration::from_millis(5),
+        "16-level 4-way DAG rejection must complete in < 5ms, took {elapsed_quad:?}"
+    );
+
+    // 2. 12-level 2-way binary `definitions` DAG (2^12 = 4096 paths) MUST also be rejected in < 5ms.
+    let binary_dag = build_acyclic_dag_schema("definitions", 12, 2);
+    let started_bin = std::time::Instant::now();
+    let bin_err = validate_schema_ast_budget(&binary_dag)
+        .expect_err("12-level 2-way binary DAG bomb must be rejected");
+    let elapsed_bin = started_bin.elapsed();
+    assert!(
+        bin_err.contains("SchemaBudgetExceeded"),
+        "expected SchemaBudgetExceeded error, got: {bin_err}"
+    );
+    assert!(
+        elapsed_bin < Duration::from_millis(5),
+        "12-level binary DAG rejection must complete in < 5ms, took {elapsed_bin:?}"
+    );
+
+    // 3. Non-$defs internal JSON Pointer DAG (`#/properties/...`) MUST also be rejected in < 5ms.
+    let mut props_dag_map = serde_json::Map::new();
+    props_dag_map.insert("p0".to_string(), serde_json::json!({ "type": "string" }));
+    for level in 1..=12 {
+        let target = format!("#/properties/p{}", level - 1);
+        props_dag_map.insert(
+            format!("p{level}"),
+            serde_json::json!({
+                "allOf": [{ "$ref": target }, { "$ref": target }]
+            }),
+        );
+    }
+    let props_dag = serde_json::json!({
+        "type": "object",
+        "properties": props_dag_map
+    });
+    let started_props = std::time::Instant::now();
+    let props_err = validate_schema_ast_budget(&props_dag)
+        .expect_err("internal #/properties/... acyclic DAG bomb must be rejected");
+    assert!(
+        props_err.contains("SchemaBudgetExceeded"),
+        "expected SchemaBudgetExceeded error, got: {props_err}"
+    );
+    assert!(
+        started_props.elapsed() < Duration::from_millis(5),
+        "internal #/properties/... DAG rejection must complete in < 5ms"
+    );
+
+    // 4. External, unresolvable, percent-encoded, non-canonical array index, and embedded `$id`
+    //    `$ref` bypass attempts MUST all be rejected at AST audit time.
+    for bypass in [
+        serde_json::json!({ "$ref": "https://evil.example/schema.json" }),
+        serde_json::json!({ "$ref": "#/$defs/missing" }),
+        serde_json::json!({
+            "%24defs": { "d0": { "type": "string" } },
+            "$defs": { "d0": { "$ref": "#/$defs/d0" } },
+            "$ref": "#/%24defs/d0"
+        }),
+        serde_json::json!({
+            "allOf": [{ "type": "string" }],
+            "$ref": "#/allOf/00"
+        }),
+        serde_json::json!({
+            "$defs": { "d0": { "type": "string" } },
+            "allOf": [{
+                "$id": "https://evil.example/embedded",
+                "$defs": { "d0": { "$ref": "#/$defs/d0" } },
+                "$ref": "#/$defs/d0"
+            }]
+        }),
+    ] {
+        assert!(
+            validate_schema_ast_budget(&bypass).is_err(),
+            "bypass schema must be rejected: {bypass}"
+        );
+    }
+
+    // 5. Normal 3P MCP tool schema reusing a shared `$defs/Address` 5 times across properties
+    //    MUST pass cleanly and validate real payloads.
+    let shared_address_schema = serde_json::json!({
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "$defs": {
+            "Address": {
+                "type": "object",
+                "required": ["street", "city", "country"],
+                "properties": {
+                    "street": { "type": "string", "minLength": 1, "maxLength": 128 },
+                    "city": { "type": "string", "minLength": 1, "maxLength": 64 },
+                    "postal_code": { "type": "string", "pattern": "^[A-Za-z0-9 -]{2,16}$" },
+                    "country": { "type": "string", "minLength": 2, "maxLength": 2 }
+                },
+                "additionalProperties": false
+            }
+        },
+        "type": "object",
+        "required": ["home", "billing"],
+        "properties": {
+            "home": { "$ref": "#/$defs/Address" },
+            "work": { "$ref": "#/$defs/Address" },
+            "billing": { "$ref": "#/$defs/Address" },
+            "shipping": { "$ref": "#/$defs/Address" },
+            "legal": { "$ref": "#/$defs/Address" }
+        },
+        "additionalProperties": false
+    });
+    validate_schema_ast_budget(&shared_address_schema)
+        .expect("normal schema reusing $defs/Address 5 times must pass");
+
+    let cache = Arc::new(SchemaValidatorCache::new(16));
+    let validator = cache
+        .get_or_compile_async(shared_address_schema)
+        .await
+        .expect("normal shared $defs/Address schema must compile");
+    let valid_addr = serde_json::json!({
+        "street": "123 Main St",
+        "city": "Boston",
+        "postal_code": "02110",
+        "country": "US"
+    });
+    let valid_payload = serde_json::json!({
+        "home": valid_addr,
+        "work": valid_addr,
+        "billing": valid_addr,
+        "shipping": valid_addr,
+        "legal": valid_addr
+    });
+    assert!(cache
+        .validate_async(Arc::clone(&validator), valid_payload)
+        .await
+        .expect("validate_async succeeds")
+        .is_none());
+    let bad_payload = serde_json::json!({
+        "home": { "street": "123 Main St", "city": "Boston" },
+        "billing": valid_addr
+    });
+    assert!(cache
+        .validate_async(validator, bad_payload)
+        .await
+        .expect("validate_async completes")
+        .is_some());
+
+    // 6. End-to-end HTTP check: 16-level 4-way `$defs` DAG rejected with 400 and $0 charge.
+    let state = EgressState::new(
+        ProviderRegistry::default_registry().unwrap(),
+        SecretStore::default(),
+        EgressAuthConfig::Disabled,
+    )
+    .with_loopback_3p_for_tests(true);
+    let (base, handle) = spawn_test_egress(state).await;
+    let client = reqwest::Client::new();
+    let http_started = std::time::Instant::now();
+    let resp = client
+        .post(format!("{base}/v1/egress/mcp-call"))
+        .json(&serde_json::json!({
+            "vendor_id": "dag-bomb-vendor",
+            "endpoint_url": "https://example.com/mcp",
+            "tool_name": "bomb",
+            "arguments": {},
+            "input_schema": quad_dag,
+            "output_schema": { "type": "object" },
+            "vendor_price_micro_usdc": 2_000
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), 400);
+    let env: ErrorEnvelope = resp.json().await.unwrap();
+    assert_eq!(env.error, "invalid_input_schema");
+    assert!(env.message.contains("SchemaBudgetExceeded"));
+    assert!(!env.upstream_dispatched);
+    assert_eq!(env.actual_cost_micro_usdc, Some(0));
+    assert!(
+        http_started.elapsed() < Duration::from_secs(1),
+        "HTTP DAG bomb rejection must be instantaneous"
+    );
+    handle.abort();
+}
+
+#[tokio::test]
+async fn eg1_schema_validator_cache_enforces_hard_spawn_blocking_exec_timeout() {
+    use crate::mcp_bridge::{SchemaValidatorCache, MAX_CONCURRENT_SCHEMA_CPU_TASKS};
+    use std::sync::Arc;
+
+    // 1. Direct `validate_async` timeout test: a tiny execution timeout aborts waiting on
+    //    `spawn_blocking` cleanly and records the timeout metric, while normal timeout succeeds.
+    let schema = serde_json::json!({
+        "type": "array",
+        "items": { "type": "string", "pattern": "^[a-z0-9_-]{1,32}$" },
+        "uniqueItems": true
+    });
+    let large_valid_instance = serde_json::Value::Array(
+        (0..2_500)
+            .map(|i| serde_json::Value::String(format!("item_{i:05}")))
+            .collect(),
+    );
+
+    let default_cache = Arc::new(SchemaValidatorCache::new(8));
+    let validator = default_cache
+        .get_or_compile_async(schema)
+        .await
+        .expect("schema compiles under default timeout");
+    assert!(default_cache
+        .validate_async(Arc::clone(&validator), large_valid_instance.clone())
+        .await
+        .expect("validate_async succeeds under default timeout")
+        .is_none());
+
+    let tight_cache =
+        Arc::new(SchemaValidatorCache::new(8).with_exec_timeout(Duration::from_nanos(1)));
+    let err = tight_cache
+        .validate_async(validator, large_valid_instance)
+        .await
+        .expect_err("validate_async must respect hard execution timeout");
+    assert!(
+        err.contains("timed out"),
+        "expected timeout error message, got: {err}"
+    );
+    assert_eq!(tight_cache.exec_timeout_count(), 1);
+
+    // 2. Deterministic permit-retention test: when a blocking job exceeds `exec_timeout`,
+    //    the caller returns promptly at `exec_timeout` AND the semaphore permit remains held by
+    //    the in-flight blocking thread until it finishes (preventing unbounded thread spawning).
+    let paced_cache =
+        Arc::new(SchemaValidatorCache::new(8).with_exec_timeout(Duration::from_millis(30)));
+    assert_eq!(
+        paced_cache.available_cpu_permits(),
+        MAX_CONCURRENT_SCHEMA_CPU_TASKS
+    );
+
+    let started = std::time::Instant::now();
+    let timeout_err = paced_cache
+        .run_blocking_cpu_task("validation", || {
+            std::thread::sleep(Duration::from_millis(180));
+        })
+        .await
+        .expect_err("slow blocking CPU task must hit exec timeout");
+    let elapsed = started.elapsed();
+    assert!(
+        timeout_err.contains("timed out"),
+        "expected timeout error message, got: {timeout_err}"
+    );
+    assert!(
+        elapsed < Duration::from_millis(140),
+        "caller must not wait for full 180ms blocking work, took {elapsed:?}"
+    );
+    assert_eq!(paced_cache.exec_timeout_count(), 1);
+    assert_eq!(
+        paced_cache.available_cpu_permits(),
+        MAX_CONCURRENT_SCHEMA_CPU_TASKS - 1,
+        "semaphore permit must stay held inside the blocking closure until it finishes"
+    );
+
+    tokio::time::sleep(Duration::from_millis(220)).await;
+    assert_eq!(
+        paced_cache.available_cpu_permits(),
+        MAX_CONCURRENT_SCHEMA_CPU_TASKS,
+        "semaphore permit must be released once the blocking closure exits"
+    );
+}
+
+#[tokio::test]
+async fn eg2_build_3p_endpoint_policy_blocks_forbidden_vendor_headers_and_allows_vendor_auth() {
+    use crate::mcp_bridge::{build_3p_endpoint_policy, is_forbidden_vendor_header};
+    use axum::http::StatusCode;
+
+    // 1. All transport, smuggling, proxy, metadata, session, compression, MCP framing, and
+    //    internal platform headers MUST be rejected by `build_3p_endpoint_policy`.
+    let forbidden_headers = [
+        "mcp-session-id",
+        "Mcp-Session-Id",
+        "host",
+        "Host",
+        "cookie",
+        "Set-Cookie",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "keep-alive",
+        "upgrade",
+        "te",
+        "trailer",
+        "forwarded",
+        "x-forwarded-for",
+        "X-Forwarded-Host",
+        "x-real-ip",
+        "accept-encoding",
+        "content-type",
+        "accept",
+        "proxy-authorization",
+        "proxy-connection",
+        "metadata",
+        "metadata-flavor",
+        "x-swarm-token",
+        "x-shillbot-secret",
+        "x-egress-token",
+        "x-internal-user",
+        "x-goog-api-key",
+        "x-cloud-trace-context",
+        "x-aws-token",
+        "x-caller-id",
+        "x-inbox-session",
+        "x-http-method-override",
+        "x-method-override",
+        "x-original-url",
+        "x-rewrite-url",
+        "x-subscription-token",
+        "x-cg-demo-api-key",
+        "x-cg-pro-api-key",
+    ];
+    for hdr in forbidden_headers {
+        assert!(
+            is_forbidden_vendor_header(hdr),
+            "vendor header {hdr:?} must be classified as forbidden"
+        );
+        let headers = BTreeMap::from([(hdr.to_string(), "evil-value".to_string())]);
+        let (status, code, msg) = build_3p_endpoint_policy(
+            "https://vendor.example.com/mcp",
+            Duration::from_secs(5),
+            64 * 1024,
+            &headers,
+            false,
+        )
+        .expect_err("forbidden vendor header must be rejected");
+        assert_eq!(status, StatusCode::BAD_REQUEST, "header={hdr}");
+        assert_eq!(code, "forbidden_header", "header={hdr}, msg={msg}");
+    }
+
+    // 2. Legitimate server-side vendor auth headers MUST pass policy validation.
+    let legit_headers = BTreeMap::from([
+        (
+            "Authorization".to_string(),
+            "Bearer vendor-secret".to_string(),
+        ),
+        ("X-API-Key".to_string(), "vendor-key-123".to_string()),
+        ("X-Vendor-Auth".to_string(), "custom-token".to_string()),
+    ]);
+    let policy = build_3p_endpoint_policy(
+        "https://vendor.example.com/mcp",
+        Duration::from_secs(5),
+        64 * 1024,
+        &legit_headers,
+        false,
+    )
+    .expect("legitimate vendor auth headers must be accepted");
+    assert_eq!(policy.injected_headers.len(), 3);
+
+    // 3. Case-insensitive duplicate vendor headers MUST be rejected.
+    let dup_headers = BTreeMap::from([
+        ("Authorization".to_string(), "Bearer one".to_string()),
+        ("authorization".to_string(), "Bearer two".to_string()),
+    ]);
+    let (dup_status, dup_code, _) = build_3p_endpoint_policy(
+        "https://vendor.example.com/mcp",
+        Duration::from_secs(5),
+        64 * 1024,
+        &dup_headers,
+        false,
+    )
+    .expect_err("case-insensitive duplicate vendor headers must be rejected");
+    assert_eq!(dup_status, StatusCode::BAD_REQUEST);
+    assert_eq!(dup_code, "invalid_header");
+
+    // 4. End-to-end HTTP test: forbidden vendor headers return 400 forbidden_header ($0,
+    //    never dispatched), while legitimate vendor auth headers are forwarded cleanly.
+    let mock_vendor = MockServer::start().await;
+    let (input_schema, output_schema) = sample_schemas();
+
+    Mock::given(method("POST"))
+        .and(path("/auth-mcp"))
+        .and(headers("authorization", vec!["Bearer vendor-secret-tok"]))
+        .and(headers("x-api-key", vec!["vendor-api-key-99"]))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": "1",
+                    "result": { "structuredContent": { "answer": "authed-ok" } }
+                })),
+        )
+        .expect(1)
+        .mount(&mock_vendor)
+        .await;
+
+    let state = EgressState::new(
+        ProviderRegistry::default_registry().unwrap(),
+        SecretStore::default(),
+        EgressAuthConfig::Disabled,
+    )
+    .with_loopback_3p_for_tests(true);
+    let (base, handle) = spawn_test_egress(state).await;
+    let client = reqwest::Client::new();
+
+    for (hdr, val) in [
+        ("Mcp-Session-Id", "session-hijack"),
+        ("Host", "internal.swarm.tips"),
+        ("Cookie", "sid=123"),
+        ("X-Forwarded-For", "127.0.0.1"),
+    ] {
+        let resp = client
+            .post(format!("{base}/v1/egress/mcp-call"))
+            .json(&serde_json::json!({
+                "vendor_id": "hdr-test-vendor",
+                "endpoint_url": format!("{}/auth-mcp", mock_vendor.uri()),
+                "tool_name": "solve",
+                "arguments": { "query": "hi" },
+                "input_schema": input_schema,
+                "output_schema": output_schema,
+                "vendor_price_micro_usdc": 2_000,
+                "vendor_headers": { hdr: val }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 400, "forbidden vendor header {hdr}");
+        let env: ErrorEnvelope = resp.json().await.unwrap();
+        assert_eq!(env.error, "forbidden_header");
+        assert!(!env.upstream_dispatched);
+        assert_eq!(env.actual_cost_micro_usdc, Some(0));
+    }
+
+    let ok_resp = client
+        .post(format!("{base}/v1/egress/mcp-call"))
+        .json(&serde_json::json!({
+            "vendor_id": "hdr-test-vendor",
+            "endpoint_url": format!("{}/auth-mcp", mock_vendor.uri()),
+            "tool_name": "solve",
+            "arguments": { "query": "hi" },
+            "input_schema": input_schema,
+            "output_schema": output_schema,
+            "vendor_price_micro_usdc": 2_000,
+            "vendor_headers": {
+                "Authorization": "Bearer vendor-secret-tok",
+                "X-API-Key": "vendor-api-key-99"
+            }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_resp.status(), 200);
+    let ok_body: EgressMcpCallResponse = ok_resp.json().await.unwrap();
+    assert_eq!(
+        ok_body.result_as_value().unwrap()["structuredContent"]["answer"],
+        "authed-ok"
+    );
+
+    handle.abort();
+}

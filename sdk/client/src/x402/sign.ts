@@ -32,6 +32,7 @@ import {
   encodeX402PaymentSignature,
   getRequirementAmountMicroUsdc,
   isX402EvmNetwork,
+  isX402SolanaNetwork,
   normalizeX402Network,
   parsePaymentRequiredHeader,
   selectX402Requirement,
@@ -69,6 +70,12 @@ export interface SignX402PaymentOptions {
   maxAmountMicroUsdc?: bigint;
   /** Optional network preference (`"base"`, `"solana"`, `"base-sepolia"`, `"solana-devnet"`, or CAIP-2). */
   network?: string;
+  /**
+   * Explicitly opt in to ambiguous wildcard cluster aliases (`"svm"`, `"evm"`) or
+   * omitted `network` when `accepts[]` mixes Mainnet and Testnet on an unbound signer.
+   * Defaults to `false` (fail closed to prevent Testnet->Mainnet cross-signing).
+   */
+  allowWildcardCluster?: boolean;
   /** Optional explicit Solana RPC URL (used only for Solana `getLatestBlockhash` if `recentBlockhash` is omitted). */
   solanaRpcUrl?: string;
   /** Optional pre-fetched Solana recent blockhash (skips RPC fetch when provided). */
@@ -250,7 +257,18 @@ async function signBaseEip3009Payment(
   const timeoutSecs =
     requirement.maxTimeoutSeconds !== undefined
       ? Math.floor(requirement.maxTimeoutSeconds)
-      : DEFAULT_MAX_TIMEOUT_SECS;
+      : Math.min(DEFAULT_MAX_TIMEOUT_SECS, maxTimeoutCap);
+  if (
+    !Number.isSafeInteger(timeoutSecs) ||
+    timeoutSecs < 1 ||
+    timeoutSecs > maxTimeoutCap
+  ) {
+    throw new SwarmClientError({
+      code: "INVALID_RESPONSE",
+      operation,
+      message: `x402 requirement timeout (${String(timeoutSecs)}s) must be between 1s and maxTimeoutSecondsCap (${maxTimeoutCap}s)`,
+    });
+  }
   const validAfterNum =
     opts.validAfter ?? Math.max(0, nowSecs - DEFAULT_EIP3009_CLOCK_SKEW_SECS);
   const validBeforeNum = opts.validBefore ?? nowSecs + timeoutSecs;
@@ -551,21 +569,98 @@ export async function signX402Payment(
       ? parsePaymentRequiredHeader(options.paymentRequired, operation)
       : options.paymentRequired;
 
-  const preferredNetwork =
-    options.network ??
-    (options.signer.chain === "evm"
-      ? options.signer.chainId !== undefined
-        ? normalizeX402Network(String(options.signer.chainId))
-        : X402_NETWORK_BASE_MAINNET
-      : X402_NETWORK_SOLANA_MAINNET);
+  const trimmedNetwork = options.network?.trim();
+  const explicitNetwork =
+    trimmedNetwork && trimmedNetwork.length > 0 ? trimmedNetwork : undefined;
+  const rawNetworkLower = explicitNetwork?.toLowerCase();
+  const isWildcardNetwork = rawNetworkLower === "svm" || rawNetworkLower === "evm";
+
+  if (isWildcardNetwork && !options.allowWildcardCluster) {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation,
+      message: `Ambiguous wildcard x402 network "${explicitNetwork}" is rejected in signX402Payment to prevent Testnet->Mainnet cross-signing. Pass an explicit CAIP-2 network ("${X402_NETWORK_BASE_MAINNET}", "${X402_NETWORK_BASE_SEPOLIA}", "${X402_NETWORK_SOLANA_MAINNET}", "${X402_NETWORK_SOLANA_DEVNET}") or canonical cluster alias ("base", "base-sepolia", "solana", "solana-devnet"), or explicitly opt in with allowWildcardCluster: true.`,
+    });
+  }
+
+  const signerEvmCanonical =
+    options.signer.chain === "evm" && options.signer.chainId !== undefined
+      ? normalizeX402Network(String(options.signer.chainId))
+      : undefined;
+
+  // When network is omitted on a signer without a bound chainId (Solana signer or
+  // chainId-less EVM signer), never silently pick between mixed Mainnet and Testnet
+  // entries in accepts[] unless allowWildcardCluster is explicitly enabled.
+  if (
+    explicitNetwork === undefined &&
+    signerEvmCanonical === undefined &&
+    !options.allowWildcardCluster
+  ) {
+    const familyAccepts = decoded.accepts.filter(
+      (r) =>
+        r.scheme === "exact" &&
+        (options.signer.chain === "evm"
+          ? isX402EvmNetwork(r.network)
+          : isX402SolanaNetwork(r.network)),
+    );
+    const distinctFamilyNetworks = new Set(
+      familyAccepts.map((r) => normalizeX402Network(r.network)),
+    );
+    if (distinctFamilyNetworks.size > 1) {
+      const offered = Array.from(distinctFamilyNetworks).join(", ");
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation,
+        message: `Ambiguous x402 PAYMENT-REQUIRED challenge offers multiple ${options.signer.chain} networks (${offered}) without an explicit network or signer chainId. Pass an explicit CAIP-2 network ("${X402_NETWORK_BASE_MAINNET}", "${X402_NETWORK_BASE_SEPOLIA}", "${X402_NETWORK_SOLANA_MAINNET}", "${X402_NETWORK_SOLANA_DEVNET}") or canonical cluster alias ("base", "base-sepolia", "solana", "solana-devnet").`,
+      });
+    }
+  }
+
+  let preferredNetwork: string;
+  if (rawNetworkLower === "evm" && signerEvmCanonical !== undefined) {
+    // Even with allowWildcardCluster: true, never select an EVM network disagreeing with signer.chainId.
+    const hasExactSignerMatch = decoded.accepts.some(
+      (r) =>
+        r.scheme === "exact" &&
+        normalizeX402Network(r.network) === signerEvmCanonical,
+    );
+    const hasOtherEvmOffer = decoded.accepts.some(
+      (r) => r.scheme === "exact" && isX402EvmNetwork(r.network),
+    );
+    if (!hasExactSignerMatch && hasOtherEvmOffer) {
+      throw new SwarmClientError({
+        code: "TRANSACTION_MISMATCH",
+        operation,
+        message: `EVM signer chain ${signerEvmCanonical} has no matching x402 requirement in accepts[]`,
+      });
+    }
+    preferredNetwork = signerEvmCanonical;
+  } else {
+    preferredNetwork =
+      explicitNetwork ??
+      (options.signer.chain === "evm"
+        ? signerEvmCanonical ?? X402_NETWORK_BASE_MAINNET
+        : X402_NETWORK_SOLANA_MAINNET);
+  }
 
   const requirement = selectX402Requirement(
     decoded,
-    { network: preferredNetwork, scheme: "exact" },
+    {
+      network: preferredNetwork,
+      scheme: "exact",
+      allowAmbiguousNetwork: Boolean(options.allowWildcardCluster),
+    },
     operation,
   );
 
   const amountMicroUsdc = getRequirementAmountMicroUsdc(requirement, operation);
+  if (amountMicroUsdc <= 0n) {
+    throw new SwarmClientError({
+      code: "INVALID_RESPONSE",
+      operation,
+      message: `Refusing to sign x402 payment for non-positive amount (${amountMicroUsdc} micro-USDC)`,
+    });
+  }
   if (amountMicroUsdc > cap) {
     const reqUsdc = (Number(amountMicroUsdc) / 1_000_000).toFixed(6);
     const capUsdc = (Number(cap) / 1_000_000).toFixed(6);

@@ -350,6 +350,16 @@ const MAX_EXTERNAL_REQ_BODY_BYTES: usize = 65_536;
 const EXTERNAL_EGRESS_WV_PER_MIN: usize = 60;
 const EXTERNAL_EGRESS_WV_IP_PER_MIN: usize = 180;
 const EXTERNAL_EGRESS_REP_PER_MIN: usize = 60;
+/// Pre-lookup rate limits enforced BEFORE durable Firestore `lookup_settled_replay` and
+/// `shillbot-api` `get_mcp_vendor` calls on `/v1/code/mcp-call` and `/v1/code/external-fetch` (`GW-1`).
+/// - `$0 SessionVerified` callers: `60/min/wallet` and `120/min` per `/24` subnet (caps Sybil probing).
+/// - `WalletVerified` / `Reputable` callers: `90/min/wallet` and `240/min` per `/24` subnet
+///   (headroom above `EXTERNAL_EGRESS_WV_PER_MIN = 60` / `EXTERNAL_EGRESS_WV_IP_PER_MIN = 180`
+///   so legitimate `$0` idempotent replays never trip pre-lookup under full paid throughput).
+pub(crate) const EGRESS_PRELOOKUP_SESSION_WALLET_PER_MIN: usize = 60;
+pub(crate) const EGRESS_PRELOOKUP_SESSION_IP24_PER_MIN: usize = 120;
+pub(crate) const EGRESS_PRELOOKUP_WALLET_PER_MIN: usize = 90;
+pub(crate) const EGRESS_PRELOOKUP_IP24_PER_MIN: usize = 240;
 
 // ---------------------------------------------------------------------------
 // Single-Source `CODE_MODE_TIER_QUOTAS`
@@ -993,6 +1003,10 @@ pub struct CodeModeRateLimiters {
     egress_wallet_verified: RateLimiter,
     egress_wallet_verified_ip: RateLimiter,
     egress_reputable: RateLimiter,
+    egress_prelookup_session_wallet: RateLimiter,
+    egress_prelookup_session_ip24: RateLimiter,
+    egress_prelookup_wallet: RateLimiter,
+    egress_prelookup_ip24: RateLimiter,
     egress_balance_probe_ip: RateLimiter,
     free_preview_ip24: RateLimiter,
     compute_metering_enabled: bool,
@@ -1201,6 +1215,16 @@ impl CodeModeRateLimiters {
             egress_wallet_verified: RateLimiter::new(EXTERNAL_EGRESS_WV_PER_MIN, window),
             egress_wallet_verified_ip: RateLimiter::new(EXTERNAL_EGRESS_WV_IP_PER_MIN, window),
             egress_reputable: RateLimiter::new(EXTERNAL_EGRESS_REP_PER_MIN, window),
+            egress_prelookup_session_wallet: RateLimiter::new(
+                EGRESS_PRELOOKUP_SESSION_WALLET_PER_MIN,
+                window,
+            ),
+            egress_prelookup_session_ip24: RateLimiter::new(
+                EGRESS_PRELOOKUP_SESSION_IP24_PER_MIN,
+                window,
+            ),
+            egress_prelookup_wallet: RateLimiter::new(EGRESS_PRELOOKUP_WALLET_PER_MIN, window),
+            egress_prelookup_ip24: RateLimiter::new(EGRESS_PRELOOKUP_IP24_PER_MIN, window),
             egress_balance_probe_ip: RateLimiter::new(30, window),
             free_preview_ip24: RateLimiter::new(
                 FREE_PREVIEW_DAILY_RUNS_PER_IP24,
@@ -1749,6 +1773,105 @@ impl CodeModeRateLimiters {
                 Ok(())
             }
         }
+    }
+
+    /// Pre-lookup per-wallet and per-`/24` IP-subnet rate limit enforced BEFORE durable
+    /// Firestore `lookup_settled_replay` and `shillbot-api` `get_mcp_vendor` calls on
+    /// `/v1/code/mcp-call` and `/v1/code/external-fetch` (`GW-1`).
+    /// - `SessionVerified` (`$0`): `60/min/wallet`, `120/min` per `/24` subnet
+    /// - `WalletVerified` / `Reputable`: `90/min/wallet`, `240/min` per `/24` subnet
+    ///   (strictly above the `60/wallet` and `180/IP` paid egress caps so legitimate `$0`
+    ///   idempotent replays are preserved while rapid random-key/vendor probing fails `429`
+    ///   before any Firestore or upstream vendor lookup).
+    pub fn check_egress_prelookup(
+        &self,
+        tier: SenderTier,
+        wallet_key: &str,
+        ip_key: &str,
+    ) -> Result<(), Box<CodeModeQuotaError>> {
+        let cluster = ip_key
+            .parse::<std::net::IpAddr>()
+            .map(crate::comms::ip_cluster_key)
+            .unwrap_or_else(|_| ip_key.to_string());
+        let canon_wallet = crate::inbox::canonical_identity_key(wallet_key);
+        let is_session = tier == SenderTier::SessionVerified;
+        let (wallet_limiter, wallet_cap, wallet_bucket) = if is_session {
+            (
+                &self.egress_prelookup_session_wallet,
+                EGRESS_PRELOOKUP_SESSION_WALLET_PER_MIN,
+                format!("egress_prelookup_sv_w:{canon_wallet}"),
+            )
+        } else {
+            (
+                &self.egress_prelookup_wallet,
+                EGRESS_PRELOOKUP_WALLET_PER_MIN,
+                format!("egress_prelookup_w:{canon_wallet}"),
+            )
+        };
+        let session_ip_bucket = format!("egress_prelookup_sv_ip24:{cluster}");
+        let ip_bucket = format!("egress_prelookup_ip24:{cluster}");
+
+        // Check wallet bucket first (via check_stamped) so one abusive wallet cannot
+        // burn the shared `/24` IP subnet allowance for innocent peers; release prior
+        // stamps if a subsequent `/24` IP cap rejects instead.
+        let wallet_stamp = match wallet_limiter.check_stamped(&wallet_bucket) {
+            Ok(ts) => ts,
+            Err(retry_after) => {
+                return Err(Box::new(CodeModeQuotaError::from_tier(
+                    tier,
+                    "rate_limit_exceeded",
+                    format!(
+                        "paid gateway pre-lookup wallet rate limit exceeded ({wallet_cap}/min/wallet)."
+                    ),
+                    true,
+                    wallet_cap,
+                    Some(retry_after),
+                )));
+            }
+        };
+
+        let session_ip_stamp = if is_session {
+            match self
+                .egress_prelookup_session_ip24
+                .check_stamped(&session_ip_bucket)
+            {
+                Ok(ts) => Some(ts),
+                Err(retry_after) => {
+                    wallet_limiter.release_entry(&wallet_bucket, wallet_stamp);
+                    return Err(Box::new(CodeModeQuotaError::from_tier(
+                        tier,
+                        "rate_limit_exceeded",
+                        format!(
+                            "paid gateway pre-lookup IP subnet rate limit exceeded ({EGRESS_PRELOOKUP_SESSION_IP24_PER_MIN}/min per /24)."
+                        ),
+                        true,
+                        EGRESS_PRELOOKUP_SESSION_IP24_PER_MIN,
+                        Some(retry_after),
+                    )));
+                }
+            }
+        } else {
+            None
+        };
+
+        if let Err(retry_after) = self.egress_prelookup_ip24.check(&ip_bucket) {
+            if let Some(ts) = session_ip_stamp {
+                self.egress_prelookup_session_ip24
+                    .release_entry(&session_ip_bucket, ts);
+            }
+            wallet_limiter.release_entry(&wallet_bucket, wallet_stamp);
+            return Err(Box::new(CodeModeQuotaError::from_tier(
+                tier,
+                "rate_limit_exceeded",
+                format!(
+                    "paid gateway pre-lookup IP subnet rate limit exceeded ({EGRESS_PRELOOKUP_IP24_PER_MIN}/min per /24)."
+                ),
+                true,
+                EGRESS_PRELOOKUP_IP24_PER_MIN,
+                Some(retry_after),
+            )));
+        }
+        Ok(())
     }
 
     pub fn check_external_egress(
@@ -5483,6 +5606,13 @@ pub(crate) async fn execute_external_fetch_with_identity(
             Some(trimmed.to_string())
         }
     };
+
+    // 2.4 Pre-lookup per-wallet and per-/24 IP-subnet rate limit (`GW-1`) enforced BEFORE
+    //     Step 2.5 Firestore `lookup_settled_replay` and Step 3 Prepaid balance probing so
+    //     rapid random `idempotency_key` probes cannot amplify backend reads.
+    mcp.code_mode_limiters()
+        .check_egress_prelookup(tier, wallet, ip_key)
+        .map_err(|e| (StatusCode::TOO_MANY_REQUESTS, e, 0))?;
 
     // 2.5 Pre-balance / pre-reserve read-only check for an already-settled durable 1P replay
     //     (`#90-H3`). Runs BEFORE Step 3 (`SessionVerified` zero-balance `402` gate) and BEFORE
@@ -14909,5 +15039,328 @@ mod tests {
             "MCP-10: RawValue must preserve upstream JSON bytes verbatim without float expansion"
         );
         assert_eq!(settle_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn gw1_mcp_call_prelookup_rate_limit_blocks_random_key_and_vendor_amplification() {
+        use axum::routing::get;
+        use std::sync::atomic::AtomicUsize;
+
+        assert_eq!(EGRESS_PRELOOKUP_SESSION_WALLET_PER_MIN, 60);
+        assert_eq!(EGRESS_PRELOOKUP_SESSION_IP24_PER_MIN, 120);
+        assert_eq!(EGRESS_PRELOOKUP_WALLET_PER_MIN, 90);
+        assert_eq!(EGRESS_PRELOOKUP_IP24_PER_MIN, 240);
+
+        let vendor_lookup_hits = Arc::new(AtomicUsize::new(0));
+        let vendor_hits_cl = Arc::clone(&vendor_lookup_hits);
+        let shillbot_app = axum::Router::new().route(
+            "/v1/mcp/vendors/{vendor_id}",
+            get(move || {
+                let hits = Arc::clone(&vendor_hits_cl);
+                async move {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    (
+                        StatusCode::NOT_FOUND,
+                        axum::Json(serde_json::json!({
+                            "error": "not_found",
+                            "message": "vendor not registered"
+                        })),
+                    )
+                }
+            }),
+        );
+        let sh_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sh_addr = sh_listener.local_addr().unwrap();
+        let sh_handle = tokio::spawn(async move {
+            let _ = axum::serve(sh_listener, shillbot_app).await;
+        });
+
+        let (mcp, _shared) = test_mcp_with_phase4(
+            None,
+            "http://127.0.0.1:9".to_string(),
+            "eg-tok-gw1",
+            format!("http://{sh_addr}"),
+            "sh-key-gw1",
+        );
+
+        let wallet_a =
+            "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:Gw1WalletA11111111111111111111111111111111";
+        let wallet_b =
+            "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:Gw1WalletB11111111111111111111111111111111";
+        let wallet_c =
+            "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:Gw1WalletC11111111111111111111111111111111";
+
+        // 1. Wallet A fires 65 rapid probes with random idempotency_key + vendor_id on 198.51.100.10.
+        //    First 60 reach lookup_settled_replay + get_mcp_vendor (404); probes 61..65 MUST hit
+        //    429 BEFORE touching Firestore or shillbot-api!
+        for i in 0..65usize {
+            let (status, err, charged) = code_mode_gateway::execute_mcp_call_with_identity(
+                &mcp,
+                code_mode_gateway::CodeMcpCallRequest {
+                    vendor_id: format!("random-vendor-{i}"),
+                    tool_name: "probe".into(),
+                    arguments: serde_json::json!({}),
+                    max_cost_micro_usdc: Some(2_000),
+                    bucket: None,
+                    idempotency_key: Some(format!("rand-key-a-{i}")),
+                },
+                Some(wallet_a),
+                SenderTier::SessionVerified,
+                None,
+                None,
+                false,
+                "198.51.100.10",
+                format!("run-gw1-a-{i}"),
+                ExternalFetchChannel::Rest,
+            )
+            .await
+            .expect_err("probe must fail");
+            assert_eq!(charged, 0);
+            if i < EGRESS_PRELOOKUP_SESSION_WALLET_PER_MIN {
+                assert_eq!(
+                    status,
+                    StatusCode::NOT_FOUND,
+                    "probe #{i} within wallet cap"
+                );
+            } else {
+                assert_eq!(
+                    status,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "probe #{i} past per-wallet prelookup cap must return 429"
+                );
+                assert_eq!(err.error, "rate_limit_exceeded");
+                assert!(err.retryable);
+                assert!(err.retry_after_secs.is_some());
+            }
+        }
+        assert_eq!(
+            mcp.code_mode_limiters()
+                .mcp_idempotency_store()
+                .settled_lookup_count_for_test(),
+            60,
+            "GW-1: zero Firestore lookup_settled_replay reads past 60/min wallet cap"
+        );
+        assert_eq!(
+            vendor_lookup_hits.load(Ordering::SeqCst),
+            60,
+            "GW-1: zero shillbot-api get_mcp_vendor calls past 60/min wallet cap"
+        );
+
+        // 2. Sybil wallet rotation on the SAME /24 subnet (198.51.100.0/24):
+        //    Wallet B uses the remaining 60 slots of the 120/min /24 IP cap; Wallet C's very
+        //    first probe on 198.51.100.12 MUST fail 429 BEFORE Firestore or shillbot-api!
+        for i in 0..60usize {
+            let (status, _, _) = code_mode_gateway::execute_mcp_call_with_identity(
+                &mcp,
+                code_mode_gateway::CodeMcpCallRequest {
+                    vendor_id: format!("random-vendor-b-{i}"),
+                    tool_name: "probe".into(),
+                    arguments: serde_json::json!({}),
+                    max_cost_micro_usdc: Some(2_000),
+                    bucket: None,
+                    idempotency_key: Some(format!("rand-key-b-{i}")),
+                },
+                Some(wallet_b),
+                SenderTier::SessionVerified,
+                None,
+                None,
+                false,
+                "198.51.100.11",
+                format!("run-gw1-b-{i}"),
+                ExternalFetchChannel::Rest,
+            )
+            .await
+            .expect_err("probe must fail");
+            assert_eq!(status, StatusCode::NOT_FOUND);
+        }
+        for i in 0..5usize {
+            let (status, err, _) = code_mode_gateway::execute_mcp_call_with_identity(
+                &mcp,
+                code_mode_gateway::CodeMcpCallRequest {
+                    vendor_id: format!("random-vendor-c-{i}"),
+                    tool_name: "probe".into(),
+                    arguments: serde_json::json!({}),
+                    max_cost_micro_usdc: Some(2_000),
+                    bucket: None,
+                    idempotency_key: Some(format!("rand-key-c-{i}")),
+                },
+                Some(wallet_c),
+                SenderTier::SessionVerified,
+                None,
+                None,
+                false,
+                "198.51.100.12",
+                format!("run-gw1-c-{i}"),
+                ExternalFetchChannel::Rest,
+            )
+            .await
+            .expect_err("probe on saturated /24 must fail 429");
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+            assert_eq!(err.error, "rate_limit_exceeded");
+        }
+        assert_eq!(
+            mcp.code_mode_limiters()
+                .mcp_idempotency_store()
+                .settled_lookup_count_for_test(),
+            120,
+            "GW-1: zero Firestore lookup_settled_replay reads past 120/min /24 cap"
+        );
+        assert_eq!(
+            vendor_lookup_hits.load(Ordering::SeqCst),
+            120,
+            "GW-1: zero shillbot-api get_mcp_vendor calls past 120/min /24 cap"
+        );
+
+        // Wallet C on a DIFFERENT /24 subnet was NOT charged when rejected by 198.51.100.0/24.
+        let (status_other_ip, _, _) = code_mode_gateway::execute_mcp_call_with_identity(
+            &mcp,
+            code_mode_gateway::CodeMcpCallRequest {
+                vendor_id: "random-vendor-other-ip".into(),
+                tool_name: "probe".into(),
+                arguments: serde_json::json!({}),
+                max_cost_micro_usdc: Some(2_000),
+                bucket: None,
+                idempotency_key: Some("rand-key-c-other-ip".into()),
+            },
+            Some(wallet_c),
+            SenderTier::SessionVerified,
+            None,
+            None,
+            false,
+            "198.51.200.12",
+            "run-gw1-c-other-ip".into(),
+            ExternalFetchChannel::Rest,
+        )
+        .await
+        .expect_err("probe on fresh /24 reaches vendor lookup (404)");
+        assert_eq!(status_other_ip, StatusCode::NOT_FOUND);
+        assert_eq!(
+            mcp.code_mode_limiters()
+                .mcp_idempotency_store()
+                .settled_lookup_count_for_test(),
+            121
+        );
+        assert_eq!(vendor_lookup_hits.load(Ordering::SeqCst), 121);
+
+        sh_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn gw1_external_fetch_prelookup_rate_limit_blocks_random_key_firestore_amplification() {
+        let (mcp, _shared) = test_mcp_with_phase4(
+            None,
+            "".to_string(),
+            "",
+            "http://127.0.0.1:9".to_string(),
+            "",
+        );
+
+        let wallet_a =
+            "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:Gw1ExtA1111111111111111111111111111111111";
+        let wallet_b =
+            "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:Gw1ExtB1111111111111111111111111111111111";
+        let wallet_c =
+            "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:Gw1ExtC1111111111111111111111111111111111";
+
+        let make_req = |key: String| CodeExternalFetchRequest {
+            provider_id: "brave_search".into(),
+            method: "GET".into(),
+            path: "/res/v1/web/search".into(),
+            query: BTreeMap::new(),
+            headers: BTreeMap::new(),
+            body: None,
+            max_cost_micro_usdc: Some(5_000),
+            bucket: None,
+            idempotency_key: Some(key),
+        };
+
+        // 1. Wallet A (WalletVerified) fires 95 rapid random idempotency_key probes on 203.0.113.10.
+        //    First 90 pass prelookup -> hit lookup_settled_replay -> fail 503 (unconfigured egress);
+        //    probes 91..95 MUST return 429 BEFORE touching lookup_settled_replay!
+        for i in 0..95usize {
+            let (status, err, charged) = execute_external_fetch_with_identity(
+                &mcp,
+                make_req(format!("ext-rand-a-{i}")),
+                Some(wallet_a),
+                SenderTier::WalletVerified,
+                None,
+                None,
+                false,
+                "203.0.113.10",
+                format!("run-ext-gw1-a-{i}"),
+                ExternalFetchChannel::Rest,
+            )
+            .await
+            .expect_err("probe must fail");
+            assert_eq!(charged, 0);
+            if i < EGRESS_PRELOOKUP_WALLET_PER_MIN {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            } else {
+                assert_eq!(
+                    status,
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "probe #{i} past per-wallet prelookup cap must return 429"
+                );
+                assert_eq!(err.error, "rate_limit_exceeded");
+                assert!(err.retryable);
+                assert!(err.retry_after_secs.is_some());
+            }
+        }
+        assert_eq!(
+            mcp.code_mode_limiters()
+                .mcp_idempotency_store()
+                .settled_lookup_count_for_test(),
+            90,
+            "GW-1: zero Firestore lookup_settled_replay reads past 90/min WalletVerified wallet cap on external-fetch"
+        );
+
+        // 2. Rotating WalletVerified wallets on same /24 subnet (203.0.113.0/24) hits 240/min cap
+        //    (90 from A + 90 from B + 60 from C = 240; 61st from C -> 429 BEFORE lookup_settled_replay!).
+        for i in 0..90usize {
+            let (status, _, _) = execute_external_fetch_with_identity(
+                &mcp,
+                make_req(format!("ext-rand-b-{i}")),
+                Some(wallet_b),
+                SenderTier::WalletVerified,
+                None,
+                None,
+                false,
+                "203.0.113.11",
+                format!("run-ext-gw1-b-{i}"),
+                ExternalFetchChannel::Rest,
+            )
+            .await
+            .expect_err("probe must fail");
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        }
+        for i in 0..65usize {
+            let (status, err, _) = execute_external_fetch_with_identity(
+                &mcp,
+                make_req(format!("ext-rand-c-{i}")),
+                Some(wallet_c),
+                SenderTier::WalletVerified,
+                None,
+                None,
+                false,
+                "203.0.113.12",
+                format!("run-ext-gw1-c-{i}"),
+                ExternalFetchChannel::Rest,
+            )
+            .await
+            .expect_err("probe must fail");
+            if i < 60 {
+                assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+            } else {
+                assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+                assert_eq!(err.error, "rate_limit_exceeded");
+            }
+        }
+        assert_eq!(
+            mcp.code_mode_limiters()
+                .mcp_idempotency_store()
+                .settled_lookup_count_for_test(),
+            240,
+            "GW-1: zero Firestore lookup_settled_replay reads past 240/min /24 cap on external-fetch"
+        );
     }
 }

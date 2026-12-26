@@ -50,7 +50,8 @@ contract CrossChainGameLayoutSentinel is CrossChainGame {
 ///   slot 20  totalShortfallWei                    CrossChainGame         (uint256)
 ///   slot 21  totalPendingShortfallWei             CrossChainGame         (uint256)
 ///   slot 22  matchMaxClaimWindowSecs              CrossChainGame         (mapping)
-///   slot 23..62  __gap[40]                        CrossChainGame         (40 slots -> total 63)
+///   slot 23  lockOperator                         CrossChainGame         (address, F-02)
+///   slot 24..62  __gap[39]                        CrossChainGame         (39 slots -> total 63)
 ///   slot 63  (first child slot — verified via CrossChainGameLayoutSentinel)
 contract CrossChainGameLayoutTest is Test {
     CrossChainGame internal game;
@@ -101,8 +102,9 @@ contract CrossChainGameLayoutTest is Test {
     uint256 internal constant SLOT_TOTAL_SHORTFALL = 20;
     uint256 internal constant SLOT_TOTAL_PENDING_SHORTFALL = 21;
     uint256 internal constant SLOT_MATCH_MAX_CLAIM_WINDOW = 22;
-    uint256 internal constant SLOT_GAP_START = 23;
-    uint256 internal constant SLOT_GAP_LENGTH = 40;
+    uint256 internal constant SLOT_LOCK_OPERATOR = 23;
+    uint256 internal constant SLOT_GAP_START = 24;
+    uint256 internal constant SLOT_GAP_LENGTH = 39;
     uint256 internal constant SLOT_CHILD_SENTINEL = 63;
 
     // OpenZeppelin ERC-7201 Initializable slot:
@@ -295,18 +297,37 @@ contract CrossChainGameLayoutTest is Test {
         // Slot 22: matchMaxClaimWindowSecs (CHAIN-4)
         vm.store(address(game), keccak256(abi.encode(id, SLOT_MATCH_MAX_CLAIM_WINDOW)), bytes32(uint256(7200)));
         assertEq(game.matchMaxClaimWindowSecs(id), 7200, "matchMaxClaimWindowSecs must stay at slot 22");
+
+        // Slot 23: lockOperator (F-02)
+        address lockOp = address(0x10CC09);
+        vm.prank(owner);
+        game.setLockOperator(lockOp);
+        assertEq(
+            address(uint160(uint256(_slot(address(game), SLOT_LOCK_OPERATOR)))),
+            lockOp,
+            "lockOperator must stay at slot 23"
+        );
+        assertEq(game.lockOperator(), lockOp, "lockOperator getter must read slot 23");
     }
 
     function test_gapBoundaryAndTotalFootprintIsPreserved() public {
-        // Every slot in __gap (23..62) must remain untouched 0 after initialize + poolDeposit.
-        vm.prank(owner);
+        // Every slot in __gap (24..62) must remain untouched 0 after initialize + poolDeposit + setLockOperator.
+        address lockOp = address(0x10CC09);
+        vm.startPrank(owner);
         game.poolDeposit{value: 1 ether}();
+        game.setLockOperator(lockOp);
+        vm.stopPrank();
+        assertEq(
+            address(uint160(uint256(_slot(address(game), SLOT_LOCK_OPERATOR)))),
+            lockOp,
+            "setLockOperator writes exact slot 23"
+        );
         for (uint256 s = SLOT_GAP_START; s < SLOT_GAP_START + SLOT_GAP_LENGTH; s++) {
             assertEq(uint256(_slot(address(game), s)), 0, "CrossChainGame __gap slot must remain unwritten");
         }
 
         // Deploy child sentinel through a proxy and prove child storage begins at exact slot 63
-        // (proving slots 0..22 + uint256[40] __gap == 63 total slots, identical to pre-upgrade 21 + 42).
+        // (proving slots 0..23 + uint256[39] __gap == 63 total slots, identical to pre-upgrade 23 + 40).
         CrossChainGameLayoutSentinel sentinelImpl = new CrossChainGameLayoutSentinel();
         bytes memory init = abi.encodeCall(
             CrossChainGame.initialize,
@@ -315,6 +336,13 @@ contract CrossChainGameLayoutTest is Test {
         CrossChainGameLayoutSentinel proxy =
             CrossChainGameLayoutSentinel(payable(address(new ERC1967Proxy(address(sentinelImpl), init))));
 
+        vm.prank(owner);
+        proxy.setLockOperator(lockOp);
+        assertEq(
+            address(uint160(uint256(_slot(address(proxy), SLOT_LOCK_OPERATOR)))),
+            lockOp,
+            "sentinel proxy lockOperator must sit at exact slot 23"
+        );
         proxy.setSentinel(0xDEAD_BEEF_CAFE);
         assertEq(
             uint256(_slot(address(proxy), SLOT_CHILD_SENTINEL)),
@@ -359,8 +387,8 @@ contract CrossChainGameLayoutTest is Test {
 
         (CrossChainGame.Status status,,,,,,,,,,,, uint64 claimEnd,,,, uint64 timeoutOpens) = game.matches(id);
         assertEq(uint8(status), uint8(CrossChainGame.Status.Locked), "pre-upgrade funded match locked");
-        assertEq(claimEnd, md + 7 * CLAIM_WINDOW, "claimWindowEnd derived from live fallback");
-        assertEq(timeoutOpens, md + 7 * CLAIM_WINDOW + 2 * SKEW, "timeoutOpensAt derived from live fallback");
+        assertEq(claimEnd, md + 8 * CLAIM_WINDOW, "claimWindowEnd derived from live fallback");
+        assertEq(timeoutOpens, md + 8 * CLAIM_WINDOW + 2 * SKEW, "timeoutOpensAt derived from live fallback");
 
         // Settle cleanly to completion.
         CertLib.OutcomeCert memory oc = CertLib.OutcomeCert({
@@ -401,11 +429,14 @@ contract CrossChainGameLayoutTest is Test {
         vm.prank(player);
         game.createMatch{value: STAKE}(id, localSession, counterSession, true, fd, md, _sign(operatorPk, createDigest));
 
-        // Clamp in exclusive mirror window with 0 poolFree.
+        // Clamp in exclusive mirror window with 0 poolFree via dedicated lockOperator (F-02).
+        address lockOp = address(0x10CC09);
+        vm.prank(owner);
+        game.setLockOperator(lockOp);
         vm.warp(fd - SKEW);
         CertLib.MatchLiveCert memory cert = _cert(id, STAKE, nowTs, md, CLAIM_WINDOW);
         bytes32 liveDigest = CertLib.matchLiveDigest(cert);
-        vm.prank(operator);
+        vm.prank(lockOp);
         game.lockTranche(cert, _sign(operatorPk, liveDigest));
         assertEq(game.matchShortfallWei(id), STAKE);
         assertEq(game.totalPendingShortfallWei(), STAKE);

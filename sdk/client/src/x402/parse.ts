@@ -299,6 +299,13 @@ export interface SelectX402RequirementOptions {
   scheme?: string;
   /** Optional asset contract/mint filter. */
   asset?: string;
+  /**
+   * Explicitly opt in to selecting the first matching requirement when a wildcard
+   * filter (`"evm"`, `"svm"`, `signerChain`, or omitted `network`) matches multiple
+   * distinct networks (e.g., mixed Mainnet and Testnet entries in `accepts[]`).
+   * Defaults to `false` (fail closed to prevent Testnet->Mainnet cross-signing).
+   */
+  allowAmbiguousNetwork?: boolean;
 }
 
 /**
@@ -320,11 +327,14 @@ export function selectX402Requirement(
   }
 
   let candidates = byScheme;
+  let isWildcardSelection = false;
   if (opts.network) {
     const rawLower = opts.network.trim().toLowerCase();
     if (rawLower === "evm") {
+      isWildcardSelection = true;
       candidates = candidates.filter((r) => isX402EvmNetwork(r.network));
     } else if (rawLower === "svm") {
+      isWildcardSelection = true;
       candidates = candidates.filter((r) => isX402SolanaNetwork(r.network));
     } else {
       const normalized = normalizeX402Network(opts.network);
@@ -333,9 +343,13 @@ export function selectX402Requirement(
       );
     }
   } else if (opts.signerChain === "evm") {
+    isWildcardSelection = true;
     candidates = candidates.filter((r) => isX402EvmNetwork(r.network));
   } else if (opts.signerChain === "solana") {
+    isWildcardSelection = true;
     candidates = candidates.filter((r) => isX402SolanaNetwork(r.network));
+  } else {
+    isWildcardSelection = true;
   }
 
   if (opts.asset) {
@@ -351,6 +365,21 @@ export function selectX402Requirement(
       message: `No x402 payment requirement matched network "${opts.network ?? "any"}" (offered: ${offered})`,
     });
   }
+
+  if (isWildcardSelection && !opts.allowAmbiguousNetwork) {
+    const distinctNetworks = new Set(
+      candidates.map((r) => normalizeX402Network(r.network)),
+    );
+    if (distinctNetworks.size > 1) {
+      const offered = Array.from(distinctNetworks).join(", ");
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation,
+        message: `Ambiguous x402 requirement selection for "${opts.network ?? opts.signerChain ?? "any"}": accepts[] mixes multiple networks (${offered}). Pass an explicit CAIP-2 network ("${X402_NETWORK_BASE_MAINNET}", "${X402_NETWORK_BASE_SEPOLIA}", "${X402_NETWORK_SOLANA_MAINNET}", "${X402_NETWORK_SOLANA_DEVNET}") or canonical cluster alias ("base", "base-sepolia", "solana", "solana-devnet").`,
+      });
+    }
+  }
+
   return candidates[0];
 }
 

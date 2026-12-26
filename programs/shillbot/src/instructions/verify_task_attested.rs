@@ -2,7 +2,9 @@ use anchor_lang::prelude::*;
 
 use crate::errors::ShillbotError;
 use crate::events::{TaskReopened, TaskVerified};
-use crate::instructions::verify_task::{commit_verify_plan, reopen_task_in_place};
+use crate::instructions::verify_task::{
+    commit_verify_plan, is_arms_length_violation, reopen_task_in_place,
+};
 use crate::scoring::compute_payment;
 use crate::state::{AgentState, GlobalState, Task};
 
@@ -41,7 +43,7 @@ pub fn verify_task_attested(
         score,
         verification_hash != [0u8; 32],
         ctx.accounts.attester.key() == global.oracle_authority,
-        global.oracle_authority == task.agent,
+        is_arms_length_violation(task, global, &ctx.accounts.attester.key()),
         clock.unix_timestamp,
     )
     .map_err(|err| error!(ShillbotError::from(err)))?;
@@ -159,7 +161,7 @@ pub(crate) fn validate_attested_inputs(
         score,
         verification_hash != [0u8; 32],
         *attester_key == global.oracle_authority,
-        global.oracle_authority == task.agent,
+        is_arms_length_violation(task, global, attester_key),
         now,
     )
     .map(|_| ())
@@ -371,5 +373,89 @@ mod tests {
             .unwrap_err(),
             ShillbotError::InvalidAccountOwner.into()
         );
+    }
+
+    #[test]
+    fn l02_verify_task_attested_blocks_authority_and_oracle_as_agent_or_payout_to() {
+        let attester = Pubkey::new_unique();
+        let global = sample_global(attester);
+        let base = sample_task(shared::PlatformType::LeanProof.discriminant(), 1_000);
+
+        // Agent == oracle_authority rejected.
+        let mut t_oracle_agent = base.clone();
+        t_oracle_agent.agent = global.oracle_authority;
+        assert_eq!(
+            validate_attested_inputs(
+                &t_oracle_agent,
+                &global,
+                &attester,
+                shared::MAX_SCORE,
+                [1u8; 32],
+                1_100,
+            )
+            .unwrap_err(),
+            ShillbotError::ArmsLengthViolation.into()
+        );
+
+        // Agent == authority rejected even when signed by oracle_authority.
+        let mut t_auth_agent = base.clone();
+        t_auth_agent.agent = global.authority;
+        assert_eq!(
+            validate_attested_inputs(
+                &t_auth_agent,
+                &global,
+                &attester,
+                shared::MAX_SCORE,
+                [1u8; 32],
+                1_100,
+            )
+            .unwrap_err(),
+            ShillbotError::ArmsLengthViolation.into()
+        );
+
+        // Distinct agent with payout_to == authority rejected.
+        let mut t_payout_auth = base.clone();
+        t_payout_auth.payout_to = global.authority;
+        assert_eq!(
+            validate_attested_inputs(
+                &t_payout_auth,
+                &global,
+                &attester,
+                shared::MAX_SCORE,
+                [1u8; 32],
+                1_100,
+            )
+            .unwrap_err(),
+            ShillbotError::ArmsLengthViolation.into()
+        );
+
+        // Distinct agent with payout_to == oracle_authority rejected.
+        let mut t_payout_oracle = base.clone();
+        t_payout_oracle.payout_to = global.oracle_authority;
+        assert_eq!(
+            validate_attested_inputs(
+                &t_payout_oracle,
+                &global,
+                &attester,
+                shared::MAX_SCORE,
+                [1u8; 32],
+                1_100,
+            )
+            .unwrap_err(),
+            ShillbotError::ArmsLengthViolation.into()
+        );
+
+        // Distinct agent + distinct payout_to succeeds.
+        let mut t_honest = base;
+        t_honest.payout_to = Pubkey::new_unique();
+        assert!(validate_attested_inputs(
+            &t_honest,
+            &global,
+            &attester,
+            shared::MAX_SCORE,
+            [1u8; 32],
+            1_100,
+        )
+        .is_ok());
     }
 }
