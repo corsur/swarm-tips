@@ -114,6 +114,10 @@ jobs:
           tags: |
             us-central1-docker.pkg.dev/coordination-game-prod/backend/mcp-server:${{ github.sha }}
             us-central1-docker.pkg.dev/coordination-game-prod/backend/mcp-server:latest
+          cache-from: type=gha,scope=mcp-server
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,scope=mcp-server,mode=min' || '' }}
+          provenance: false
+          sbom: false
 
       # Production image updates are owned by coordination-app's release
       # workflow. This public workflow only builds, tests and publishes the

@@ -213,7 +213,6 @@ pub async fn initialize_with_dependencies(
     .await;
 
     let traffic_stats_state = Arc::new(traffic_stats::TrafficStatsState::funnel_only(
-        rpc_client.clone(),
         cfg.gcp_project_id.clone(),
     ));
 
