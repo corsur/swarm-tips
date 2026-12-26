@@ -407,6 +407,26 @@ contract CrossChainGameHalmos is Test {
             assert(game.poolFree() == 1 ether + uint256(DEFAULT_STAKE));
         }
     }
+
+    /// @notice Symbolic proof (N1): `createMatch` ALWAYS rejects any
+    ///         `fundDeadline > block.timestamp + 7 days` OR
+    ///         `matchDeadline > block.timestamp + 14 days` (before ECDSA), so a
+    ///         leaked `operatorSigner` key can never pin centuries-long deadlines.
+    function check_createMatchRejectsExcessDeadlines(uint64 fundDeadline, uint64 matchDeadline) public {
+        vm.assume(fundDeadline > BASE_TS && matchDeadline > fundDeadline);
+        vm.assume(
+            uint256(fundDeadline) > uint256(BASE_TS) + 7 days || uint256(matchDeadline) > uint256(BASE_TS) + 14 days
+        );
+
+        vm.prank(PLAYER);
+        (bool ok,) = address(game).call{value: DEFAULT_STAKE}(
+            abi.encodeCall(
+                CrossChainGame.createMatch,
+                (MATCH_ID, localSession, counterSession, true, fundDeadline, matchDeadline, preSignedCreateSig)
+            )
+        );
+        assert(!ok);
+    }
 }
 
 /// @dev Foundry fuzz bridge exercising all `CrossChainGameHalmos.check_*`
@@ -469,5 +489,21 @@ contract CrossChainGameHalmosFuzzBridge is CrossChainGameHalmos {
     function testFuzz_check_lateMirrorSkewWindowEnforcesLoseAllOnly(uint32 skewOffset, bool tryLocalWin) public {
         skewOffset = uint32(bound(skewOffset, 1, CLAIM_WINDOW));
         check_lateMirrorSkewWindowEnforcesLoseAllOnly(skewOffset, tryLocalWin);
+    }
+
+    function testFuzz_check_createMatchRejectsExcessDeadlines(uint64 fundDelta, uint64 matchDelta, bool exceedFund)
+        public
+    {
+        uint64 fd;
+        uint64 md;
+        if (exceedFund) {
+            uint64 extra = uint64(bound(fundDelta, 1, 365 days));
+            fd = BASE_TS + 7 days + extra;
+            md = fd + uint64(bound(matchDelta, 1, 365 days));
+        } else {
+            fd = BASE_TS + uint64(bound(fundDelta, 1, 7 days));
+            md = BASE_TS + 14 days + uint64(bound(matchDelta, 1, 1000 * 365 days));
+        }
+        check_createMatchRejectsExcessDeadlines(fd, md);
     }
 }

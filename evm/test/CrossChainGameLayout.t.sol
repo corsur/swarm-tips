@@ -51,7 +51,9 @@ contract CrossChainGameLayoutSentinel is CrossChainGame {
 ///   slot 21  totalPendingShortfallWei             CrossChainGame         (uint256)
 ///   slot 22  matchMaxClaimWindowSecs              CrossChainGame         (mapping)
 ///   slot 23  lockOperator                         CrossChainGame         (address, F-02)
-///   slot 24..62  __gap[39]                        CrossChainGame         (39 slots -> total 63)
+///   slot 24  matchOperatorSigner                  CrossChainGame         (mapping, N1/A2)
+///   slot 25  matchMaxTrancheWei                   CrossChainGame         (mapping, A1)
+///   slot 26..62  __gap[37]                        CrossChainGame         (37 slots -> total 63)
 ///   slot 63  (first child slot — verified via CrossChainGameLayoutSentinel)
 contract CrossChainGameLayoutTest is Test {
     CrossChainGame internal game;
@@ -103,8 +105,10 @@ contract CrossChainGameLayoutTest is Test {
     uint256 internal constant SLOT_TOTAL_PENDING_SHORTFALL = 21;
     uint256 internal constant SLOT_MATCH_MAX_CLAIM_WINDOW = 22;
     uint256 internal constant SLOT_LOCK_OPERATOR = 23;
-    uint256 internal constant SLOT_GAP_START = 24;
-    uint256 internal constant SLOT_GAP_LENGTH = 39;
+    uint256 internal constant SLOT_MATCH_OPERATOR_SIGNER = 24;
+    uint256 internal constant SLOT_MATCH_MAX_TRANCHE = 25;
+    uint256 internal constant SLOT_GAP_START = 26;
+    uint256 internal constant SLOT_GAP_LENGTH = 37;
     uint256 internal constant SLOT_CHILD_SENTINEL = 63;
 
     // OpenZeppelin ERC-7201 Initializable slot:
@@ -308,10 +312,21 @@ contract CrossChainGameLayoutTest is Test {
             "lockOperator must stay at slot 23"
         );
         assertEq(game.lockOperator(), lockOp, "lockOperator getter must read slot 23");
+
+        // Slot 24: matchOperatorSigner (N1 / A2)
+        address snapSigner = address(0x5160E2);
+        vm.store(
+            address(game), keccak256(abi.encode(id, SLOT_MATCH_OPERATOR_SIGNER)), bytes32(uint256(uint160(snapSigner)))
+        );
+        assertEq(game.matchOperatorSigner(id), snapSigner, "matchOperatorSigner must stay at slot 24");
+
+        // Slot 25: matchMaxTrancheWei (A1)
+        vm.store(address(game), keccak256(abi.encode(id, SLOT_MATCH_MAX_TRANCHE)), bytes32(uint256(0.0042 ether)));
+        assertEq(game.matchMaxTrancheWei(id), 0.0042 ether, "matchMaxTrancheWei must stay at slot 25");
     }
 
     function test_gapBoundaryAndTotalFootprintIsPreserved() public {
-        // Every slot in __gap (24..62) must remain untouched 0 after initialize + poolDeposit + setLockOperator.
+        // Every slot in __gap (26..62) must remain untouched 0 after initialize + poolDeposit + setLockOperator + createMatch.
         address lockOp = address(0x10CC09);
         vm.startPrank(owner);
         game.poolDeposit{value: 1 ether}();
@@ -322,12 +337,33 @@ contract CrossChainGameLayoutTest is Test {
             lockOp,
             "setLockOperator writes exact slot 23"
         );
+
+        uint64 nowTs = uint64(vm.getBlockTimestamp());
+        uint64 fd = nowTs + 1 days;
+        uint64 md = nowTs + 2 days;
+        bytes32 id = keccak256("layout-create-match-snapshots");
+        bytes32 createDigest = keccak256(
+            abi.encode(vm.getChainId(), address(game), id, player, localSession, counterSession, true, fd, md)
+        );
+        vm.prank(player);
+        game.createMatch{value: STAKE}(id, localSession, counterSession, true, fd, md, _sign(operatorPk, createDigest));
+        assertEq(
+            address(uint160(uint256(vm.load(address(game), keccak256(abi.encode(id, SLOT_MATCH_OPERATOR_SIGNER)))))),
+            operator,
+            "createMatch writes matchOperatorSigner at exact slot 24"
+        );
+        assertEq(
+            uint128(uint256(vm.load(address(game), keccak256(abi.encode(id, SLOT_MATCH_MAX_TRANCHE))))),
+            MAX_TRANCHE,
+            "createMatch writes matchMaxTrancheWei at exact slot 25"
+        );
+
         for (uint256 s = SLOT_GAP_START; s < SLOT_GAP_START + SLOT_GAP_LENGTH; s++) {
             assertEq(uint256(_slot(address(game), s)), 0, "CrossChainGame __gap slot must remain unwritten");
         }
 
         // Deploy child sentinel through a proxy and prove child storage begins at exact slot 63
-        // (proving slots 0..23 + uint256[39] __gap == 63 total slots, identical to pre-upgrade 23 + 40).
+        // (proving slots 0..25 + uint256[37] __gap == 63 total slots, identical to pre-upgrade 24 + 39).
         CrossChainGameLayoutSentinel sentinelImpl = new CrossChainGameLayoutSentinel();
         bytes memory init = abi.encodeCall(
             CrossChainGame.initialize,
@@ -342,6 +378,21 @@ contract CrossChainGameLayoutTest is Test {
             address(uint160(uint256(_slot(address(proxy), SLOT_LOCK_OPERATOR)))),
             lockOp,
             "sentinel proxy lockOperator must sit at exact slot 23"
+        );
+        bytes32 proxyDigest = keccak256(
+            abi.encode(vm.getChainId(), address(proxy), id, player, localSession, counterSession, true, fd, md)
+        );
+        vm.prank(player);
+        proxy.createMatch{value: STAKE}(id, localSession, counterSession, true, fd, md, _sign(operatorPk, proxyDigest));
+        assertEq(
+            address(uint160(uint256(vm.load(address(proxy), keccak256(abi.encode(id, SLOT_MATCH_OPERATOR_SIGNER)))))),
+            operator,
+            "sentinel proxy matchOperatorSigner must sit at exact slot 24"
+        );
+        assertEq(
+            uint128(uint256(vm.load(address(proxy), keccak256(abi.encode(id, SLOT_MATCH_MAX_TRANCHE))))),
+            MAX_TRANCHE,
+            "sentinel proxy matchMaxTrancheWei must sit at exact slot 25"
         );
         proxy.setSentinel(0xDEAD_BEEF_CAFE);
         assertEq(
@@ -373,13 +424,18 @@ contract CrossChainGameLayoutTest is Test {
         vm.prank(player);
         game.createMatch{value: STAKE}(id, localSession, counterSession, true, fd, md, _sign(operatorPk, createDigest));
 
-        // Simulate pre-upgrade state by zeroing slot 22 (matchMaxClaimWindowSecs[id])
-        // and slot 17 (matchSkewMarginSecs[id]), exactly as on proxies deployed
-        // before these mappings existed.
+        // Simulate pre-upgrade state by zeroing slot 22 (matchMaxClaimWindowSecs[id]),
+        // slot 17 (matchSkewMarginSecs[id]), slot 24 (matchOperatorSigner[id]), and
+        // slot 25 (matchMaxTrancheWei[id]), exactly as on proxies deployed before
+        // these mappings existed.
         vm.store(address(game), keccak256(abi.encode(id, SLOT_MATCH_MAX_CLAIM_WINDOW)), bytes32(0));
         vm.store(address(game), keccak256(abi.encode(id, SLOT_MATCH_SKEW_MARGIN)), bytes32(0));
+        vm.store(address(game), keccak256(abi.encode(id, SLOT_MATCH_OPERATOR_SIGNER)), bytes32(0));
+        vm.store(address(game), keccak256(abi.encode(id, SLOT_MATCH_MAX_TRANCHE)), bytes32(0));
         assertEq(game.matchMaxClaimWindowSecs(id), 0, "simulated pre-upgrade zero matchMaxClaimWindowSecs");
         assertEq(game.matchSkewMarginSecs(id), 0, "simulated pre-upgrade zero matchSkewMarginSecs");
+        assertEq(game.matchOperatorSigner(id), address(0), "simulated pre-upgrade zero matchOperatorSigner");
+        assertEq(game.matchMaxTrancheWei(id), 0, "simulated pre-upgrade zero matchMaxTrancheWei");
 
         CertLib.MatchLiveCert memory cert = _cert(id, STAKE, nowTs, md, CLAIM_WINDOW);
         bytes32 liveDigest = CertLib.matchLiveDigest(cert);

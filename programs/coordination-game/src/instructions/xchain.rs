@@ -979,7 +979,7 @@ pub fn settle_xmatch(
     // - `counter_equivocated` never blocks a 3-of-3 co-signed OutcomeCert.
     // - Even when `local_equivocated`, a 3-of-3 `LoseAll` OutcomeCert is still
     //   accepted so the float pool is reimbursed 100% of stake.
-    // - `WinAll` OutcomeCerts are gated to `now <= dispute_close_deadline(D, W)`.
+    // - Non-`LoseAll` OutcomeCerts are gated to `now <= effective_dispute_close_deadline(m)`.
     require!(
         matches!(
             ctx.accounts.xmatch.status,
@@ -998,16 +998,14 @@ pub fn settle_xmatch(
             || xchain_core::is_xleg_lose_all(outcome_core, local_is_p1),
         CoordinationError::XInvalidStatus
     );
-    // CHAIN-1: Gate ALL non-`LoseAll` terminal certs (`WinAll`, `KeepStake`,
-    // `HalfBack`, `ForfeitToTreasury`) to `now <= dispute_close_deadline(D, W)`
-    // (`D + 7*W`); only local `LoseAll` (100% pool reimbursement) remains allowed
-    // past `D + 7*W`.
+    // CHAIN-1 / N2: Gate ALL non-`LoseAll` terminal certs (`WinAll`, `KeepStake`,
+    // `HalfBack`, `ForfeitToTreasury`) to `now <= effective_dispute_close_deadline(m)`
+    // (`min(m.claim_window_end - W, D + 7*W)`); only local `LoseAll` (100% pool
+    // reimbursement) remains allowed past the effective dispute close.
     if !xchain_core::is_xleg_lose_all(outcome_core, local_is_p1) {
-        let dispute_end = xchain_core::dispute_close_deadline(
-            ctx.accounts.xmatch.match_deadline,
-            ctx.accounts.xmatch.claim_window_secs,
-        )
-        .map_err(map_xchain_core_err)?;
+        let dispute_end =
+            xchain_core::effective_dispute_close_deadline(ctx.accounts.xmatch.to_core())
+                .map_err(map_xchain_core_err)?;
         require!(now <= dispute_end, CoordinationError::XDeadlinePassed);
     }
     let live_digest = verify_settle_match_live_and_outcome(
@@ -1259,8 +1257,8 @@ pub fn supersede_xclaim(
 
 /// Two distinct checkpoints at the same step signed by the counterparty session
 /// key = counterparty equivocation. Executable at most once per match
-/// (`!m.counter_equivocated`) up to the fixed global dispute-close deadline
-/// (`match_deadline + 7 * claim_window_secs`).
+/// (`!m.counter_equivocated`) up to `effective_dispute_close_deadline(m)`
+/// (`min(m.claim_window_end - W, match_deadline + 7 * claim_window_secs)`, N2).
 pub fn submit_equivocation_proof(
     ctx: Context<SubmitEquivocation>,
     cert: MatchLiveCertArg,
@@ -1281,14 +1279,14 @@ pub fn submit_equivocation_proof(
         CoordinationError::XCertMismatch
     );
     // Unconditionally bind `cert` to the operator-signed digest snapshotted at
-    // `lock_xtranche` and enforce the fixed global dispute-close deadline
-    // (`match_deadline + 7 * claim_window_secs`, NEW-CRIT-01 / F-01 / F-03).
+    // `lock_xtranche` and enforce the per-match effective dispute-close deadline
+    // (`min(m.claim_window_end - W, D + 7 * W)`, NEW-CRIT-01 / F-01 / F-03 / N2).
     require!(
         m.match_live_digest == live_digest,
         CoordinationError::XCertMismatch
     );
-    let dispute_end = xchain_core::dispute_close_deadline(m.match_deadline, m.claim_window_secs)
-        .map_err(map_xchain_core_err)?;
+    let dispute_end =
+        xchain_core::effective_dispute_close_deadline(m.to_core()).map_err(map_xchain_core_err)?;
     require!(now <= dispute_end, CoordinationError::XDeadlinePassed);
     require!(
         cp_a.match_live_digest == live_digest && cp_b.match_live_digest == live_digest,
@@ -3055,6 +3053,7 @@ mod chain_tag_tests {
             locked_core.tranche_lamports = 20_000_000;
             locked_core.match_deadline = 20_000;
             locked_core.claim_window_secs = 3_600;
+            locked_core.claim_window_end = 20_000 + 8 * 3_600;
             let mut pool_core = pool.to_core();
             pool_core.free_lamports = 28_000_000;
             pool_core.locked_lamports = 20_000_000;

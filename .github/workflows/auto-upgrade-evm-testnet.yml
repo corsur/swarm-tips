@@ -366,11 +366,13 @@ jobs:
       - name: Simulate upgrade against live state (no broadcast)
         env:
           DEPLOYER_PK: ${{ secrets.EVM_MAINNET_DEPLOYER }}
+          LOCK_OPERATOR: ${{ vars.EVM_LOCK_OPERATOR }}
         run: forge script script/UpgradeCrossChainGame.s.sol --rpc-url "$RPC" --private-key "$DEPLOYER_PK"
 
       - name: Broadcast upgrade
         env:
           DEPLOYER_PK: ${{ secrets.EVM_MAINNET_DEPLOYER }}
+          LOCK_OPERATOR: ${{ vars.EVM_LOCK_OPERATOR }}
         run: forge script script/UpgradeCrossChainGame.s.sol --rpc-url "$RPC" --private-key "$DEPLOYER_PK" --broadcast --slow
 
       - name: Verify implementation moved and state is intact
