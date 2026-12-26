@@ -4680,6 +4680,33 @@ export type CoordinationGame = {
         {
           "name": "authority",
           "signer": true
+        },
+        {
+          "name": "poolShortfall",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108,
+                  95,
+                  115,
+                  104,
+                  111,
+                  114,
+                  116,
+                  102,
+                  97,
+                  108,
+                  108
+                ]
+              }
+            ]
+          }
         }
       ],
       "args": [

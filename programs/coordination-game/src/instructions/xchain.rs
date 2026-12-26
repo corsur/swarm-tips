@@ -112,8 +112,13 @@ pub fn initialize_xpool(
 }
 
 /// Authority-gated rotation of `XPayoutPool` operator, secp256k1 `operator_signer`,
-/// and tranche/window/skew parameters (`CHAIN-6`). Preserves live `free_lamports`
-/// and `locked_lamports` accounting untouched.
+/// and `max_tranche_lamports` (`CHAIN-6`). Preserves live `free_lamports` and
+/// `locked_lamports` accounting untouched, keeps `max_claim_window_secs` and
+/// `skew_margin_secs` immutable so live match deadlines (`CRIT-2`/`CHAIN-4`/`SF1`)
+/// cannot shift retroactively, requires quiescence (`locked_lamports == 0 &&
+/// total_pending_shortfall_lamports == 0`) for `operator_signer` rotation or
+/// `max_tranche_lamports` reduction, and enforces key separation from
+/// `global_config.{authority, treasury, matchmaker}`.
 pub fn update_xpool_config(
     ctx: Context<UpdateXPoolConfig>,
     operator: Pubkey,
@@ -122,28 +127,56 @@ pub fn update_xpool_config(
     max_claim_window_secs: u32,
     skew_margin_secs: u32,
 ) -> Result<()> {
-    require!(max_tranche_lamports > 0, CoordinationError::XBadConfig);
-    validate_xpool_config_params(
+    validate_update_xpool_config_keys(
         operator,
         operator_signer,
+        &ctx.accounts.global_config,
+        ctx.remaining_accounts,
+    )?;
+    let operator_signer_changed = operator_signer != ctx.accounts.pool.operator_signer;
+    let next_pool = xchain_core::plan_update_xpool_config(
+        ctx.accounts.pool.to_core(),
+        ctx.accounts.pool_shortfall.to_core(),
+        operator_signer_changed,
         max_tranche_lamports,
         max_claim_window_secs,
         skew_margin_secs,
-        ctx.remaining_accounts,
-    )?;
+    )
+    .map_err(map_xchain_core_err)?;
     let pool = &mut ctx.accounts.pool;
     pool.operator = operator;
     pool.operator_signer = operator_signer;
-    pool.max_tranche_lamports = max_tranche_lamports;
-    pool.max_claim_window_secs = max_claim_window_secs;
-    pool.skew_margin_secs = skew_margin_secs;
+    pool.apply_core(next_pool);
     emit!(XPoolConfigUpdated {
         operator,
         operator_signer,
-        max_tranche_lamports,
-        max_claim_window_secs,
-        skew_margin_secs,
+        max_tranche_lamports: pool.max_tranche_lamports,
+        max_claim_window_secs: pool.max_claim_window_secs,
+        skew_margin_secs: pool.skew_margin_secs,
     });
+    Ok(())
+}
+
+pub(crate) fn validate_update_xpool_config_keys(
+    operator: Pubkey,
+    operator_signer: [u8; 20],
+    global_config: &GlobalConfig,
+    remaining_accounts: &[AccountInfo],
+) -> Result<()> {
+    require!(
+        operator != Pubkey::default()
+            && !is_forbidden_payout_pubkey(&operator)
+            && operator != global_config.authority
+            && operator != global_config.treasury
+            && operator != global_config.matchmaker,
+        CoordinationError::XBadConfig
+    );
+    require!(operator_signer != [0u8; 20], CoordinationError::XBadConfig);
+    for info in remaining_accounts.iter().take(MAX_XMATCH_FALLBACK_ACCOUNTS) {
+        if info.key() == operator {
+            require!(!info.executable, CoordinationError::XBadConfig);
+        }
+    }
     Ok(())
 }
 
@@ -242,27 +275,36 @@ pub fn xpool_withdraw(ctx: Context<XPoolWithdraw>, amount: u64) -> Result<()> {
 /// Permissionless reimbursement of a winning player's recorded mirror-lock
 /// shortfall from `XPayoutPool.free_lamports` (`CHAIN-2`, 100% EVM `claimShortfall`
 /// parity). Supports partial claims when `pool.free_lamports < owed` so players
-/// never deadlock, and supports executable-player treasury fallback via
-/// `[global_config, treasury]` in `remaining_accounts`.
+/// never deadlock, while refusing sub-rent partial payouts into 0-lamport EOAs
+/// (never diverting a normal EOA's shortfall to treasury). Only permanently
+/// uncreditable accounts (`executable` or forbidden runtime pubkeys) redirect
+/// to `[global_config, treasury]` in `remaining_accounts`.
 pub fn claim_xshortfall(ctx: Context<ClaimXShortfall>) -> Result<()> {
     let rent = Rent::get()?;
     let pool_ai = ctx.accounts.pool.to_account_info();
     let pool_rent_floor = rent.minimum_balance(pool_ai.data_len());
+    let player_ai = ctx.accounts.player.to_account_info();
+    let player_permanently_uncreditable =
+        player_ai.executable || is_forbidden_payout_pubkey(&player_ai.key());
+    let min_player_post_balance = if !player_permanently_uncreditable
+        && player_ai.owner == &anchor_lang::system_program::ID
+        && player_ai.data_is_empty()
+    {
+        rent.minimum_balance(0)
+    } else {
+        0
+    };
     let plan = xchain_core::plan_claim_xshortfall(
         ctx.accounts.pool.to_core(),
         ctx.accounts.pool_shortfall.to_core(),
         ctx.accounts.match_shortfall.to_core(),
         pool_ai.lamports(),
         pool_rent_floor,
+        player_ai.lamports(),
+        min_player_post_balance,
     )
     .map_err(map_xchain_core_err)?;
-    let player_ai = ctx.accounts.player.to_account_info();
-    let dest = resolve_xmatch_player_or_remaining_treasury(
-        &player_ai,
-        ctx.remaining_accounts,
-        plan.paid_lamports,
-        rent.minimum_balance(0),
-    )?;
+    let dest = resolve_xshortfall_player_or_remaining_treasury(&player_ai, ctx.remaining_accounts)?;
 
     // Effects (CEI).
     ctx.accounts.pool.apply_core(plan.pool);
@@ -1399,6 +1441,40 @@ pub(crate) fn resolve_xmatch_player_or_remaining_treasury(
     Ok(XMatchPlayerDest::RemainingTreasury(treasury_idx))
 }
 
+/// Destination selector exclusively for `claim_xshortfall`: redirects to verified
+/// `[global_config, treasury]` ONLY when `player` is permanently uncreditable
+/// (`executable` or forbidden runtime pubkey), NEVER for a normal System EOA
+/// whose post-credit balance would be sub-rent (sub-rent partial claims are
+/// already rejected upstream in `plan_claim_xshortfall`).
+pub(crate) fn resolve_xshortfall_player_or_remaining_treasury(
+    player: &AccountInfo,
+    remaining_accounts: &[AccountInfo],
+) -> Result<XMatchPlayerDest> {
+    if !player.executable && !is_forbidden_payout_pubkey(&player.key()) {
+        require!(player.is_writable, CoordinationError::InvalidGameState);
+        return Ok(XMatchPlayerDest::Player);
+    }
+    require!(
+        remaining_accounts.len() >= 2 && remaining_accounts.len() <= MAX_XMATCH_FALLBACK_ACCOUNTS,
+        CoordinationError::InvalidTreasury
+    );
+    let (expected_global, _) = Pubkey::find_program_address(&[b"global_config"], &crate::ID);
+    let global_info = remaining_accounts
+        .iter()
+        .take(MAX_XMATCH_FALLBACK_ACCOUNTS)
+        .find(|info| info.owner == &crate::ID && info.key() == expected_global)
+        .ok_or_else(|| error!(CoordinationError::InvalidTreasury))?;
+    let global = GlobalConfig::try_deserialize(&mut &global_info.try_borrow_data()?[..])
+        .map_err(|_| error!(CoordinationError::InvalidTreasury))?;
+    let (treasury_idx, _) = remaining_accounts
+        .iter()
+        .take(MAX_XMATCH_FALLBACK_ACCOUNTS)
+        .enumerate()
+        .find(|(_, info)| info.key() == global.treasury && info.is_writable && !info.executable)
+        .ok_or_else(|| error!(CoordinationError::InvalidTreasury))?;
+    Ok(XMatchPlayerDest::RemainingTreasury(treasury_idx))
+}
+
 pub fn refund_xmatch_nocert(ctx: Context<RefundXMatch>) -> Result<()> {
     let now = Clock::get()?.unix_timestamp;
     let rent = Rent::get()?;
@@ -1732,7 +1808,14 @@ pub struct InitializeXPool<'info> {
 
 #[derive(Accounts)]
 pub struct XPoolDeposit<'info> {
-    #[account(mut, seeds = [b"xpool"], bump = pool.bump)]
+    /// Gated to `pool.operator` (EVM `depositPool` P1-06 parity) so an attacker
+    /// cannot permissionlessly inject sub-rent dust into `free_lamports`.
+    #[account(
+        mut,
+        seeds = [b"xpool"],
+        bump = pool.bump,
+        constraint = pool.operator == funder.key() @ CoordinationError::XBadConfig,
+    )]
     pub pool: Account<'info, XPayoutPool>,
     #[account(mut)]
     pub funder: Signer<'info>,
@@ -1750,6 +1833,13 @@ pub struct UpdateXPoolConfig<'info> {
     )]
     pub global_config: Account<'info, GlobalConfig>,
     pub authority: Signer<'info>,
+    /// Trailing companion PDA required to enforce quiescence (`total_pending_shortfall_lamports == 0`)
+    /// before rotating `operator_signer` or lowering `max_tranche_lamports` (`CHAIN-6`).
+    #[account(
+        seeds = [b"xpool_shortfall"],
+        bump = pool_shortfall.bump,
+    )]
+    pub pool_shortfall: Account<'info, XPoolShortfall>,
 }
 
 #[derive(Accounts)]
@@ -3612,5 +3702,124 @@ mod chain_tag_tests {
         assert_eq!(psf_to.total_shortfall_lamports, 0);
         assert_eq!(msf_to.pending_shortfall_lamports, 0);
         assert_eq!(msf_to.owed_shortfall_lamports, 0);
+    }
+
+    #[test]
+    fn pr96_claim_xshortfall_blocks_sub_rent_eoa_diversion_and_update_config_enforces_separation() {
+        use super::{
+            resolve_xshortfall_player_or_remaining_treasury, validate_update_xpool_config_keys,
+            XMatchPlayerDest,
+        };
+        use crate::state::GlobalConfig;
+        use anchor_lang::prelude::AccountInfo;
+        use anchor_lang::solana_program::bpf_loader_upgradeable;
+        use anchor_lang::AccountSerialize;
+
+        const ZERO_BYTE_RENT: u64 = 890_880;
+        let prog_owner = crate::ID;
+        let sys_owner = anchor_lang::system_program::ID;
+        let loader_owner = bpf_loader_upgradeable::ID;
+
+        // 1. Sub-rent partial shortfall claim (890_879 lamports into 0-lamport EOA) MUST
+        //    fail closed with XInsufficientPool and NEVER route to treasury.
+        let eoa_key = Pubkey::new_unique();
+        let mut eoa_l = 0u64;
+        let mut eoa_d = vec![];
+        let eoa_ai = AccountInfo::new(
+            &eoa_key, false, true, &mut eoa_l, &mut eoa_d, &sys_owner, false, 0,
+        );
+        let treasury_key = Pubkey::new_unique();
+        let (gc_pda, gc_bump) = Pubkey::find_program_address(&[b"global_config"], &crate::ID);
+        let gc = GlobalConfig {
+            authority: Pubkey::new_unique(),
+            matchmaker: Pubkey::new_unique(),
+            treasury: treasury_key,
+            treasury_split_bps: 5_000,
+            bump: gc_bump,
+            stake_lamports: 20_000_000,
+        };
+        let mut gc_data = vec![0u8; GlobalConfig::SPACE];
+        gc.try_serialize(&mut &mut gc_data[..]).unwrap();
+        let mut gc_l = 2_000_000u64;
+        let mut tr_l = 2_000_000u64;
+        let mut tr_d = vec![];
+        let rem = vec![
+            AccountInfo::new(
+                &gc_pda,
+                false,
+                false,
+                &mut gc_l,
+                &mut gc_data,
+                &prog_owner,
+                false,
+                0,
+            ),
+            AccountInfo::new(
+                &treasury_key,
+                false,
+                true,
+                &mut tr_l,
+                &mut tr_d,
+                &sys_owner,
+                false,
+                0,
+            ),
+        ];
+        // Normal 0-lamport EOA is NEVER diverted to treasury by resolve_xshortfall_player_or_remaining_treasury.
+        assert_eq!(
+            resolve_xshortfall_player_or_remaining_treasury(&eoa_ai, &rem).unwrap(),
+            XMatchPlayerDest::Player
+        );
+        // Executable winner cleanly resolves to treasury fallback.
+        let exec_key = Pubkey::new_unique();
+        let mut exec_l = 1_141_440u64;
+        let mut exec_d = vec![1u8; 36];
+        let exec_ai = AccountInfo::new(
+            &exec_key,
+            false,
+            false,
+            &mut exec_l,
+            &mut exec_d,
+            &loader_owner,
+            true,
+            0,
+        );
+        assert_eq!(
+            resolve_xshortfall_player_or_remaining_treasury(&exec_ai, &rem).unwrap(),
+            XMatchPlayerDest::RemainingTreasury(1)
+        );
+        // plan_claim_xshortfall rejects 890_879 lamports for a 0-lamport EOA (`min_player_post_balance = 890_880`).
+        let mut pool_core = xchain_core::plan_initialize_xpool(100_000_000, 3_600, 900).unwrap();
+        pool_core.free_lamports = 890_879;
+        let sf = xchain_core::CoreXPoolShortfall {
+            total_shortfall_lamports: 20_000_000,
+            total_pending_shortfall_lamports: 0,
+        };
+        let msf = xchain_core::CoreXMatchShortfall {
+            pending_shortfall_lamports: 0,
+            owed_shortfall_lamports: 20_000_000,
+        };
+        assert!(xchain_core::plan_claim_xshortfall(
+            pool_core,
+            sf,
+            msf,
+            890_879 + 2_000_000,
+            2_000_000,
+            0,
+            ZERO_BYTE_RENT,
+        )
+        .is_err());
+
+        // 2. validate_update_xpool_config_keys enforces separation from authority/treasury/matchmaker.
+        let signer = [0x42u8; 20];
+        assert!(validate_update_xpool_config_keys(gc.authority, signer, &gc, &[]).is_err());
+        assert!(validate_update_xpool_config_keys(gc.treasury, signer, &gc, &[]).is_err());
+        assert!(validate_update_xpool_config_keys(gc.matchmaker, signer, &gc, &[]).is_err());
+        assert!(validate_update_xpool_config_keys(Pubkey::default(), signer, &gc, &[]).is_err());
+        assert!(
+            validate_update_xpool_config_keys(Pubkey::new_unique(), [0u8; 20], &gc, &[]).is_err()
+        );
+        assert!(validate_update_xpool_config_keys(exec_key, signer, &gc, &[exec_ai]).is_err());
+        assert!(validate_update_xpool_config_keys(Pubkey::new_unique(), signer, &gc, &[]).is_ok());
     }
 }

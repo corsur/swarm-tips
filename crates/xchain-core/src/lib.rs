@@ -1166,12 +1166,19 @@ pub fn plan_settle_shortfall(
 
 /// Plans permissionless full or partial reimbursement of a winning player's owed
 /// mirror-lock shortfall from `pool.free_lamports` respecting the pool rent floor (`CHAIN-2`).
+///
+/// When `min_player_post_balance > 0` (non-executable, non-forbidden System account with empty
+/// data), rejects sub-rent payouts (`player_lamports + pay < min_player_post_balance`) with
+/// `PoolInsufficient` so a partial dust deposit can never trigger treasury diversion or erase
+/// senior player debt on a 0-lamport EOA.
 pub fn plan_claim_xshortfall(
     pool: CoreXPool,
     pool_shortfall: CoreXPoolShortfall,
     match_shortfall: CoreXMatchShortfall,
     pool_lamports: u64,
     pool_rent_floor: u64,
+    player_lamports: u64,
+    min_player_post_balance: u64,
 ) -> Result<ClaimShortfallPlan, XChainCoreError> {
     let owed = match_shortfall.owed_shortfall_lamports;
     if owed == 0 {
@@ -1187,6 +1194,9 @@ pub fn plan_claim_xshortfall(
         return Err(XChainCoreError::PoolInsufficient);
     }
     let pay = if avail < owed { avail } else { owed };
+    if player_lamports.saturating_add(pay) < min_player_post_balance {
+        return Err(XChainCoreError::PoolInsufficient);
+    }
     let next_free = pool
         .free_lamports
         .checked_sub(pay)
@@ -1212,6 +1222,55 @@ pub fn plan_claim_xshortfall(
             owed_shortfall_lamports: next_owed,
         },
         paid_lamports: pay,
+    })
+}
+
+/// Validates and plans an authority-gated `update_xpool_config` transition (`CHAIN-6`).
+///
+/// Safety invariants preserved across live matches (since fixed-layout 211-byte
+/// `XChainMatch` accounts do not snapshot pool timing parameters):
+/// 1. `max_claim_window_secs` and `skew_margin_secs` are immutable after pool
+///    initialization so live `refund_xmatch_nocert` (`CRIT-2`), `lock_xtranche`
+///    (`CHAIN-4`), and `refund_xmatch_timeout` (`SF1`) deadlines can never shift.
+/// 2. Rotating `operator_signer` or lowering `max_tranche_lamports` requires pool
+///    quiescence (`pool.locked_lamports == 0 && pool_shortfall.total_pending_shortfall_lamports == 0`)
+///    so in-flight locked/clamped matches can never have their certs invalidated.
+/// 3. Raising `max_tranche_lamports` (or rotating only the SOL `operator` hot wallet)
+///    is monotone-safe and permitted while matches are active.
+pub fn plan_update_xpool_config(
+    pool: CoreXPool,
+    pool_shortfall: CoreXPoolShortfall,
+    operator_signer_changed: bool,
+    max_tranche_lamports: u64,
+    max_claim_window_secs: u32,
+    skew_margin_secs: u32,
+) -> Result<CoreXPool, XChainCoreError> {
+    if max_tranche_lamports == 0 {
+        return Err(XChainCoreError::BadConfig);
+    }
+    let validated = plan_initialize_xpool(
+        max_tranche_lamports,
+        max_claim_window_secs,
+        skew_margin_secs,
+    )?;
+    if validated.max_claim_window_secs != pool.max_claim_window_secs
+        || validated.skew_margin_secs != pool.skew_margin_secs
+    {
+        return Err(XChainCoreError::BadConfig);
+    }
+    let requires_quiescence =
+        operator_signer_changed || max_tranche_lamports < pool.max_tranche_lamports;
+    if requires_quiescence
+        && (pool.locked_lamports > 0 || pool_shortfall.total_pending_shortfall_lamports > 0)
+    {
+        return Err(XChainCoreError::BadConfig);
+    }
+    Ok(CoreXPool {
+        free_lamports: pool.free_lamports,
+        locked_lamports: pool.locked_lamports,
+        max_tranche_lamports,
+        max_claim_window_secs: pool.max_claim_window_secs,
+        skew_margin_secs: pool.skew_margin_secs,
     })
 }
 
@@ -3720,9 +3779,46 @@ mod tests {
             0
         );
 
+        // Sub-rent partial claim (890_879 lamports into a 0-lamport EOA) MUST fail closed
+        // with PoolInsufficient instead of allowing treasury diversion / senior debt erasure.
+        let mut dust_pool = pool;
+        dust_pool.free_lamports = 890_879;
+        assert_eq!(
+            plan_claim_xshortfall(
+                dust_pool,
+                sf2,
+                msf2,
+                890_879 + RENT_FLOOR,
+                RENT_FLOOR,
+                0,
+                890_880,
+            ),
+            Err(XChainCoreError::PoolInsufficient)
+        );
+        // Same sub-rent payout into an already-rent-exempt EOA (or executable account with
+        // min_player_post_balance == 0) succeeds cleanly.
+        assert!(plan_claim_xshortfall(
+            dust_pool,
+            sf2,
+            msf2,
+            890_879 + RENT_FLOOR,
+            RENT_FLOOR,
+            890_880,
+            890_880,
+        )
+        .is_ok());
+
         // Partial claim #1: pays 10M, leaves 15M owed.
-        let c1 = plan_claim_xshortfall(refilled, sf2, msf2, 10_000_000 + RENT_FLOOR, RENT_FLOOR)
-            .unwrap();
+        let c1 = plan_claim_xshortfall(
+            refilled,
+            sf2,
+            msf2,
+            10_000_000 + RENT_FLOOR,
+            RENT_FLOOR,
+            0,
+            890_880,
+        )
+        .unwrap();
         assert_eq!(c1.paid_lamports, 10_000_000);
         assert_eq!(c1.pool.free_lamports, 0);
         assert_eq!(c1.pool_shortfall.total_shortfall_lamports, 15_000_000);
@@ -3745,6 +3841,8 @@ mod tests {
             c1.match_shortfall,
             20_000_000 + RENT_FLOOR,
             RENT_FLOOR,
+            10_000_000,
+            890_880,
         )
         .unwrap();
         assert_eq!(c2.paid_lamports, 15_000_000);
@@ -3761,8 +3859,79 @@ mod tests {
                 c2.match_shortfall,
                 5_000_000 + RENT_FLOOR,
                 RENT_FLOOR,
+                25_000_000,
+                890_880,
             ),
             Err(XChainCoreError::NothingToClaim)
         );
+    }
+
+    #[test]
+    fn chain6_plan_update_xpool_config_enforces_timing_immutability_and_quiescence() {
+        let mut pool = plan_initialize_xpool(100_000_000, 3_600, 900).unwrap();
+        pool.free_lamports = 500_000_000;
+        let sf_clear = CoreXPoolShortfall {
+            total_shortfall_lamports: 0,
+            total_pending_shortfall_lamports: 0,
+        };
+
+        // Mutating max_claim_window_secs or skew_margin_secs is ALWAYS rejected (even when quiet)
+        // to preserve CRIT-2 / CHAIN-4 / SF1 invariants across live matches.
+        assert_eq!(
+            plan_update_xpool_config(pool, sf_clear, false, 100_000_000, 3_500, 900),
+            Err(XChainCoreError::BadConfig)
+        );
+        assert_eq!(
+            plan_update_xpool_config(pool, sf_clear, false, 100_000_000, 3_600, 800),
+            Err(XChainCoreError::BadConfig)
+        );
+        assert_eq!(
+            plan_update_xpool_config(pool, sf_clear, false, 100_000_000, 7_200, 900),
+            Err(XChainCoreError::BadConfig)
+        );
+        assert_eq!(
+            plan_update_xpool_config(pool, sf_clear, false, 100_000_000, 3_600, 1_200),
+            Err(XChainCoreError::BadConfig)
+        );
+
+        // With locked_lamports > 0: operator_signer rotation and lowering max_tranche_lamports
+        // are rejected, while raising max_tranche_lamports (or keeping same) succeeds.
+        let mut busy = pool;
+        busy.locked_lamports = 20_000_000;
+        assert_eq!(
+            plan_update_xpool_config(busy, sf_clear, true, 100_000_000, 3_600, 900),
+            Err(XChainCoreError::BadConfig)
+        );
+        assert_eq!(
+            plan_update_xpool_config(busy, sf_clear, false, 50_000_000, 3_600, 900),
+            Err(XChainCoreError::BadConfig)
+        );
+        let raised = plan_update_xpool_config(busy, sf_clear, false, 200_000_000, 3_600, 900)
+            .expect("raising max_tranche while busy is monotone-safe");
+        assert_eq!(raised.max_tranche_lamports, 200_000_000);
+        assert_eq!(raised.locked_lamports, 20_000_000);
+
+        // With pending clamped shortfall > 0 (even if locked_lamports == 0): quiescence still blocks.
+        let sf_pending = CoreXPoolShortfall {
+            total_shortfall_lamports: 0,
+            total_pending_shortfall_lamports: 10_000_000,
+        };
+        assert_eq!(
+            plan_update_xpool_config(pool, sf_pending, true, 100_000_000, 3_600, 900),
+            Err(XChainCoreError::BadConfig)
+        );
+        assert_eq!(
+            plan_update_xpool_config(pool, sf_pending, false, 50_000_000, 3_600, 900),
+            Err(XChainCoreError::BadConfig)
+        );
+
+        // When quiet (`locked == 0 && pending_shortfall == 0`): both signer rotation and lowering
+        // max_tranche succeed while preserving free_lamports and timing params.
+        let rotated = plan_update_xpool_config(pool, sf_clear, true, 50_000_000, 3_600, 900)
+            .expect("quiet rotation succeeds");
+        assert_eq!(rotated.max_tranche_lamports, 50_000_000);
+        assert_eq!(rotated.free_lamports, 500_000_000);
+        assert_eq!(rotated.max_claim_window_secs, 3_600);
+        assert_eq!(rotated.skew_margin_secs, 900);
     }
 }

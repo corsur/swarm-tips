@@ -301,6 +301,7 @@ pub fn build_update_xpool_config(
 
     let (xpool_pda, _) = pda::xpool_pda();
     let (global_config_pda, _) = pda::global_config_pda();
+    let (xpool_shortfall_pda, _) = pda::xpool_shortfall_pda();
 
     Instruction {
         program_id: PROGRAM_ID,
@@ -308,6 +309,7 @@ pub fn build_update_xpool_config(
             AccountMeta::new(xpool_pda, false),
             AccountMeta::new_readonly(global_config_pda, false),
             AccountMeta::new_readonly(*authority, true),
+            AccountMeta::new_readonly(xpool_shortfall_pda, false),
         ],
         data: UpdateXpoolConfig {
             operator: *operator,
@@ -1465,7 +1467,7 @@ mod tests {
         assert_eq!(ix.accounts[2].pubkey, operator.pubkey());
         assert!(ix.accounts[2].is_writable && !ix.accounts[2].is_signer);
 
-        // update_xpool_config: pool (mut), global_config (ro), authority (ro, signer)
+        // update_xpool_config: pool (mut), global_config (ro), authority (ro, signer), pool_shortfall (ro)
         let ix = build_update_xpool_config(
             &operator.pubkey(),
             [0x77; 20],
@@ -1474,13 +1476,15 @@ mod tests {
             900,
             &authority.pubkey(),
         );
-        assert_eq!(ix.accounts.len(), 3);
+        assert_eq!(ix.accounts.len(), 4);
         assert_eq!(ix.accounts[0].pubkey, pda::xpool_pda().0);
         assert!(ix.accounts[0].is_writable && !ix.accounts[0].is_signer);
         assert_eq!(ix.accounts[1].pubkey, pda::global_config_pda().0);
         assert!(!ix.accounts[1].is_writable && !ix.accounts[1].is_signer);
         assert_eq!(ix.accounts[2].pubkey, authority.pubkey());
         assert!(!ix.accounts[2].is_writable && ix.accounts[2].is_signer);
+        assert_eq!(ix.accounts[3].pubkey, pda::xpool_shortfall_pda().0);
+        assert!(!ix.accounts[3].is_writable && !ix.accounts[3].is_signer);
 
         // finalize_tournament: tournament (mut), global_config (ro), authority (mut, signer), trailing tournament_finalization (mut), system (ro)
         let ix = build_finalize_tournament(4, [0x99; 32], &authority.pubkey());

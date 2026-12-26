@@ -1,7 +1,7 @@
 {
-  "src/contracts/idl/coordination_game.json": "150742372d7e38e460ff9e23c0ca3f92e3b569bca658f234704d74277660ca67",
+  "src/contracts/idl/coordination_game.json": "77f7c2b8368c82da25707311ab0de7cb938cc82103f092db629cbe2b6392e7f1",
   "src/contracts/idl/shillbot.json": "c71585fa1b254b5210191e6cdc9ea1aff3e0616952089aaba8ad37d155f83957",
-  "src/contracts/generated/coordination_game.ts": "7b16a211bbce63c995b81aa8a2c645daf2d863deab5bc177e3f7fe4c42d9b76b",
+  "src/contracts/generated/coordination_game.ts": "c82ba6111692235b6ca5799a383837062916cd32f75491178c3d1ed2aebb4e96",
   "src/contracts/generated/shillbot.ts": "3caf8ce12b3a9fa1782512cd90f0bc59e7c5b88b0b35f3608c970f6a041dab7f",
   "src/version.ts": "df11a00adbee756ad8a5952469e3f941465c6b988d260cad320e2956ec912192",
   "src/generated/openapi.ts": "2aec6e23377866d57fbad4bccf677885c32728710ddc2de316478be4b9f70d37",

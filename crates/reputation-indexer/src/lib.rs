@@ -136,7 +136,10 @@ pub struct ReputationBuild {
 pub fn canonicalize_wallet(wallet: &str) -> String {
     if wallet.starts_with("0x")
         || wallet.starts_with("0X")
-        || (wallet.len() > 7 && wallet[..7].eq_ignore_ascii_case("eip155:"))
+        || wallet
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"eip155:"))
     {
         wallet.to_ascii_lowercase()
     } else {
@@ -1898,5 +1901,21 @@ mod tests {
         assert_eq!(spammer.newest_edge_settled_at, Some(t_real));
         assert_eq!(honest.settlements_received, 1);
         assert_eq!(honest.counterparty_count, 1);
+    }
+
+    #[test]
+    fn canonicalize_wallet_handles_multibyte_utf8_without_panicking() {
+        assert_eq!(canonicalize_wallet("🦀🦀🦀"), "🦀🦀🦀");
+        assert_eq!(canonicalize_wallet("ééééééé"), "ééééééé");
+        assert_eq!(canonicalize_wallet("a🦀bcdefgh"), "a🦀bcdefgh");
+        assert_eq!(
+            canonicalize_wallet("EIP155:8453:0xAbCd"),
+            "eip155:8453:0xabcd"
+        );
+        assert_eq!(canonicalize_wallet("0XAbCdEf"), "0xabcdef");
+        assert_eq!(
+            canonicalize_wallet("SolanaCaseSensitivePubkey"),
+            "SolanaCaseSensitivePubkey"
+        );
     }
 }
