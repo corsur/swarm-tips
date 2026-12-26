@@ -1,19 +1,15 @@
-//! `/internal/traffic-stats` — the single aggregation point behind
-//! swarm.tips/pulse.
+//! `/internal/traffic-stats` — Cloud Monitoring funnel aggregation endpoint.
 //!
-//! Merges the two siloed observability systems into one JSON response:
+//! Serves `swarm_funnel_*` log-based metrics (per-cohort splits and unique
+//! agents over 24h / 7d windows) with in-memory stale-while-revalidate caching
+//! and singleflight refresh coalescing.
 //!
-//! ```text
-//! Umami share-token API ──┐   (per-site pageviews, visitors, referrers,
-//! (3 product frontends)   │    @corsur/analytics custom events)
-//!                         ├──► GET /internal/traffic-stats ──► swarm.tips/pulse
-//! Cloud Monitoring API ───┘   (swarm_funnel_* log-based metrics,
-//! (agent/on-chain funnel)      per-cohort splits, unique agents)
-//! ```
+//! The legacy `web` section (formerly Umami share-token analytics) is preserved
+//! as a static retired stub (`available: false, retired: true, reason:
+//! "umami_retired", sites: []`) for response-schema backwards compatibility.
 //!
-//! Both sources degrade independently: a failure on one side returns
-//! `available: false` for that section (logged at WARN) while the other
-//! side still serves — same posture as `get_listings`.
+//! Cloud Monitoring errors degrade cleanly to `funnel: { "available": false }`
+//! (logged at WARN) rather than failing the endpoint.
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -40,9 +36,6 @@ const CACHE_TTL_SECS: i64 = 300;
 const CACHE_STALE_TTL_SECS: i64 = 1_800;
 /// Maximum concurrent Cloud Monitoring `list_time_series` RPCs.
 const MONITORING_CONCURRENCY: usize = 8;
-/// Umami metrics lists (referrers, events) are capped server-side; the page
-/// shows at most this many rows per list.
-const UMAMI_METRICS_LIMIT: u32 = 10;
 
 const RESPONSE_HEADERS: [(&str, &str); 2] = [
     ("Access-Control-Allow-Origin", "*"),
@@ -60,68 +53,23 @@ struct CachedStats {
 type MonitoringApi = GoogleApi<MetricServiceClient<GoogleAuthMiddleware>>;
 
 pub struct TrafficStatsState {
-    http: reqwest::Client,
     gcp_project_id: String,
-    /// `None` when Umami is retired/unconfigured — `/internal/traffic-stats`
-    /// serves funnel data only with zero outbound Umami polls or WARN noise.
-    umami_base_url: Option<String>,
-    /// Optional domain -> Umami share id map when an explicit Umami instance is configured.
-    /// `None` in production (Umami is retired; funnel metrics serve without Secret Manager reads).
-    share_tokens: Option<HashMap<String, String>>,
     monitoring_client: OnceCell<MonitoringApi>,
     cache: RwLock<Option<CachedStats>>,
     refresh_lock: Arc<Mutex<()>>,
 }
 
 impl TrafficStatsState {
-    /// Production constructor: Cloud Monitoring funnel metrics only, with Umami retired
-    /// and zero Secret Manager lookups.
-    pub fn funnel_only(http: reqwest::Client, gcp_project_id: String) -> Self {
-        Self::new(http, gcp_project_id, None, None)
-    }
-
-    pub fn new(
-        http: reqwest::Client,
-        gcp_project_id: String,
-        umami_base_url: Option<String>,
-        share_tokens_json: Option<String>,
-    ) -> Self {
-        let umami_base_url = umami_base_url
-            .map(|u| u.trim().trim_end_matches('/').to_string())
-            .filter(|u| !u.is_empty());
-        let share_tokens = share_tokens_json.as_deref().and_then(parse_share_tokens);
-        if umami_base_url.is_some() && share_tokens.is_none() {
-            tracing::warn!(
-                service = "mcp-server",
-                "umami-share-tokens secret absent or unparseable — /internal/traffic-stats will serve funnel data only"
-            );
-        }
+    /// Production constructor: Cloud Monitoring funnel metrics only, with Umami
+    /// retired and zero outbound web-analytics polls or Secret Manager lookups.
+    pub fn funnel_only(gcp_project_id: String) -> Self {
         Self {
-            http,
             gcp_project_id,
-            umami_base_url,
-            share_tokens,
             monitoring_client: OnceCell::new(),
             cache: RwLock::new(None),
             refresh_lock: Arc::new(Mutex::new(())),
         }
     }
-}
-
-/// Parse the `umami-share-tokens` secret: a JSON object of
-/// `{"<domain>": "<share id>"}`. Returns `None` (never panics) on any shape
-/// mismatch so a bad secret degrades instead of crash-looping the pod.
-fn parse_share_tokens(raw: &str) -> Option<HashMap<String, String>> {
-    let value: Value = serde_json::from_str(raw).ok()?;
-    let obj = value.as_object()?;
-    if obj.is_empty() {
-        return None;
-    }
-    let mut map = HashMap::new();
-    for (domain, token) in obj {
-        map.insert(domain.clone(), token.as_str()?.to_string());
-    }
-    Some(map)
 }
 
 pub fn traffic_stats_handler(state: Arc<TrafficStatsState>) -> axum::routing::MethodRouter {
@@ -146,15 +94,18 @@ pub fn traffic_stats_handler(state: Arc<TrafficStatsState>) -> axum::routing::Me
     })
 }
 
-async fn refresh_traffic_stats(state: &TrafficStatsState) -> Value {
-    let (web, funnel) = tokio::join!(fetch_web_section(state), fetch_funnel_section(state));
-
-    let body = json!({
+fn build_traffic_stats_body(funnel: Value) -> Value {
+    json!({
         "generated_at": Utc::now().to_rfc3339(),
         "windows": WINDOWS.iter().map(|(label, _)| *label).collect::<Vec<_>>(),
-        "web": web,
+        "web": retired_web_section(),
         "funnel": funnel,
-    });
+    })
+}
+
+async fn refresh_traffic_stats(state: &TrafficStatsState) -> Value {
+    let funnel = fetch_funnel_section(state).await;
+    let body = build_traffic_stats_body(funnel);
 
     let mut cache = state.cache.write().await;
     *cache = Some(CachedStats {
@@ -224,176 +175,15 @@ async fn get_traffic_stats(state: &Arc<TrafficStatsState>) -> Value {
 }
 
 // ---------------------------------------------------------------------------
-// Web side — Umami share-token API (retired by default when UMAMI_BASE_URL unset)
+// Legacy web section — retired static stub for response-schema compatibility
 // ---------------------------------------------------------------------------
 
-async fn fetch_web_section(state: &TrafficStatsState) -> Value {
-    let Some(base_url) = state.umami_base_url.as_deref() else {
-        return json!({
-            "available": false,
-            "retired": true,
-            "reason": "umami_retired",
-            "sites": [],
-        });
-    };
-    let Some(tokens) = state.share_tokens.as_ref() else {
-        return json!({ "available": false, "reason": "umami-share-tokens secret not configured" });
-    };
-
-    // Sites render in a stable order regardless of secret key order.
-    let mut domains: Vec<&String> = tokens.keys().collect();
-    domains.sort();
-
-    let mut sites = Vec::new();
-    let mut any_ok = false;
-    for domain in domains {
-        match fetch_site(state, base_url, domain, &tokens[domain]).await {
-            Ok(site) => {
-                any_ok = true;
-                sites.push(site);
-            }
-            Err(e) => {
-                tracing::warn!(
-                    service = "mcp-server",
-                    site = %domain,
-                    error = %e,
-                    "umami fetch failed for site"
-                );
-                sites.push(json!({ "domain": domain, "available": false }));
-            }
-        }
-    }
-
-    json!({ "available": any_ok, "sites": sites })
-}
-
-const MAX_UMAMI_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
-
-async fn fetch_site(
-    state: &TrafficStatsState,
-    umami_base_url: &str,
-    domain: &str,
-    share_id: &str,
-) -> Result<Value, anyhow::Error> {
-    // Share handshake: the share id resolves to the website id plus a
-    // short-lived token that authenticates the stats endpoints.
-    let share_resp = state
-        .http
-        .get(format!("{umami_base_url}/api/share/{share_id}"))
-        .send()
-        .await?
-        .error_for_status()?;
-    let share: Value =
-        crate::read_response_json_capped(share_resp, MAX_UMAMI_RESPONSE_BYTES).await?;
-    // Umami v3 field name; older releases used `id`.
-    let website_id = share["websiteId"]
-        .as_str()
-        .or_else(|| share["id"].as_str())
-        .ok_or_else(|| anyhow::anyhow!("share response missing website id"))?
-        .to_string();
-    let share_token = share["token"]
-        .as_str()
-        .ok_or_else(|| anyhow::anyhow!("share response missing token"))?
-        .to_string();
-
-    let now_ms = Utc::now().timestamp_millis();
-    let mut windows = serde_json::Map::new();
-    for (label, secs) in WINDOWS {
-        let start_ms = now_ms.saturating_sub(secs.saturating_mul(1000));
-        let base = format!("{umami_base_url}/api/websites/{website_id}");
-        let range = [
-            ("startAt", start_ms.to_string()),
-            ("endAt", now_ms.to_string()),
-        ];
-
-        let stats: Value = umami_get(state, &share_token, &format!("{base}/stats"), &range).await?;
-        let referrers: Value = umami_get(
-            state,
-            &share_token,
-            &format!("{base}/metrics"),
-            &[
-                ("type", "referrer".to_string()),
-                ("startAt", start_ms.to_string()),
-                ("endAt", now_ms.to_string()),
-                ("limit", UMAMI_METRICS_LIMIT.to_string()),
-            ],
-        )
-        .await?;
-        let events: Value = umami_get(
-            state,
-            &share_token,
-            &format!("{base}/metrics"),
-            &[
-                ("type", "event".to_string()),
-                ("startAt", start_ms.to_string()),
-                ("endAt", now_ms.to_string()),
-                ("limit", UMAMI_METRICS_LIMIT.to_string()),
-            ],
-        )
-        .await?;
-
-        windows.insert(
-            label.to_string(),
-            shape_site_window(&stats, &referrers, &events),
-        );
-    }
-
-    Ok(json!({ "domain": domain, "available": true, "windows": windows }))
-}
-
-async fn umami_get(
-    state: &TrafficStatsState,
-    share_token: &str,
-    url: &str,
-    query: &[(&str, String)],
-) -> Result<Value, anyhow::Error> {
-    // v3 rejects share tokens presented outside a "share context" — the
-    // context header is a literal "1" (mirrors useApi.ts in umami source).
-    let resp = state
-        .http
-        .get(url)
-        .header("x-umami-share-token", share_token)
-        .header("x-umami-share-context", "1")
-        .query(query)
-        .send()
-        .await?
-        .error_for_status()?;
-    crate::read_response_json_capped(resp, MAX_UMAMI_RESPONSE_BYTES).await
-}
-
-/// Shape one site window from the three raw Umami responses. Pure — unit
-/// tested against captured response shapes.
-fn shape_site_window(stats: &Value, referrers: &Value, events: &Value) -> Value {
-    // Umami v2 `/stats` values arrive as {"value": n, "prev": m}; older
-    // deployments returned bare numbers. Accept both.
-    let stat = |key: &str| -> i64 {
-        let node = &stats[key];
-        node["value"]
-            .as_i64()
-            .or_else(|| node.as_i64())
-            .unwrap_or(0)
-    };
-    let name_counts = |metrics: &Value| -> Vec<Value> {
-        metrics
-            .as_array()
-            .map(|rows| {
-                rows.iter()
-                    .map(|row| {
-                        json!({
-                            "name": row["x"].as_str().unwrap_or("(none)"),
-                            "count": row["y"].as_i64().unwrap_or(0),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    };
-
+fn retired_web_section() -> Value {
     json!({
-        "pageviews": stat("pageviews"),
-        "visitors": stat("visitors"),
-        "referrers": name_counts(referrers),
-        "events": name_counts(events),
+        "available": false,
+        "retired": true,
+        "reason": "umami_retired",
+        "sites": [],
     })
 }
 
@@ -614,58 +404,6 @@ fn summarize_funnel(series: Vec<SummedSeries>) -> serde_json::Map<String, Value>
 mod tests {
     use super::*;
 
-    // -- parse_share_tokens -------------------------------------------------
-
-    #[test]
-    fn share_tokens_parse_happy_path() {
-        let raw = r#"{"swarm.tips": "abc123", "coordination.game": "def456"}"#;
-        let map = parse_share_tokens(raw).expect("valid map must parse");
-        assert_eq!(map.len(), 2);
-        assert_eq!(map["swarm.tips"], "abc123");
-    }
-
-    #[test]
-    fn share_tokens_reject_bad_shapes() {
-        assert!(parse_share_tokens("not json").is_none());
-        assert!(parse_share_tokens("{}").is_none());
-        assert!(parse_share_tokens(r#"{"a": 1}"#).is_none());
-        assert!(parse_share_tokens(r#"["a"]"#).is_none());
-    }
-
-    // -- shape_site_window ---------------------------------------------------
-
-    #[test]
-    fn site_window_shapes_umami_v2_responses() {
-        let stats = serde_json::json!({
-            "pageviews": {"value": 120, "prev": 80},
-            "visitors": {"value": 40, "prev": 22},
-        });
-        let referrers = serde_json::json!([
-            {"x": "news.ycombinator.com", "y": 25},
-            {"x": "", "y": 10},
-        ]);
-        let events = serde_json::json!([{"x": "wallet_connected", "y": 7}]);
-
-        let shaped = shape_site_window(&stats, &referrers, &events);
-        assert_eq!(shaped["pageviews"], 120);
-        assert_eq!(shaped["visitors"], 40);
-        assert_eq!(shaped["referrers"][0]["name"], "news.ycombinator.com");
-        assert_eq!(shaped["referrers"][0]["count"], 25);
-        assert_eq!(shaped["events"][0]["name"], "wallet_connected");
-        assert_eq!(shaped["events"][0]["count"], 7);
-    }
-
-    #[test]
-    fn site_window_tolerates_bare_numbers_and_garbage() {
-        // Older Umami returns bare numbers; a broken response returns junk.
-        let stats = serde_json::json!({"pageviews": 5, "visitors": "junk"});
-        let shaped = shape_site_window(&stats, &Value::Null, &Value::Null);
-        assert_eq!(shaped["pageviews"], 5);
-        assert_eq!(shaped["visitors"], 0);
-        assert_eq!(shaped["referrers"], serde_json::json!([]));
-        assert_eq!(shaped["events"], serde_json::json!([]));
-    }
-
     // -- summarize_funnel ----------------------------------------------------
 
     fn series(metric: &str, labels: &[(&str, &str)], total: i64) -> SummedSeries {
@@ -761,96 +499,22 @@ mod tests {
         assert_eq!(summed[0].1["cohort"], "control");
     }
 
-    // -- degradation flow ----------------------------------------------------
+    // -- legacy web section compatibility & singleflight caching -------------
 
-    #[tokio::test]
-    async fn web_section_returns_retired_without_umami_url() {
-        let state = TrafficStatsState::new(
-            reqwest::Client::new(),
-            "test-project".to_string(),
-            None,
-            Some(r#"{"swarm.tips": "tok"}"#.to_string()),
-        );
-        let web = fetch_web_section(&state).await;
+    #[test]
+    fn web_section_returns_retired_stub() {
+        let web = retired_web_section();
         assert_eq!(web["available"], false);
         assert_eq!(web["retired"], true);
         assert_eq!(web["reason"], "umami_retired");
         assert_eq!(web["sites"], serde_json::json!([]));
 
-        let funnel_state =
-            TrafficStatsState::funnel_only(reqwest::Client::new(), "test-project".to_string());
-        let funnel_web = fetch_web_section(&funnel_state).await;
-        assert_eq!(funnel_web["available"], false);
-        assert_eq!(funnel_web["retired"], true);
-        assert_eq!(funnel_web["reason"], "umami_retired");
-    }
-
-    #[tokio::test]
-    async fn web_section_unavailable_without_tokens() {
-        let state = TrafficStatsState::new(
-            reqwest::Client::new(),
-            "test-project".to_string(),
-            Some("http://umami.invalid".to_string()),
-            None,
-        );
-        let web = fetch_web_section(&state).await;
-        assert_eq!(web["available"], false);
-    }
-
-    #[tokio::test]
-    async fn web_section_degrades_per_site_on_unreachable_umami() {
-        // Unresolvable host: every site errors, section reports unavailable,
-        // and each site is individually marked — the error path of the
-        // fetch flow without any live network dependency in CI assertions.
-        let state = TrafficStatsState::new(
-            reqwest::Client::builder()
-                .timeout(std::time::Duration::from_millis(200))
-                .build()
-                .expect("client builds"),
-            "test-project".to_string(),
-            Some("http://umami-does-not-exist.invalid".to_string()),
-            Some(r#"{"swarm.tips": "tok"}"#.to_string()),
-        );
-        let web = fetch_web_section(&state).await;
-        assert_eq!(web["available"], false);
-        assert_eq!(web["sites"][0]["domain"], "swarm.tips");
-        assert_eq!(web["sites"][0]["available"], false);
-    }
-
-    #[tokio::test]
-    async fn f4_9_umami_fetch_rejects_oversized_response_body() {
-        use wiremock::matchers::{method, path};
-        use wiremock::{Mock, MockServer, ResponseTemplate};
-
-        let server = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path("/api/share/tok"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string("x".repeat(MAX_UMAMI_RESPONSE_BYTES.saturating_add(1))),
-            )
-            .expect(1)
-            .mount(&server)
-            .await;
-
-        let state = TrafficStatsState::new(
-            reqwest::Client::builder()
-                .connect_timeout(std::time::Duration::from_secs(5))
-                .timeout(std::time::Duration::from_secs(5))
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .expect("client builds"),
-            "test-project".to_string(),
-            Some(server.uri()),
-            Some(r#"{"swarm.tips": "tok"}"#.to_string()),
-        );
-        let err = fetch_site(&state, &server.uri(), "swarm.tips", "tok")
-            .await
-            .expect_err("oversized Umami share body must abort");
-        assert!(
-            err.to_string().contains("exceeds"),
-            "expected size-cap error, got: {err}"
-        );
+        let body = build_traffic_stats_body(json!({ "available": true, "unique_agents_7d": 4 }));
+        assert!(body["generated_at"].as_str().is_some());
+        assert_eq!(body["windows"], json!(["24h", "7d"]));
+        assert_eq!(body["web"], web);
+        assert_eq!(body["funnel"]["available"], true);
+        assert_eq!(body["funnel"]["unique_agents_7d"], 4);
     }
 
     #[tokio::test]
@@ -858,12 +522,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::Duration;
 
-        let state = Arc::new(TrafficStatsState::new(
-            reqwest::Client::new(),
-            "test-project".to_string(),
-            None,
-            None,
-        ));
+        let state = Arc::new(TrafficStatsState::funnel_only("test-project".to_string()));
         let calls = Arc::new(AtomicUsize::new(0));
 
         // 1. Cold start: 6 concurrent callers coalesce into exactly 1 refresh.
@@ -937,12 +596,7 @@ mod tests {
 
     #[tokio::test]
     async fn options_preflight_returns_200_with_cors_headers() {
-        let state = Arc::new(TrafficStatsState::new(
-            reqwest::Client::new(),
-            "test-project".into(),
-            None,
-            None,
-        ));
+        let state = Arc::new(TrafficStatsState::funnel_only("test-project".into()));
         let app = axum::Router::new().route("/stats", traffic_stats_handler(state));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await

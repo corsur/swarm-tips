@@ -82,6 +82,10 @@ pub struct DiscoveryState {
     /// lazily on first search (Firestore-backed) after a cold start.
     /// `Arc` so request handlers can search without holding the lock.
     pub search_index: Mutex<Option<Arc<search::SearchIndex>>>,
+    /// Singleflight guard serializing cold-start Firestore catalog loads so
+    /// concurrent cold-start callers do not simultaneously scan the full
+    /// `mcp_servers` collection (~17K docs each).
+    pub load_lock: Mutex<()>,
     /// Layer 2 classifier — populated only if `xai-api-key` is loaded from
     /// GCP Secret Manager at startup. When None, `/internal/mcp/llm-classify`
     /// returns 503 and `refresh_discovery` skips Layer 2.
@@ -109,6 +113,7 @@ impl DiscoveryState {
             http,
             cache: Mutex::new(None),
             search_index: Mutex::new(None),
+            load_lock: Mutex::new(()),
             llm,
             github_token,
             workflows: None,
@@ -126,6 +131,22 @@ impl DiscoveryState {
                 last_refreshed_at: chrono::Utc::now(),
             })),
             search_index: Mutex::new(None),
+            load_lock: Mutex::new(()),
+            llm: None,
+            github_token: None,
+            workflows: None,
+            last_refresh_triggered_at: Mutex::new(None),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn new_cold_for_test() -> Self {
+        Self {
+            db: DiscoveryDb(None),
+            http: reqwest::Client::new(),
+            cache: Mutex::new(None),
+            search_index: Mutex::new(None),
+            load_lock: Mutex::new(()),
             llm: None,
             github_token: None,
             workflows: None,
@@ -189,13 +210,37 @@ async fn resolve_catalog_refreshed_at(
     }
 }
 
-/// Get the current search index, building it from the cache (or Firestore
-/// on a cold start) if absent. Returns None only when both the cache and
-/// Firestore are unavailable — the caller should surface "search
-/// unavailable" rather than an empty result set.
-pub async fn get_or_build_search_index(
-    state: &Arc<DiscoveryState>,
-) -> Option<Arc<search::SearchIndex>> {
+async fn load_catalog_from_firestore(
+    db: &DiscoveryDb,
+) -> Result<(Vec<EnrichedServer>, chrono::DateTime<chrono::Utc>)> {
+    let docs = load_from_firestore(db).await?;
+    let refreshed_at = if docs.is_empty() {
+        chrono::Utc::now()
+    } else {
+        resolve_catalog_refreshed_at(db, &docs).await
+    };
+    Ok((docs, refreshed_at))
+}
+
+async fn get_or_build_search_index_with<F, Fut>(
+    state: &DiscoveryState,
+    loader: F,
+) -> Option<Arc<search::SearchIndex>>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(Vec<EnrichedServer>, chrono::DateTime<chrono::Utc>)>>,
+{
+    {
+        let idx = state.search_index.lock().await;
+        if let Some(existing) = idx.as_ref() {
+            return Some(Arc::clone(existing));
+        }
+    }
+
+    let _load_guard = state.load_lock.lock().await;
+
+    // Re-check inside load_lock so concurrent cold-start waiters reuse the
+    // index built by the leading caller instead of scanning Firestore again.
     {
         let idx = state.search_index.lock().await;
         if let Some(existing) = idx.as_ref() {
@@ -212,9 +257,8 @@ pub async fn get_or_build_search_index(
         }
     };
     let (servers, refreshed_at) = if servers.is_empty() {
-        match load_from_firestore(&state.db).await {
-            Ok(docs) if !docs.is_empty() => {
-                let refreshed_at = resolve_catalog_refreshed_at(&state.db, &docs).await;
+        match loader().await {
+            Ok((docs, refreshed_at)) if !docs.is_empty() => {
                 let mut cache = state.cache.lock().await;
                 *cache = Some(DiscoveryCache {
                     servers: docs.clone(),
@@ -241,6 +285,16 @@ pub async fn get_or_build_search_index(
     let mut idx = state.search_index.lock().await;
     *idx = Some(Arc::clone(&built));
     Some(built)
+}
+
+/// Get the current search index, building it from the cache (or Firestore
+/// on a cold start) if absent. Returns None only when both the cache and
+/// Firestore are unavailable — the caller should surface "search
+/// unavailable" rather than an empty result set.
+pub async fn get_or_build_search_index(
+    state: &Arc<DiscoveryState>,
+) -> Option<Arc<search::SearchIndex>> {
+    get_or_build_search_index_with(state, || load_catalog_from_firestore(&state.db)).await
 }
 
 /// Pure decision helper for stale-while-revalidate search auto-refresh.
@@ -856,74 +910,74 @@ async fn process_layer2_verdict(
     );
 }
 
-/// Get the current composable-primitives list. Same caching strategy as
-/// `get_earning_candidates` — in-memory cache, fall back to Firestore.
-pub async fn get_primitives(state: &Arc<DiscoveryState>) -> Vec<EnrichedServer> {
+async fn get_cached_servers_filtered_with<P, F, Fut>(
+    state: &DiscoveryState,
+    predicate: P,
+    context_label: &'static str,
+    loader: F,
+) -> Vec<EnrichedServer>
+where
+    P: Fn(&EnrichedServer) -> bool,
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(Vec<EnrichedServer>, chrono::DateTime<chrono::Utc>)>>,
+{
     {
         let cache = state.cache.lock().await;
         if let Some(c) = cache.as_ref() {
-            return c
-                .servers
-                .iter()
-                .filter(|s| s.is_primitive())
-                .cloned()
-                .collect();
+            return c.servers.iter().filter(|s| predicate(s)).cloned().collect();
         }
     }
 
-    match load_from_firestore(&state.db).await {
-        Ok(servers) => {
-            let refreshed_at = resolve_catalog_refreshed_at(&state.db, &servers).await;
+    let _load_guard = state.load_lock.lock().await;
+    {
+        let cache = state.cache.lock().await;
+        if let Some(c) = cache.as_ref() {
+            return c.servers.iter().filter(|s| predicate(s)).cloned().collect();
+        }
+    }
+
+    match loader().await {
+        Ok((servers, refreshed_at)) => {
+            let filtered: Vec<EnrichedServer> =
+                servers.iter().filter(|s| predicate(s)).cloned().collect();
             let mut cache = state.cache.lock().await;
             *cache = Some(DiscoveryCache {
-                servers: servers.clone(),
+                servers,
                 last_refreshed_at: refreshed_at,
             });
-            servers.into_iter().filter(|s| s.is_primitive()).collect()
+            filtered
         }
         Err(e) => {
-            tracing::warn!(error = %e, "failed to load discovery index for primitives");
+            tracing::warn!(error = %e, "failed to load discovery index {context_label}");
             Vec::new()
         }
     }
 }
 
-/// Get the current earning-candidates list. If the cache is empty, attempts
-/// to load from Firestore. Returns an empty list if both fail (caller can
-/// trigger a refresh).
-pub async fn get_earning_candidates(state: &Arc<DiscoveryState>) -> Vec<EnrichedServer> {
-    {
-        let cache = state.cache.lock().await;
-        if let Some(c) = cache.as_ref() {
-            return c
-                .servers
-                .iter()
-                .filter(|s| s.is_earning_candidate())
-                .cloned()
-                .collect();
-        }
-    }
+/// Get the current composable-primitives list. Same caching strategy as
+/// `get_earning_candidates` — in-memory cache, fall back to Firestore under
+/// the shared cold-start singleflight guard.
+pub async fn get_primitives(state: &Arc<DiscoveryState>) -> Vec<EnrichedServer> {
+    get_cached_servers_filtered_with(
+        state,
+        EnrichedServer::is_primitive,
+        "for primitives",
+        || load_catalog_from_firestore(&state.db),
+    )
+    .await
+}
 
-    // Cache miss — try Firestore
-    match load_from_firestore(&state.db).await {
-        Ok(servers) => {
-            let refreshed_at = resolve_catalog_refreshed_at(&state.db, &servers).await;
-            // Populate the cache for next time
-            let mut cache = state.cache.lock().await;
-            *cache = Some(DiscoveryCache {
-                servers: servers.clone(),
-                last_refreshed_at: refreshed_at,
-            });
-            servers
-                .into_iter()
-                .filter(|s| s.is_earning_candidate())
-                .collect()
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "failed to load discovery index from Firestore");
-            Vec::new()
-        }
-    }
+/// Get the current earning-candidates list. If the cache is empty, attempts
+/// to load from Firestore under the shared cold-start singleflight guard.
+/// Returns an empty list if both fail (caller can trigger a refresh).
+pub async fn get_earning_candidates(state: &Arc<DiscoveryState>) -> Vec<EnrichedServer> {
+    get_cached_servers_filtered_with(
+        state,
+        EnrichedServer::is_earning_candidate,
+        "from Firestore",
+        || load_catalog_from_firestore(&state.db),
+    )
+    .await
 }
 
 pub async fn load_from_firestore(db: &FirestoreDb) -> Result<Vec<EnrichedServer>> {
@@ -1631,5 +1685,162 @@ mod tests {
         let body: serde_json::Value = resp.json().await.expect("error body must be valid JSON");
         let err_msg = body["error"].as_str().expect("error string present");
         assert!(err_msg.contains("bad\"\\key\""));
+    }
+
+    #[tokio::test]
+    async fn cold_start_search_index_singleflight_coalesces_concurrent_loads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::{Barrier, Notify};
+
+        let state = Arc::new(DiscoveryState::new_cold_for_test());
+        let load_calls = Arc::new(AtomicUsize::new(0));
+        let loader_started = Arc::new(Notify::new());
+        let release_loader = Arc::new(Notify::new());
+        let callers = 8usize;
+        let start_barrier = Arc::new(Barrier::new(callers));
+        let refreshed_at = chrono::Utc::now();
+
+        let mut handles = Vec::with_capacity(callers);
+        for _ in 0..callers {
+            let state = Arc::clone(&state);
+            let load_calls = Arc::clone(&load_calls);
+            let loader_started = Arc::clone(&loader_started);
+            let release_loader = Arc::clone(&release_loader);
+            let start_barrier = Arc::clone(&start_barrier);
+            handles.push(tokio::spawn(async move {
+                start_barrier.wait().await;
+                get_or_build_search_index_with(&state, || async move {
+                    load_calls.fetch_add(1, Ordering::SeqCst);
+                    loader_started.notify_one();
+                    release_loader.notified().await;
+                    Ok((vec![srv("a/1"), srv("b/2")], refreshed_at))
+                })
+                .await
+            }));
+        }
+
+        // Wait until the single winning cold-start caller enters the loader,
+        // let sibling tasks queue on `load_lock`, verify only 1 load is in
+        // flight, then release it.
+        loader_started.notified().await;
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(
+            load_calls.load(Ordering::SeqCst),
+            1,
+            "only one cold-start caller may enter the Firestore loader while in flight"
+        );
+        release_loader.notify_one();
+
+        let mut indices = Vec::with_capacity(callers);
+        for handle in handles {
+            let idx = handle
+                .await
+                .expect("task must not panic")
+                .expect("index must be built");
+            assert_eq!(idx.corpus_size(), 2);
+            indices.push(idx);
+        }
+
+        assert_eq!(
+            load_calls.load(Ordering::SeqCst),
+            1,
+            "concurrent cold-start callers must trigger exactly one catalog load"
+        );
+        let first = &indices[0];
+        for idx in &indices[1..] {
+            assert!(
+                Arc::ptr_eq(first, idx),
+                "all coalesced callers must share the exact same built SearchIndex Arc"
+            );
+        }
+
+        // Warm fast path must return the cached index without invoking the loader.
+        let warm = get_or_build_search_index_with(&state, || async {
+            load_calls.fetch_add(1, Ordering::SeqCst);
+            Ok((Vec::new(), refreshed_at))
+        })
+        .await
+        .expect("warm search index");
+        assert!(Arc::ptr_eq(first, &warm));
+        assert_eq!(load_calls.load(Ordering::SeqCst), 1);
+
+        // Cache-backed read endpoints must also see the populated cache with zero extra loads.
+        let cached_all = get_cached_servers_filtered_with(
+            &state,
+            |_| true,
+            "test",
+            || async {
+                load_calls.fetch_add(1, Ordering::SeqCst);
+                Ok((Vec::new(), refreshed_at))
+            },
+        )
+        .await;
+        assert_eq!(cached_all.len(), 2);
+        assert_eq!(load_calls.load(Ordering::SeqCst), 1);
+
+        // A transient cold-start loader error must release load_lock so a later call retries.
+        let err_state = Arc::new(DiscoveryState::new_cold_for_test());
+        let failed = get_or_build_search_index_with(&err_state, || async {
+            Err(anyhow::anyhow!("transient firestore outage"))
+        })
+        .await;
+        assert!(failed.is_none());
+        let recovered = get_or_build_search_index_with(&err_state, || async {
+            Ok((vec![srv("c/3")], refreshed_at))
+        })
+        .await
+        .expect("subsequent call after transient failure must retry and succeed");
+        assert_eq!(recovered.corpus_size(), 1);
+    }
+
+    #[tokio::test]
+    async fn cold_start_cached_servers_singleflight_coalesces_concurrent_loads() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::{Barrier, Notify};
+
+        let state = Arc::new(DiscoveryState::new_cold_for_test());
+        let load_calls = Arc::new(AtomicUsize::new(0));
+        let loader_started = Arc::new(Notify::new());
+        let release_loader = Arc::new(Notify::new());
+        let callers = 6usize;
+        let start_barrier = Arc::new(Barrier::new(callers));
+        let refreshed_at = chrono::Utc::now();
+
+        let mut handles = Vec::with_capacity(callers);
+        for _ in 0..callers {
+            let state = Arc::clone(&state);
+            let load_calls = Arc::clone(&load_calls);
+            let loader_started = Arc::clone(&loader_started);
+            let release_loader = Arc::clone(&release_loader);
+            let start_barrier = Arc::clone(&start_barrier);
+            handles.push(tokio::spawn(async move {
+                start_barrier.wait().await;
+                get_cached_servers_filtered_with(
+                    &state,
+                    |_| true,
+                    "test",
+                    || async move {
+                        load_calls.fetch_add(1, Ordering::SeqCst);
+                        loader_started.notify_one();
+                        release_loader.notified().await;
+                        Ok((vec![srv("a/1"), srv("b/2")], refreshed_at))
+                    },
+                )
+                .await
+            }));
+        }
+
+        loader_started.notified().await;
+        tokio::task::yield_now().await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(load_calls.load(Ordering::SeqCst), 1);
+        release_loader.notify_one();
+
+        for handle in handles {
+            let servers = handle.await.expect("task must not panic");
+            assert_eq!(servers.len(), 2);
+        }
+        assert_eq!(load_calls.load(Ordering::SeqCst), 1);
     }
 }
