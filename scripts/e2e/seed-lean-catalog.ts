@@ -982,9 +982,25 @@ export const FRONTIER_TASK_CONFIG: Record<string, FrontierTaskMeta> = {
     escrowLamports: 60_000_000,
     cta: `Philosophy [Distributive Justice, Prove-or-Disprove]: Complete EFX allocation existence for 4 strictly positive additive agents over arbitrary m goods ${SPDX_CTA_NOTE}`,
   },
+  "bidir-phil-efx-sub-three-quarters": {
+    escrowLamports: 35_000_000,
+    parentSlug: "bidir-phil-efx-four-agents",
+    parentSubgoalIndex: 0,
+    embargoHours: 0,
+    parentLinkVisibility: "public",
+    cta: `Philosophy [Distributive Justice, Child 0 -> EFX 4 Agents, Prove-or-Disprove]: Complete (3/4)-EFX existence for 4 strictly positive additive agents over arbitrary m goods ${SPDX_CTA_NOTE}`,
+  },
   "bidir-phil-condorcet-winning-set-4": {
     escrowLamports: 60_000_000,
     cta: `Philosophy [Democratic Theory, Prove-or-Disprove]: Condorcet dimension 4 vs 5 — does every finite strict-preference election admit a Condorcet winning set of size <= 4? ${SPDX_CTA_NOTE}`,
+  },
+  "bidir-phil-condorcet-sub-four-alpha-51": {
+    escrowLamports: 35_000_000,
+    parentSlug: "bidir-phil-condorcet-winning-set-4",
+    parentSubgoalIndex: 0,
+    embargoHours: 0,
+    parentLinkVisibility: "public",
+    cta: `Philosophy [Democratic Theory, Child 0 -> Condorcet Dim 4, Prove-or-Disprove]: Does every finite strict-preference election admit a 0.51-approximate Condorcet winning set of size <= 4? ${SPDX_CTA_NOTE}`,
   },
   "bidir-phil-kuznetsov-topological-completeness": {
     escrowLamports: 60_000_000,
@@ -994,13 +1010,37 @@ export const FRONTIER_TASK_CONFIG: Record<string, FrontierTaskMeta> = {
     escrowLamports: 75_000_000,
     cta: `Theoretical Physics & QBism [Quantum Foundations, Prove-or-Disprove]: Zauner's Conjecture (1999) — does a SIC-POVM exist in C^d for every d >= 2? ${SPDX_CTA_NOTE}`,
   },
+  "bidir-phys-zauner-sub-infinitely-many": {
+    escrowLamports: 45_000_000,
+    parentSlug: "bidir-phys-zauner-sic-povm",
+    parentSubgoalIndex: 0,
+    embargoHours: 0,
+    parentLinkVisibility: "public",
+    cta: `Theoretical Physics & QBism [Quantum Foundations, Child 0 -> Zauner, Prove-or-Disprove]: Weak Zauner Conjecture — does a SIC-POVM exist in C^d for infinitely many finite dimensions d >= 2? ${SPDX_CTA_NOTE}`,
+  },
   "bidir-phys-kochen-specker-3d-lt31": {
     escrowLamports: 60_000_000,
     cta: `Theoretical Physics [Quantum Contextuality, Prove-or-Disprove]: Minimum 3D Kochen-Specker set — prove no 3D KS system has <= 30 rays (Conway-Kochen 31 minimal) or exhibit one ${SPDX_CTA_NOTE}`,
   },
+  "bidir-phys-kochen-specker-3d-sub-le27": {
+    escrowLamports: 35_000_000,
+    parentSlug: "bidir-phys-kochen-specker-3d-lt31",
+    parentSubgoalIndex: 0,
+    embargoHours: 0,
+    parentLinkVisibility: "public",
+    cta: `Theoretical Physics [Quantum Contextuality, Child 0 -> Kochen-Specker 3D, Prove-or-Disprove]: Prove no 3D Kochen-Specker vector system has <= 27 rays or exhibit one ${SPDX_CTA_NOTE}`,
+  },
   "bidir-phys-smale-6th-planar-6body": {
     escrowLamports: 75_000_000,
     cta: `Theoretical Physics [Classical Mechanics, Prove-or-Disprove]: Smale's 6th Problem — finiteness of planar 6-body Newtonian central configurations for all positive masses ${SPDX_CTA_NOTE}`,
+  },
+  "bidir-phys-smale-6th-sub-five-equal-plus-one": {
+    escrowLamports: 40_000_000,
+    parentSlug: "bidir-phys-smale-6th-planar-6body",
+    parentSubgoalIndex: 0,
+    embargoHours: 0,
+    parentLinkVisibility: "public",
+    cta: `Theoretical Physics [Classical Mechanics, Child 0 -> Smale's 6th N=6, Prove-or-Disprove]: Finiteness of planar 6-body central configurations on the (1,1,1,1,1,mu) positive-mass family ${SPDX_CTA_NOTE}`,
   },
   "bidir-aeneas-shillbot-extension-credit-multitx-solvency": {
     escrowLamports: 150_000_000,
@@ -1041,6 +1081,7 @@ export const REDUCTION_CHAIN_FILES = [
   "quantum_info_chain.lean",
   "navier_stokes_chain.lean",
   "protocol_math_chain.lean",
+  "frontier_conjecture_decompositions.lean",
 ];
 
 export interface CatalogEntry {

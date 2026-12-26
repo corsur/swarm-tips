@@ -1829,6 +1829,81 @@ async function runUnitTests(): Promise<void> {
       () => resolveSubBountyCampaignFields(sidonChild0, openMap),
       /\[SUB-BOUNTY GUARD\].*has no open task on target network/
     );
+
+    // 5 Accord v2 bidirectional open-conjecture child sub-lemmas
+    const bidirChildSpecs: Array<{
+      slug: string;
+      parentSlug: string;
+      escrowLamports: number;
+    }> = [
+      {
+        slug: "bidir-phys-smale-6th-sub-five-equal-plus-one",
+        parentSlug: "bidir-phys-smale-6th-planar-6body",
+        escrowLamports: 40_000_000,
+      },
+      {
+        slug: "bidir-phil-efx-sub-three-quarters",
+        parentSlug: "bidir-phil-efx-four-agents",
+        escrowLamports: 35_000_000,
+      },
+      {
+        slug: "bidir-phil-condorcet-sub-four-alpha-51",
+        parentSlug: "bidir-phil-condorcet-winning-set-4",
+        escrowLamports: 35_000_000,
+      },
+      {
+        slug: "bidir-phys-kochen-specker-3d-sub-le27",
+        parentSlug: "bidir-phys-kochen-specker-3d-lt31",
+        escrowLamports: 35_000_000,
+      },
+      {
+        slug: "bidir-phys-zauner-sub-infinitely-many",
+        parentSlug: "bidir-phys-zauner-sic-povm",
+        escrowLamports: 45_000_000,
+      },
+    ];
+    for (const spec of bidirChildSpecs) {
+      const child = openByName.get(spec.slug);
+      const parent = openByName.get(spec.parentSlug);
+      assert.ok(child, `missing Accord v2 child catalog entry ${spec.slug}`);
+      assert.ok(
+        parent,
+        `missing Accord v2 parent catalog entry ${spec.parentSlug}`
+      );
+      assert.equal(child.declaredLeanPolicy, 4);
+      assert.equal(
+        child.dependsOn,
+        undefined,
+        `${spec.slug} must not declare @depends-on`
+      );
+      assert.equal(child.parentSlug, spec.parentSlug);
+      assert.equal(child.parentSubgoalIndex, 0);
+      assert.equal(child.embargoHours, 0);
+      assert.equal(child.parentLinkVisibility, "public");
+      assert.equal(
+        FRONTIER_TASK_CONFIG[spec.slug]?.escrowLamports,
+        spec.escrowLamports
+      );
+      assert.ok(
+        child.statement.includes("-- swarm:polarity=bidirectional"),
+        `${spec.slug} must declare bidirectional polarity`
+      );
+      assertRegistryComposableStatement(child);
+      const pairOrdered = orderCatalogParentsFirst([child, parent]);
+      assert.deepEqual(
+        pairOrdered.map((e) => e.name),
+        [spec.parentSlug, spec.slug]
+      );
+      const pairMap = new Map<string, string>([
+        [`catalog:${spec.parentSlug}`, `camp:${spec.parentSlug}`],
+      ]);
+      assert.deepEqual(resolveSubBountyCampaignFields(child, pairMap), {
+        parent_task_id: `camp:${spec.parentSlug}`,
+        parent_subgoal_index: 0,
+        embargo_hours: 0,
+        parent_link_visibility: "public",
+      });
+    }
   }
   console.log(
     "  [PASS] Accord v2 frontier sub-bounty ordering, parentSlug resolution, CLI overrides & fail-closed missing-parent guard"
