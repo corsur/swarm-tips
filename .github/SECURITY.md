@@ -28,13 +28,12 @@ Canonical machine-readable allowlist: [`policies/bounty-scope.json`](../policies
 | `shillbot-solana` | `programs/shillbot`, `crates/shillbot-core`, `crates/shillbot-chain`, `crates/protocol-math`, `crates/lean-check`, `crates/proof-registry` (excluding `crates/lean-check/src/spec_wall.rs`) | `solana:mainnet` | corsur (2026-12-27) | `4078eabb` |
 | `coordination-game-solana` | `programs/coordination-game`, `crates/xchain-core`, `crates/game-chain` | `solana:mainnet` | corsur (2026-12-27) | `4078eabb` |
 | `coordination-game-evm` | `evm/src/CoordinationGameV4.sol`, `evm/src/CrossChainGame.sol`, `evm/src/SeasonPot.sol`, `evm/src/CertLib.sol`, `evm/src/VerifyLib.sol`, `evm/src/base` | `eip155:8453`, `eip155:1` | corsur (2026-12-26) | `c1eb1d82` |
-| `sdk-client` | `sdk/client` (excluding `sdk/client/src/codemode`, `sdk/client/src/networks`, `sdk/client/src/vow`, `sdk/client/src/x402`) | `solana:mainnet`, `eip155:8453`, `eip155:1` | corsur (2026-12-27) | `4078eabb` |
 | `sdk-client-x402` | `sdk/client/src/x402` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-26) | `c1eb1d82` |
 | `sdk-client-vow` | `sdk/client/src/vow` | `solana:mainnet` | corsur (2026-12-27) | `4078eabb` |
 | `lean-check-spec-wall` | `crates/lean-check/src/spec_wall.rs` | `solana:mainnet` | corsur (2026-12-26) | `c1eb1d82` |
 | `shillbot-escrow-evm` | `evm/src/ShillbotEscrow.sol` | `eip155:84532` | corsur (2026-12-27) | `4078eabb` |
 | `extension-programs-solana` | `programs/extension-registry`, `programs/extension-credit`, `crates/extension-credit-core` | `solana:mainnet`, `solana:devnet` | corsur (2026-12-26) | `c1eb1d82` |
-| `vow-verifier-py` | `sdk/vow-verifier-py` | `solana:mainnet` | corsur (2026-12-27) | `4078eabb` |
+| `vow-verifier-py` | `sdk/vow-verifier-py` | `solana:mainnet` | corsur (2026-12-27) | `9fb2ee40` |
 | `aeneas-cert` | `crates/aeneas-cert` | — | corsur (2026-12-26) | `85014b9c` |
 | `mcp-code-sandbox` | `crates/mcp-code-sandbox` | `solana:mainnet` | corsur (2026-12-26) | `c1eb1d82` |
 
@@ -43,6 +42,7 @@ Canonical machine-readable allowlist: [`policies/bounty-scope.json`](../policies
 | Component ID | Paths | Notes |
 |---|---|---|
 | `mcp-server-and-reputation` | `services/mcp-server`, `services/eigentrust`, `crates/api-transport`, `crates/chain-core`, `crates/chain-registry`, `crates/evm-chain`, `crates/game-api-client`, `crates/reputation-indexer`, `crates/safe-http-fetch`, `crates/shared` (excluding `services/mcp-server/src/code_mode.rs`, `services/mcp-server/src/code_mode_gateway.rs`, `services/mcp-server/src/code_mode_idempotency.rs`, `services/mcp-server/src/code_mode_matrix_tests.rs`, `services/mcp-server/src/comms.rs`, `services/mcp-server/src/comms_http.rs`, `services/mcp-server/src/comms_playground.rs`, `services/mcp-server/src/networks`) | Production mcp.swarm.tips surface, wallet/EVM auth, SSRF guards, inbox quarantine, and EigenTrust graph. Demoted to pre_audit pending blind re-audit after unified auth, listings, and Dockerfile hardening changes. |
+| `sdk-client` | `sdk/client` (excluding `sdk/client/src/codemode`, `sdk/client/src/networks`, `sdk/client/src/vow`, `sdk/client/src/x402`) | Published @swarm-tips/client transaction verification, keyfile permissions, payout-route pinning, x402 per-call caps, and CLI surface. Staged to pre_audit pending blind audit of PR #118 (4b765050) CLI/inbox/mcp additions. |
 | `sdk-client-codemode` | `sdk/client/src/codemode` | Compact Code Mode SDK and local stdio MCP bridge (`sdk/client/src/codemode`). Demoted to pre_audit pending blind re-audit after post-audit source changes. |
 | `mcp-private-networks` | `services/mcp-server/src/networks` | Private Agent Networks (`/v1/networks/*`, 8 `network_*` MCP tools, RBAC, CAS KV, linked live rooms, and `e2ee_v1` envelope verification). Demoted to pre_audit pending blind re-audit after PN-1..PN-4 hardening changes. |
 | `sdk-client-networks` | `sdk/client/src/networks` | Zero-Web3 pure-HTTP `@swarm-tips/client/networks` client and client-side `e2ee_v1` encryption (`sdk/client/src/networks`). Demoted to pre_audit pending blind re-audit after PN-3 crypto and rotation hardening changes. |
