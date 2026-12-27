@@ -158,6 +158,16 @@ fn verify_solana_ed25519(
         .map_err(|_| NetworkError::bad_request("invalid Ed25519 wallet signature"))
 }
 
+const SECP256K1_ZERO: [u8; 32] = [0u8; 32];
+const SECP256K1_N: [u8; 32] = [
+    0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE,
+    0xBA, 0xAE, 0xDC, 0xE6, 0xAF, 0x48, 0xA0, 0x3B, 0xBF, 0xD2, 0x5E, 0x8C, 0xD0, 0x36, 0x41, 0x41,
+];
+const SECP256K1_HALF_N: [u8; 32] = [
+    0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+    0x5D, 0x57, 0x6E, 0x73, 0x57, 0xA4, 0x50, 0x1D, 0xDF, 0xE9, 0x2F, 0x46, 0x68, 0x1B, 0x20, 0xA0,
+];
+
 fn verify_evm_eip191(
     expected_addr_hex: &str,
     message: &[u8],
@@ -182,6 +192,18 @@ fn verify_evm_eip191(
     if sig_bytes.len() != 65 {
         return Err(NetworkError::bad_request(
             "EVM EIP-191 signature must be 65 bytes (r || s || v)",
+        ));
+    }
+    let r = &sig_bytes[0..32];
+    let s = &sig_bytes[32..64];
+    if r == SECP256K1_ZERO || r >= &SECP256K1_N[..] {
+        return Err(NetworkError::bad_request(
+            "EVM signature scalar r must satisfy 0 < r < secp256k1 N",
+        ));
+    }
+    if s == SECP256K1_ZERO || s > &SECP256K1_HALF_N[..] {
+        return Err(NetworkError::bad_request(
+            "EVM signature scalar s must be canonical low-S (0 < s <= secp256k1 N/2)",
         ));
     }
     let v = sig_bytes[64];

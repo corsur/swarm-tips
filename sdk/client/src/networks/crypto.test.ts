@@ -5,8 +5,10 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import bs58 from "bs58";
 import { describe, expect, it } from "vitest";
 import {
+  bytesToBase64,
   bytesToHex,
   canonicalCiphertextAad,
+  canonicalNetworkCaip10,
   ciphertextSenderSigMessage,
   decryptPayloadV1,
   encryptPayloadV1,
@@ -15,6 +17,7 @@ import {
   generateX25519Keypair,
   hashInviteToken,
   keyBindingMessage,
+  sanitizeUntrustedJsonValue,
   sanitizeUntrustedText,
   unwrapEpochKey,
   verifyCaip10Signature,
@@ -29,6 +32,10 @@ import {
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const VECTORS_PATH = resolve(HERE, "../../../../policies/private-networks-crypto-vectors.json");
+const FIXED_NOW_MS = Date.parse("2026-12-27T12:00:00Z");
+
+const SECP256K1_N =
+  0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
 
 function makeSolanaIdentity(seedByte: number) {
   const sk = new Uint8Array(32).fill(seedByte);
@@ -38,6 +45,15 @@ function makeSolanaIdentity(seedByte: number) {
   const sign = (msg: string) =>
     bs58.encode(ed25519.sign(new TextEncoder().encode(msg), sk));
   return { sk, pkB58, caip10, sign };
+}
+
+function bigIntTo32BytesBE(n: bigint): Uint8Array {
+  const hex = n.toString(16).padStart(64, "0");
+  const out = new Uint8Array(32);
+  for (let i = 0; i < 32; i += 1) {
+    out[i] = parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
 }
 
 describe("private-networks e2ee_v1 crypto & cross-language vectors", () => {
@@ -90,17 +106,113 @@ describe("private-networks e2ee_v1 crypto & cross-language vectors", () => {
       expires_at_iso: "2027-12-26T00:00:00Z",
       wallet_sig: alice.sign(msg),
     };
-    expect(verifyKeyBinding(binding)).toBe(true);
+    expect(verifyKeyBinding(binding, { nowMs: FIXED_NOW_MS })).toBe(true);
 
     // Server substituting its own X25519 key breaks Alice's wallet signature.
     const serverKp = generateX25519Keypair();
-    expect(verifyKeyBinding({ ...binding, enc_pk_hex: serverKp.publicKeyHex })).toBe(
-      false,
-    );
+    expect(
+      verifyKeyBinding({ ...binding, enc_pk_hex: serverKp.publicKeyHex }, { nowMs: FIXED_NOW_MS }),
+    ).toBe(false);
     // Mallory signing for Alice breaks verification.
-    expect(verifyKeyBinding({ ...binding, wallet_sig: mallory.sign(msg) })).toBe(
-      false,
-    );
+    expect(
+      verifyKeyBinding({ ...binding, wallet_sig: mallory.sign(msg) }, { nowMs: FIXED_NOW_MS }),
+    ).toBe(false);
+  });
+
+  it("PN-AUD-5: enforces strict RFC3339 timestamps, temporal bounds, and minKeyVersion on verifyKeyBinding", () => {
+    const alice = makeSolanaIdentity(9);
+    const kp = generateX25519Keypair();
+    const makeSigned = (issuedAt: string, expiresAt: string, keyVersion = 2): KeyBindingDoc => {
+      const msg = keyBindingMessage(alice.caip10, kp.publicKeyHex, keyVersion, issuedAt, expiresAt);
+      return {
+        wallet: alice.caip10,
+        enc_pk_hex: kp.publicKeyHex,
+        key_version: keyVersion,
+        issued_at: issuedAt,
+        expires_at_iso: expiresAt,
+        wallet_sig: alice.sign(msg),
+      };
+    };
+
+    const valid = makeSigned("2026-12-27T11:55:00Z", "2027-12-27T11:55:00Z", 2);
+    expect(verifyKeyBinding(valid, { nowMs: FIXED_NOW_MS, minKeyVersion: 2 })).toBe(true);
+    // Anti-downgrade via minKeyVersion
+    expect(verifyKeyBinding(valid, { nowMs: FIXED_NOW_MS, minKeyVersion: 3 })).toBe(false);
+
+    // Within 5-min clock skew succeeds; > 5 min in future fails.
+    expect(
+      verifyKeyBinding(
+        makeSigned("2026-12-27T12:04:59Z", "2027-01-27T12:00:00Z"),
+        { nowMs: FIXED_NOW_MS },
+      ),
+    ).toBe(true);
+    expect(
+      verifyKeyBinding(
+        makeSigned("2026-12-27T12:05:01Z", "2027-01-27T12:00:00Z"),
+        { nowMs: FIXED_NOW_MS },
+      ),
+    ).toBe(false);
+
+    // Expired binding fails.
+    expect(
+      verifyKeyBinding(
+        makeSigned("2026-01-01T00:00:00Z", "2026-12-27T12:00:00Z"),
+        { nowMs: FIXED_NOW_MS },
+      ),
+    ).toBe(false);
+
+    // expires <= issued fails.
+    expect(
+      verifyKeyBinding(
+        makeSigned("2026-12-27T11:00:00Z", "2026-12-27T11:00:00Z"),
+        { nowMs: FIXED_NOW_MS },
+      ),
+    ).toBe(false);
+
+    // TTL > 366 days fails.
+    expect(
+      verifyKeyBinding(
+        makeSigned("2026-12-27T12:00:00Z", "2027-12-29T12:00:00Z"),
+        { nowMs: FIXED_NOW_MS },
+      ),
+    ).toBe(false);
+
+    // Non-RFC3339, invalid calendar date, and newline/CR injection fail.
+    expect(
+      verifyKeyBinding(
+        makeSigned("2026-12-27", "2027-06-01T00:00:00Z"),
+        { nowMs: FIXED_NOW_MS },
+      ),
+    ).toBe(false);
+    expect(
+      verifyKeyBinding(
+        makeSigned("2026-02-30T00:00:00Z", "2027-02-01T00:00:00Z"),
+        { nowMs: FIXED_NOW_MS },
+      ),
+    ).toBe(false);
+    expect(
+      verifyKeyBinding(
+        makeSigned("2026-12-27T11:00:00Z\ninjected", "2027-06-01T00:00:00Z"),
+        { nowMs: FIXED_NOW_MS },
+      ),
+    ).toBe(false);
+    expect(
+      verifyKeyBinding(
+        makeSigned("2026-12-27T11:00:00Z", "2027-06-01T00:00:00Z\r"),
+        { nowMs: FIXED_NOW_MS },
+      ),
+    ).toBe(false);
+
+    // All-zero or uppercase enc_pk_hex rejected.
+    expect(
+      verifyKeyBinding(
+        {
+          ...valid,
+          enc_pk_hex: kp.publicKeyHex.toUpperCase(),
+        },
+        { nowMs: FIXED_NOW_MS },
+      ),
+    ).toBe(false);
   });
 
   it("wraps/unwraps epoch keys, verifies admin manifests, and encrypts/decrypts with AAD + sender_sig", async () => {
@@ -129,6 +241,34 @@ describe("private-networks e2ee_v1 crypto & cross-language vectors", () => {
     };
     expect(verifyEpochBundle(bundle)).toBe(true);
     expect(verifyEpochBundle({ ...bundle, epoch: 2 })).toBe(false);
+
+    // PN-AUD-5: verifyEpochBundle rejects malformed WrappedEpochKey fields even if admin signed them
+    const badWrappedCases: WrappedEpochKey[] = [
+      { ...wrappedBob, ephemeral_pk_hex: wrappedBob.ephemeral_pk_hex.toUpperCase() },
+      { ...wrappedBob, ephemeral_pk_hex: `${wrappedBob.ephemeral_pk_hex.slice(0, 62)}:\n` },
+      { ...wrappedBob, iv_b64: bytesToBase64(new Uint8Array(16)) }, // wrong IV len (16 != 12)
+      { ...wrappedBob, iv_b64: `${wrappedBob.iv_b64} ` }, // trailing whitespace
+      { ...wrappedBob, ct_b64: bytesToBase64(new Uint8Array(32)) }, // wrong CT len (32 != 48)
+      { ...wrappedBob, ct_b64: `${wrappedBob.ct_b64.slice(0, 63)}:` }, // delimiter injection
+    ];
+    for (const badWk of badWrappedCases) {
+      const badMap = { [bob.caip10]: badWk };
+      const badBundle: EpochBundleDoc = {
+        ...bundle,
+        wrapped_keys: badMap,
+        manifest_sig: admin.sign(epochManifestMessage(netId, 1, admin.caip10, badMap)),
+      };
+      expect(verifyEpochBundle(badBundle)).toBe(false);
+      await expect(
+        unwrapEpochKey({
+          wrapped: badWk,
+          myX25519PrivateKeyHex: bobX.privateKeyHex,
+          netId,
+          epoch: 1,
+          myCaip10: bob.caip10,
+        }),
+      ).rejects.toThrow();
+    }
 
     const unwrapped = await unwrapEpochKey({
       wrapped: wrappedBob,
@@ -163,8 +303,73 @@ describe("private-networks e2ee_v1 crypto & cross-language vectors", () => {
       itemKind: "entry",
       itemId: "dk-99",
       envelope: env,
+      expectedEpoch: 1,
+      minEpoch: 1,
     });
     expect(decrypted).toBe("Alpha signal 42");
+
+    // PN-AUD-4: expectedEpoch mismatch, minEpoch downgrade, invalid aad_version, bad salt/iv sizes
+    await expect(
+      decryptPayloadV1({
+        epochKey32: epochKey,
+        netId,
+        scope: "channel:intel",
+        senderCaip10: bob.caip10,
+        itemKind: "entry",
+        itemId: "dk-99",
+        envelope: env,
+        expectedEpoch: 2,
+      }),
+    ).rejects.toThrow(/epoch mismatch/i);
+
+    await expect(
+      decryptPayloadV1({
+        epochKey32: epochKey,
+        netId,
+        scope: "channel:intel",
+        senderCaip10: bob.caip10,
+        itemKind: "entry",
+        itemId: "dk-99",
+        envelope: env,
+        minEpoch: 2,
+      }),
+    ).rejects.toThrow(/epoch downgrade/i);
+
+    await expect(
+      decryptPayloadV1({
+        epochKey32: epochKey,
+        netId,
+        scope: "channel:intel",
+        senderCaip10: bob.caip10,
+        itemKind: "entry",
+        itemId: "dk-99",
+        envelope: { ...env, aad_version: 3 as unknown as 1 },
+      }),
+    ).rejects.toThrow(/aad_version/i);
+
+    await expect(
+      decryptPayloadV1({
+        epochKey32: epochKey,
+        netId,
+        scope: "channel:intel",
+        senderCaip10: bob.caip10,
+        itemKind: "entry",
+        itemId: "dk-99",
+        envelope: { ...env, salt_b64: bytesToBase64(new Uint8Array(16)) },
+      }),
+    ).rejects.toThrow(/32 bytes/i);
+
+    await expect(
+      decryptPayloadV1({
+        epochKey32: epochKey,
+        netId,
+        scope: "channel:intel",
+        senderCaip10: bob.caip10,
+        itemKind: "entry",
+        itemId: "dk-99",
+        envelope: { ...env, iv_b64: bytesToBase64(new Uint8Array(16)) },
+      }),
+    ).rejects.toThrow(/12 bytes/i);
 
     // Cross-channel splicing MUST fail AAD + sender_sig verification.
     await expect(
@@ -207,7 +412,22 @@ describe("private-networks e2ee_v1 crypto & cross-language vectors", () => {
     ).toBe(true);
   });
 
-  it("verifies EVM EIP-191 personal_sign signatures (v=27/28 and v=0/1) for key bindings and E2EE payloads", async () => {
+  it("PN-AUD-6: rejects Ed25519 identity-point (0x01 || 0x00*31) forgery via strict zip215: false", () => {
+    const identityPk = new Uint8Array(32);
+    identityPk[0] = 0x01;
+    const forgedSig = new Uint8Array(64);
+    forgedSig[0] = 0x01; // R = identity point, S = 0
+    const msg = "swarm:pnet:epoch:v1\npnet_forged\n1";
+    const msgBytes = new TextEncoder().encode(msg);
+
+    // Prove ZIP-215 permissive mode WOULD accept this forgery if zip215: false weren't enforced.
+    expect(ed25519.verify(forgedSig, msgBytes, identityPk, { zip215: true })).toBe(true);
+
+    const forgedCaip10 = `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:${bs58.encode(identityPk)}`;
+    expect(verifyCaip10Signature(forgedCaip10, msg, bs58.encode(forgedSig))).toBe(false);
+  });
+
+  it("verifies EVM EIP-191 personal_sign signatures (v=27/28 and v=0/1) and rejects high-S malleability (PN-AUD-6)", async () => {
     const { secp256k1 } = await import("@noble/curves/secp256k1.js");
     const { keccak_256 } = await import("@noble/hashes/sha3.js");
     const priv = secp256k1.utils.randomSecretKey();
@@ -215,14 +435,18 @@ describe("private-networks e2ee_v1 crypto & cross-language vectors", () => {
     const addrHex = bytesToHex(keccak_256(pubUncompressed.subarray(1)).subarray(12, 32));
     const evmCaip10 = `eip155:8453:0x${addrHex}`;
 
-    const signEip191 = (msgUtf8: string, legacyV = true): string => {
+    const signEip191Raw = (msgUtf8: string) => {
       const msgBytes = new TextEncoder().encode(msgUtf8);
       const prefix = new TextEncoder().encode(`\x19Ethereum Signed Message:\n${msgBytes.length}`);
       const payload = new Uint8Array(prefix.length + msgBytes.length);
       payload.set(prefix, 0);
       payload.set(msgBytes, prefix.length);
       const digest = keccak_256(payload);
-      const recSig = secp256k1.sign(digest, priv, { prehash: false, format: "recovered" });
+      return secp256k1.sign(digest, priv, { prehash: false, format: "recovered" });
+    };
+
+    const signEip191 = (msgUtf8: string, legacyV = true): string => {
+      const recSig = signEip191Raw(msgUtf8);
       const rsv = new Uint8Array(65);
       rsv.set(recSig.subarray(1, 65), 0);
       rsv[64] = legacyV ? recSig[0]! + 27 : recSig[0]!;
@@ -246,15 +470,36 @@ describe("private-networks e2ee_v1 crypto & cross-language vectors", () => {
         sigLegacyV,
       ),
     ).toBe(false);
+
+    // PN-AUD-6: Construct malleable high-S counterpart (r, N - s, v ^ 1) and prove rejection.
+    const recSig = signEip191Raw(msg);
+    const rBytes = recSig.subarray(1, 33);
+    const sBytes = recSig.subarray(33, 65);
+    const sBig = BigInt(`0x${bytesToHex(sBytes)}`);
+    const highSBig = SECP256K1_N - sBig;
+    const flippedRec = recSig[0]! ^ 1;
+    const highSRsvLegacy = new Uint8Array(65);
+    highSRsvLegacy.set(rBytes, 0);
+    highSRsvLegacy.set(bigIntTo32BytesBE(highSBig), 32);
+    highSRsvLegacy[64] = flippedRec + 27;
+    const highSRsvZero = new Uint8Array(highSRsvLegacy);
+    highSRsvZero[64] = flippedRec;
+
+    expect(verifyCaip10Signature(evmCaip10, msg, `0x${bytesToHex(highSRsvLegacy)}`)).toBe(false);
+    expect(verifyCaip10Signature(evmCaip10, msg, `0x${bytesToHex(highSRsvZero)}`)).toBe(false);
+
     expect(
-      verifyKeyBinding({
-        wallet: evmCaip10,
-        enc_pk_hex: kp.publicKeyHex,
-        key_version: 1,
-        issued_at: issuedAt,
-        expires_at_iso: expiresAtIso,
-        wallet_sig: sigLegacyV,
-      }),
+      verifyKeyBinding(
+        {
+          wallet: evmCaip10,
+          enc_pk_hex: kp.publicKeyHex,
+          key_version: 1,
+          issued_at: issuedAt,
+          expires_at_iso: expiresAtIso,
+          wallet_sig: sigLegacyV,
+        },
+        { nowMs: FIXED_NOW_MS },
+      ),
     ).toBe(true);
 
     // Full encrypt/decrypt signed by EVM member
@@ -280,5 +525,48 @@ describe("private-networks e2ee_v1 crypto & cross-language vectors", () => {
       envelope: env,
     });
     expect(pt).toBe("EVM member encrypted note");
+  });
+
+  it("PN-AUD-10: canonicalNetworkCaip10 normalizes EVM to eip155:8453 and Solana to canonical genesis CAIP-2", () => {
+    const sol = makeSolanaIdentity(42);
+    expect(canonicalNetworkCaip10("0xAbCdEf0123456789aBcDeF0123456789AbCdEf01")).toBe(
+      "eip155:8453:0xabcdef0123456789abcdef0123456789abcdef01",
+    );
+    expect(canonicalNetworkCaip10("eip155:1:0xAbCdEf0123456789aBcDeF0123456789AbCdEf01")).toBe(
+      "eip155:8453:0xabcdef0123456789abcdef0123456789abcdef01",
+    );
+    expect(canonicalNetworkCaip10(sol.pkB58)).toBe(sol.caip10);
+    expect(canonicalNetworkCaip10(`solana:mainnet:${sol.pkB58}`)).toBe(sol.caip10);
+    expect(canonicalNetworkCaip10(sol.caip10)).toBe(sol.caip10);
+
+    expect(() => canonicalNetworkCaip10("")).toThrow();
+    expect(() => canonicalNetworkCaip10("0x1234")).toThrow();
+    expect(() => canonicalNetworkCaip10("cosmos:cosmoshub-4:cosmos1abc")).toThrow();
+    expect(() => canonicalNetworkCaip10(`${sol.caip10}\n`)).toThrow();
+  });
+
+  it("PN-AUD-11: sanitizeUntrustedJsonValue strips BiDi/tag chars recursively, blocks prototype pollution, and bounds depth", () => {
+    const hostileJson =
+      '{"ok\\u202Ekey":"val\\u202Eue\\udb40\\udc01","nested":["a\\u200Bb",{"__proto__":{"polluted":true},"__pr\\u202Eoto__":{"smuggled":true},"constructor":{"bad":1},"prototype":2,"safe":"hi\\nthere"}]}';
+    const parsed = JSON.parse(hostileJson);
+    const cleaned = sanitizeUntrustedJsonValue(parsed) as Record<string, unknown>;
+
+    expect(cleaned).toEqual({
+      okkey: "value",
+      nested: ["ab", { safe: "hi\nthere" }],
+    });
+    const inner = (cleaned.nested as unknown[])[1] as Record<string, unknown>;
+    expect(Object.hasOwn(inner, "__proto__")).toBe(false);
+    expect(Object.hasOwn(inner, "constructor")).toBe(false);
+    expect(Object.hasOwn(inner, "prototype")).toBe(false);
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(({} as Record<string, unknown>).smuggled).toBeUndefined();
+
+    // Depth limit (> 32 throws)
+    let deep: unknown = "leaf";
+    for (let i = 0; i < 34; i += 1) {
+      deep = { child: deep };
+    }
+    expect(() => sanitizeUntrustedJsonValue(deep)).toThrow(/maximum nesting depth/i);
   });
 });

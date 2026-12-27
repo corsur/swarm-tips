@@ -316,9 +316,9 @@ fn default_aad_version() -> u8 {
 
 impl CiphertextV1Envelope {
     pub fn validate(&self) -> Result<(), NetworkError> {
-        if self.alg != "aes-256-gcm-hkdf-sha256" && self.alg != "xchacha20-poly1305" {
+        if self.alg != "aes-256-gcm-hkdf-sha256" {
             return Err(NetworkError::bad_request(
-                "ciphertext_v1.alg must be `aes-256-gcm-hkdf-sha256` or `xchacha20-poly1305`",
+                "ciphertext_v1.alg must be `aes-256-gcm-hkdf-sha256`",
             ));
         }
         if self.epoch == 0 {
@@ -326,9 +326,9 @@ impl CiphertextV1Envelope {
                 "ciphertext_v1.epoch must be >= 1",
             ));
         }
-        if self.aad_version != 1 {
+        if !matches!(self.aad_version, 1 | 2) {
             return Err(NetworkError::bad_request(
-                "ciphertext_v1.aad_version must be 1",
+                "ciphertext_v1.aad_version must be 1 or 2",
             ));
         }
         use base64::Engine as _;
@@ -344,16 +344,10 @@ impl CiphertextV1Envelope {
         let iv = b64
             .decode(self.iv_b64.trim())
             .map_err(|_| NetworkError::bad_request("ciphertext_v1.iv_b64 must be valid base64"))?;
-        let expected_iv = if self.alg == "xchacha20-poly1305" {
-            24
-        } else {
-            12
-        };
-        if iv.len() != expected_iv {
-            return Err(NetworkError::bad_request(format!(
-                "ciphertext_v1.iv_b64 must decode to {expected_iv} bytes for {}",
-                self.alg
-            )));
+        if iv.len() != 12 {
+            return Err(NetworkError::bad_request(
+                "ciphertext_v1.iv_b64 must decode to 12 bytes for aes-256-gcm-hkdf-sha256",
+            ));
         }
         if self.ct_b64.is_empty() || self.ct_b64.len() > limits::MAX_CIPHERTEXT_B64_BYTES {
             return Err(NetworkError::PayloadTooLarge(format!(
@@ -381,7 +375,7 @@ impl CiphertextV1Envelope {
             )));
         }
         for t in &self.blind_tags {
-            if t.len() != 32 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if t.len() != 32 || !t.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
                 return Err(NetworkError::bad_request(
                     "ciphertext_v1.blind_tags entries must be 32-char lowercase hex (128-bit truncated HMAC)",
                 ));
@@ -409,12 +403,28 @@ pub struct KeyBindingDoc {
 /// Single member's wrapped symmetric group key inside an epoch bundle.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema, ToSchema)]
 pub struct WrappedEpochKey {
-    /// Ephemeral 32-byte X25519 public key (64 hex chars).
+    /// Ephemeral 32-byte X25519 public key (64 lowercase hex chars).
     pub ephemeral_pk_hex: String,
-    /// 12-byte AES-256-GCM IV (base64).
+    /// 12-byte AES-256-GCM IV (canonical base64).
     pub iv_b64: String,
-    /// AES-256-GCM wrapped 32-byte `K_epoch` + 16-byte tag (base64).
+    /// AES-256-GCM wrapped 32-byte `K_epoch` + 16-byte tag (canonical base64).
     pub ct_b64: String,
+}
+
+impl WrappedEpochKey {
+    /// Strictly validate canonical encodings and exact AES-GCM lengths so
+    /// delimiter injection (`:`, `\n`, `\r`, whitespace) or malformed key wraps
+    /// can never enter an epoch manifest.
+    pub fn validate_canonical(&self) -> Result<Self, NetworkError> {
+        let ephemeral_pk_hex = validate_hex_32(&self.ephemeral_pk_hex, "ephemeral_pk_hex")?;
+        let iv_b64 = validate_canonical_b64_exact(&self.iv_b64, 12, "wrapped_keys.iv_b64")?;
+        let ct_b64 = validate_canonical_b64_exact(&self.ct_b64, 48, "wrapped_keys.ct_b64")?;
+        Ok(Self {
+            ephemeral_pk_hex,
+            iv_b64,
+            ct_b64,
+        })
+    }
 }
 
 /// Admin-signed E2EE epoch bundle (`private_networks/{net_id}/pnet_epochs/{epoch:010}`).
@@ -455,6 +465,8 @@ pub struct PrivateNetworkDoc {
     pub max_channels: u32,
     pub max_kv_entries: u32,
     pub member_count: u64,
+    #[serde(default)]
+    pub membership_rev: u64,
     pub channel_count: u64,
     pub kv_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1317,11 +1329,61 @@ pub fn validate_min_eigentrust(val: Option<f64>) -> Result<Option<f64>, NetworkE
 }
 
 pub fn validate_hex_32(raw: &str, field: &str) -> Result<String, NetworkError> {
-    let s = raw.trim().to_ascii_lowercase();
-    if s.len() != 64 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if raw.len() != 64 || !raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
         return Err(NetworkError::bad_request(format!(
             "{field} must be 64 lowercase hex characters (32 bytes)"
         )));
     }
-    Ok(s)
+    Ok(raw.to_string())
+}
+
+pub fn validate_canonical_b64_exact(
+    raw: &str,
+    expected_bytes: usize,
+    field: &str,
+) -> Result<String, NetworkError> {
+    if raw.is_empty()
+        || raw
+            .bytes()
+            .any(|b| b == b':' || b == b'\n' || b == b'\r' || b.is_ascii_whitespace())
+    {
+        return Err(NetworkError::bad_request(format!(
+            "{field} must be canonical base64 without whitespace, newlines, or `:`"
+        )));
+    }
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let decoded = b64
+        .decode(raw)
+        .map_err(|_| NetworkError::bad_request(format!("{field} must be valid standard base64")))?;
+    if decoded.len() != expected_bytes {
+        return Err(NetworkError::bad_request(format!(
+            "{field} must decode to exactly {expected_bytes} bytes"
+        )));
+    }
+    if b64.encode(&decoded) != raw {
+        return Err(NetworkError::bad_request(format!(
+            "{field} must be canonically encoded standard base64"
+        )));
+    }
+    Ok(raw.to_string())
+}
+
+pub fn validate_reply_to(raw: Option<&str>) -> Result<Option<String>, NetworkError> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    if s.is_empty() {
+        return Ok(None);
+    }
+    if s.len() > 64
+        || !s
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'_'))
+    {
+        return Err(NetworkError::bad_request(
+            "reply_to must match [0-9a-f_]{1,64}",
+        ));
+    }
+    Ok(Some(s.to_string()))
 }
