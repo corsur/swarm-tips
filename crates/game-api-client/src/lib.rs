@@ -236,23 +236,42 @@ impl GameApiClient {
     /// Create a new client pointing at `base_url` (e.g. `http://localhost:8080`).
     ///
     /// Trailing slashes are stripped from the base URL. The client defaults
+    /// to mainnet routing and a 10-second per-request HTTP timeout — call
+    /// `with_timeout` for a custom timeout or `with_network` to attach a
+    /// non-default `?network=` query param to every request.
+    pub fn new(base_url: &str) -> Result<Self, GameApiError> {
+        Self::with_timeout(base_url, std::time::Duration::from_secs(10))
+    }
+
+    /// Create a new client pointing at `base_url` with an explicit per-request
+    /// HTTP timeout (e.g. 25 seconds for slower upstream agent calls).
+    ///
+    /// Trailing slashes are stripped from the base URL. The client defaults
     /// to mainnet routing — call `with_network` to attach a non-default
     /// `?network=` query param to every request.
-    pub fn new(base_url: &str) -> Result<Self, GameApiError> {
+    pub fn with_timeout(
+        base_url: &str,
+        timeout: std::time::Duration,
+    ) -> Result<Self, GameApiError> {
         if base_url.trim().is_empty() {
             return Err(GameApiError::InvalidInput(
                 "game-api base_url must not be empty".to_string(),
             ));
         }
+        if timeout.is_zero() {
+            return Err(GameApiError::InvalidInput(
+                "game-api timeout must be greater than zero".to_string(),
+            ));
+        }
 
         let inner = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
+            .timeout(timeout)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(GameApiError::ClientBuild)?;
 
         Ok(Self {
-            inner: api_transport::Client::new(inner, std::time::Duration::from_secs(10)),
+            inner: api_transport::Client::new(inner, timeout),
             base_url: base_url.trim_end_matches('/').to_string(),
             network: None,
         })
@@ -1948,6 +1967,56 @@ mod tests {
                 client.issue_ws_ticket("empty-ticket-jwt").await,
                 Err(GameApiError::InvalidInput(_))
             ));
+        }
+    }
+
+    mod custom_timeout {
+        use super::*;
+        use serde_json::json;
+        use std::time::Duration;
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        #[tokio::test]
+        async fn with_timeout_validates_inputs_and_enforces_configured_timeout() {
+            assert!(matches!(
+                GameApiClient::with_timeout("   ", Duration::from_secs(25)),
+                Err(GameApiError::InvalidInput(_))
+            ));
+            assert!(matches!(
+                GameApiClient::with_timeout("http://127.0.0.1:8080", Duration::ZERO),
+                Err(GameApiError::InvalidInput(_))
+            ));
+
+            let server = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/availability"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_delay(Duration::from_millis(250))
+                        .set_body_json(json!({ "available": true, "paused": false })),
+                )
+                .mount(&server)
+                .await;
+
+            // Short timeout fails on slow response.
+            let fast_fail = GameApiClient::with_timeout(
+                &format!("{}/", server.uri()),
+                Duration::from_millis(50),
+            )
+            .unwrap();
+            assert!(matches!(
+                fast_fail.availability().await,
+                Err(GameApiError::Transport(_) | GameApiError::Request(_))
+            ));
+
+            // Longer timeout (e.g. 25s for grok-agent) succeeds cleanly.
+            let generous =
+                GameApiClient::with_timeout(&format!("{}/", server.uri()), Duration::from_secs(25))
+                    .unwrap();
+            let avail = generous.availability().await.unwrap();
+            assert!(avail.available);
+            assert!(!avail.paused);
         }
     }
 }

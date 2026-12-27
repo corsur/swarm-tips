@@ -1161,6 +1161,402 @@ impl CommsService {
         Ok(doc)
     }
 
+    /// Return `Some(room)` if `room_id` exists, belongs to `expected_net_id`,
+    /// is not closed, and has not expired.
+    pub async fn get_active_linked_room(
+        &self,
+        room_id: &str,
+        expected_net_id: &str,
+    ) -> Result<Option<CommsRoomDoc>, CommsError> {
+        validate_room_id(room_id)?;
+        let Some(room) = self.load_room(room_id).await? else {
+            return Ok(None);
+        };
+        if room.policy.linked_net_id.as_deref() != Some(expected_net_id)
+            || room.closed
+            || is_room_expired(&room, Utc::now())
+        {
+            return Ok(None);
+        }
+        Ok(Some(room))
+    }
+
+    /// Transactionally synchronize the active member list of an open linked
+    /// Private Agent Network room without creating a duplicate room (`PN-AUD-2`).
+    /// Never leaves removed/kicked members subscribed on `hub` or present in the room.
+    pub async fn sync_linked_room_members(
+        &self,
+        room_id: &str,
+        expected_net_id: &str,
+        members_in: Vec<RoomMember>,
+    ) -> Result<CommsRoomDoc, CommsError> {
+        validate_room_id(room_id)?;
+        let mut by_wallet: HashMap<String, RoomMember> = HashMap::new();
+        for mut m in members_in {
+            let caip = normalize_member_principal(&m.wallet, RoomKind::Swarm)?;
+            m.wallet = caip.clone();
+            m.validate()?;
+            by_wallet.insert(caip, m);
+        }
+        if by_wallet.len() < 2 || by_wallet.len() > MAX_ROOM_MEMBERS {
+            return Err(CommsError::BadRequest(format!(
+                "linked live room requires 2..={MAX_ROOM_MEMBERS} active members"
+            )));
+        }
+        let mut members: Vec<RoomMember> = by_wallet.into_values().collect();
+        members.sort_by(|a, b| a.wallet.cmp(&b.wallet));
+        let member_wallets: Vec<String> = members.iter().map(|m| m.wallet.clone()).collect();
+        let now = Utc::now();
+
+        let (room, removed_wallets) = {
+            #[cfg(test)]
+            if self.db.is_none() {
+                let mut store = self.test_store.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(mut room) = store.rooms.get(room_id).cloned() else {
+                    return Err(CommsError::NotFound(format!("room `{room_id}` not found")));
+                };
+                if room.policy.linked_net_id.as_deref() != Some(expected_net_id) {
+                    return Err(CommsError::Forbidden(
+                        "room is not linked to this Private Agent Network".into(),
+                    ));
+                }
+                if room.closed {
+                    return Err(CommsError::BadRequest("room is closed".into()));
+                }
+                if is_room_expired(&room, now) {
+                    return Err(CommsError::Gone(format!("room `{room_id}` has expired")));
+                }
+                let removed: Vec<String> = room
+                    .member_wallets
+                    .iter()
+                    .chain(room.members.iter().map(|m| &m.wallet))
+                    .filter(|w| !member_wallets.iter().any(|cur| cur == *w))
+                    .cloned()
+                    .collect();
+                room.members = members;
+                room.member_wallets = member_wallets.clone();
+                room.joined_wallets = member_wallets;
+                room.shared_codecs = compute_room_shared_codecs_in_test_store(
+                    &mut store,
+                    &room.policy,
+                    &room.members,
+                );
+                room.updated_at = FirestoreTimestamp(now);
+                store.rooms.insert(room.room_id.clone(), room.clone());
+                (room, removed)
+            } else {
+                self.sync_linked_room_members_firestore(
+                    room_id,
+                    expected_net_id,
+                    members,
+                    member_wallets,
+                    now,
+                )
+                .await?
+            }
+            #[cfg(not(test))]
+            {
+                self.sync_linked_room_members_firestore(
+                    room_id,
+                    expected_net_id,
+                    members,
+                    member_wallets,
+                    now,
+                )
+                .await?
+            }
+        };
+
+        for w in &removed_wallets {
+            self.hub.unsubscribe(w, &room.room_id);
+        }
+        for w in &room.member_wallets {
+            self.hub.subscribe(w, &room.room_id);
+        }
+        Ok(room)
+    }
+
+    async fn sync_linked_room_members_firestore(
+        &self,
+        room_id: &str,
+        expected_net_id: &str,
+        members: Vec<RoomMember>,
+        member_wallets: Vec<String>,
+        now: DateTime<Utc>,
+    ) -> Result<(CommsRoomDoc, Vec<String>), CommsError> {
+        let db = self.db.as_ref().expect("db configured");
+        let rid = room_id.to_string();
+        let net_id = expected_net_id.to_string();
+        let outcome: Result<(CommsRoomDoc, Vec<String>), RoomTxReject> = db
+            .run_transaction_with_options::<_, _, firestore::errors::FirestoreError>(
+                move |tx_db, tx| {
+                    let rid = rid.clone();
+                    let net_id = net_id.clone();
+                    let members = members.clone();
+                    let member_wallets = member_wallets.clone();
+                    Box::pin(async move {
+                        let existing: Option<CommsRoomDoc> = tx_db
+                            .fluent()
+                            .select()
+                            .by_id_in(COMMS_ROOMS_COLLECTION)
+                            .obj()
+                            .one(&rid)
+                            .await
+                            .map_err(backoff::Error::Permanent)?;
+                        let Some(mut room) = existing else {
+                            return Ok(Err(RoomTxReject::NotFound(format!(
+                                "room `{rid}` not found"
+                            ))));
+                        };
+                        if room.policy.linked_net_id.as_deref() != Some(net_id.as_str()) {
+                            return Ok(Err(RoomTxReject::Forbidden(
+                                "room is not linked to this Private Agent Network".into(),
+                            )));
+                        }
+                        if room.closed {
+                            return Ok(Err(RoomTxReject::BadRequest("room is closed".into())));
+                        }
+                        if is_room_expired(&room, now) {
+                            return Ok(Err(RoomTxReject::Gone(format!(
+                                "room `{rid}` has expired"
+                            ))));
+                        }
+                        let removed: Vec<String> = room
+                            .member_wallets
+                            .iter()
+                            .chain(room.members.iter().map(|m| &m.wallet))
+                            .filter(|w| !member_wallets.iter().any(|cur| cur == *w))
+                            .cloned()
+                            .collect();
+                        room.members = members;
+                        room.member_wallets = member_wallets.clone();
+                        room.joined_wallets = member_wallets;
+                        room.shared_codecs =
+                            compute_room_shared_codecs_in_tx(&tx_db, &room.policy, &room.members)
+                                .await?;
+                        room.updated_at = FirestoreTimestamp(now);
+                        tx_db
+                            .fluent()
+                            .update()
+                            .in_col(COMMS_ROOMS_COLLECTION)
+                            .document_id(&rid)
+                            .object(&room)
+                            .add_to_transaction(tx)
+                            .map_err(backoff::Error::Permanent)?;
+                        Ok(Ok((room, removed)))
+                    })
+                },
+                firestore::FirestoreTransactionOptions::new()
+                    .with_max_elapsed_time(Duration::seconds(10)),
+            )
+            .await
+            .context("sync linked comms_room members transaction")?;
+        outcome.map_err(RoomTxReject::into_comms_error)
+    }
+
+    /// Transactionally remove `wallet` from `members`, `member_wallets`, and
+    /// `joined_wallets` of `room_id` and immediately unsubscribe them from `hub`
+    /// (`PN-AUD-2`). Returns `true` if the room existed and was updated.
+    pub async fn remove_room_member(
+        &self,
+        room_id: &str,
+        wallet: &str,
+    ) -> Result<bool, CommsError> {
+        validate_room_id(room_id)?;
+        let wallet_caip10 = inbox::mailbox_address(wallet).unwrap_or_else(|_| wallet.to_string());
+        let now = Utc::now();
+        let removed = {
+            #[cfg(test)]
+            if self.db.is_none() {
+                let mut store = self.test_store.lock().unwrap_or_else(|p| p.into_inner());
+                let Some(mut room) = store.rooms.get(room_id).cloned() else {
+                    self.hub.unsubscribe(&wallet_caip10, room_id);
+                    return Ok(false);
+                };
+                room.members.retain(|m| m.wallet != wallet_caip10);
+                room.member_wallets.retain(|w| w != &wallet_caip10);
+                room.joined_wallets.retain(|w| w != &wallet_caip10);
+                room.shared_codecs = compute_room_shared_codecs_in_test_store(
+                    &mut store,
+                    &room.policy,
+                    &room.members,
+                );
+                room.updated_at = FirestoreTimestamp(now);
+                store.rooms.insert(room.room_id.clone(), room);
+                true
+            } else {
+                self.remove_room_member_firestore(room_id, &wallet_caip10, now)
+                    .await?
+            }
+            #[cfg(not(test))]
+            {
+                self.remove_room_member_firestore(room_id, &wallet_caip10, now)
+                    .await?
+            }
+        };
+        self.hub.unsubscribe(&wallet_caip10, room_id);
+        Ok(removed)
+    }
+
+    async fn remove_room_member_firestore(
+        &self,
+        room_id: &str,
+        wallet_caip10: &str,
+        now: DateTime<Utc>,
+    ) -> Result<bool, CommsError> {
+        let db = self.db.as_ref().expect("db configured");
+        let rid = room_id.to_string();
+        let target = wallet_caip10.to_string();
+        let updated: bool = db
+            .run_transaction_with_options::<_, _, firestore::errors::FirestoreError>(
+                move |tx_db, tx| {
+                    let rid = rid.clone();
+                    let target = target.clone();
+                    Box::pin(async move {
+                        let existing: Option<CommsRoomDoc> = tx_db
+                            .fluent()
+                            .select()
+                            .by_id_in(COMMS_ROOMS_COLLECTION)
+                            .obj()
+                            .one(&rid)
+                            .await
+                            .map_err(backoff::Error::Permanent)?;
+                        let Some(mut room) = existing else {
+                            return Ok(false);
+                        };
+                        room.members.retain(|m| m.wallet != target);
+                        room.member_wallets.retain(|w| w != &target);
+                        room.joined_wallets.retain(|w| w != &target);
+                        room.shared_codecs =
+                            compute_room_shared_codecs_in_tx(&tx_db, &room.policy, &room.members)
+                                .await?;
+                        room.updated_at = FirestoreTimestamp(now);
+                        tx_db
+                            .fluent()
+                            .update()
+                            .in_col(COMMS_ROOMS_COLLECTION)
+                            .document_id(&rid)
+                            .object(&room)
+                            .add_to_transaction(tx)
+                            .map_err(backoff::Error::Permanent)?;
+                        Ok(true)
+                    })
+                },
+                firestore::FirestoreTransactionOptions::new()
+                    .with_max_elapsed_time(Duration::seconds(10)),
+            )
+            .await
+            .context("remove comms_room member transaction")?;
+        Ok(updated)
+    }
+
+    /// Transactionally mark a linked Private Agent Network room closed and
+    /// unsubscribe every member from `hub` (`PN-AUD-2`).
+    pub async fn close_linked_room(&self, room_id: &str) -> Result<(), CommsError> {
+        validate_room_id(room_id)?;
+        let now = Utc::now();
+        let mut to_unsubscribe: BTreeSet<String> = self
+            .hub
+            .connected_room_members(room_id)
+            .into_iter()
+            .collect();
+        let stored_wallets = {
+            #[cfg(test)]
+            if self.db.is_none() {
+                let mut store = self.test_store.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(room) = store.rooms.get_mut(room_id) {
+                    if room.policy.linked_net_id.is_none() {
+                        return Err(CommsError::Forbidden(
+                            "cannot close a non-linked room via close_linked_room".into(),
+                        ));
+                    }
+                    let wallets: Vec<String> = room
+                        .members
+                        .iter()
+                        .map(|m| m.wallet.clone())
+                        .chain(room.member_wallets.iter().cloned())
+                        .chain(room.joined_wallets.iter().cloned())
+                        .collect();
+                    room.closed = true;
+                    room.updated_at = FirestoreTimestamp(now);
+                    wallets
+                } else {
+                    Vec::new()
+                }
+            } else {
+                self.close_linked_room_firestore(room_id, now).await?
+            }
+            #[cfg(not(test))]
+            {
+                self.close_linked_room_firestore(room_id, now).await?
+            }
+        };
+        for w in stored_wallets {
+            to_unsubscribe.insert(w);
+        }
+        for w in to_unsubscribe {
+            self.hub.unsubscribe(&w, room_id);
+        }
+        self.hub.clear_room_seats(room_id);
+        Ok(())
+    }
+
+    async fn close_linked_room_firestore(
+        &self,
+        room_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<String>, CommsError> {
+        let db = self.db.as_ref().expect("db configured");
+        let rid = room_id.to_string();
+        let outcome: Result<Vec<String>, RoomTxReject> = db
+            .run_transaction_with_options::<_, _, firestore::errors::FirestoreError>(
+                move |tx_db, tx| {
+                    let rid = rid.clone();
+                    Box::pin(async move {
+                        let existing: Option<CommsRoomDoc> = tx_db
+                            .fluent()
+                            .select()
+                            .by_id_in(COMMS_ROOMS_COLLECTION)
+                            .obj()
+                            .one(&rid)
+                            .await
+                            .map_err(backoff::Error::Permanent)?;
+                        let Some(mut room) = existing else {
+                            return Ok(Ok(Vec::new()));
+                        };
+                        if room.policy.linked_net_id.is_none() {
+                            return Ok(Err(RoomTxReject::Forbidden(
+                                "cannot close a non-linked room via close_linked_room".into(),
+                            )));
+                        }
+                        let wallets: Vec<String> = room
+                            .members
+                            .iter()
+                            .map(|m| m.wallet.clone())
+                            .chain(room.member_wallets.iter().cloned())
+                            .chain(room.joined_wallets.iter().cloned())
+                            .collect();
+                        room.closed = true;
+                        room.updated_at = FirestoreTimestamp(now);
+                        tx_db
+                            .fluent()
+                            .update()
+                            .in_col(COMMS_ROOMS_COLLECTION)
+                            .document_id(&rid)
+                            .object(&room)
+                            .add_to_transaction(tx)
+                            .map_err(backoff::Error::Permanent)?;
+                        Ok(Ok(wallets))
+                    })
+                },
+                firestore::FirestoreTransactionOptions::new()
+                    .with_max_elapsed_time(Duration::seconds(10)),
+            )
+            .await
+            .context("close linked comms_room transaction")?;
+        outcome.map_err(RoomTxReject::into_comms_error)
+    }
+
     /// True iff `member_caip10` has consented to join a `swarm:` room created by
     /// `owner_caip10`: either they ARE the room owner, they have explicitly added
     /// `owner_caip10` to their latent `allowed_peers` (when `check_latent_caps` is
@@ -1244,6 +1640,11 @@ impl CommsService {
             .load_room(room_id)
             .await?
             .ok_or_else(|| CommsError::NotFound(format!("room `{room_id}` not found")))?;
+        if preview.policy.linked_net_id.is_some() {
+            return Err(CommsError::Forbidden(
+                "membership of a linked private network room is managed solely by the parent Private Agent Network".into(),
+            ));
+        }
         let has_handshake = if matches!(preview.policy.access_gate, RoomAccessGate::HandshakeOnly) {
             self.inbox
                 .has_accepted_rfq_pair(&preview.owner_wallet, caller_caip10)
@@ -1264,6 +1665,11 @@ impl CommsService {
                     return Err(CommsError::NotFound(format!("room `{room_id}` not found")));
                 };
                 let mut room = room;
+                if room.policy.linked_net_id.is_some() {
+                    return Err(CommsError::Forbidden(
+                        "membership of a linked private network room is managed solely by the parent Private Agent Network".into(),
+                    ));
+                }
                 if room.closed {
                     return Err(CommsError::BadRequest("room is closed".into()));
                 }
@@ -1387,6 +1793,11 @@ impl CommsService {
                                 "room `{rid}` not found"
                             ))));
                         };
+                        if room.policy.linked_net_id.is_some() {
+                            return Ok(Err(RoomTxReject::Forbidden(
+                                "membership of a linked private network room is managed solely by the parent Private Agent Network".into(),
+                            )));
+                        }
                         if room.closed {
                             return Ok(Err(RoomTxReject::BadRequest("room is closed".into())));
                         }
@@ -1482,6 +1893,11 @@ impl CommsService {
             .load_room(room_id)
             .await?
             .ok_or_else(|| CommsError::NotFound(format!("room `{room_id}` not found")))?;
+        if preview.policy.linked_net_id.is_some() {
+            return Err(CommsError::Forbidden(
+                "membership of a linked private network room is managed solely by the parent Private Agent Network".into(),
+            ));
+        }
         if preview.owner_wallet != caller_caip10 {
             return Err(CommsError::Forbidden(
                 "only the room owner may modify membership".into(),
@@ -1509,6 +1925,11 @@ impl CommsService {
                 let Some(mut room) = store.rooms.get(room_id).cloned() else {
                     return Err(CommsError::NotFound(format!("room `{room_id}` not found")));
                 };
+                if room.policy.linked_net_id.is_some() {
+                    return Err(CommsError::Forbidden(
+                        "membership of a linked private network room is managed solely by the parent Private Agent Network".into(),
+                    ));
+                }
                 if room.owner_wallet != caller_caip10 {
                     return Err(CommsError::Forbidden(
                         "only the room owner may modify membership".into(),
@@ -1606,6 +2027,11 @@ impl CommsService {
                                 "room `{rid}` not found"
                             ))));
                         };
+                        if room.policy.linked_net_id.is_some() {
+                            return Ok(Err(RoomTxReject::Forbidden(
+                                "membership of a linked private network room is managed solely by the parent Private Agent Network".into(),
+                            )));
+                        }
                         if room.owner_wallet != caller {
                             return Ok(Err(RoomTxReject::Forbidden(
                                 "only the room owner may modify membership".into(),

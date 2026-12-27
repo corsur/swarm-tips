@@ -132,7 +132,7 @@ async fn require_verified_caller(
         }
     }
 
-    let mut session_wallet: Option<String> = None;
+    let mut inbox_session_wallet: Option<String> = None;
     if let Some(sid) = headers
         .get(INBOX_SESSION_HEADER)
         .and_then(|v| v.to_str().ok())
@@ -144,9 +144,12 @@ async fn require_verified_caller(
                 "X-Inbox-Session is unknown or wallet not verified".into(),
             ));
         };
-        session_wallet =
+        inbox_session_wallet =
             Some(inbox::mailbox_address(w.as_str()).map_err(NetworkError::bad_request)?);
-    } else if let Some(sid) = headers
+    }
+
+    let mut mcp_session_wallet: Option<String> = None;
+    if let Some(sid) = headers
         .get("mcp-session-id")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
@@ -157,20 +160,30 @@ async fn require_verified_caller(
                 "Mcp-Session-Id is unknown or wallet not verified".into(),
             ));
         };
-        session_wallet =
+        mcp_session_wallet =
             Some(inbox::mailbox_address(w.as_str()).map_err(NetworkError::bad_request)?);
     }
 
-    match (bearer_wallet, session_wallet) {
-        (Some(b), Some(s)) if b != s => Err(NetworkError::ConflictingAuthHeaders(
-            "Authorization Bearer token and session header resolve to different wallets".into(),
-        )),
-        (Some(b), _) => Ok(b),
-        (None, Some(s)) => Ok(s),
-        (None, None) => Err(NetworkError::Unauthorized(
-            "pass Authorization: Bearer <jwt>, X-Inbox-Session, or verified Mcp-Session-Id".into(),
-        )),
+    let mut resolved: Option<String> = None;
+    for candidate in [bearer_wallet, inbox_session_wallet, mcp_session_wallet]
+        .into_iter()
+        .flatten()
+    {
+        if let Some(ref existing) = resolved {
+            if existing != &candidate {
+                return Err(NetworkError::ConflictingAuthHeaders(
+                    "multiple auth headers resolve to different wallets".into(),
+                ));
+            }
+        } else {
+            resolved = Some(candidate);
+        }
     }
+    resolved.ok_or_else(|| {
+        NetworkError::Unauthorized(
+            "pass Authorization: Bearer <jwt>, X-Inbox-Session, or verified Mcp-Session-Id".into(),
+        )
+    })
 }
 
 pub fn networks_router(state: Arc<NetworksHttpState>) -> Router {
@@ -593,9 +606,10 @@ pub async fn revoke_invite_handler(
         Ok(w) => w,
         Err(e) => return network_err_response(e),
     };
+    let ip = ip_cluster_from_headers(&headers);
     match state
         .networks
-        .revoke_invite(&me, &net_id, &token_hash)
+        .revoke_invite(&me, &net_id, &token_hash, ip.as_deref())
         .await
     {
         Ok(res) => json_ok(StatusCode::OK, res),
@@ -632,12 +646,13 @@ pub async fn update_member_handler(
         Ok(w) => w,
         Err(e) => return network_err_response(e),
     };
+    let ip = ip_cluster_from_headers(&headers);
     let decoded_wallet = urlencoding::decode(&wallet)
         .map(|s| s.into_owned())
         .unwrap_or(wallet);
     match state
         .networks
-        .update_member(&me, &net_id, &decoded_wallet, req)
+        .update_member(&me, &net_id, &decoded_wallet, req, ip.as_deref())
         .await
     {
         Ok(res) => json_ok(StatusCode::OK, res),
@@ -993,7 +1008,12 @@ pub async fn open_live_room_handler(
         Ok(w) => w,
         Err(e) => return network_err_response(e),
     };
-    match state.networks.open_live_room(&me, &net_id, req).await {
+    let ip = ip_cluster_from_headers(&headers);
+    match state
+        .networks
+        .open_live_room(&me, &net_id, req, ip.as_deref())
+        .await
+    {
         Ok(room) => json_ok(StatusCode::CREATED, room),
         Err(e) => network_err_response(e),
     }
@@ -1023,7 +1043,12 @@ pub async fn put_key_binding_handler(
         Ok(w) => w,
         Err(e) => return network_err_response(e),
     };
-    match state.networks.put_key_binding(&me, req).await {
+    let ip = ip_cluster_from_headers(&headers);
+    match state
+        .networks
+        .put_key_binding(&me, req, ip.as_deref())
+        .await
+    {
         Ok(doc) => json_ok(StatusCode::OK, doc),
         Err(e) => network_err_response(e),
     }
@@ -1087,7 +1112,12 @@ pub async fn publish_epoch_handler(
         Ok(w) => w,
         Err(e) => return network_err_response(e),
     };
-    match state.networks.publish_epoch(&me, &net_id, req).await {
+    let ip = ip_cluster_from_headers(&headers);
+    match state
+        .networks
+        .publish_epoch(&me, &net_id, req, ip.as_deref())
+        .await
+    {
         Ok(bundle) => json_ok(StatusCode::CREATED, bundle),
         Err(e) => network_err_response(e),
     }

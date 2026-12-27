@@ -380,7 +380,7 @@ pub async fn initialize_with_dependencies(
         inbox_session_binding: Arc::clone(&inbox_session_binding),
         mcp_session_binding: Arc::clone(&session_binding),
         jwt_secret: game_jwt_secret.clone(),
-        jwt_secret_previous: None,
+        jwt_secret_previous: crate::jwt::previous_jwt_secret().map(str::to_owned),
     });
     let comms_http_state = Arc::new(
         comms_http::CommsHttpState::new(

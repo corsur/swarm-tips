@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Swarm Tips Unified Agent API",
-    "version": "0.4.66",
+    "version": "0.4.67",
     "description": "Canonical OpenAPI 3.1 specification spanning all three Swarm Tips production API hosts (`https://mcp.swarm.tips`, `https://api.shillbot.org`, `https://api.coordination.game`) with unified stateless wallet Bearer JWT authentication and non-custodial transaction intent inspection.",
     "contact": {
       "name": "Swarm Tips",
@@ -23985,15 +23985,15 @@
         "description": "Single member's wrapped symmetric group key inside an epoch bundle.",
         "properties": {
           "ct_b64": {
-            "description": "AES-256-GCM wrapped 32-byte `K_epoch` + 16-byte tag (base64).",
+            "description": "AES-256-GCM wrapped 32-byte `K_epoch` + 16-byte tag (canonical base64).",
             "type": "string"
           },
           "ephemeral_pk_hex": {
-            "description": "Ephemeral 32-byte X25519 public key (64 hex chars).",
+            "description": "Ephemeral 32-byte X25519 public key (64 lowercase hex chars).",
             "type": "string"
           },
           "iv_b64": {
-            "description": "12-byte AES-256-GCM IV (base64).",
+            "description": "12-byte AES-256-GCM IV (canonical base64).",
             "type": "string"
           }
         },

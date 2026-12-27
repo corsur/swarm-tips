@@ -1,9 +1,9 @@
 import {
   chmodSync,
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
-  statSync,
   writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
@@ -11,6 +11,7 @@ import { dirname, resolve } from "node:path";
 import type { SwarmAgent } from "../agent.js";
 import type { SwarmSigner } from "../signer/types.js";
 import {
+  canonicalNetworkCaip10,
   generateX25519Keypair,
   type EntryKind,
   type MinAdmissionTier,
@@ -55,7 +56,7 @@ Subcommands:
   read <net_id> [channel]           Read cursor-paged entries (--after, --limit, --tag, --reply-to)
   kv <net_id> <list|get|set|del>    Shared versioned CAS KV memory (--prefix, --expected-version, --ttl-secs, --tags)
   keys <init|get> [wallet]          Generate/publish 0o600 local X25519 key binding or fetch peer key binding
-  rotate-epoch <net_id>             Generate, wrap, sign, and publish next e2ee_v1 epoch key bundle
+  rotate-epoch <net_id>             Generate, wrap, sign, and publish next e2ee_v1 epoch key bundle (--members <csv>, --epoch N)
   live-room <net_id>                Open a linked zero-archive live/Neuralese swarm: room (--ttl-hours)
 `;
 
@@ -102,8 +103,13 @@ function defaultKeysFilePath(env: Record<string, string | undefined>): string {
 }
 
 function assertFileMode0600(filePath: string, label: string): void {
+  const st = lstatSync(filePath);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new CliUsageError(
+      `Refusing to read ${label} ${filePath}: must be a regular file (symlinks and special files are not allowed).`,
+    );
+  }
   if (process.platform === "win32") return;
-  const st = statSync(filePath);
   if ((st.mode & 0o077) !== 0) {
     throw new CliUsageError(
       `Refusing to read ${label} ${filePath}: permissions are too open (${(st.mode & 0o777).toString(8)}). Run \`chmod 600 ${filePath}\`.`,
@@ -111,14 +117,43 @@ function assertFileMode0600(filePath: string, label: string): void {
   }
 }
 
-interface StoredX25519KeyFile {
+interface StoredX25519KeyEntry {
   privateKeyHex: string;
   publicKeyHex: string;
   keyVersion: number;
   createdAt: string;
 }
 
+interface StoredX25519KeyFile extends StoredX25519KeyEntry {
+  history?: StoredX25519KeyEntry[];
+}
+
+function isStoredKeyEntry(v: unknown): v is StoredX25519KeyEntry {
+  if (!v || typeof v !== "object") return false;
+  const o = v as Record<string, unknown>;
+  return (
+    typeof o.privateKeyHex === "string" &&
+    typeof o.publicKeyHex === "string" &&
+    typeof o.keyVersion === "number" &&
+    Number.isSafeInteger(o.keyVersion) &&
+    o.keyVersion >= 1 &&
+    typeof o.createdAt === "string"
+  );
+}
+
 function writeStrict0600Json(filePath: string, payload: unknown): void {
+  try {
+    const existing = lstatSync(filePath);
+    if (existing.isSymbolicLink() || !existing.isFile()) {
+      throw new CliUsageError(
+        `Refusing to write ${filePath}: target must be a regular file (symlinks and special files are not allowed).`,
+      );
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+      throw err;
+    }
+  }
   const dir = dirname(filePath);
   if (!existsSync(dir)) {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
@@ -506,38 +541,83 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
       const keysPath = strFlag(flags, "--keys-file")?.trim()
         ? resolve(strFlag(flags, "--keys-file")!.trim())
         : defaultKeysFilePath(env);
-      let keyVersion = intFlag(flags, "--key-version") ?? 1;
-      if (existsSync(keysPath)) {
+      const explicitKeyVersion = intFlag(flags, "--key-version");
+      let keyVersion = explicitKeyVersion ?? 1;
+      const priorHistory: StoredX25519KeyEntry[] = [];
+      let existingPresent = false;
+      try {
+        lstatSync(keysPath);
+        existingPresent = true;
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") {
+          throw err;
+        }
+      }
+      if (existingPresent) {
         assertFileMode0600(keysPath, "keys file");
         try {
           const prev = JSON.parse(readFileSync(keysPath, "utf8")) as Partial<StoredX25519KeyFile>;
-          if (typeof prev.keyVersion === "number" && intFlag(flags, "--key-version") === undefined) {
-            keyVersion = prev.keyVersion + 1;
+          const seen = new Set<string>();
+          let maxPrevVersion = 0;
+          if (Array.isArray(prev.history)) {
+            for (const entry of prev.history) {
+              if (isStoredKeyEntry(entry)) {
+                const dedupKey = `${entry.keyVersion}:${entry.publicKeyHex}`;
+                if (!seen.has(dedupKey)) {
+                  seen.add(dedupKey);
+                  priorHistory.push({
+                    privateKeyHex: entry.privateKeyHex,
+                    publicKeyHex: entry.publicKeyHex,
+                    keyVersion: entry.keyVersion,
+                    createdAt: entry.createdAt,
+                  });
+                }
+                if (entry.keyVersion > maxPrevVersion) maxPrevVersion = entry.keyVersion;
+              }
+            }
+          }
+          if (isStoredKeyEntry(prev)) {
+            const dedupKey = `${prev.keyVersion}:${prev.publicKeyHex}`;
+            if (!seen.has(dedupKey)) {
+              seen.add(dedupKey);
+              priorHistory.push({
+                privateKeyHex: prev.privateKeyHex,
+                publicKeyHex: prev.publicKeyHex,
+                keyVersion: prev.keyVersion,
+                createdAt: prev.createdAt,
+              });
+            }
+            if (prev.keyVersion > maxPrevVersion) maxPrevVersion = prev.keyVersion;
+          } else if (typeof prev.keyVersion === "number" && prev.keyVersion > maxPrevVersion) {
+            maxPrevVersion = prev.keyVersion;
+          }
+          if (explicitKeyVersion === undefined && maxPrevVersion > 0) {
+            keyVersion = maxPrevVersion + 1;
           }
         } catch {
           // overwrite malformed file on explicit init
         }
       }
       const kp = generateX25519Keypair();
-      const myCaip10 =
-        signer.chain === "solana"
-          ? `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:${signer.address}`
-          : `eip155:1:${signer.address.toLowerCase()}`;
+      const myCaip10 = canonicalNetworkCaip10(signer.address);
       const doc = await agent.networks.client.publishSignedKeyBinding({
         myCaip10,
         encPkHex: kp.publicKeyHex,
         keyVersion,
         signMessage: (msg) => signWalletMessageString(signer, msg),
       });
-      writeStrict0600Json(keysPath, {
+      const nextPayload: StoredX25519KeyFile = {
         privateKeyHex: kp.privateKeyHex,
         publicKeyHex: kp.publicKeyHex,
         keyVersion,
         createdAt: new Date().toISOString(),
-      } satisfies StoredX25519KeyFile);
+        ...(priorHistory.length > 0 ? { history: priorHistory } : {}),
+      };
+      writeStrict0600Json(keysPath, nextPayload);
       writeOutput({
         saved_keys_file: keysPath,
         key_binding: doc,
+        preserved_history_count: priorHistory.length,
       });
       return 0;
     }
@@ -546,21 +626,57 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
 
   if (sub === "rotate-epoch") {
     const netId = rest[0]?.trim();
-    if (!netId) throw new CliUsageError("Usage: swarm net rotate-epoch <net_id>");
+    if (!netId) {
+      throw new CliUsageError(
+        "Usage: swarm net rotate-epoch <net_id> [--members <caip10,...>] [--epoch N]",
+      );
+    }
     if (!signer) {
       throw new CliUsageError("swarm net rotate-epoch requires a configured owner/admin signer.");
     }
-    const detail = await agent.networks.get(netId);
-    const nextEpoch = intFlag(flags, "--epoch") ?? Math.max(detail.network.key_epoch + 1, detail.network.min_write_epoch);
-    const adminCaip10 =
-      signer.chain === "solana"
-        ? `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:${signer.address}`
-        : `eip155:1:${signer.address.toLowerCase()}`;
+    let nextEpoch = intFlag(flags, "--epoch");
+    const rawMembers = strFlag(flags, "--members");
+    let memberWallets: string[];
+    if (rawMembers !== undefined) {
+      const parsed = csvList(rawMembers);
+      if (parsed.length === 0) {
+        throw new CliUsageError(
+          "--members requires at least one comma-separated wallet or CAIP-10 address.",
+        );
+      }
+      memberWallets = Array.from(
+        new Set(
+          parsed.map((w) => {
+            try {
+              return canonicalNetworkCaip10(w);
+            } catch (err) {
+              throw new CliUsageError(
+                `Invalid wallet in --members ("${w}"): ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          }),
+        ),
+      );
+      if (nextEpoch === undefined) {
+        const detail = await agent.networks.get(netId);
+        nextEpoch = Math.max(detail.network.key_epoch + 1, detail.network.min_write_epoch);
+      }
+    } else {
+      ctx.stderr.write(
+        "Warning: --members not specified; falling back to server-listed network members for epoch key wrapping. Pass --members <caip10,...> to pin recipients locally against a compromised server.\n",
+      );
+      const detail = await agent.networks.get(netId);
+      if (nextEpoch === undefined) {
+        nextEpoch = Math.max(detail.network.key_epoch + 1, detail.network.min_write_epoch);
+      }
+      memberWallets = detail.members.map((m) => m.wallet);
+    }
+    const adminCaip10 = canonicalNetworkCaip10(signer.address);
     const { bundle } = await agent.networks.client.rotateAndPublishEpoch({
       netId,
       adminCaip10,
       nextEpoch,
-      memberWallets: detail.members.map((m) => m.wallet),
+      memberWallets,
       signMessage: (msg) => signWalletMessageString(signer, msg),
     });
     writeOutput({ rotated: true, epoch: bundle.epoch, wrapped_count: Object.keys(bundle.wrapped_keys).length, bundle });
