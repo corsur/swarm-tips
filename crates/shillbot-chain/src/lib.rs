@@ -1301,7 +1301,7 @@ pub fn validate(
                         ));
                     }
                 }
-                validate_companion_claim_ix(ix, keys, &task, &wallet)?;
+                validate_companion_claim_ix(ix, keys, required, &task, &wallet)?;
                 preceding_claim_pos = Some(position);
             } else if expected.action == Action::Verify && disc == submit_disc {
                 let Some(claim_pos) = preceding_claim_pos else {
@@ -1379,6 +1379,7 @@ pub fn validate(
                     || keys.get(usize::from(ix.accounts[0])) != Some(&task)
                     || keys.get(usize::from(ix.accounts[1])) != Some(&wallet)
                     || usize::from(ix.accounts[1]) >= required
+                    || ix.data.len() != 40
                     || ix.data.get(8..40)
                         != authorized_payout_target
                             .map(|p| p.to_bytes())
@@ -1750,6 +1751,14 @@ pub fn validate(
                 ));
             }
         }
+    }
+    if expected.action == Action::Submit
+        && preceding_reopen_pos.is_some()
+        && preceding_claim_pos.is_none()
+    {
+        return Err(ValidationError::Rejected(
+            "score-0 reopen verify in submit bundle requires accompanying claim_task".into(),
+        ));
     }
     if expected.action == Action::Verify {
         if is_sponsored
@@ -2254,6 +2263,7 @@ pub fn validate(
 fn validate_companion_claim_ix(
     ix: &solana_sdk::instruction::CompiledInstruction,
     keys: &[Pubkey],
+    required: usize,
     task: &Pubkey,
     wallet: &Pubkey,
 ) -> Result<(), ValidationError> {
@@ -2285,9 +2295,9 @@ fn validate_companion_claim_ix(
             "companion claim_task accounts differ from canonical PDAs".into(),
         ));
     }
-    if key_at(3) != Some(wallet) {
+    if key_at(3) != Some(wallet) || usize::from(ix.accounts[3]) >= required {
         return Err(ValidationError::Rejected(
-            "companion claim_task authority differs from wallet".into(),
+            "companion claim_task authority differs from required wallet signer".into(),
         ));
     }
     if key_at(5) != Some(&sysvar::instructions::id()) {
@@ -4285,6 +4295,56 @@ mod tests {
             decode_advance_account(pda, &short),
             Err(AccountDecodeError::CorruptData { .. })
         ));
+    }
+
+    #[test]
+    fn rejects_score_zero_reopen_piggybacked_onto_submit_without_claim_and_extra_payout_bytes() {
+        let agent = Keypair::new().pubkey();
+        let failed_agent = Pubkey::new_unique();
+        let oracle = Keypair::new().pubkey();
+        let backer = Pubkey::new_unique();
+        let task = Pubkey::new_unique();
+        let adv = advance_pda(&backer, &agent);
+        let proof = b"proof-no-claim";
+
+        // 1. [verify_task_attested(score=0), submit_work] without claim_task must fail closed.
+        let reopen_attested =
+            verify_task_attested_instruction(task, oracle, 0, [0x44; 32], Some(failed_agent));
+        let submit_ix = submit_work_instruction(agent, task, proof.to_vec());
+        let piggyback_attested_tx = transaction(vec![reopen_attested, submit_ix.clone()], &agent);
+        let mut expected = exact_request(Action::Submit, agent, task, &submit_ix);
+        expected.network = "mainnet".into();
+        expected.content_id = Some(String::from_utf8(proof.to_vec()).unwrap());
+        expected.switchboard_feed = Some(oracle.to_string());
+        let err = validate(&piggyback_attested_tx, &expected)
+            .expect_err("score-0 reopen verify without claim_task must fail for Action::Submit");
+        assert!(
+            err.to_string().contains("requires accompanying claim_task"),
+            "unexpected error: {err}"
+        );
+
+        // 2. [verify_task_co_signed(score=0), submit_work] without claim_task must also fail closed.
+        let reopen_cosigned = verify_task_co_signed_instruction(task, oracle, 0, [0x44; 32]);
+        let piggyback_cosigned_tx = transaction(vec![reopen_cosigned, submit_ix], &agent);
+        let err2 = validate(&piggyback_cosigned_tx, &expected)
+            .expect_err("co-signed score-0 reopen without claim_task must fail for Action::Submit");
+        assert!(
+            err2.to_string()
+                .contains("requires accompanying claim_task"),
+            "unexpected error: {err2}"
+        );
+
+        // 3. set_payout_to with trailing garbage bytes (> 40 bytes) must be rejected.
+        let claim_ix = claim_task_instruction(agent, task);
+        let mut bad_route_ix = set_payout_to_instruction(agent, task, adv);
+        bad_route_ix.data.push(0x99);
+        let bad_route_tx = transaction(vec![claim_ix, bad_route_ix], &agent);
+        let mut claim_req = request(Action::Claim, agent, task);
+        claim_req.allowed_payout_to = Some(adv.to_string());
+        assert!(validate(&bad_route_tx, &claim_req)
+            .expect_err("set_payout_to with trailing bytes must be rejected")
+            .to_string()
+            .contains("authorized sponsor route"));
     }
 
     #[test]

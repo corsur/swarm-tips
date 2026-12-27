@@ -41,7 +41,7 @@ import {ChainTagged} from "./base/ChainTagged.sol";
 ///   Open(0) ──claimTask (kind 0 or requiresApproval)──► Claimed(1) ──submitWork──► Submitted(2)
 ///     │  ▲                                                │                          │        │
 ///     │  └────reclaimExpiredClaim (t > claimedAt+24h)─────┘                          │   approveTask (requiresApproval only)
-///     │──cancelTask (client)─► Resolved(6) [escrow → client]                         │        ▼
+///     │──cancelTask (client, kind 0 || reqApproval)─► Resolved(6) [escrow → client]  │        ▼
 ///     │──commitWork + submitCommittedWork (kind 1 & !requiresApproval, ≥1 blk)──┐    │    Approved(7)
 ///     │◄────expireTask──────┘ (t > deadline)                                    │    │        │
 ///     │      [→ Resolved(6), escrow → client]                                   │    │   verifyTaskAttested (attester sig)
@@ -333,14 +333,24 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
         emit TaskCreated(taskId, msg.sender, uint128(msg.value), deadline, verificationKind);
     }
 
-    /// @notice Client cancellation of an unclaimed `Open` task (`SE-AUD-1`).
-    ///         Credits the full escrow back to the client via pull-payment and
-    ///         marks the task terminally `Resolved` (preserving Solana 0..=8
-    ///         `TaskState` wire parity). Deliberately NOT `whenNotPaused` so a
-    ///         pause can never trap an unclaimed escrow.
+    /// @notice Client cancellation of an unclaimed `Open` non-open-competition
+    ///         task (`t.verificationKind == KIND_ORACLE_METRICS || t.requiresApproval`,
+    ///         `SE-AUD-1`). Open-competition deterministic tasks
+    ///         (`kind == 1 && !requiresApproval`) cannot be cancelled before
+    ///         expiry (`GHSA-jhx9-j2m3-757w`): their escrow remains credibly
+    ///         funded until `deadline` (reclaimable via `expireTask` after
+    ///         `deadline`), preventing client rug-pull / mempool front-run
+    ///         proof theft against 2-step `commitWork` + `submitCommittedWork`
+    ///         submissions. Credits the full escrow back to the client via
+    ///         pull-payment and marks the task terminally `Resolved`
+    ///         (preserving Solana 0..=8 `TaskState` wire parity). Deliberately
+    ///         NOT `whenNotPaused` so a pause can never trap an unclaimed escrow.
     function cancelTask(uint64 taskId) external {
         Task storage t = _existing(taskId);
         if (t.state != TaskState.Open) revert InvalidStatus();
+        if (t.verificationKind == VerifyLib.KIND_DETERMINISTIC_ATTESTED && !t.requiresApproval) {
+            revert InvalidStatus();
+        }
         if (msg.sender != t.client) revert NotParticipant();
 
         uint256 escrow = t.escrowWei;

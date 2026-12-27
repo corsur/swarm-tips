@@ -17,6 +17,7 @@ import {
   signX402Payment,
   type X402PaymentRequired,
 } from "../src/index.js";
+import { runSwarmCli } from "../src/cli/swarm.js";
 
 // Hardhat/Anvil account #0 — strictly a well-known public test key, never used on mainnet.
 const TEST_EVM_KEY =
@@ -518,5 +519,255 @@ describe("Unified x402 v2 payment parser, C9 fail-closed signer, and agent helpe
     ).rejects.toMatchObject({ code: "INVALID_RESPONSE" });
 
     expect(signTypedDataSpy).not.toHaveBeenCalled();
+  });
+
+  it("GHSA-vcx4-4735-453r: enforces per-call max_cost_micro_usdc clamp on externalFetchAndPay/mcpCallAndPay and exact amount_micro_usdc on prepaidDepositAndPay before signing", async () => {
+    const signTypedDataSpy = vi.fn(async () => `0x${"11".repeat(65)}` as `0x${string}`);
+    const evmSpySigner = {
+      chain: "evm" as const,
+      address: "0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266" as `0x${string}`,
+      chainId: 8453,
+      signMessage: async () => `0x${"22".repeat(65)}` as `0x${string}`,
+      signTypedData: signTypedDataSpy,
+    };
+
+    const overcharge50Usd = encodeChallenge(makeDualChallenge("50000000"));
+    const undercharge500k = encodeChallenge(makeDualChallenge("500000"));
+    const exact1Usd = encodeChallenge(makeDualChallenge("1000000"));
+
+    let challengeToServe = overcharge50Usd;
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const hdrs = new Headers(init?.headers);
+      if (!hdrs.get("payment-signature")) {
+        return new Response(JSON.stringify({ error: "payment_required" }), {
+          status: 402,
+          headers: {
+            "content-type": "application/json",
+            "payment-required": challengeToServe,
+          },
+        });
+      }
+      if (url.endsWith("/v1/credits/prepaid/deposit")) {
+        return new Response(
+          JSON.stringify({
+            deposit_id: "dep-exact-1",
+            wallet: evmSpySigner.address,
+            network: X402_NETWORK_BASE_MAINNET,
+            tx_hash: "0xexact",
+            payment_nonce: "0xnonce",
+            amount_micro_usdc: 1_000_000,
+            idempotent_replay: false,
+            balance: {
+              wallet: evmSpySigner.address,
+              bucket: "prepaid_x402_usdc",
+              available_micro_usdc: 1_000_000,
+              reserved_micro_usdc: 0,
+              total_deposited_micro_usdc: 1_000_000,
+              total_spent_micro_usdc: 0,
+            },
+            created_at: "2026-12-27T00:00:00Z",
+          }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      return new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    });
+
+    // Agent configured with a $50.00 ceiling, but caller sets tight per-call caps!
+    const agent = new SwarmAgent({
+      signer: evmSpySigner,
+      token: "jwt-ghsa-vcx4",
+      maxX402SpendMicroUsdc: 50_000_000n,
+      fetch: fetchSpy as unknown as typeof fetch,
+    });
+
+    // 1. externalFetchAndPay: $50.00 402 MUST fail closed when max_cost_micro_usdc: 5_000 (0 signer calls!)
+    await expect(
+      agent.codemode.externalFetchAndPay({
+        provider_id: "brave_search",
+        path: "/res/v1/web/search",
+        max_cost_micro_usdc: 5_000,
+      }),
+    ).rejects.toMatchObject({ code: "SPEND_CAP_EXCEEDED" });
+
+    // Also clamped when opts.maxAmountMicroUsdc is explicitly higher than req.max_cost_micro_usdc
+    await expect(
+      agent.codemode.externalFetchAndPay(
+        {
+          provider_id: "brave_search",
+          path: "/res/v1/web/search",
+          max_cost_micro_usdc: 5_000,
+        },
+        { maxAmountMicroUsdc: 50_000_000n },
+      ),
+    ).rejects.toMatchObject({ code: "SPEND_CAP_EXCEEDED" });
+
+    // 2. mcpCallAndPay: $50.00 402 MUST fail closed when max_cost_micro_usdc: 5_000 (0 signer calls!)
+    await expect(
+      agent.codemode.mcpCallAndPay({
+        vendor_id: "lean-oracle",
+        tool_name: "suggest_tactic",
+        max_cost_micro_usdc: 5_000,
+      }),
+    ).rejects.toMatchObject({ code: "SPEND_CAP_EXCEEDED" });
+
+    await expect(
+      agent.codemode.mcpCallAndPay(
+        {
+          vendor_id: "lean-oracle",
+          tool_name: "suggest_tactic",
+          max_cost_micro_usdc: 5_000,
+        },
+        { maxAmountMicroUsdc: 50_000_000n },
+      ),
+    ).rejects.toMatchObject({ code: "SPEND_CAP_EXCEEDED" });
+
+    // 3. prepaidDepositAndPay: rejects BOTH overcharges ($50 > $1) AND undercharges ($0.50 !== $1) before signing!
+    await expect(
+      agent.credits.prepaidDepositAndPay({ amount_micro_usdc: 1_000_000 }),
+    ).rejects.toMatchObject({ code: "SPEND_CAP_EXCEEDED" });
+
+    challengeToServe = undercharge500k;
+    await expect(
+      agent.credits.prepaidDepositAndPay({ amount_micro_usdc: 1_000_000 }),
+    ).rejects.toMatchObject({ code: "TRANSACTION_MISMATCH" });
+
+    expect(signTypedDataSpy).not.toHaveBeenCalled();
+
+    // 4. Invalid per-call caps MUST fail closed with INVALID_ARGUMENT BEFORE any HTTP or signer call!
+    const callsBeforeInvalid = fetchSpy.mock.calls.length;
+    for (const badVal of [-1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1]) {
+      await expect(
+        agent.codemode.externalFetchAndPay({
+          provider_id: "brave_search",
+          path: "/x",
+          max_cost_micro_usdc: badVal,
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+      await expect(
+        agent.codemode.mcpCallAndPay({
+          vendor_id: "v",
+          tool_name: "t",
+          max_cost_micro_usdc: badVal,
+        }),
+      ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    }
+    for (const badAmt of [0, -100, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(
+        agent.credits.prepaidDepositAndPay({ amount_micro_usdc: badAmt }),
+      ).rejects.toMatchObject({ code: "INVALID_ARGUMENT" });
+    }
+    expect(fetchSpy.mock.calls.length).toBe(callsBeforeInvalid);
+    expect(signTypedDataSpy).not.toHaveBeenCalled();
+
+    // 5. Exact deposit match ($1.00 == $1.00) succeeds and signs exact 1_000_000n
+    challengeToServe = exact1Usd;
+    const realEvmSigner = fromEvmPrivateKey(TEST_EVM_KEY, { chainId: 8453 });
+    const okAgent = new SwarmAgent({
+      signer: realEvmSigner,
+      token: "jwt-ghsa-vcx4",
+      maxX402SpendMicroUsdc: 50_000_000n,
+      fetch: fetchSpy as unknown as typeof fetch,
+    });
+    const depOk = await okAgent.credits.prepaidDepositAndPay(
+      { amount_micro_usdc: 1_000_000 },
+      { nowSecs: 1_750_000_000 },
+    );
+    expect(depOk.payment_signed?.amountMicroUsdc).toBe(1_000_000n);
+
+    // 6. CLI parity: --max-cost / --amount-micro-usdc clamp --max-spend-usdc 50 and reject --amount-micro-usdc 0
+    challengeToServe = overcharge50Usd;
+    let cliSignedHits = 0;
+    const cliFetch: typeof fetch = async (_input, init) => {
+      if (new Headers(init?.headers).get("payment-signature")) {
+        cliSignedHits += 1;
+      }
+      return new Response(JSON.stringify({ error: "payment_required" }), {
+        status: 402,
+        headers: {
+          "content-type": "application/json",
+          "payment-required": overcharge50Usd,
+        },
+      });
+    };
+    const runCli = async (argv: string[]) => {
+      const out: string[] = [];
+      const err: string[] = [];
+      const code = await runSwarmCli(argv, {
+        env: { SWARM_EVM_PRIVATE_KEY: TEST_EVM_KEY, SWARM_AUTH_TOKEN: "jwt-cli-vcx4" },
+        fetch: cliFetch,
+        stdout: { write: (s) => (out.push(s), true), isTTY: false },
+        stderr: { write: (s) => (err.push(s), true) },
+      });
+      return { code, stdout: out.join(""), stderr: err.join("") };
+    };
+
+    const extCli = await runCli([
+      "code",
+      "external-fetch",
+      "--provider",
+      "brave_search",
+      "--path",
+      "/search",
+      "--max-cost",
+      "5000",
+      "--auto-pay",
+      "--max-spend-usdc",
+      "50",
+      "--json",
+    ]);
+    expect(extCli.code).toBe(1);
+    expect(JSON.parse(extCli.stdout)).toMatchObject({ code: "SPEND_CAP_EXCEEDED" });
+
+    const mcpCli = await runCli([
+      "code",
+      "mcp-call",
+      "--vendor",
+      "lean-oracle",
+      "--tool",
+      "suggest_tactic",
+      "--max-cost",
+      "5000",
+      "--auto-pay",
+      "--max-spend-usdc",
+      "50",
+      "--json",
+    ]);
+    expect(mcpCli.code).toBe(1);
+    expect(JSON.parse(mcpCli.stdout)).toMatchObject({ code: "SPEND_CAP_EXCEEDED" });
+
+    const depCli = await runCli([
+      "credits",
+      "prepaid-deposit",
+      "--amount-micro-usdc",
+      "1000000",
+      "--auto-pay",
+      "--max-spend-usdc",
+      "50",
+      "--yes",
+      "--json",
+    ]);
+    expect(depCli.code).toBe(1);
+    expect(JSON.parse(depCli.stdout)).toMatchObject({ code: "SPEND_CAP_EXCEEDED" });
+
+    const zeroDepCli = await runCli([
+      "credits",
+      "prepaid-deposit",
+      "--amount-micro-usdc",
+      "0",
+      "--auto-pay",
+      "--max-spend-usdc",
+      "50",
+      "--yes",
+      "--json",
+    ]);
+    expect(zeroDepCli.code).toBe(2);
+    expect(JSON.parse(zeroDepCli.stdout)).toMatchObject({ code: "USAGE_ERROR" });
+
+    expect(cliSignedHits).toBe(0);
   });
 });

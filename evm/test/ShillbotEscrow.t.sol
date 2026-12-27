@@ -976,10 +976,15 @@ contract ShillbotEscrowTest is BoundaryBattery {
         vm.expectRevert(Pausable.EnforcedPause.selector);
         esc.approveTask(claimed);
 
-        // SE-AUD-1: cancelTask and reclaimExpiredClaim remain available while paused.
+        // SE-AUD-1: cancelTask and reclaimExpiredClaim remain available while paused
+        // for non-open-competition tasks; open-competition deterministic tasks still
+        // reject cancelTask (GHSA-jhx9-j2m3-757w).
         vm.prank(client);
+        vm.expectRevert(ShillbotEscrow.InvalidStatus.selector);
         esc.cancelTask(detOpen);
-        assertEq(uint8(_state(detOpen)), uint8(ShillbotEscrow.TaskState.Resolved));
+        vm.prank(client);
+        esc.cancelTask(open);
+        assertEq(uint8(_state(open)), uint8(ShillbotEscrow.TaskState.Resolved));
 
         // HIGH-18: challengeTask and resolveChallenge MUST succeed while paused
         // so an emergency pause cannot run out challengeDeadline unchallenged.
@@ -1565,7 +1570,7 @@ contract ShillbotEscrowTest is BoundaryBattery {
     }
 
     function test_SE_AUD_1_cancelTask_refundsClientAndEnforcesGuards() public {
-        uint64 id = _create(1, false);
+        uint64 id = _create(0, false);
 
         // Non-client cannot cancel.
         vm.prank(worker);
@@ -1580,7 +1585,7 @@ contract ShillbotEscrowTest is BoundaryBattery {
         vm.expectRevert(ShillbotEscrow.InvalidStatus.selector);
         esc.cancelTask(id + 99);
 
-        // Client cancels Open task -> full escrow credited immediately, terminal Resolved.
+        // Client cancels Open kind-0 task -> full escrow credited immediately, terminal Resolved.
         vm.expectEmit(true, true, false, true, address(esc));
         emit ShillbotEscrow.TaskCancelled(id, client, ESCROW);
         vm.prank(client);
@@ -1594,15 +1599,29 @@ contract ShillbotEscrowTest is BoundaryBattery {
         assertEq(client.balance, balBefore + ESCROW);
         assertEq(address(esc).balance, 0);
 
-        // Double cancel and post-cancel expiry/commit revert InvalidStatus.
+        // Double cancel and post-cancel claim revert InvalidStatus.
         vm.prank(client);
         vm.expectRevert(ShillbotEscrow.InvalidStatus.selector);
         esc.cancelTask(id);
         vm.prank(worker);
         vm.expectRevert(ShillbotEscrow.InvalidStatus.selector);
-        esc.commitWork(id, _commitHashOn(esc, id, worker, CONTENT, ARTIFACT, SALT));
+        esc.claimTask(id);
 
-        // Cannot cancel a Claimed, Submitted, or Verified task.
+        // Approval-gated deterministic task (kind=1, requiresApproval=true) CAN be cancelled while Open.
+        uint64 approvalDet = _create(VerifyLib.KIND_DETERMINISTIC_ATTESTED, true);
+        vm.prank(client);
+        esc.cancelTask(approvalDet);
+        assertEq(uint8(_state(approvalDet)), uint8(ShillbotEscrow.TaskState.Resolved));
+        assertEq(esc.withdrawable(client), ESCROW);
+
+        // Open-competition deterministic task (kind=1, requiresApproval=false) CANNOT be cancelled (GHSA-jhx9-j2m3-757w).
+        uint64 openCompDet = _create(VerifyLib.KIND_DETERMINISTIC_ATTESTED, false);
+        vm.prank(client);
+        vm.expectRevert(ShillbotEscrow.InvalidStatus.selector);
+        esc.cancelTask(openCompDet);
+        assertEq(uint8(_state(openCompDet)), uint8(ShillbotEscrow.TaskState.Open));
+
+        // Cannot cancel a Claimed or Submitted task.
         uint64 claimed = _create(0, false);
         _claim(claimed);
         vm.prank(client);
@@ -1613,6 +1632,85 @@ contract ShillbotEscrowTest is BoundaryBattery {
         vm.prank(client);
         vm.expectRevert(ShillbotEscrow.InvalidStatus.selector);
         esc.cancelTask(claimed);
+    }
+
+    // GHSA-jhx9-j2m3-757w regression test (reported by Drax3041-tech):
+    // On open-competition deterministic tasks (`kind == 1 && !requiresApproval`),
+    // a malicious client cannot call `cancelTask` before `commitWork`, after
+    // observing `WorkCommitted` in block B, or by front-running `submitCommittedWork`
+    // in block B + 1; the honest worker's valid reveal succeeds and pays out cleanly,
+    // while unfulfilled open-competition tasks remain reclaimable via `expireTask`
+    // strictly after `deadline`.
+    function test_GHSA_jhx9_cancelTask_revertsOnOpenCompetitionDeterministicTask() public {
+        uint64 id = _create(VerifyLib.KIND_DETERMINISTIC_ATTESTED, false);
+
+        // 1) Before commitWork: client cannot cancel open-competition deterministic task.
+        vm.prank(client);
+        vm.expectRevert(ShillbotEscrow.InvalidStatus.selector);
+        esc.cancelTask(id);
+        assertEq(uint8(_state(id)), uint8(ShillbotEscrow.TaskState.Open));
+        assertEq(esc.withdrawable(client), 0);
+        assertEq(address(esc).balance, ESCROW);
+
+        // 2) Block B: honest worker submits commitWork.
+        uint64 commitBlock = uint64(block.number);
+        bytes32 commitHash = _commitHashOn(esc, id, worker, CONTENT, ARTIFACT, SALT);
+        vm.prank(worker);
+        esc.commitWork(id, commitHash);
+
+        // Client monitors WorkCommitted in block B and attempts rug-pull cancelTask -> reverts.
+        vm.prank(client);
+        vm.expectRevert(ShillbotEscrow.InvalidStatus.selector);
+        esc.cancelTask(id);
+        assertEq(uint8(_state(id)), uint8(ShillbotEscrow.TaskState.Open));
+        assertEq(esc.withdrawable(client), 0);
+
+        // 3) Block B + 1: client attempts to front-run submitCommittedWork with cancelTask -> reverts.
+        vm.roll(commitBlock + 1);
+        vm.prank(client);
+        vm.expectRevert(ShillbotEscrow.InvalidStatus.selector);
+        esc.cancelTask(id);
+        assertEq(uint8(_state(id)), uint8(ShillbotEscrow.TaskState.Open));
+        assertEq(esc.withdrawable(client), 0);
+
+        // 4) Honest worker's submitCommittedWork succeeds cleanly in block B + 1 and pays out.
+        bytes32 digest = _digestForArtifactOn(esc, id, ARTIFACT, VerifyLib.MAX_SCORE);
+        bytes memory sig = _sign(attesterPk, digest);
+        vm.prank(worker);
+        esc.submitCommittedWork(id, CONTENT, ARTIFACT, SALT, VerifyLib.MAX_SCORE, sig);
+
+        ShillbotEscrow.Task memory t = esc.getTask(id);
+        uint256 expectedFee = (uint256(ESCROW) * FEE_BPS) / 10_000;
+        uint128 expectedPay = uint128(ESCROW - expectedFee);
+        assertEq(uint8(t.state), uint8(ShillbotEscrow.TaskState.Verified));
+        assertEq(t.worker, worker);
+        assertEq(t.paymentWei, expectedPay);
+        assertEq(t.feeWei, expectedFee);
+
+        vm.warp(uint256(t.challengeDeadline) + 1);
+        esc.finalizeTask(id);
+        assertEq(uint8(_state(id)), uint8(ShillbotEscrow.TaskState.Finalized));
+        assertEq(esc.withdrawable(worker), expectedPay, "honest worker paid");
+        assertEq(esc.withdrawable(treasury), expectedFee, "treasury fee credited");
+        assertEq(esc.withdrawable(client), 0, "malicious client recovers nothing");
+
+        uint256 workerBalBefore = worker.balance;
+        vm.prank(worker);
+        esc.withdraw();
+        assertEq(worker.balance, workerBalBefore + expectedPay);
+        vm.prank(treasury);
+        esc.withdraw();
+        assertEq(address(esc).balance, 0, "exact wei conservation");
+
+        // 5) Liveness: an unfulfilled open-competition task is still reclaimable via expireTask after deadline.
+        uint64 unfulfilled = _create(VerifyLib.KIND_DETERMINISTIC_ATTESTED, false);
+        vm.prank(client);
+        vm.expectRevert(ShillbotEscrow.InvalidStatus.selector);
+        esc.cancelTask(unfulfilled);
+        vm.warp(uint256(esc.getTask(unfulfilled).deadline) + 1);
+        esc.expireTask(unfulfilled);
+        assertEq(uint8(_state(unfulfilled)), uint8(ShillbotEscrow.TaskState.Resolved));
+        assertEq(esc.withdrawable(client), ESCROW, "unfulfilled escrow recovered via expireTask");
     }
 
     function test_SE_AUD_1_reclaimExpiredClaim_evictsSquatterAndImposesCooldown() public {

@@ -510,9 +510,17 @@ describe("LocalCodeModeMcpServer, stdio --report, --print-config & AndPay", () =
       }),
     ).rejects.toThrow();
 
+    // Per-call req.max_cost_micro_usdc (10_000) clamps opts.maxAmountMicroUsdc (12_000n) -> rejects 11_500 (GHSA-vcx4-4735-453r)
+    await expect(
+      agent.codemode.mcpCallAndPay(
+        { vendor_id: "lean-oracle", tool_name: "suggest_tactic", max_cost_micro_usdc: 10_000 },
+        { maxAmountMicroUsdc: 12_000n },
+      ),
+    ).rejects.toMatchObject({ code: "SPEND_CAP_EXCEEDED" });
+
     attempts = 0;
     const paid = await agent.codemode.mcpCallAndPay(
-      { vendor_id: "lean-oracle", tool_name: "suggest_tactic", max_cost_micro_usdc: 10_000 },
+      { vendor_id: "lean-oracle", tool_name: "suggest_tactic", max_cost_micro_usdc: 12_000 },
       { maxAmountMicroUsdc: 12_000n },
     );
     expect(attempts).toBe(2);
