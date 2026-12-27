@@ -27,7 +27,7 @@ pub const PNET_KEY_BINDINGS_COLLECTION: &str = "pnet_key_bindings";
 pub const DEFAULT_CHANNEL_SLUG: &str = "general";
 pub const INVITE_TOKEN_PREFIX: &str = "sni_";
 pub const INVITE_HASH_DOMAIN: &str = "swarm:pnet:invite:v1:";
-pub const GLOBAL_QUOTA_KEY_PREFIX: &str = "__global__";
+pub const GLOBAL_QUOTA_KEY_PREFIX: &str = "global";
 pub const CLOSED_TOMBSTONE_TTL_DAYS: i64 = 7;
 
 /// Hard tier quotas, payload caps, TTLs, and global Firestore cost circuit breaker.
@@ -400,7 +400,7 @@ pub struct KeyBindingDoc {
     pub issued_at: String,
     pub expires_at_iso: String,
     pub wallet_sig: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
     #[schema(value_type = Option<String>)]
     pub expires_at: Option<FirestoreTimestamp>,
@@ -427,7 +427,7 @@ pub struct EpochBundleDoc {
     pub manifest_sig: String,
     #[schema(value_type = String)]
     pub created_at: DateTime<Utc>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(skip)]
     #[schema(value_type = Option<String>)]
     pub expires_at: Option<FirestoreTimestamp>,
