@@ -119,6 +119,19 @@ pub struct ReputationLeaderboardResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ExtensionVouchItem {
+    pub extender: String,
+    pub recipient: String,
+    pub bond_lamports: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
+pub struct ExtensionsListResponse {
+    pub extensions: Vec<ExtensionVouchItem>,
+    pub count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct McpServerCatalogEntry {
     pub name: String,
     pub description: String,
@@ -794,6 +807,28 @@ async fn doc_agent_reputation() {}
 #[allow(dead_code)]
 async fn doc_reputation_leaderboard() {}
 
+/// List active Solana extension-credit vouches
+///
+/// Returns active bonded SOL extension-credit vouches from the cached on-chain Solana extension-registry graph, optionally filtered by extender or recipient wallet pubkey.
+#[utoipa::path(
+    get,
+    path = "/v1/extensions",
+    operation_id = "list_extensions",
+    tag = "identity",
+    params(
+        ("extender" = Option<String>, Query, description = "Filter by extender Solana base58 pubkey"),
+        ("recipient" = Option<String>, Query, description = "Filter by recipient Solana base58 pubkey"),
+        ("network" = Option<String>, Query, description = "Solana cluster: mainnet (default) or devnet")
+    ),
+    responses(
+        (status = 200, description = "Active Solana extension-credit vouches", body = ExtensionsListResponse),
+        (status = 400, description = "Malformed pubkey, unknown network, or unknown query parameter", body = ApiErrorResponse),
+        (status = 503, description = "Extension RPC cache temporarily unavailable", body = ApiErrorResponse)
+    )
+)]
+#[allow(dead_code)]
+async fn doc_v1_extensions() {}
+
 /// Search the discovered MCP server catalog
 ///
 /// Runs automated BM25 relevance search re-ranked by machine-generated quality priors (multi-source corroboration, GitHub stars, npm weekly downloads, and live HTTPS/Streamable HTTP transport signals).
@@ -882,6 +917,7 @@ async fn doc_inbox_session() {}
         ("min_trust" = Option<f64>, Query, description = "Minimum sender trust score"),
         ("status" = Option<String>, Query, description = "pending (default) or all"),
         ("include_sent" = Option<bool>, Query, description = "Include sent messages (requires status=all)"),
+        ("direction" = Option<String>, Query, description = "Filter direction: received (default), sent (sent-only), or all (sent/all require status=all)"),
         ("preview" = Option<bool>, Query, description = "Include 160-char untrusted body preview")
     ),
     responses(
@@ -1677,6 +1713,7 @@ impl Modify for SwarmSecurityAddon {
         doc_listings,
         doc_agent_reputation,
         doc_reputation_leaderboard,
+        doc_v1_extensions,
         doc_mcp_search,
         doc_mcp_earning_candidates,
         doc_mcp_primitives,
@@ -1759,6 +1796,8 @@ impl Modify for SwarmSecurityAddon {
             EigenTrustSummary,
             AgentReputationResponse,
             ReputationLeaderboardResponse,
+            ExtensionVouchItem,
+            ExtensionsListResponse,
             McpServerCatalogEntry,
             McpSearchResponse,
             InboxSessionRequest,

@@ -43,4 +43,42 @@ describe("SwarmClient", () => {
       expect(String(fetch.mock.calls[1][0])).toBe("https://mcp.test/mcp");
     }
   });
+
+  it("fetches /v1/extensions with optional filters and /related-servers directory", async () => {
+    const seenUrls: string[] = [];
+    const fetch = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      seenUrls.push(url);
+      if (url.includes("/v1/extensions")) {
+        return new Response(
+          JSON.stringify({
+            extensions: [{ extender: "Ext111", recipient: "Rec222", bond_lamports: 50_000_000 }],
+            count: 1,
+          }),
+          { status: 200 },
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          server: "mcp.swarm.tips",
+          current_endpoint: "https://mcp.swarm.tips/mcp",
+          related_servers: [],
+          directory_kind: "first_party",
+          guidance: "ok",
+        }),
+        { status: 200 },
+      );
+    });
+    const client = new SwarmClient({ baseUrl: "https://mcp.test", fetch });
+    const ext = await client.extensions({ extender: "Ext111", recipient: "Rec222", network: "devnet" });
+    expect(ext.count).toBe(1);
+    expect(ext.extensions[0]?.bond_lamports).toBe(50_000_000);
+    expect(seenUrls[0]).toBe(
+      "https://mcp.test/v1/extensions?extender=Ext111&recipient=Rec222&network=devnet",
+    );
+
+    const dir = await client.relatedServers();
+    expect(dir.server).toBe("mcp.swarm.tips");
+    expect(seenUrls[1]).toBe("https://mcp.test/related-servers");
+  });
 });

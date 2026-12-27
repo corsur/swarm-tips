@@ -4452,7 +4452,7 @@ describe("Phase 0A: M2 Open-Competition 1-tx verify bundles, $0 off-chain submit
         commands: Array<{ name: string; group: string; summary: string; subcommands: string[] }>;
       };
       expect(parsedHelp.version).toMatch(/^\d+\.\d+\.\d+/);
-      expect(parsedHelp.commands.length).toBe(23);
+      expect(parsedHelp.commands.length).toBe(24);
       const fvEntry = parsedHelp.commands.find((c) => c.name === "fv");
       expect(fvEntry?.subcommands).toEqual(["policies"]);
       const codeEntry = parsedHelp.commands.find((c) => c.name === "code");
@@ -4474,6 +4474,7 @@ describe("Phase 0A: M2 Open-Competition 1-tx verify bundles, $0 off-chain submit
         "listings",
         "discovery",
         "reputation",
+        "extensions",
         "tasks",
         "campaigns",
         "proofs",
@@ -4747,5 +4748,109 @@ describe("Phase 0A: M2 Open-Competition 1-tx verify bundles, $0 off-chain submit
         body: { reason: "Proof fails axiom audit" },
       },
     ]);
+  });
+
+  it("CLI + InboxClient: supports direction=sent, --include-sent, --thread, inbox open --direction, and swarm extensions list", async () => {
+    const calls: Array<{ url: string; method?: string; body: unknown }> = [];
+    const fetchMock: typeof fetch = async (input, init) => {
+      const url = String(input);
+      calls.push({
+        url,
+        method: init?.method,
+        body: init?.body ? JSON.parse(String(init.body)) : null,
+      });
+      if (url.includes("/internal/inbox/list")) {
+        return jsonResponse({
+          messages: [
+            {
+              msg_id: "00000000000000000001_1234abcd",
+              direction: "sent",
+              from_wallet: "solana:mainnet:owner",
+              to_wallet: "solana:mainnet:peer",
+              sent_at: "2026-12-27T00:00:00Z",
+              expires_at: null,
+              body_bytes: 12,
+              intent: null,
+              thread_ref: "thread_v1_abc",
+              acknowledged: null,
+            },
+          ],
+          count: 1,
+          next_cursor: null,
+          filtered_acknowledged: 0,
+          filtered_muted: 0,
+          filtered_below_min_trust: 0,
+        });
+      }
+      if (url.includes("/internal/inbox/open")) {
+        return jsonResponse({ results: [{ msg_id: "00000000000000000001_1234abcd", direction: "sent", status: "opened" }] });
+      }
+      if (url.includes("/v1/extensions")) {
+        return jsonResponse({
+          extensions: [
+            { extender: "11111111111111111111111111111111", recipient: "22222222222222222222222222222222", bond_lamports: 100_000_000 },
+          ],
+          count: 1,
+        });
+      }
+      return jsonResponse({ ok: true });
+    };
+
+    const run = async (argv: string[]) => {
+      let stdout = "";
+      let stderr = "";
+      const code = await runSwarmCli(argv, {
+        env: {
+          SWARM_AUTH_TOKEN: makeJwt("Vote111111111111111111111111111111111111111", 4_102_444_800),
+          SWARM_MCP_URL: "https://mcp.test",
+        },
+        fetch: fetchMock,
+        stdout: { write: (s: string) => { stdout += s; return true; } },
+        stderr: { write: (s: string) => { stderr += s; return true; } },
+      });
+      return { code, stdout, stderr };
+    };
+
+    // 1. `swarm inbox list --direction sent --thread t_123` auto-defaults status=all
+    const sentList = await run(["inbox", "list", "--direction", "sent", "--thread", "t_123", "--json"]);
+    expect(sentList.code, sentList.stderr).toBe(0);
+    expect(calls[0]?.url).toContain("/internal/inbox/list?");
+    expect(calls[0]?.url).toContain("status=all");
+    expect(calls[0]?.url).toContain("direction=sent");
+    expect(calls[0]?.url).toContain("thread_id=t_123");
+
+    // 2. `swarm inbox list --include-sent` auto-defaults status=all
+    const inclSent = await run(["inbox", "list", "--include-sent", "--json"]);
+    expect(inclSent.code, inclSent.stderr).toBe(0);
+    expect(calls[1]?.url).toContain("status=all");
+    expect(calls[1]?.url).toContain("include_sent=true");
+
+    // 3. Explicit `--status pending --direction sent` fails cleanly (does not silently override explicit --status)
+    const badStatus = await run(["inbox", "list", "--status", "pending", "--direction", "sent", "--json"]);
+    expect(badStatus.code).not.toBe(0);
+
+    // 4. `swarm inbox open <id> --direction sent` passes `{ msg_id, direction: "sent" }`
+    const openSent = await run(["inbox", "open", "00000000000000000001_1234abcd", "--direction", "sent", "--json"]);
+    expect(openSent.code, openSent.stderr).toBe(0);
+    expect(calls[2]?.body).toEqual({
+      messages: [{ msg_id: "00000000000000000001_1234abcd", direction: "sent" }],
+    });
+
+    // 5. `swarm extensions list` queries GET /v1/extensions with zero auth required
+    let extOut = "";
+    const extCode = await runSwarmCli(
+      ["extensions", "list", "--extender", "11111111111111111111111111111111", "--json"],
+      {
+        env: { SWARM_MCP_URL: "https://mcp.test" },
+        fetch: fetchMock,
+        stdout: { write: (s: string) => { extOut += s; return true; } },
+        stderr: { write: () => true },
+      },
+    );
+    expect(extCode).toBe(0);
+    expect(JSON.parse(extOut)).toMatchObject({ count: 1 });
+    expect(calls[3]?.url).toBe(
+      "https://mcp.test/v1/extensions?extender=11111111111111111111111111111111&network=mainnet",
+    );
   });
 });

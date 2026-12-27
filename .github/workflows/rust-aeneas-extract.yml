@@ -84,3 +84,28 @@ jobs:
 
       - name: Assert Cargo.lock and extracted Lean files remained clean
         run: git diff --exit-code Cargo.lock proofs/SoftwareFV
+
+  aeneas-cert-soundness:
+    name: Lean 4 Typecheck AeneasCertSoundness
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install pinned Lean environment for proofs/SoftwareFV/Aeneas
+        uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee # v1
+        with:
+          lake-package-directory: proofs/SoftwareFV/Aeneas
+          build: false
+          test: false
+
+      - name: Fetch Mathlib cache and typecheck AeneasCert + AeneasCertSoundness
+        working-directory: proofs/SoftwareFV/Aeneas
+        run: |
+          lake exe cache get
+          lake build AeneasCert AeneasCertSoundness
+
+      - name: Reject manifest or source drift
+        run: git diff --exit-code proofs/SoftwareFV

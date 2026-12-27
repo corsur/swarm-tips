@@ -26,10 +26,21 @@ import {
   SwarmCommsClient,
   type CreateSwarmRoomInput,
   type DiscoverLatentPeersQuery,
+  type InitLatentUploadInput,
+  type SendRoomLatentInput,
   type SetLatentCapabilitiesInput,
 } from "../inbox/comms.js";
 import { isValidTopicId, type TopicId } from "../inbox/types.js";
 import { MultiplayerClient } from "../multiplayer/api.js";
+import {
+  SwarmNetworksClient,
+  type CreateInviteSpec,
+  type CreateNetworkInput,
+  type NetworkRole,
+  type PublishEntryInput,
+  type PutKvInput,
+  type UpdateMemberInput,
+} from "../networks/client.js";
 import {
   ShillbotApiClient,
   type CreateCampaignRequest,
@@ -366,10 +377,13 @@ export interface CodeModeClientBundle {
   shillbot?: ShillbotApiClient;
   inbox?: InboxClient;
   comms?: SwarmCommsClient;
+  networks?: SwarmNetworksClient;
   games?: CoordinationGameApiClient;
   multiplayer?: MultiplayerClient;
   shorts?: ShortsClient;
   network?: "mainnet" | "devnet";
+  /** Optional authenticated wallet address for default-self lookups (e.g. `agent_profile`, `network_admin` leave). */
+  walletAddress?: string;
   hostSigners?: CodeModeHostSigners;
 }
 
@@ -585,6 +599,31 @@ export function createCodeModeToolMap(
       const agents = await swarm.leaderboard(limit);
       return { agents, count: agents.length };
     });
+
+    register("list_related_servers", "read", async () => {
+      return swarm.relatedServers();
+    });
+
+    register("list_extensions", "read", async (args) => {
+      return swarm.extensions({
+        extender: optionalStringArg(args, ["extender"]),
+        recipient: optionalStringArg(args, ["recipient"]),
+        network: optionalStringArg(args, ["network"]) ?? network,
+      });
+    });
+
+    register("agent_profile", "read", async (args) => {
+      const wallet = optionalStringArg(args, ["wallet"]) ?? bundle.walletAddress;
+      if (!wallet) {
+        throw new SwarmClientError({
+          code: "INVALID_ARGUMENT",
+          operation: "codemode.agent_profile",
+          message: "Missing required string argument (wallet) and no authenticated walletAddress is configured",
+        });
+      }
+      const targetNet = optionalStringArg(args, ["network"]) ?? network;
+      return swarm.reputation(wallet, targetNet);
+    });
   }
 
   if (bundle.shillbot) {
@@ -639,6 +678,109 @@ export function createCodeModeToolMap(
       return shillbot.listPendingApproval(
         targetNet === "devnet" || targetNet === "mainnet" ? targetNet : network,
       );
+    });
+
+    register("shillbot_complete_task", "read", async (args) => {
+      const taskId = requireStringArg(args, ["task_id", "id"], "codemode.shillbot_complete_task");
+      const targetNet = optionalStringArg(args, ["network"]);
+      const resolvedNet =
+        targetNet === "devnet" || targetNet === "mainnet" ? targetNet : network;
+      const task = await shillbot.getTask<Record<string, unknown>>(taskId, resolvedNet);
+      const rawState = String(task.state ?? task.status ?? "").trim().toLowerCase();
+      const rawPlatform = task.platform;
+      const isOpenComp =
+        rawPlatform === 10 ||
+        rawPlatform === 11 ||
+        rawPlatform === "10" ||
+        rawPlatform === "11" ||
+        rawPlatform === "lean_proof" ||
+        rawPlatform === "onchain_action";
+      let next_action: Record<string, unknown>;
+      if (rawState === "open") {
+        if (isOpenComp) {
+          const latest =
+            task.my_latest_attempt && typeof task.my_latest_attempt === "object"
+              ? (task.my_latest_attempt as Record<string, unknown>)
+              : undefined;
+          const attemptStatus =
+            typeof latest?.status === "string" ? latest.status.trim().toLowerCase() : "";
+          if (attemptStatus === "passed") {
+            next_action = { step: "verify", tool: "shillbot_verify_task", args: { task_id: taskId } };
+          } else if (attemptStatus === "verifying") {
+            next_action = { step: "wait_attestation", tool: "shillbot_get_task_details", args: { task_id: taskId } };
+          } else {
+            next_action = { step: "submit", tool: "shillbot_submit_work", args: { task_id: taskId } };
+          }
+        } else {
+          next_action = { step: "claim", tool: "shillbot_claim_task", args: { task_id: taskId } };
+        }
+      } else if (rawState === "claimed") {
+        next_action = { step: "submit", tool: "shillbot_submit_work", args: { task_id: taskId } };
+      } else if (rawState === "submitted" || rawState === "pending_approval" || rawState === "approved") {
+        if (rawState === "pending_approval" || (rawState === "submitted" && task.requires_approval === true && !task.approved_at)) {
+          next_action = { step: "wait_attestation", tool: "shillbot_get_task_details", args: { task_id: taskId } };
+        } else {
+          next_action = { step: "verify", tool: "shillbot_verify_task", args: { task_id: taskId } };
+        }
+      } else if (rawState === "verified") {
+        next_action = { step: "finalize", tool: "shillbot_finalize_task", args: { task_id: taskId } };
+      } else {
+        next_action = { step: "done", status: rawState || "unknown" };
+      }
+      const role =
+        bundle.walletAddress && task.client === bundle.walletAddress
+          ? "client"
+          : bundle.walletAddress && task.agent === bundle.walletAddress
+            ? "agent"
+            : "observer";
+      return {
+        task_id: taskId,
+        network: resolvedNet,
+        role,
+        status: rawState || "unknown",
+        next_action,
+        task,
+      };
+    });
+
+    register("shillbot_onboard", "mutation", async () => shillbot.onboard());
+
+    register("shillbot_confirm_tx", "mutation", async (args) => {
+      const taskId = requireStringArg(args, ["task_id", "id"], "codemode.shillbot_confirm_tx");
+      const txSignature = requireStringArg(
+        args,
+        ["tx_signature", "txSignature", "signature"],
+        "codemode.shillbot_confirm_tx",
+      );
+      const action = requireStringArg(args, ["action"], "codemode.shillbot_confirm_tx");
+      return shillbot.confirmTask(taskId, {
+        tx_signature: txSignature,
+        action: action as "claim" | "submit" | "verify" | "finalize" | "approve" | "create" | "expire",
+        ...(optionalStringArg(args, ["task_pda", "taskPda"])
+          ? { task_pda: optionalStringArg(args, ["task_pda", "taskPda"]) }
+          : {}),
+      });
+    });
+
+    register("shillbot_sponsor_tx", "mutation", async (args) => {
+      const taskId = requireStringArg(args, ["task_id", "id"], "codemode.shillbot_sponsor_tx");
+      const action = requireStringArg(args, ["action"], "codemode.shillbot_sponsor_tx");
+      if (action !== "claim" && action !== "submit") {
+        throw new SwarmClientError({
+          code: "INVALID_ARGUMENT",
+          operation: "codemode.shillbot_sponsor_tx",
+          message: `Invalid action "${action}": expected "claim" or "submit"`,
+        });
+      }
+      const unsignedTx = requireStringArg(
+        args,
+        ["unsigned_transaction", "unsignedTransaction", "transaction"],
+        "codemode.shillbot_sponsor_tx",
+      );
+      return shillbot.sponsorTask(taskId, {
+        action,
+        unsigned_transaction: unsignedTx,
+      });
     });
 
     register(
@@ -753,6 +895,10 @@ export function createCodeModeToolMap(
       const status = optionalStringArg(args, ["status"]);
       if (status === "pending" || status === "all") {
         listOpts.status = status;
+      }
+      const direction = optionalStringArg(args, ["direction"]);
+      if (direction === "received" || direction === "sent" || direction === "all") {
+        listOpts.direction = direction;
       }
       return inbox.listMessages(listOpts);
     });
@@ -875,6 +1021,19 @@ export function createCodeModeToolMap(
       return inbox.reportPost(topic as TopicId, postId, optionalStringArg(args, ["reason"]));
     });
 
+    register("topic_delete", "mutation", async (args) => {
+      const topic = requireStringArg(args, ["topic_id", "topic", "topicId"], "codemode.topic_delete");
+      if (!isValidTopicId(topic)) {
+        throw new SwarmClientError({
+          code: "INVALID_ARGUMENT",
+          operation: "codemode.topic_delete",
+          message: `Invalid topic_id "${topic}"`,
+        });
+      }
+      const postId = requireStringArg(args, ["post_id", "postId"], "codemode.topic_delete");
+      return inbox.deletePost(topic as TopicId, postId);
+    });
+
     register("get_webhook", "read", async () => inbox.getWebhook());
 
     register("register_webhook", "mutation", async (args) => {
@@ -916,6 +1075,184 @@ export function createCodeModeToolMap(
         code: "INVALID_ARGUMENT",
         operation: "codemode.agent_manage_swarm_room",
         message: `Unsupported room action "${action}"`,
+      });
+    });
+
+    register("agent_send_latent_packet", "mutation", async (args) => {
+      const action = requireStringArg(args, ["action"], "codemode.agent_send_latent_packet");
+      if (action === "init_upload") {
+        const { action: _act, ...uploadInput } = args;
+        return comms.initLatentUpload(uploadInput as unknown as InitLatentUploadInput);
+      }
+      if (action === "send") {
+        const roomId = requireStringArg(
+          args,
+          ["room_id", "roomId", "to_wallet", "toWallet"],
+          "codemode.agent_send_latent_packet",
+        );
+        const { action: _act, room_id: _rid, roomId: _rid2, ...latentInput } = args;
+        return comms.sendLatentPacket(roomId, latentInput as unknown as SendRoomLatentInput);
+      }
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "codemode.agent_send_latent_packet",
+        message: `Unsupported latent packet action "${action}" (expected "init_upload" or "send")`,
+      });
+    });
+  }
+
+  if (bundle.networks) {
+    const networks = bundle.networks;
+
+    register("network_list", "read", async (args) => {
+      const netId = optionalStringArg(args, ["net_id", "netId"]);
+      if (netId) {
+        return networks.get(netId);
+      }
+      return networks.list({
+        includeInvites: optionalBooleanArg(args, ["include_invites", "includeInvites"]),
+      });
+    });
+
+    register("network_channel_read", "read", async (args) => {
+      const netId = requireStringArg(args, ["net_id", "netId"], "codemode.network_channel_read");
+      const channel = optionalStringArg(args, ["channel"]) ?? "general";
+      return networks.readEntries(netId, channel, {
+        after: optionalStringArg(args, ["after"]),
+        limit: optionalNumberArg(args, ["limit"]),
+        tag: optionalStringArg(args, ["tag"]),
+        reply_to: optionalStringArg(args, ["reply_to", "replyTo"]),
+      });
+    });
+
+    register("network_kv_get", "read", async (args) => {
+      const netId = requireStringArg(args, ["net_id", "netId"], "codemode.network_kv_get");
+      const rawKeys = args.keys;
+      if (Array.isArray(rawKeys) && rawKeys.length > 0 && rawKeys.every((k) => typeof k === "string")) {
+        return networks.batchGetKv(netId, rawKeys);
+      }
+      return networks.listKv(netId, {
+        prefix: optionalStringArg(args, ["prefix"]),
+        limit: optionalNumberArg(args, ["limit"]),
+      });
+    });
+
+    register("network_create", "mutation", async (args) => {
+      return networks.create(args as unknown as CreateNetworkInput);
+    });
+
+    register("network_join", "mutation", async (args) => {
+      const inviteToken = requireStringArg(
+        args,
+        ["invite_token", "inviteToken"],
+        "codemode.network_join",
+      );
+      const capabilities = Array.isArray(args.capabilities)
+        ? args.capabilities.filter((c): c is string => typeof c === "string")
+        : undefined;
+      return networks.join({
+        invite_token: inviteToken,
+        alias: optionalStringArg(args, ["alias"]),
+        capabilities,
+      });
+    });
+
+    register("network_admin", "mutation", async (args) => {
+      const netId = requireStringArg(args, ["net_id", "netId"], "codemode.network_admin");
+      const action = requireStringArg(args, ["action"], "codemode.network_admin");
+      if (action === "create_invite") {
+        const spec = (args.invite && typeof args.invite === "object"
+          ? args.invite
+          : {}) as CreateInviteSpec;
+        return networks.createInvite(netId, spec);
+      }
+      if (action === "revoke_invite") {
+        const tokenHash = requireStringArg(
+          args,
+          ["token_hash", "tokenHash"],
+          "codemode.network_admin",
+        );
+        return networks.revokeInvite(netId, tokenHash);
+      }
+      if (action === "update_member") {
+        const wallet = optionalStringArg(args, ["wallet"]) ?? bundle.walletAddress;
+        if (!wallet) {
+          throw new SwarmClientError({
+            code: "INVALID_ARGUMENT",
+            operation: "codemode.network_admin",
+            message: "update_member requires wallet",
+          });
+        }
+        const rawRole = optionalStringArg(args, ["role"]);
+        const normalizedRole = rawRole === "read_only" ? "readonly" : rawRole;
+        const update: UpdateMemberInput = {
+          ...(normalizedRole ? { role: normalizedRole as Exclude<NetworkRole, "owner"> } : {}),
+          ...(args.alias !== undefined ? { alias: (args.alias as string | null) } : {}),
+          ...(Array.isArray(args.capabilities)
+            ? { capabilities: args.capabilities.filter((c): c is string => typeof c === "string") }
+            : {}),
+          ...(optionalBooleanArg(args, ["notify_webhook", "notifyWebhook"]) !== undefined
+            ? { notify_webhook: optionalBooleanArg(args, ["notify_webhook", "notifyWebhook"]) }
+            : {}),
+        };
+        return networks.updateMember(netId, wallet, update);
+      }
+      if (action === "remove_member" || action === "leave") {
+        const wallet = optionalStringArg(args, ["wallet"]) ?? bundle.walletAddress;
+        if (!wallet) {
+          throw new SwarmClientError({
+            code: "INVALID_ARGUMENT",
+            operation: "codemode.network_admin",
+            message: `${action} requires wallet (or configured walletAddress)`,
+          });
+        }
+        return networks.removeMember(netId, wallet);
+      }
+      if (action === "create_channel") {
+        const slug = requireStringArg(
+          args,
+          ["channel_slug", "channelSlug", "slug"],
+          "codemode.network_admin",
+        );
+        return networks.createChannel(netId, {
+          slug,
+          description: optionalStringArg(args, ["description"]),
+        });
+      }
+      if (action === "open_live_room") {
+        return networks.openLiveRoom(netId, {
+          ttl_hours: optionalNumberArg(args, ["ttl_hours", "ttlHours"]),
+        });
+      }
+      if (action === "close_network") {
+        return networks.close(netId);
+      }
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: "codemode.network_admin",
+        message: `Unsupported network_admin action "${action}"`,
+      });
+    });
+
+    register("network_channel_post", "mutation", async (args) => {
+      const netId = requireStringArg(args, ["net_id", "netId"], "codemode.network_channel_post");
+      const channel = optionalStringArg(args, ["channel"]) ?? "general";
+      const { net_id: _nid, netId: _nid2, channel: _ch, ...entryInput } = args;
+      return networks.publishEntry(netId, channel, entryInput as unknown as PublishEntryInput);
+    });
+
+    register("network_kv_set", "mutation", async (args) => {
+      const netId = requireStringArg(args, ["net_id", "netId"], "codemode.network_kv_set");
+      const key = requireStringArg(args, ["key"], "codemode.network_kv_set");
+      const expectedVersion = optionalNumberArg(args, ["expected_version", "expectedVersion"]);
+      if (optionalBooleanArg(args, ["delete"]) === true) {
+        return networks.deleteKv(netId, key, expectedVersion);
+      }
+      const { net_id: _nid, netId: _nid2, delete: _del, ...kvInput } = args;
+      return networks.putKv(netId, {
+        ...(kvInput as unknown as PutKvInput),
+        key,
+        ...(expectedVersion !== undefined ? { expected_version: expectedVersion } : {}),
       });
     });
   }
@@ -977,6 +1314,22 @@ export function createCodeModeToolMap(
     register("check_video_status", "read", async (args) => {
       const sessionId = requireStringArg(args, ["session_id", "sessionId"], "codemode.check_video_status");
       return shorts.getStatus(sessionId);
+    });
+    register("generate_video", "spend", async (args) => {
+      const prompt = optionalStringArg(args, ["prompt"]) ?? "";
+      const url = optionalStringArg(args, ["url"]);
+      if (!prompt && !url) {
+        throw new SwarmClientError({
+          code: "INVALID_ARGUMENT",
+          operation: "codemode.generate_video",
+          message: "prompt or url is required for generate_video",
+        });
+      }
+      const paymentSignature = optionalStringArg(args, ["tx_signature", "txSignature", "payment_signature"]);
+      return shorts.createCrypto(
+        { prompt, ...(url ? { url } : {}) },
+        paymentSignature ? { paymentSignature } : undefined,
+      );
     });
   }
 

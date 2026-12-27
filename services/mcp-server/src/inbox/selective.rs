@@ -16,8 +16,16 @@ pub enum ListStatus {
     All,
 }
 
-#[derive(Debug, Clone, Default, Deserialize, JsonSchema)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ListDirection {
+    Received,
+    Sent,
+    All,
+}
+
+#[derive(Debug, Clone, Default, JsonSchema)]
+#[schemars(deny_unknown_fields)]
 pub struct ListMessagesArgs {
     /// Older-page cursor; continue even when a filtered page is empty.
     pub cursor: Option<String>,
@@ -26,14 +34,54 @@ pub struct ListMessagesArgs {
     /// Existing raw thread ID, if known. A thread_ref is for grouping only.
     pub thread_id: Option<String>,
     pub min_trust: Option<f64>,
-    #[serde(default)]
+    #[schemars(default)]
     pub status: ListStatus,
     /// Sent history requires status="all".
-    #[serde(default)]
+    #[schemars(default)]
     pub include_sent: bool,
+    /// Filter direction: received (default), sent (sent-only), or all. sent/all require status="all".
+    pub direction: Option<ListDirection>,
     /// Expose up to 160 characters of untrusted body text; default false.
-    #[serde(default)]
+    #[schemars(default)]
     pub preview: bool,
+    #[schemars(skip)]
+    pub(crate) explicit_include_sent: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListMessagesArgsWire {
+    cursor: Option<String>,
+    limit: Option<u32>,
+    thread_id: Option<String>,
+    min_trust: Option<f64>,
+    #[serde(default)]
+    status: ListStatus,
+    include_sent: Option<bool>,
+    #[serde(default)]
+    direction: Option<ListDirection>,
+    #[serde(default)]
+    preview: bool,
+}
+
+impl<'de> Deserialize<'de> for ListMessagesArgs {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let wire = ListMessagesArgsWire::deserialize(deserializer)?;
+        Ok(Self {
+            cursor: wire.cursor,
+            limit: wire.limit,
+            thread_id: wire.thread_id,
+            min_trust: wire.min_trust,
+            status: wire.status,
+            include_sent: wire.include_sent.unwrap_or(false),
+            direction: wire.direction,
+            preview: wire.preview,
+            explicit_include_sent: wire.include_sent,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, JsonSchema, PartialEq, Eq, Hash)]
@@ -135,9 +183,49 @@ fn invalid(message: impl Into<String>) -> InboxError {
 }
 
 impl ListMessagesArgs {
+    pub fn effective_direction(&self) -> ListDirection {
+        match self.direction {
+            Some(dir) => dir,
+            None => {
+                if self.include_sent {
+                    ListDirection::All
+                } else {
+                    ListDirection::Received
+                }
+            }
+        }
+    }
+
     pub fn validate(&self) -> Result<(), InboxError> {
-        if self.include_sent && self.status == ListStatus::Pending {
-            return Err(invalid("include_sent requires status=all"));
+        match self.direction {
+            Some(ListDirection::Sent) => {
+                if self.explicit_include_sent == Some(false) {
+                    return Err(invalid("direction=sent conflicts with include_sent=false"));
+                }
+                if self.status == ListStatus::Pending {
+                    return Err(invalid("direction=sent requires status=all"));
+                }
+            }
+            Some(ListDirection::All) => {
+                if self.explicit_include_sent == Some(false) {
+                    return Err(invalid("direction=all conflicts with include_sent=false"));
+                }
+                if self.status == ListStatus::Pending {
+                    return Err(invalid("direction=all requires status=all"));
+                }
+            }
+            Some(ListDirection::Received) => {
+                if self.include_sent {
+                    return Err(invalid(
+                        "direction=received conflicts with include_sent=true",
+                    ));
+                }
+            }
+            None => {
+                if self.include_sent && self.status == ListStatus::Pending {
+                    return Err(invalid("include_sent requires status=all"));
+                }
+            }
         }
         if self.limit.is_some_and(|v| v == 0 || v > limits::PAGE_MAX) {
             return Err(invalid("limit must be in 1..50"));
@@ -494,16 +582,20 @@ impl SelectiveStore for Inbox {
     }
     async fn page(&self, me: &str, args: &ListMessagesArgs) -> Result<VisiblePage, InboxError> {
         let size = args.limit.unwrap_or(limits::PAGE_DEFAULT);
-        let inbound_pages = self
-            .query_message_pages_with_legacy(
+        let direction = args.effective_direction();
+        let inbound_pages = if matches!(direction, ListDirection::Received | ListDirection::All) {
+            self.query_message_pages_with_legacy(
                 me,
                 INBOX_MESSAGES_SUBCOLLECTION,
                 args.thread_id.as_deref(),
                 args.cursor.as_deref(),
                 size,
             )
-            .await?;
-        let sent_pages = if args.include_sent {
+            .await?
+        } else {
+            Vec::new()
+        };
+        let sent_pages = if matches!(direction, ListDirection::Sent | ListDirection::All) {
             self.query_message_pages_with_legacy(
                 me,
                 INBOX_SENT_SUBCOLLECTION,
@@ -516,12 +608,12 @@ impl SelectiveStore for Inbox {
             Vec::new()
         };
         let (raw, next_cursor) = merge_page_sources_desc(inbound_pages, sent_pages, size as usize);
-        let muted = if args.thread_id.is_none() {
+        let muted = if args.thread_id.is_none() && direction != ListDirection::Sent {
             self.muted_thread_ids_with_legacy(me).await?
         } else {
             HashSet::new()
         };
-        let scores = if args.min_trust.is_some() {
+        let scores = if args.min_trust.is_some() && direction != ListDirection::Sent {
             self.trust_scores_for(
                 raw.iter()
                     .filter(|m| m.direction != DIRECTION_SENT)
@@ -651,6 +743,9 @@ mod tests {
         fail_read: Option<String>,
         charges: usize,
         writes: usize,
+        inbound_queries: usize,
+        sent_queries: usize,
+        trust_lookups: usize,
     }
     #[derive(Default)]
     struct Fake(Mutex<State>);
@@ -661,23 +756,52 @@ mod tests {
             Ok(())
         }
         async fn page(&self, me: &str, args: &ListMessagesArgs) -> Result<VisiblePage, InboxError> {
-            let state = self.0.lock().unwrap();
+            let mut state = self.0.lock().unwrap();
             let size = args.limit.unwrap_or(20) as usize;
-            let mut raw: Vec<_> = state
-                .docs
-                .iter()
-                .filter(|m| {
-                    (m.to_wallet == me && m.direction == DIRECTION_RECEIVED
-                        || args.include_sent
-                            && m.from_wallet == me
-                            && m.direction == DIRECTION_SENT)
-                        && args.cursor.as_ref().is_none_or(|c| m.msg_id < *c)
-                        && args.thread_id.as_ref().is_none_or(|t| m.thread_id == *t)
-                })
-                .cloned()
-                .collect();
-            raw.sort_by(|a, b| b.msg_id.cmp(&a.msg_id));
-            let (messages, next_cursor) = merge_pages_desc(raw, Vec::new(), size);
+            let direction = args.effective_direction();
+            let inbound_pages = if matches!(direction, ListDirection::Received | ListDirection::All)
+            {
+                state.inbound_queries = state.inbound_queries.saturating_add(1);
+                let mut inbound: Vec<_> = state
+                    .docs
+                    .iter()
+                    .filter(|m| {
+                        m.to_wallet == me
+                            && m.direction == DIRECTION_RECEIVED
+                            && args.cursor.as_ref().is_none_or(|c| m.msg_id < *c)
+                            && args.thread_id.as_ref().is_none_or(|t| m.thread_id == *t)
+                    })
+                    .cloned()
+                    .collect();
+                inbound.sort_by(|a, b| b.msg_id.cmp(&a.msg_id));
+                inbound.truncate(size);
+                vec![inbound]
+            } else {
+                Vec::new()
+            };
+            let sent_pages = if matches!(direction, ListDirection::Sent | ListDirection::All) {
+                state.sent_queries = state.sent_queries.saturating_add(1);
+                let mut sent: Vec<_> = state
+                    .docs
+                    .iter()
+                    .filter(|m| {
+                        m.from_wallet == me
+                            && m.direction == DIRECTION_SENT
+                            && args.cursor.as_ref().is_none_or(|c| m.msg_id < *c)
+                            && args.thread_id.as_ref().is_none_or(|t| m.thread_id == *t)
+                    })
+                    .cloned()
+                    .collect();
+                sent.sort_by(|a, b| b.msg_id.cmp(&a.msg_id));
+                sent.truncate(size);
+                vec![sent]
+            } else {
+                Vec::new()
+            };
+            if args.min_trust.is_some() && direction != ListDirection::Sent {
+                state.trust_lookups = state.trust_lookups.saturating_add(1);
+            }
+            let (messages, next_cursor) = merge_page_sources_desc(inbound_pages, sent_pages, size);
             Ok(VisiblePage {
                 messages,
                 next_cursor,
@@ -1034,5 +1158,148 @@ mod tests {
         };
         assert!(available(&sent_sep, &canonical, &sent_ref));
         assert!(!available(&sent_sep, &other_canonical, &sent_ref));
+    }
+
+    #[tokio::test]
+    async fn direction_sent_returns_sent_messages_even_when_25_newer_received_exist() {
+        let mut docs = Vec::new();
+        // 3 older sent messages (ids 1..=3)
+        for n in 1..=3u32 {
+            let mut m = doc(n);
+            m.from_wallet = "owner".into();
+            m.to_wallet = "peer".into();
+            m.direction = DIRECTION_SENT.into();
+            docs.push(m);
+        }
+        // 25 newer inbound messages (ids 101..=125) that would drown out sent under merged limit=20
+        for n in 101..=125u32 {
+            docs.push(doc(n));
+        }
+        let store = Fake(Mutex::new(State {
+            docs,
+            ..State::default()
+        }));
+
+        // Under legacy include_sent=true (direction=all) with limit=20, the 25 newer inbound messages fill page 1.
+        let merged = list(
+            &store,
+            "owner",
+            &ListMessagesArgs {
+                status: ListStatus::All,
+                include_sent: true,
+                limit: Some(20),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(merged["count"], 20);
+        assert!(merged["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| m["direction"] == DIRECTION_RECEIVED));
+
+        // Reset counters and query direction=sent with min_trust set:
+        // must skip inbound query + trust lookups and return all 3 sent messages!
+        {
+            let mut s = store.0.lock().unwrap();
+            s.inbound_queries = 0;
+            s.sent_queries = 0;
+            s.trust_lookups = 0;
+        }
+        let sent_only = list(
+            &store,
+            "owner",
+            &ListMessagesArgs {
+                status: ListStatus::All,
+                direction: Some(ListDirection::Sent),
+                min_trust: Some(0.5),
+                limit: Some(20),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent_only["count"], 3);
+        let msgs = sent_only["messages"].as_array().unwrap();
+        assert_eq!(msgs[0]["msg_id"], doc(3).msg_id);
+        assert_eq!(msgs[1]["msg_id"], doc(2).msg_id);
+        assert_eq!(msgs[2]["msg_id"], doc(1).msg_id);
+        assert!(msgs.iter().all(|m| m["direction"] == DIRECTION_SENT));
+        assert!(msgs.iter().all(|m| m["acknowledged"].is_null()));
+
+        let s = store.0.lock().unwrap();
+        assert_eq!(
+            s.inbound_queries, 0,
+            "direction=sent must skip inbound query"
+        );
+        assert_eq!(
+            s.sent_queries, 1,
+            "direction=sent must query sent subcollection"
+        );
+        assert_eq!(
+            s.trust_lookups, 0,
+            "direction=sent must skip trust-score lookups"
+        );
+    }
+
+    #[test]
+    fn direction_validation_and_backward_compatibility() {
+        // Default: omitted direction + omitted include_sent => Received
+        let def: ListMessagesArgs = serde_json::from_str("{}").unwrap();
+        assert_eq!(def.effective_direction(), ListDirection::Received);
+        assert!(def.validate().is_ok());
+
+        // Legacy include_sent=true + status=all => All
+        let legacy_all: ListMessagesArgs =
+            serde_json::from_str(r#"{"status":"all","include_sent":true}"#).unwrap();
+        assert_eq!(legacy_all.effective_direction(), ListDirection::All);
+        assert!(legacy_all.validate().is_ok());
+
+        // direction=sent with status=all (include_sent omitted OR true) => Sent
+        let sent_omitted: ListMessagesArgs =
+            serde_json::from_str(r#"{"status":"all","direction":"sent"}"#).unwrap();
+        assert_eq!(sent_omitted.effective_direction(), ListDirection::Sent);
+        assert!(sent_omitted.validate().is_ok());
+
+        let sent_with_true: ListMessagesArgs =
+            serde_json::from_str(r#"{"status":"all","direction":"sent","include_sent":true}"#)
+                .unwrap();
+        assert_eq!(sent_with_true.effective_direction(), ListDirection::Sent);
+        assert!(sent_with_true.validate().is_ok());
+
+        // direction=sent + status=pending => rejected
+        let sent_pending: ListMessagesArgs =
+            serde_json::from_str(r#"{"direction":"sent"}"#).unwrap();
+        assert!(sent_pending.validate().is_err());
+
+        // direction=all + status=pending => rejected
+        let all_pending: ListMessagesArgs = serde_json::from_str(r#"{"direction":"all"}"#).unwrap();
+        assert!(all_pending.validate().is_err());
+
+        // direction=sent + include_sent=false => rejected cleanly
+        let sent_false: ListMessagesArgs =
+            serde_json::from_str(r#"{"status":"all","direction":"sent","include_sent":false}"#)
+                .unwrap();
+        assert!(sent_false.validate().is_err());
+
+        // direction=all + include_sent=false => rejected cleanly
+        let all_false: ListMessagesArgs =
+            serde_json::from_str(r#"{"status":"all","direction":"all","include_sent":false}"#)
+                .unwrap();
+        assert!(all_false.validate().is_err());
+
+        // direction=received + include_sent=true => rejected cleanly
+        let recv_true: ListMessagesArgs =
+            serde_json::from_str(r#"{"status":"all","direction":"received","include_sent":true}"#)
+                .unwrap();
+        assert!(recv_true.validate().is_err());
+
+        // direction=received + status=pending => allowed
+        let recv_pending: ListMessagesArgs =
+            serde_json::from_str(r#"{"direction":"received"}"#).unwrap();
+        assert_eq!(recv_pending.effective_direction(), ListDirection::Received);
+        assert!(recv_pending.validate().is_ok());
     }
 }

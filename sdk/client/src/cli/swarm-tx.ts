@@ -9,6 +9,7 @@ import {
   type TransactionIntent,
 } from "../shillbot/index.js";
 import { createSolanaJsonRpcClient } from "../solana/primitives.js";
+import { assertNoSecretCliFlags } from "./usage.js";
 
 async function input(): Promise<Record<string, unknown>> {
   const path = process.argv[3];
@@ -26,6 +27,7 @@ async function input(): Promise<Record<string, unknown>> {
 }
 
 async function main(): Promise<void> {
+  assertNoSecretCliFlags(process.argv.slice(2));
   const command = process.argv[2];
   const value = await input();
   if (command === "build") {

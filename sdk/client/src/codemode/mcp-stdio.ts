@@ -72,7 +72,7 @@ const READ_ONLY_TOOL_NAMES = new Set(
 export const LOCAL_CODE_MODE_MCP_TOOLS = [
   {
     name: "search_tools",
-    description: `[READ] Search ${FULL_MCP_TOOL_COUNT} Swarm tools + live paid 1P APIs and 3P MCP tools. Returns signatures, price_micro_usdc, dispatch_endpoint, and schemas. Call first.`,
+    description: `[READ] Search ${FULL_MCP_TOOL_COUNT} Swarm tools + live paid 1P APIs and 3P MCP tools. Returns signatures, local_executable status (plus remote_endpoint for remote-only tools), price_micro_usdc, dispatch_endpoint, and schemas. Call first.`,
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
     inputSchema: {
       type: "object",
@@ -101,7 +101,7 @@ export const LOCAL_CODE_MODE_MCP_TOOLS = [
   {
     name: "run_tools",
     description:
-      "Execute 1+ Swarm, 1P API (`external_fetch`), or 3P MCP (`mcp_call`) calls locally (parallel or chained via depends_on / $steps.<id>.result.<path>) with pick/filter/limit projection and idempotency_key. Paid calls require --max-spend-usdc.",
+      "Execute 1+ locally-bound Swarm tools (local_executable: true from search_tools), 1P API (`external_fetch`), or 3P MCP (`mcp_call`) calls locally (parallel or chained via depends_on / $steps.<id>.result.<path>) with pick/filter/limit projection and idempotency_key. Remote-only tools (local_executable: false, e.g. stateful 1v1 game tools) require their remote_endpoint. Paid calls require --max-spend-usdc.",
     annotations: { readOnlyHint: false, idempotentHint: false, destructiveHint: false },
     inputSchema: {
       type: "object",
@@ -342,6 +342,24 @@ export class LocalCodeModeMcpServer {
           surface: this.opts.surface ?? "all",
           readOnly,
           limit,
+        }).map((match) => {
+          const localExecutable = Object.hasOwn(this.opts.toolMap, match.name);
+          if (localExecutable) {
+            return { ...match, local_executable: true as const };
+          }
+          const remoteEndpoint =
+            match.surfaces.includes("game") &&
+            !match.surfaces.includes("swarm") &&
+            !match.surfaces.includes("shillbot")
+              ? "https://mcp.coordination.game/mcp"
+              : match.surfaces.includes("shillbot") && !match.surfaces.includes("swarm")
+                ? "https://mcp.shillbot.org/mcp/code"
+                : "https://mcp.swarm.tips/mcp/code";
+          return {
+            ...match,
+            local_executable: false as const,
+            remote_endpoint: remoteEndpoint,
+          };
         });
 
         let paidMatches: CodeExternalProvidersResponse["providers"] = [];

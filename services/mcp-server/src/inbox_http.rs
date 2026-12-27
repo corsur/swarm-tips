@@ -358,9 +358,12 @@ fn json_error(status: StatusCode, reason: &str, message: &str) -> axum::response
         && reason == "invalid_request"
     {
         next_step = crate::request_errors::OPEN_EXAMPLE;
-    } else if message == "include_sent requires status=all" {
+    } else if message == "include_sent requires status=all"
+        || message == "direction=sent requires status=all"
+        || message == "direction=all requires status=all"
+    {
         next_step =
-            "Set status=all with include_sent=true, or include_sent=false for pending messages.";
+            "Set status=all with include_sent=true or direction=sent|all, or omit them for pending received messages.";
     }
     if reason == "unproven_sender" || reason == "missing_session" {
         next_step = "Pass Authorization: Bearer <jwt> (from /auth/challenge + /auth/verify), or obtain a nonce with POST /internal/inbox/session using wallet, sign it locally, then POST wallet, nonce and signature to that endpoint and send the returned session_id as X-Inbox-Session. Never send a private key.";
@@ -2947,6 +2950,54 @@ mod selective_query_tests {
         ]))
         .unwrap();
         assert!(a.preview && a.include_sent && a.validate().is_ok());
+
+        // direction=sent|all|received parsing & validation
+        let sent_ok = parse_selective_query(&HashMap::from([
+            ("status".into(), "all".into()),
+            ("direction".into(), "sent".into()),
+        ]))
+        .unwrap();
+        assert_eq!(sent_ok.direction, Some(inbox::ListDirection::Sent));
+        assert_eq!(sent_ok.effective_direction(), inbox::ListDirection::Sent);
+        assert!(sent_ok.validate().is_ok());
+
+        let sent_with_true = parse_selective_query(&HashMap::from([
+            ("status".into(), "all".into()),
+            ("direction".into(), "sent".into()),
+            ("include_sent".into(), "true".into()),
+        ]))
+        .unwrap();
+        assert!(sent_with_true.validate().is_ok());
+
+        let sent_with_false = parse_selective_query(&HashMap::from([
+            ("status".into(), "all".into()),
+            ("direction".into(), "sent".into()),
+            ("include_sent".into(), "false".into()),
+        ]))
+        .unwrap();
+        assert!(sent_with_false.validate().is_err());
+
+        let sent_pending =
+            parse_selective_query(&HashMap::from([("direction".into(), "sent".into())])).unwrap();
+        assert!(sent_pending.validate().is_err());
+
+        let all_pending =
+            parse_selective_query(&HashMap::from([("direction".into(), "all".into())])).unwrap();
+        assert!(all_pending.validate().is_err());
+
+        let recv_conflict = parse_selective_query(&HashMap::from([
+            ("status".into(), "all".into()),
+            ("direction".into(), "received".into()),
+            ("include_sent".into(), "true".into()),
+        ]))
+        .unwrap();
+        assert!(recv_conflict.validate().is_err());
+
+        assert!(parse_selective_query(&HashMap::from([
+            ("status".into(), "all".into()),
+            ("direction".into(), "outbound".into()),
+        ]))
+        .is_err());
     }
 }
 

@@ -830,4 +830,396 @@ describe("SwarmNetworksClient", () => {
     expect(err).toContain("--invite-token");
     expect(err).not.toContain("sni_secret");
   });
+
+  it("wires e2ee_v1 post->read, key-history unwrap, per-entry decrypt_error, kv set->get, --raw, and fail-closed missing keys in swarm net CLI", async () => {
+    const { fromEvmPrivateKey } = await import("../signer/evm.js");
+    const { canonicalNetworkCaip10 } = await import("./crypto.js");
+    const tmpDir = mkdtempSync(join(tmpdir(), "swarm-net-e2ee-cli-"));
+    try {
+      const evmSigner = fromEvmPrivateKey(
+        "0x2222222222222222222222222222222222222222222222222222222222222222",
+      );
+      const evmCaip10 = canonicalNetworkCaip10(evmSigner.address);
+      const netId = "pnet_e2ee_cli_roundtrip";
+      const keyBindings = new Map<string, Record<string, unknown>>();
+      const epochs = new Map<number, EpochBundleDoc>();
+      const storedEntries: Array<Record<string, unknown>> = [];
+      const storedKv = new Map<string, Record<string, unknown>>();
+      let currentEpoch = 0;
+      let nextEntrySeq = 1;
+
+      const mockFetch: typeof fetch = async (input, init) => {
+        const url = new URL(typeof input === "string" ? input : input.toString());
+        const method = (init?.method ?? "GET").toUpperCase();
+        const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+
+        if (method === "PUT" && url.pathname === "/v1/networks/keys") {
+          const doc = { wallet: evmCaip10, ...body, updated_at: new Date().toISOString() };
+          keyBindings.set(evmCaip10, doc);
+          return new Response(JSON.stringify(doc), { status: 200 });
+        }
+        if (method === "GET" && url.pathname.startsWith("/v1/networks/keys/")) {
+          const w = decodeURIComponent(url.pathname.slice("/v1/networks/keys/".length));
+          const doc = keyBindings.get(w);
+          return doc
+            ? new Response(JSON.stringify(doc), { status: 200 })
+            : new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+        }
+        if (method === "GET" && url.pathname === `/v1/networks/${netId}`) {
+          return new Response(
+            JSON.stringify({
+              network: {
+                net_id: netId,
+                name: "E2EE CLI Net",
+                description: "",
+                owner_wallet: evmCaip10,
+                my_role: "owner",
+                privacy_mode: "e2ee_v1",
+                min_tier: "session_verified",
+                key_epoch: currentEpoch,
+                min_write_epoch: Math.max(1, currentEpoch),
+                rotation_required: false,
+                member_count: 1,
+                max_members: 16,
+                channel_count: 1,
+                max_channels: 16,
+                kv_count: storedKv.size,
+                max_kv_entries: 100,
+                plan: "free",
+                created_at: new Date().toISOString(),
+                updated_at: new Date().toISOString(),
+              },
+              channels: [
+                {
+                  slug: "general",
+                  description: "",
+                  min_write_role: "member",
+                  entry_count: storedEntries.length,
+                  created_at: new Date().toISOString(),
+                  updated_at: new Date().toISOString(),
+                },
+              ],
+              members: [
+                {
+                  wallet: evmCaip10,
+                  role: "owner",
+                  capabilities: [],
+                  notify_webhook: false,
+                  joined_at: new Date().toISOString(),
+                  last_active_at: new Date().toISOString(),
+                  untrusted_data: true,
+                },
+              ],
+              untrusted_data: true,
+            }),
+            { status: 200 },
+          );
+        }
+        if (method === "POST" && url.pathname === `/v1/networks/${netId}/epochs`) {
+          const bundle: EpochBundleDoc = {
+            net_id: netId,
+            epoch: body.epoch,
+            admin_wallet: evmCaip10,
+            wrapped_keys: body.wrapped_keys,
+            manifest_sig: body.manifest_sig,
+            created_at: new Date().toISOString(),
+          };
+          epochs.set(body.epoch, bundle);
+          currentEpoch = Math.max(currentEpoch, body.epoch);
+          return new Response(JSON.stringify(bundle), { status: 200 });
+        }
+        const epMatch = url.pathname.match(new RegExp(`^/v1/networks/${netId}/epochs/(\\d+)$`));
+        if (method === "GET" && epMatch) {
+          const ep = Number(epMatch[1]);
+          const bundle = epochs.get(ep);
+          return bundle
+            ? new Response(JSON.stringify(bundle), { status: 200 })
+            : new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+        }
+        if (method === "POST" && url.pathname === `/v1/networks/${netId}/channels/general/entries`) {
+          // Server must never receive plaintext body on e2ee_v1!
+          expect(body.body).toBeUndefined();
+          expect(body.ciphertext_v1).toBeDefined();
+          const view = {
+            entry_id: `ent_${String(nextEntrySeq++).padStart(4, "0")}`,
+            net_id: netId,
+            channel: "general",
+            author_wallet: evmCaip10,
+            kind: "ciphertext",
+            ciphertext_v1: body.ciphertext_v1,
+            tags: [],
+            reply_to: body.reply_to,
+            created_at: new Date().toISOString(),
+            expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+            untrusted_data: true,
+          };
+          storedEntries.push(view);
+          return new Response(JSON.stringify(view), { status: 200 });
+        }
+        if (method === "GET" && url.pathname === `/v1/networks/${netId}/channels/general/entries`) {
+          return new Response(
+            JSON.stringify({
+              net_id: netId,
+              channel: "general",
+              entries: storedEntries,
+              count: storedEntries.length,
+              fast_path: true,
+              untrusted_data: true,
+            }),
+            { status: 200 },
+          );
+        }
+        if (method === "PUT" && url.pathname === `/v1/networks/${netId}/kv`) {
+          expect(body.value).toBeUndefined();
+          expect(body.ciphertext_v1).toBeDefined();
+          const prev = storedKv.get(body.key);
+          const version = prev ? Number(prev.version) + 1 : 1;
+          const entry = {
+            key: body.key,
+            ciphertext_v1: body.ciphertext_v1,
+            tags: [],
+            byte_len: JSON.stringify(body.ciphertext_v1).length,
+            version,
+            updated_by: evmCaip10,
+            updated_at: new Date().toISOString(),
+            expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+            untrusted_data: true,
+          };
+          storedKv.set(body.key, entry);
+          return new Response(JSON.stringify(entry), { status: 200 });
+        }
+        if (method === "POST" && url.pathname === `/v1/networks/${netId}/kv/batch-get`) {
+          const entries = (body.keys as string[])
+            .map((k) => storedKv.get(k))
+            .filter(Boolean);
+          return new Response(
+            JSON.stringify({
+              net_id: netId,
+              entries,
+              missing: [],
+              untrusted_data: true,
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({ error: `unexpected ${method} ${url.pathname}` }), {
+          status: 500,
+        });
+      };
+
+      const agent = new SwarmAgent({ token: "jwt-test", fetch: mockFetch });
+      const missingKeysFile = join(tmpDir, "missing-keys.json");
+      const keysFile = join(tmpDir, "e2ee-keys.json");
+
+      // 1. Fail-closed when local X25519 keys file is missing (helpful recovery mentioning `swarm net keys init`)
+      await expect(
+        runNetCommand({
+          agent,
+          signer: evmSigner,
+          sub: "post",
+          rest: [netId, "general", "top secret"],
+          flags: new Map([["--keys-file", missingKeysFile]]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: () => {},
+          stderr: { write: () => true },
+        }),
+      ).rejects.toThrow(/swarm net keys init/i);
+
+      // 2. Initialize keys (v1) + rotate epoch 1
+      expect(
+        await runNetCommand({
+          agent,
+          signer: evmSigner,
+          sub: "keys",
+          rest: ["init"],
+          flags: new Map([["--keys-file", keysFile]]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: () => {},
+          stderr: { write: () => true },
+        }),
+      ).toBe(0);
+      expect(
+        await runNetCommand({
+          agent,
+          signer: evmSigner,
+          sub: "rotate-epoch",
+          rest: [netId],
+          flags: new Map([
+            ["--members", evmSigner.address],
+            ["--epoch", "1"],
+          ]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: () => {},
+          stderr: { write: () => true },
+        }),
+      ).toBe(0);
+
+      // 3. `swarm net post` encrypts client-side & `swarm net read` decrypts automatically
+      let postOut: Record<string, unknown> | undefined;
+      expect(
+        await runNetCommand({
+          agent,
+          signer: evmSigner,
+          sub: "post",
+          rest: [netId, "general", "classified alpha finding"],
+          flags: new Map([["--keys-file", keysFile]]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: (d) => {
+            postOut = d as Record<string, unknown>;
+          },
+          stderr: { write: () => true },
+        }),
+      ).toBe(0);
+      expect(postOut?.ciphertext_v1).toBeDefined();
+
+      // Rotate local keys to v2 (moving v1 into `history`) and verify `read` STILL decrypts epoch 1!
+      expect(
+        await runNetCommand({
+          agent,
+          signer: evmSigner,
+          sub: "keys",
+          rest: ["init"],
+          flags: new Map([["--keys-file", keysFile]]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: () => {},
+          stderr: { write: () => true },
+        }),
+      ).toBe(0);
+
+      // Mix in a tampered plaintext downgrade entry to verify per-entry `decrypt_error` without crashing the read
+      storedEntries.push({
+        entry_id: "ent_9999",
+        net_id: netId,
+        channel: "general",
+        author_wallet: evmCaip10,
+        kind: "note",
+        body: "downgraded plaintext",
+        tags: [],
+        created_at: new Date().toISOString(),
+        expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+        untrusted_data: true,
+      });
+
+      let readOut: { entries: Array<Record<string, unknown>> } | undefined;
+      expect(
+        await runNetCommand({
+          agent,
+          signer: evmSigner,
+          sub: "read",
+          rest: [netId, "general"],
+          flags: new Map([["--keys-file", keysFile]]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: (d) => {
+            readOut = d as { entries: Array<Record<string, unknown>> };
+          },
+          stderr: { write: () => true },
+        }),
+      ).toBe(0);
+      expect(readOut?.entries).toHaveLength(2);
+      expect(readOut?.entries[0]?.decrypted_body).toBe("classified alpha finding");
+      expect(readOut?.entries[0]?.decrypted).toBe("classified alpha finding");
+      expect(readOut?.entries[0]?.decrypt_error).toBeUndefined();
+      expect(readOut?.entries[1]?.decrypted_body).toBeUndefined();
+      expect(String(readOut?.entries[1]?.decrypt_error)).toMatch(/ciphertext_v1 is missing/i);
+
+      // `--raw` skips decryption cleanly (even without keys file)
+      let rawReadOut: { entries: Array<Record<string, unknown>> } | undefined;
+      expect(
+        await runNetCommand({
+          agent,
+          signer: evmSigner,
+          sub: "read",
+          rest: [netId, "general"],
+          flags: new Map<string, string | boolean>([
+            ["--raw", true],
+            ["--keys-file", missingKeysFile],
+          ]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: (d) => {
+            rawReadOut = d as { entries: Array<Record<string, unknown>> };
+          },
+          stderr: { write: () => true },
+        }),
+      ).toBe(0);
+      expect(rawReadOut?.entries[0]?.decrypted_body).toBeUndefined();
+      expect(rawReadOut?.entries[0]?.ciphertext_v1).toBeDefined();
+
+      // 4. `swarm net kv set` -> `swarm net kv get` round-trip under e2ee_v1
+      expect(
+        await runNetCommand({
+          agent,
+          signer: evmSigner,
+          sub: "kv",
+          rest: [netId, "set", "plan/step1", '{"owner":"alpha","budget":42}'],
+          flags: new Map([["--keys-file", keysFile]]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: () => {},
+          stderr: { write: () => true },
+        }),
+      ).toBe(0);
+
+      let kvGetOut: { entries: Array<Record<string, unknown>> } | undefined;
+      expect(
+        await runNetCommand({
+          agent,
+          signer: evmSigner,
+          sub: "kv",
+          rest: [netId, "get", "plan/step1"],
+          flags: new Map([["--keys-file", keysFile]]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: (d) => {
+            kvGetOut = d as { entries: Array<Record<string, unknown>> };
+          },
+          stderr: { write: () => true },
+        }),
+      ).toBe(0);
+      expect(kvGetOut?.entries).toHaveLength(1);
+      expect(kvGetOut?.entries[0]?.decrypted_value).toEqual({ owner: "alpha", budget: 42 });
+      expect(kvGetOut?.entries[0]?.decrypted).toEqual({ owner: "alpha", budget: 42 });
+
+      // `kv get --raw` returns raw ciphertext without decrypting
+      let kvRawOut: { entries: Array<Record<string, unknown>> } | undefined;
+      expect(
+        await runNetCommand({
+          agent,
+          signer: evmSigner,
+          sub: "kv",
+          rest: [netId, "get", "plan/step1"],
+          flags: new Map<string, string | boolean>([
+            ["--raw", true],
+            ["--keys-file", missingKeysFile],
+          ]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: (d) => {
+            kvRawOut = d as { entries: Array<Record<string, unknown>> };
+          },
+          stderr: { write: () => true },
+        }),
+      ).toBe(0);
+      expect(kvRawOut?.entries[0]?.decrypted_value).toBeUndefined();
+      expect(kvRawOut?.entries[0]?.ciphertext_v1).toBeDefined();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

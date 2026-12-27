@@ -13,8 +13,11 @@ import type { SwarmSigner } from "../signer/types.js";
 import {
   canonicalNetworkCaip10,
   generateX25519Keypair,
+  unwrapEpochKey,
+  verifyEpochBundle,
   type EntryKind,
   type MinAdmissionTier,
+  type NetworkDetailResponse,
   type NetworkRole,
   type PrivacyMode,
 } from "../networks/index.js";
@@ -52,10 +55,10 @@ Subcommands:
   kick <net_id> <wallet>            Remove a member with instant revocation
   leave <net_id>                    Leave a network
   channels <net_id>                 List channels or create one with \`channels <net_id> create <slug>\`
-  post <net_id> [channel] <body?>   Post an entry to a channel (--channel, --kind, --tags, --reply-to, --target-wallets, --delivery-key, --ttl-secs)
-  read <net_id> [channel]           Read cursor-paged entries (--after, --limit, --tag, --reply-to)
-  kv <net_id> <list|get|set|del>    Shared versioned CAS KV memory (--prefix, --expected-version, --ttl-secs, --tags)
-  keys <init|get> [wallet]          Generate/publish 0o600 local X25519 key binding or fetch peer key binding
+  post <net_id> [channel] <body?>   Post an entry to a channel (--channel, --kind, --tags, --reply-to, --target-wallets, --delivery-key, --ttl-secs, --e2ee, --plaintext, --epoch, --keys-file)
+  read <net_id> [channel]           Read cursor-paged entries (--after, --limit, --tag, --reply-to, --raw, --keys-file)
+  kv <net_id> <list|get|set|del>    Shared versioned CAS KV memory (--prefix, --expected-version, --ttl-secs, --tags, --e2ee, --plaintext, --raw, --epoch, --keys-file)
+  keys <init|get> [wallet]          Generate/publish 0o600 local X25519 key binding or fetch peer key binding (--keys-file)
   rotate-epoch <net_id>             Generate, wrap, sign, and publish next e2ee_v1 epoch key bundle (--members <csv>, --epoch N)
   live-room <net_id>                Open a linked zero-archive live/Neuralese swarm: room (--ttl-hours)
 `;
@@ -117,7 +120,7 @@ function assertFileMode0600(filePath: string, label: string): void {
   }
 }
 
-interface StoredX25519KeyEntry {
+export interface StoredX25519KeyEntry {
   privateKeyHex: string;
   publicKeyHex: string;
   keyVersion: number;
@@ -126,6 +129,14 @@ interface StoredX25519KeyEntry {
 
 interface StoredX25519KeyFile extends StoredX25519KeyEntry {
   history?: StoredX25519KeyEntry[];
+}
+
+export interface LoadedLocalX25519Keys {
+  path: string;
+  current: StoredX25519KeyEntry;
+  history: StoredX25519KeyEntry[];
+  /** Current key followed by historical keys (newest-first) for epoch unwrapping. */
+  all: StoredX25519KeyEntry[];
 }
 
 function isStoredKeyEntry(v: unknown): v is StoredX25519KeyEntry {
@@ -139,6 +150,169 @@ function isStoredKeyEntry(v: unknown): v is StoredX25519KeyEntry {
     o.keyVersion >= 1 &&
     typeof o.createdAt === "string"
   );
+}
+
+export function loadLocalX25519Keys(
+  flags: Map<string, string | boolean>,
+  env: Record<string, string | undefined>,
+): LoadedLocalX25519Keys {
+  const keysPath = strFlag(flags, "--keys-file")?.trim()
+    ? resolve(strFlag(flags, "--keys-file")!.trim())
+    : defaultKeysFilePath(env);
+  try {
+    lstatSync(keysPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") {
+      throw new CliUsageError(
+        `Local X25519 keys file not found at ${keysPath}. Run \`swarm net keys init\` (or pass \`--keys-file <chmod 600 path>\`) to initialize your e2ee_v1 keys before using an e2ee_v1 network.`,
+      );
+    }
+    throw err;
+  }
+  assertFileMode0600(keysPath, "keys file");
+  let parsed: Partial<StoredX25519KeyFile>;
+  try {
+    parsed = JSON.parse(readFileSync(keysPath, "utf8")) as Partial<StoredX25519KeyFile>;
+  } catch (err) {
+    throw new CliUsageError(
+      `Failed to parse local X25519 keys file ${keysPath}: ${err instanceof Error ? err.message : String(err)}. Re-initialize with \`swarm net keys init\`.`,
+    );
+  }
+  if (!isStoredKeyEntry(parsed)) {
+    throw new CliUsageError(
+      `Malformed local X25519 keys file ${keysPath} (expected privateKeyHex, publicKeyHex, keyVersion, createdAt). Re-initialize with \`swarm net keys init\`.`,
+    );
+  }
+  const current: StoredX25519KeyEntry = {
+    privateKeyHex: parsed.privateKeyHex,
+    publicKeyHex: parsed.publicKeyHex,
+    keyVersion: parsed.keyVersion,
+    createdAt: parsed.createdAt,
+  };
+  const history: StoredX25519KeyEntry[] = [];
+  const seen = new Set<string>([`${current.keyVersion}:${current.publicKeyHex}`]);
+  const rawHistory = (parsed as Partial<StoredX25519KeyFile>).history;
+  if (Array.isArray(rawHistory)) {
+    for (const entry of rawHistory) {
+      if (isStoredKeyEntry(entry)) {
+        const dedupKey = `${entry.keyVersion}:${entry.publicKeyHex}`;
+        if (!seen.has(dedupKey)) {
+          seen.add(dedupKey);
+          history.push({
+            privateKeyHex: entry.privateKeyHex,
+            publicKeyHex: entry.publicKeyHex,
+            keyVersion: entry.keyVersion,
+            createdAt: entry.createdAt,
+          });
+        }
+      }
+    }
+  }
+  history.sort((a, b) => b.keyVersion - a.keyVersion);
+  return {
+    path: keysPath,
+    current,
+    history,
+    all: [current, ...history],
+  };
+}
+
+function allowedAdminsFromDetail(detail: NetworkDetailResponse): string[] {
+  const admins = new Set<string>();
+  if (detail.network.owner_wallet) {
+    admins.add(detail.network.owner_wallet);
+  }
+  for (const m of detail.members) {
+    if (m.role === "owner" || m.role === "admin") {
+      admins.add(m.wallet);
+    }
+  }
+  return Array.from(admins);
+}
+
+async function unwrapEpochKeyWithLocalKeys(params: {
+  agent: SwarmAgent;
+  netId: string;
+  epoch: number;
+  myCaip10: string;
+  allowedAdmins: string[];
+  keys: LoadedLocalX25519Keys;
+  cache?: Map<number, Uint8Array>;
+}): Promise<Uint8Array> {
+  const cached = params.cache?.get(params.epoch);
+  if (cached) return cached;
+  if (params.allowedAdmins.length === 0) {
+    throw new CliUsageError(
+      `Cannot unwrap epoch ${params.epoch} for ${params.netId}: no authorized network owner/admin wallets found.`,
+    );
+  }
+  const bundle = await params.agent.networks.getEpoch(params.netId, params.epoch);
+  if (bundle.net_id !== params.netId || bundle.epoch !== params.epoch) {
+    throw new Error(
+      `Epoch bundle binding mismatch: expected (${params.netId}, epoch ${params.epoch}), got (${bundle.net_id}, epoch ${bundle.epoch})`,
+    );
+  }
+  if (!params.allowedAdmins.includes(bundle.admin_wallet)) {
+    throw new Error(
+      `Epoch ${params.epoch} signed by unauthorized admin ${bundle.admin_wallet}`,
+    );
+  }
+  if (!verifyEpochBundle(bundle)) {
+    throw new Error(
+      `Admin manifest signature verification failed for epoch ${params.epoch}`,
+    );
+  }
+  if (
+    !bundle.wrapped_keys ||
+    typeof bundle.wrapped_keys !== "object" ||
+    !Object.hasOwn(bundle.wrapped_keys, params.myCaip10)
+  ) {
+    throw new Error(
+      `Epoch ${params.epoch} does not contain a wrapped key for ${params.myCaip10}. Ask a network admin to run \`swarm net rotate-epoch ${params.netId}\`.`,
+    );
+  }
+  const wrapped = bundle.wrapped_keys[params.myCaip10]!;
+  let lastErr: unknown;
+  for (const candidate of params.keys.all) {
+    try {
+      const epochKey32 = await unwrapEpochKey({
+        wrapped,
+        myX25519PrivateKeyHex: candidate.privateKeyHex,
+        netId: params.netId,
+        epoch: params.epoch,
+        myCaip10: params.myCaip10,
+      });
+      params.cache?.set(params.epoch, epochKey32);
+      return epochKey32;
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw new Error(
+    `Failed to unwrap epoch ${params.epoch} key with local X25519 keys (${params.keys.all.length} key(s) tried from ${params.keys.path}): ${lastErr instanceof Error ? lastErr.message : String(lastErr)}`,
+  );
+}
+
+async function resolvePrivacyMode(
+  agent: SwarmAgent,
+  netId: string,
+  flags: Map<string, string | boolean>,
+): Promise<{ mode: PrivacyMode; detail?: NetworkDetailResponse }> {
+  const forceE2ee = Boolean(flags.get("--e2ee"));
+  const forcePlaintext = Boolean(flags.get("--plaintext"));
+  if (forceE2ee && forcePlaintext) {
+    throw new CliUsageError("Cannot pass both --e2ee and --plaintext.");
+  }
+  if (forcePlaintext) {
+    return { mode: "server_acl" };
+  }
+  const detail = await agent.networks.get(netId);
+  if (forceE2ee && detail.network.privacy_mode !== "e2ee_v1") {
+    throw new CliUsageError(
+      `Network ${netId} has privacy_mode="${detail.network.privacy_mode}", not "e2ee_v1".`,
+    );
+  }
+  return { mode: forceE2ee ? "e2ee_v1" : detail.network.privacy_mode, detail };
 }
 
 function writeStrict0600Json(filePath: string, payload: unknown): void {
@@ -390,7 +564,7 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
     const netId = rest[0]?.trim();
     if (!netId) {
       throw new CliUsageError(
-        "Usage: swarm net post <net_id> [channel] <body> [--channel general] [--kind note|finding|signal|artifact_ref|alert] [--tags a,b]",
+        "Usage: swarm net post <net_id> [channel] <body> [--channel general] [--kind note|finding|signal|artifact_ref|alert] [--tags a,b] [--e2ee|--plaintext] [--keys-file <path>]",
       );
     }
     const explicitChannel = strFlag(flags, "--channel")?.trim();
@@ -405,6 +579,54 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
     }
     if (!body) {
       throw new CliUsageError("Post body is required (pass as argument or pipe via stdin).");
+    }
+    const { mode, detail } = await resolvePrivacyMode(agent, netId, flags);
+    if (mode === "e2ee_v1") {
+      if (!signer) {
+        throw new CliUsageError(
+          "Posting to an e2ee_v1 network requires a configured wallet signer (to sign the ciphertext envelope).",
+        );
+      }
+      const keys = loadLocalX25519Keys(flags, env);
+      const netDetail = detail ?? (await agent.networks.get(netId));
+      const epoch = intFlag(flags, "--epoch") ?? netDetail.network.key_epoch;
+      if (!Number.isSafeInteger(epoch) || epoch < 1) {
+        throw new CliUsageError(
+          `Network ${netId} has no active e2ee_v1 epoch yet (key_epoch=${netDetail.network.key_epoch}). Run \`swarm net rotate-epoch ${netId}\` first.`,
+        );
+      }
+      const myCaip10 = canonicalNetworkCaip10(signer.address);
+      const epochKey32 = await unwrapEpochKeyWithLocalKeys({
+        agent,
+        netId,
+        epoch,
+        myCaip10,
+        allowedAdmins: allowedAdminsFromDetail(netDetail),
+        keys,
+      });
+      const tags = csvList(strFlag(flags, "--tags"));
+      const res = await agent.networks.client.publishEncryptedEntry({
+        netId,
+        channel,
+        epoch,
+        epochKey32,
+        senderCaip10: myCaip10,
+        plaintext: body,
+        signMessage: (msg) => signWalletMessageString(signer, msg),
+        ...(strFlag(flags, "--delivery-key")
+          ? { deliveryKey: strFlag(flags, "--delivery-key") }
+          : {}),
+        ...(strFlag(flags, "--reply-to") ? { replyTo: strFlag(flags, "--reply-to") } : {}),
+        ...(csvList(strFlag(flags, "--target-wallets")).length > 0
+          ? { targetWallets: csvList(strFlag(flags, "--target-wallets")) }
+          : {}),
+        ...(tags.length > 0 ? { blindTags: tags } : {}),
+        ...(intFlag(flags, "--ttl-secs") !== undefined
+          ? { ttlSecs: intFlag(flags, "--ttl-secs") }
+          : {}),
+      });
+      writeOutput(res);
+      return 0;
     }
     const res = await agent.networks.publishEntry(netId, channel, {
       ...(strFlag(flags, "--kind") ? { kind: strFlag(flags, "--kind") as EntryKind } : {}),
@@ -431,18 +653,73 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
     const netId = rest[0]?.trim();
     if (!netId) {
       throw new CliUsageError(
-        "Usage: swarm net read <net_id> [channel] [--after <cursor>] [--limit N] [--tag <t>]",
+        "Usage: swarm net read <net_id> [channel] [--after <cursor>] [--limit N] [--tag <t>] [--raw] [--keys-file <path>]",
       );
     }
     const channel = strFlag(flags, "--channel")?.trim() || rest[1]?.trim() || "general";
-    writeOutput(
-      await agent.networks.readEntries(netId, channel, {
-        ...(strFlag(flags, "--after") ? { after: strFlag(flags, "--after") } : {}),
-        ...(intFlag(flags, "--limit") !== undefined ? { limit: intFlag(flags, "--limit") } : {}),
-        ...(strFlag(flags, "--tag") ? { tag: strFlag(flags, "--tag") } : {}),
-        ...(strFlag(flags, "--reply-to") ? { reply_to: strFlag(flags, "--reply-to") } : {}),
+    const rawMode = Boolean(flags.get("--raw"));
+    const page = await agent.networks.readEntries(netId, channel, {
+      ...(strFlag(flags, "--after") ? { after: strFlag(flags, "--after") } : {}),
+      ...(intFlag(flags, "--limit") !== undefined ? { limit: intFlag(flags, "--limit") } : {}),
+      ...(strFlag(flags, "--tag") ? { tag: strFlag(flags, "--tag") } : {}),
+      ...(strFlag(flags, "--reply-to") ? { reply_to: strFlag(flags, "--reply-to") } : {}),
+    });
+    if (rawMode || Boolean(flags.get("--plaintext"))) {
+      writeOutput(page);
+      return 0;
+    }
+    const hasCiphertext = page.entries.some(
+      (e) => e.ciphertext_v1 !== undefined || e.kind === "ciphertext",
+    );
+    const netDetail = await agent.networks.get(netId);
+    if (netDetail.network.privacy_mode !== "e2ee_v1" && !hasCiphertext) {
+      writeOutput(page);
+      return 0;
+    }
+    const keys = loadLocalX25519Keys(flags, env);
+    const myWallet = signer?.address ?? agent.auth.walletAddress;
+    if (!myWallet) {
+      throw new CliUsageError(
+        "Decrypting e2ee_v1 entries requires a configured wallet address/signer.",
+      );
+    }
+    const myCaip10 = canonicalNetworkCaip10(myWallet);
+    const allowedAdmins = allowedAdminsFromDetail(netDetail);
+    const epochCache = new Map<number, Uint8Array>();
+    const decryptedEntries = await Promise.all(
+      page.entries.map(async (entry) => {
+        try {
+          const epoch = entry.ciphertext_v1?.epoch;
+          if (epoch === undefined) {
+            throw new Error(
+              "Plaintext entry rejected on e2ee_v1 network: ciphertext_v1 is missing (fail-closed against plaintext downgrade)",
+            );
+          }
+          const epochKey32 = await unwrapEpochKeyWithLocalKeys({
+            agent,
+            netId,
+            epoch,
+            myCaip10,
+            allowedAdmins,
+            keys,
+            cache: epochCache,
+          });
+          const plaintext = await agent.networks.client.decryptEntry({
+            entry,
+            expectedNetId: netId,
+            expectedChannel: channel,
+            epochKey32,
+          });
+          return { ...entry, decrypted_body: plaintext, decrypted: plaintext };
+        } catch (err) {
+          return {
+            ...entry,
+            decrypt_error: err instanceof Error ? err.message : String(err),
+          };
+        }
       }),
     );
+    writeOutput({ ...page, entries: decryptedEntries });
     return 0;
   }
 
@@ -450,7 +727,7 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
     const [netId, action, arg1, arg2] = rest;
     if (!netId || !action) {
       throw new CliUsageError(
-        "Usage: swarm net kv <net_id> <list|get|set|del> [key] [json-value] [--prefix p] [--expected-version N] [--ttl-secs S]",
+        "Usage: swarm net kv <net_id> <list|get|set|del> [key] [json-value] [--prefix p] [--expected-version N] [--ttl-secs S] [--raw] [--keys-file <path>]",
       );
     }
     if (action === "list") {
@@ -463,11 +740,66 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
       return 0;
     }
     if (action === "get") {
-      const keys = rest.slice(2).filter((k) => k.trim().length > 0);
-      if (keys.length === 0) {
-        throw new CliUsageError("Usage: swarm net kv <net_id> get <key1> [key2 ...]");
+      const keysArg = rest.slice(2).filter((k) => k.trim().length > 0);
+      if (keysArg.length === 0) {
+        throw new CliUsageError("Usage: swarm net kv <net_id> get <key1> [key2 ...] [--raw] [--keys-file <path>]");
       }
-      writeOutput(await agent.networks.batchGetKv(netId, keys));
+      const res = await agent.networks.batchGetKv(netId, keysArg);
+      const rawMode = Boolean(flags.get("--raw"));
+      if (rawMode || Boolean(flags.get("--plaintext"))) {
+        writeOutput(res);
+        return 0;
+      }
+      const hasCiphertext = res.entries.some((e) => e.ciphertext_v1 !== undefined);
+      const netDetail = await agent.networks.get(netId);
+      if (netDetail.network.privacy_mode !== "e2ee_v1" && !hasCiphertext) {
+        writeOutput(res);
+        return 0;
+      }
+      const localKeys = loadLocalX25519Keys(flags, env);
+      const myWallet = signer?.address ?? agent.auth.walletAddress;
+      if (!myWallet) {
+        throw new CliUsageError(
+          "Decrypting e2ee_v1 KV entries requires a configured wallet address/signer.",
+        );
+      }
+      const myCaip10 = canonicalNetworkCaip10(myWallet);
+      const allowedAdmins = allowedAdminsFromDetail(netDetail);
+      const epochCache = new Map<number, Uint8Array>();
+      const decryptedEntries = await Promise.all(
+        res.entries.map(async (entry) => {
+          try {
+            const epoch = entry.ciphertext_v1?.epoch;
+            if (epoch === undefined) {
+              throw new Error(
+                "Plaintext KV entry rejected on e2ee_v1 network: ciphertext_v1 is missing (fail-closed against plaintext downgrade)",
+              );
+            }
+            const epochKey32 = await unwrapEpochKeyWithLocalKeys({
+              agent,
+              netId,
+              epoch,
+              myCaip10,
+              allowedAdmins,
+              keys: localKeys,
+              cache: epochCache,
+            });
+            const val = await agent.networks.client.decryptKvEntry({
+              netId,
+              expectedKey: entry.key,
+              entry,
+              epochKey32,
+            });
+            return { ...entry, decrypted_value: val, decrypted: val };
+          } catch (err) {
+            return {
+              ...entry,
+              decrypt_error: err instanceof Error ? err.message : String(err),
+            };
+          }
+        }),
+      );
+      writeOutput({ ...res, entries: decryptedEntries });
       return 0;
     }
     if (action === "set") {
@@ -482,6 +814,51 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
         value = JSON.parse(rawVal);
       } catch {
         value = rawVal;
+      }
+      const { mode, detail } = await resolvePrivacyMode(agent, netId, flags);
+      if (mode === "e2ee_v1") {
+        if (!signer) {
+          throw new CliUsageError(
+            "Writing KV entries to an e2ee_v1 network requires a configured wallet signer (to sign the ciphertext envelope).",
+          );
+        }
+        const localKeys = loadLocalX25519Keys(flags, env);
+        const netDetail = detail ?? (await agent.networks.get(netId));
+        const epoch = intFlag(flags, "--epoch") ?? netDetail.network.key_epoch;
+        if (!Number.isSafeInteger(epoch) || epoch < 1) {
+          throw new CliUsageError(
+            `Network ${netId} has no active e2ee_v1 epoch yet (key_epoch=${netDetail.network.key_epoch}). Run \`swarm net rotate-epoch ${netId}\` first.`,
+          );
+        }
+        const myCaip10 = canonicalNetworkCaip10(signer.address);
+        const epochKey32 = await unwrapEpochKeyWithLocalKeys({
+          agent,
+          netId,
+          epoch,
+          myCaip10,
+          allowedAdmins: allowedAdminsFromDetail(netDetail),
+          keys: localKeys,
+        });
+        const tags = csvList(strFlag(flags, "--tags"));
+        writeOutput(
+          await agent.networks.client.putEncryptedKv({
+            netId,
+            key,
+            value,
+            epoch,
+            epochKey32,
+            senderCaip10: myCaip10,
+            signMessage: (msg) => signWalletMessageString(signer, msg),
+            ...(intFlag(flags, "--expected-version") !== undefined
+              ? { expectedVersion: intFlag(flags, "--expected-version") }
+              : {}),
+            ...(intFlag(flags, "--ttl-secs") !== undefined
+              ? { ttlSecs: intFlag(flags, "--ttl-secs") }
+              : {}),
+            ...(tags.length > 0 ? { blindTags: tags } : {}),
+          }),
+        );
+        return 0;
       }
       writeOutput(
         await agent.networks.putKv(netId, {

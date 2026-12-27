@@ -849,8 +849,8 @@ const REST_PARITY_MANIFEST: &[(&str, ToolParity)] = &[
         ToolParity::HttpEndpoint {
             host: "mcp.swarm.tips",
             method: "GET",
-            path: "/internal/mcp/primitives",
-            operation_id: "list_mcp_primitives",
+            path: "/v1/extensions",
+            operation_id: "list_extensions",
         },
     ),
     (

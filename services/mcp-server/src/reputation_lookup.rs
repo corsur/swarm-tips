@@ -132,6 +132,122 @@ pub fn handler(
     )
 }
 
+fn solana_pubkey_param(raw: Option<&String>, name: &str) -> Result<Option<String>, String> {
+    let Some(val) = raw.map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    val.parse::<solana_sdk::pubkey::Pubkey>()
+        .map_err(|_| format!("{name} must be a valid Solana base58 pubkey"))?;
+    Ok(Some(val.to_owned()))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ExtensionsQuery {
+    extender: Option<String>,
+    recipient: Option<String>,
+    network: &'static str,
+}
+
+fn parse_extensions_query(query: &HashMap<String, String>) -> Result<ExtensionsQuery, String> {
+    const ACCEPTED: [&str; 3] = ["extender", "recipient", "network"];
+    if let Some(bad) = query.keys().find(|k| !ACCEPTED.contains(&k.as_str())) {
+        return Err(format!(
+            "unknown parameter '{bad}' — accepted: {}",
+            ACCEPTED.join(", ")
+        ));
+    }
+    let extender = solana_pubkey_param(query.get("extender"), "extender")?;
+    let recipient = solana_pubkey_param(query.get("recipient"), "recipient")?;
+    let network = match query.get("network").map(String::as_str) {
+        None | Some("") | Some("mainnet") => "mainnet",
+        Some("devnet") => "devnet",
+        Some(_) => return Err("network must be mainnet or devnet".to_owned()),
+    };
+    Ok(ExtensionsQuery {
+        extender,
+        recipient,
+        network,
+    })
+}
+
+/// Public read-only REST handler for `GET /v1/extensions`, reusing the exact
+/// `web_position::read_cached_extensions` singleflight cache as `list_extensions`.
+pub fn extensions_handler(mainnet: String, devnet: String) -> axum::routing::MethodRouter {
+    let client = build_reputation_http_client();
+    axum::routing::get(
+        move |axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>| {
+            let client = client.clone();
+            let mainnet = mainnet.clone();
+            let devnet = devnet.clone();
+            async move {
+                let parsed = match parse_extensions_query(&query) {
+                    Ok(q) => q,
+                    Err(msg) => {
+                        return response(
+                            StatusCode::BAD_REQUEST,
+                            serde_json::json!({
+                                "error": "invalid_request",
+                                "message": msg,
+                                "retryable": false,
+                            }),
+                        );
+                    }
+                };
+                let rpc = if parsed.network == "devnet" {
+                    &devnet
+                } else {
+                    &mainnet
+                };
+                match crate::web_position::read_cached_extensions(&client, rpc).await {
+                    Ok(extensions) => {
+                        let filtered: Vec<serde_json::Value> = extensions
+                            .iter()
+                            .filter(|e| parsed.extender.as_deref().is_none_or(|x| e.extender == x))
+                            .filter(|e| {
+                                parsed.recipient.as_deref().is_none_or(|x| e.recipient == x)
+                            })
+                            .map(|e| {
+                                serde_json::json!({
+                                    "extender": e.extender,
+                                    "recipient": e.recipient,
+                                    "bond_lamports": e.bond_lamports,
+                                })
+                            })
+                            .collect();
+                        let count = filtered.len();
+                        response(
+                            StatusCode::OK,
+                            serde_json::json!({
+                                "extensions": filtered,
+                                "count": count,
+                            }),
+                        )
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "extensions lookup unavailable");
+                        response(
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            serde_json::json!({
+                                "error": "extensions_unavailable",
+                                "message": "Extensions are temporarily unavailable. Please retry.",
+                                "retryable": true,
+                            }),
+                        )
+                    }
+                }
+            }
+        },
+    )
+    .options(|| async {
+        axum::http::Response::builder()
+            .header("Access-Control-Allow-Origin", "*")
+            .header("Access-Control-Allow-Methods", "GET, OPTIONS")
+            .header("Access-Control-Max-Age", "3600")
+            .body(axum::body::Body::empty())
+            .unwrap_or_default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,5 +290,136 @@ mod tests {
         );
         let err = response(StatusCode::BAD_REQUEST, serde_json::json!({"error": "bad"}));
         assert!(err.headers().get("Cache-Control").is_none());
+    }
+
+    #[test]
+    fn extensions_query_validation_rejects_unknown_params_and_malformed_pubkeys() {
+        let ok = parse_extensions_query(&HashMap::new()).unwrap();
+        assert_eq!(
+            ok,
+            ExtensionsQuery {
+                extender: None,
+                recipient: None,
+                network: "mainnet",
+            }
+        );
+
+        let sol = "11111111111111111111111111111111";
+        let filtered = parse_extensions_query(&HashMap::from([
+            ("extender".into(), sol.into()),
+            ("recipient".into(), sol.into()),
+            ("network".into(), "devnet".into()),
+        ]))
+        .unwrap();
+        assert_eq!(filtered.extender.as_deref(), Some(sol));
+        assert_eq!(filtered.recipient.as_deref(), Some(sol));
+        assert_eq!(filtered.network, "devnet");
+
+        for (k, v) in [
+            ("extender", "not-a-pubkey"),
+            ("recipient", "0x1234567890abcdef1234567890abcdef12345678"),
+            ("network", "testnet"),
+            ("unknown", "1"),
+        ] {
+            assert!(
+                parse_extensions_query(&HashMap::from([(k.into(), v.into())])).is_err(),
+                "expected error for {k}={v}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn v1_extensions_handler_returns_filtered_cached_extensions() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // Construct two valid on-chain Extension accounts matching solana_reads::read_all_extensions.
+        // Layout: 8-byte sha256("account:Extension")[0..8] + 32-byte extender + 32-byte recipient + 1-byte bump + u64 bond_lamports
+        let ext1 = solana_sdk::pubkey::Pubkey::new_unique();
+        let rec1 = solana_sdk::pubkey::Pubkey::new_unique();
+        let ext2 = solana_sdk::pubkey::Pubkey::new_unique();
+        let rec2 = solana_sdk::pubkey::Pubkey::new_unique();
+
+        let make_account_b64 = |ext: solana_sdk::pubkey::Pubkey,
+                                rec: solana_sdk::pubkey::Pubkey,
+                                bond: u64|
+         -> String {
+            use base64::Engine;
+            use sha2::{Digest, Sha256};
+            let disc = Sha256::digest(b"account:Extension");
+            let mut data = vec![0u8; 106];
+            data[0..8].copy_from_slice(&disc[0..8]);
+            data[8..40].copy_from_slice(&ext.to_bytes());
+            data[40..72].copy_from_slice(&rec.to_bytes());
+            data[73..81].copy_from_slice(&bond.to_le_bytes());
+            base64::engine::general_purpose::STANDARD.encode(data)
+        };
+
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "result": [
+                    {
+                        "pubkey": solana_sdk::pubkey::Pubkey::new_unique().to_string(),
+                        "account": {
+                            "data": [make_account_b64(ext1, rec1, 50_000_000), "base64"]
+                        }
+                    },
+                    {
+                        "pubkey": solana_sdk::pubkey::Pubkey::new_unique().to_string(),
+                        "account": {
+                            "data": [make_account_b64(ext2, rec2, 75_000_000), "base64"]
+                        }
+                    }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        let app = axum::Router::new().route(
+            "/v1/extensions",
+            extensions_handler(server.uri(), server.uri()),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let client = reqwest::Client::new();
+        let resp = client
+            .get(format!("http://{addr}/v1/extensions"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(json["count"], 2);
+
+        let resp_filtered = client
+            .get(format!("http://{addr}/v1/extensions?extender={ext1}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_filtered.status(), StatusCode::OK);
+        let json_filtered: serde_json::Value = resp_filtered.json().await.unwrap();
+        assert_eq!(json_filtered["count"], 1);
+        assert_eq!(json_filtered["extensions"][0]["extender"], ext1.to_string());
+        assert_eq!(
+            json_filtered["extensions"][0]["recipient"],
+            rec1.to_string()
+        );
+        assert_eq!(json_filtered["extensions"][0]["bond_lamports"], 50_000_000);
+
+        let resp_bad = client
+            .get(format!("http://{addr}/v1/extensions?extender=invalid"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+        handle.abort();
     }
 }

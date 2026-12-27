@@ -161,6 +161,8 @@ import {
   type AgentJob,
   type AgentReputation,
   type EigenTrustRecord,
+  type ExtensionsListResponse,
+  type RelatedServersDirectory,
   type SearchHit,
 } from "./swarm/index.js";
 import type { Verdict } from "./vow/types.js";
@@ -684,6 +686,12 @@ export class SwarmAgent {
     earningCandidates: <T = unknown>(opts?: { limit?: number }) => Promise<T>;
     reputation: (wallet: string, network?: SwarmNetwork) => Promise<AgentReputation>;
     leaderboard: (limit?: number) => Promise<EigenTrustRecord[]>;
+    extensions: (opts?: {
+      extender?: string;
+      recipient?: string;
+      network?: SwarmNetwork;
+    }) => Promise<ExtensionsListResponse>;
+    relatedServers: () => Promise<RelatedServersDirectory>;
   };
 
   readonly tasks: {
@@ -1247,6 +1255,13 @@ export class SwarmAgent {
       earningCandidates: (opts) => self.swarmClient.earningCandidates(opts?.limit),
       reputation: (wallet, net) => self.swarmClient.reputation(wallet, net ?? self.network),
       leaderboard: (limit) => self.swarmClient.leaderboard(limit),
+      extensions: (opts) =>
+        self.swarmClient.extensions({
+          extender: opts?.extender,
+          recipient: opts?.recipient,
+          network: opts?.network ?? self.network,
+        }),
+      relatedServers: () => self.swarmClient.relatedServers(),
     };
 
     this.tasks = {
@@ -1690,10 +1705,12 @@ export class SwarmAgent {
             shillbot: self.shillbotClient,
             inbox: self.inboxClient,
             comms: self.commsClient,
+            networks: self.networksClient,
             games: self.gameClient,
             multiplayer: self.multiplayerClient,
             shorts: self.shortsClient,
             network: self.network,
+            walletAddress: self.auth.walletAddress,
             hostSigners: {
               claimAndExecute: (taskId, args) =>
                 self.tasks.claimAndExecute(taskId, {

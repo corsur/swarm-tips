@@ -1186,6 +1186,16 @@ fn build_router(
                     rpc_url_mainnet.clone(),
                     rpc_url_devnet.clone(),
                 ),
+            )
+            .route(
+                // Public read-only Solana extension-credit vouches list, sharing
+                // the exact `web_position::read_cached_extensions` singleflight
+                // cache as the `list_extensions` MCP tool.
+                "/v1/extensions",
+                reputation_lookup::extensions_handler(
+                    rpc_url_mainnet.clone(),
+                    rpc_url_devnet.clone(),
+                ),
             );
 
     if let Some(state) = discovery_state {
