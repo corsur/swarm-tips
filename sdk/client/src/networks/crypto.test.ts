@@ -5,6 +5,7 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import bs58 from "bs58";
 import { describe, expect, it } from "vitest";
 import {
+  bytesToHex,
   canonicalCiphertextAad,
   ciphertextSenderSigMessage,
   decryptPayloadV1,
@@ -204,5 +205,80 @@ describe("private-networks e2ee_v1 crypto & cross-language vectors", () => {
         env.sender_sig,
       ),
     ).toBe(true);
+  });
+
+  it("verifies EVM EIP-191 personal_sign signatures (v=27/28 and v=0/1) for key bindings and E2EE payloads", async () => {
+    const { secp256k1 } = await import("@noble/curves/secp256k1.js");
+    const { keccak_256 } = await import("@noble/hashes/sha3.js");
+    const priv = secp256k1.utils.randomSecretKey();
+    const pubUncompressed = secp256k1.getPublicKey(priv, false);
+    const addrHex = bytesToHex(keccak_256(pubUncompressed.subarray(1)).subarray(12, 32));
+    const evmCaip10 = `eip155:8453:0x${addrHex}`;
+
+    const signEip191 = (msgUtf8: string, legacyV = true): string => {
+      const msgBytes = new TextEncoder().encode(msgUtf8);
+      const prefix = new TextEncoder().encode(`\x19Ethereum Signed Message:\n${msgBytes.length}`);
+      const payload = new Uint8Array(prefix.length + msgBytes.length);
+      payload.set(prefix, 0);
+      payload.set(msgBytes, prefix.length);
+      const digest = keccak_256(payload);
+      const recSig = secp256k1.sign(digest, priv, { prehash: false, format: "recovered" });
+      const rsv = new Uint8Array(65);
+      rsv.set(recSig.subarray(1, 65), 0);
+      rsv[64] = legacyV ? recSig[0]! + 27 : recSig[0]!;
+      return `0x${bytesToHex(rsv)}`;
+    };
+
+    const kp = generateX25519Keypair();
+    const issuedAt = "2026-12-27T00:00:00Z";
+    const expiresAtIso = "2027-12-27T00:00:00Z";
+    const msg = keyBindingMessage(evmCaip10, kp.publicKeyHex, 1, issuedAt, expiresAtIso);
+
+    const sigLegacyV = signEip191(msg, true);
+    const sigZeroV = signEip191(msg, false);
+    expect(verifyCaip10Signature(evmCaip10, msg, sigLegacyV)).toBe(true);
+    expect(verifyCaip10Signature(evmCaip10, msg, sigZeroV)).toBe(true);
+    expect(verifyCaip10Signature(evmCaip10, `${msg}!`, sigLegacyV)).toBe(false);
+    expect(
+      verifyCaip10Signature(
+        "eip155:8453:0x000000000000000000000000000000000000dead",
+        msg,
+        sigLegacyV,
+      ),
+    ).toBe(false);
+    expect(
+      verifyKeyBinding({
+        wallet: evmCaip10,
+        enc_pk_hex: kp.publicKeyHex,
+        key_version: 1,
+        issued_at: issuedAt,
+        expires_at_iso: expiresAtIso,
+        wallet_sig: sigLegacyV,
+      }),
+    ).toBe(true);
+
+    // Full encrypt/decrypt signed by EVM member
+    const epochKey = generateEpochKey();
+    const env = await encryptPayloadV1({
+      epochKey32: epochKey,
+      netId: "pnet_0123456789abcdef0123456789abcdef",
+      scope: "channel:general",
+      epoch: 1,
+      senderCaip10: evmCaip10,
+      itemKind: "entry",
+      itemId: "dk-evm-1",
+      plaintextUtf8: "EVM member encrypted note",
+      signMessage: (m) => signEip191(m, true),
+    });
+    const pt = await decryptPayloadV1({
+      epochKey32: epochKey,
+      netId: "pnet_0123456789abcdef0123456789abcdef",
+      scope: "channel:general",
+      senderCaip10: evmCaip10,
+      itemKind: "entry",
+      itemId: "dk-evm-1",
+      envelope: env,
+    });
+    expect(pt).toBe("EVM member encrypted note");
   });
 });

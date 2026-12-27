@@ -331,12 +331,14 @@ export function verifyCaip10Signature(
       const compactWithRec = new Uint8Array(65);
       compactWithRec[0] = recovery;
       compactWithRec.set(sigBytes.subarray(0, 64), 1);
-      const pubUncompressed = secp256k1.recoverPublicKey(compactWithRec, digest, {
+      const pubRecovered = secp256k1.recoverPublicKey(compactWithRec, digest, {
         prehash: false,
       });
-      const uncompressed64 =
-        pubUncompressed.length === 65 ? pubUncompressed.subarray(1) : pubUncompressed;
-      const recoveredAddr = bytesToHex(keccak_256(uncompressed64).subarray(12, 32));
+      const pubUncompressed =
+        pubRecovered.length === 65
+          ? pubRecovered
+          : secp256k1.Point.fromBytes(pubRecovered).toBytes(false);
+      const recoveredAddr = bytesToHex(keccak_256(pubUncompressed.subarray(1)).subarray(12, 32));
       return recoveredAddr === expected;
     } catch {
       return false;
