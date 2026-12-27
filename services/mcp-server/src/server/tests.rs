@@ -440,23 +440,53 @@ fn list_tools_filter_selects_each_product_surface() {
         filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Game, false)
             .iter()
             .any(|tool| tool.name == "agent_verify_wallet"),
-        "the focused Game catalog must expose agent_verify_wallet for EVM and xchain queues"
+        "the focused Game catalog must expose agent_verify_wallet for Dilemma Table and duels"
     );
     assert_eq!(
         filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Swarm, false).len(),
-        47
+        26
     );
     assert_eq!(
         filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Shillbot, false).len(),
-        26
+        25
     );
-    // Updated from 37 -> 39 because Surface::Game now exposes game_evm_staked & game_evm_withdraw.
     assert_eq!(
         filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Game, false).len(),
-        39
+        10
     );
 
-    // List-hidden tools stay callable by name and discoverable in Code Mode.
+    // Profile-hidden tools stay callable by name, discoverable in Code Mode, and listed in /mcp/p/all.
+    let all_profile = crate::capabilities::McpProfileSelection::all();
+    assert_eq!(
+        filter_tools_for_surface_profile(
+            all.clone(),
+            crate::surfaces::Surface::Swarm,
+            &all_profile,
+            false
+        )
+        .len(),
+        61
+    );
+    assert_eq!(
+        filter_tools_for_surface_profile(
+            all.clone(),
+            crate::surfaces::Surface::Shillbot,
+            &all_profile,
+            false
+        )
+        .len(),
+        27
+    );
+    assert_eq!(
+        filter_tools_for_surface_profile(
+            all.clone(),
+            crate::surfaces::Surface::Game,
+            &all_profile,
+            false
+        )
+        .len(),
+        39
+    );
     assert_eq!(
         filter_callable_tools_for_surface(all.clone(), crate::surfaces::Surface::Swarm, false)
             .len(),
@@ -478,14 +508,20 @@ fn testnet_flag_only_restores_the_gated_game_inventory() {
     let all = SwarmTipsMcp::tool_router().list_all();
     assert_eq!(
         filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Swarm, true).len(),
-        47
-    );
-    assert_eq!(
-        filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Shillbot, true).len(),
         26
     );
     assert_eq!(
-        filter_tools_for_surface(all, crate::surfaces::Surface::Game, true).len(),
+        filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Shillbot, true).len(),
+        25
+    );
+    assert_eq!(
+        filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Game, true).len(),
+        10
+    );
+    let all_profile = crate::capabilities::McpProfileSelection::all();
+    assert_eq!(
+        filter_tools_for_surface_profile(all, crate::surfaces::Surface::Game, &all_profile, true)
+            .len(),
         39
     );
 }

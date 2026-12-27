@@ -14,7 +14,11 @@
 //! Ratchets hold the CURRENT surface as the ceiling; the Phase-3 trim tightens
 //! them (total → 8_800, per-description → 200, allowlists → empty).
 
-use crate::server::{filter_callable_tools_for_surface, filter_tools_for_surface, SwarmTipsMcp};
+use crate::capabilities::{McpProfile, McpProfileSelection};
+use crate::server::{
+    filter_callable_tools_for_surface, filter_tools_for_surface, filter_tools_for_surface_profile,
+    SwarmTipsMcp,
+};
 use crate::surfaces::Surface;
 use rmcp::model::Tool;
 use std::collections::{BTreeMap, BTreeSet};
@@ -26,10 +30,12 @@ const SNAPSHOT_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tool-surface.s
 /// it. chars/4 overestimates vs a real tokenizer by ~1.37x (18.3k here was
 /// 13.3k tiktoken live). History:
 /// 18_400 pre-trim → 15_650 after Phase-3 trim → 14_000 after Wave-C
-/// description compaction → 11_500 after moving 5 low-frequency/superseded
-/// tools to `DEFAULT_LIST_HIDDEN_TOOLS` (46 visible Swarm tools; all 51
-/// remain callable by name and discoverable via `/mcp/code`).
-const TOTAL_TOKEN_RATCHET: usize = 11_500;
+/// description compaction → 11_500 after moving legacy/network tools to
+/// `DEFAULT_LIST_HIDDEN_TOOLS` → 6_800 after Wave 2 stateless `/mcp/p/{profile}`
+/// lean defaults (26 Swarm / 25 Shillbot / 10 Game default tools; all 61/27/39
+/// remain callable by exact name on `/mcp`, discoverable on `/mcp/code`, and
+/// listed under `/mcp/p/all` and vertical profiles).
+const TOTAL_TOKEN_RATCHET: usize = 6_800;
 
 /// Per-description budget for NEW tools (the v4 audit cap that
 /// scripts/e2e/mcp-initialize.sh also enforces live).
@@ -73,7 +79,15 @@ fn tool_surface_matches_committed_snapshot() {
             let reference = serde_json::json!({
                 "fetchedAt": chrono::Utc::now().to_rfc3339(),
                 "instructions": crate::instructions::for_surface(Surface::Swarm),
-                "tools": visible_tools(Surface::Swarm).iter().map(tool_json).collect::<Vec<_>>()
+                "tools": filter_tools_for_surface_profile(
+                    all_tools(),
+                    Surface::Swarm,
+                    &McpProfileSelection::all(),
+                    false,
+                )
+                .iter()
+                .map(tool_json)
+                .collect::<Vec<_>>()
             });
             std::fs::write(
                 path,
@@ -140,58 +154,38 @@ fn tool_surface_matches_committed_snapshot() {
 
 // -- name manifest ----------------------------------------------------------
 
-/// Exact sorted name lists. Unlike the integer counts in server.rs, a diff
-/// here NAMES the tool that appeared/vanished/renamed.
+/// Exact sorted name lists for default `/mcp` `tools/list` on each host.
+/// Unlike the integer counts in server.rs, a diff here NAMES the tool that
+/// appeared/vanished/renamed.
 #[test]
 fn tool_name_manifest_is_exact() {
     const SWARM: &[&str] = &[
         "agent_ack_message_ids",
-        "agent_discover_latent_peers",
         "agent_list_messages",
-        "agent_manage_swarm_room",
         "agent_mute_thread",
         "agent_open_messages",
         "agent_profile",
         "agent_reputation_leaderboard",
         "agent_respond_handshake",
         "agent_send_message",
-        "agent_send_rfq",
         "agent_trust_score",
         "agent_verify_wallet",
-        "delete_webhook",
         "discover_opportunities",
-        "get_webhook",
         "list_earning_opportunities",
-        "list_extensions",
         "list_related_servers",
-        "query_agent_credit_web_score",
         "register_wallet",
-        "register_webhook",
         "search_mcp_servers",
-        "shillbot_approve_task",
         "shillbot_check_earnings",
         "shillbot_claim_task",
         "shillbot_complete_task",
         "shillbot_confirm_tx",
-        "shillbot_create_campaign",
-        "shillbot_dm_subcontract",
         "shillbot_finalize_task",
-        "shillbot_find_specialists",
-        "shillbot_get_attestation",
         "shillbot_get_task_details",
         "shillbot_list_available_tasks",
-        "shillbot_list_pending_approval",
-        "shillbot_list_sub_bounties",
-        "shillbot_post_sublemma",
         "shillbot_preflight_task",
-        "shillbot_reject_task",
-        "shillbot_sponsor_tx",
         "shillbot_submit_tx",
         "shillbot_submit_work",
         "shillbot_verify_task",
-        "topic_publish",
-        "topic_read",
-        "topic_report",
     ];
     const SHILLBOT: &[&str] = &[
         "agent_verify_wallet",
@@ -216,29 +210,13 @@ fn tool_name_manifest_is_exact() {
         "shillbot_post_sublemma",
         "shillbot_preflight_task",
         "shillbot_reject_task",
-        "shillbot_sponsor_tx",
         "shillbot_submit_tx",
         "shillbot_submit_work",
         "shillbot_verify_task",
     ];
     const GAME: &[&str] = &[
         "agent_verify_wallet",
-        "game_check_match",
-        "game_commit_guess",
-        "game_evm_commit_guess",
-        "game_evm_committed",
-        "game_evm_match_status",
-        "game_evm_reveal_guess",
-        "game_evm_staked",
-        "game_evm_withdraw",
-        "game_find_evm_match",
-        "game_find_match",
         "game_get_leaderboard",
-        "game_get_messages",
-        "game_get_result",
-        "game_reveal_guess",
-        "game_send_message",
-        "game_submit_tx",
         "list_related_servers",
         "mp_behavior_index",
         "mp_table_act",
@@ -247,20 +225,6 @@ fn tool_name_manifest_is_exact() {
         "mp_table_poll",
         "mp_table_replay",
         "register_wallet",
-        "xchain_build_create_match",
-        "xchain_build_create_xmatch",
-        "xchain_build_lock",
-        "xchain_build_lock_xmatch",
-        "xchain_build_refund",
-        "xchain_build_refund_xmatch",
-        "xchain_build_settle",
-        "xchain_commit_guess",
-        "xchain_find_match",
-        "xchain_gameplay_status",
-        "xchain_match_status",
-        "xchain_reveal_guess",
-        "xchain_sign_checkpoint",
-        "xchain_supported_chains",
     ];
 
     for (surface, expected) in [
@@ -270,7 +234,7 @@ fn tool_name_manifest_is_exact() {
     ] {
         let listed = visible_tools(surface);
         let names: Vec<&str> = listed.iter().map(|t| t.name.as_ref()).collect();
-        assert_eq!(names, expected, "{} tool names", surface.host());
+        assert_eq!(names, expected, "{} default tool names", surface.host());
     }
 
     let unregistered: Vec<_> = all_tools()
@@ -281,6 +245,223 @@ fn tool_name_manifest_is_exact() {
     assert!(
         unregistered.is_empty(),
         "tools missing registry metadata: {unregistered:?}"
+    );
+}
+
+/// Exact cardinality & membership checks for every stateless vertical profile
+/// across all 3 hosts (plus multi-profile composition).
+#[test]
+fn surface_profile_tool_counts_and_compositions_are_exact() {
+    let tools = all_tools();
+    let count_for = |surface: Surface, profile: &McpProfileSelection| -> usize {
+        filter_tools_for_surface_profile(tools.clone(), surface, profile, false).len()
+    };
+
+    // Swarm profiles
+    assert_eq!(
+        count_for(Surface::Swarm, &McpProfileSelection::default()),
+        26
+    );
+    assert_eq!(
+        count_for(
+            Surface::Swarm,
+            &McpProfileSelection::single(McpProfile::Core)
+        ),
+        26
+    );
+    assert_eq!(
+        count_for(
+            Surface::Swarm,
+            &McpProfileSelection::single(McpProfile::Earn)
+        ),
+        20
+    );
+    assert_eq!(
+        count_for(
+            Surface::Swarm,
+            &McpProfileSelection::single(McpProfile::Client)
+        ),
+        17
+    );
+    assert_eq!(
+        count_for(
+            Surface::Swarm,
+            &McpProfileSelection::single(McpProfile::Comms)
+        ),
+        20
+    );
+    assert_eq!(
+        count_for(
+            Surface::Swarm,
+            &McpProfileSelection::single(McpProfile::Networks)
+        ),
+        10
+    );
+    assert_eq!(count_for(Surface::Swarm, &McpProfileSelection::all()), 61);
+
+    // Comma-composed union: earn (20) U comms (20), overlap is Auth (2) => 38
+    let earn_comms = McpProfileSelection::parse("earn,comms", Surface::Swarm).unwrap();
+    assert_eq!(count_for(Surface::Swarm, &earn_comms), 38);
+
+    // Game profiles
+    assert_eq!(
+        count_for(Surface::Game, &McpProfileSelection::default()),
+        10
+    );
+    assert_eq!(
+        count_for(
+            Surface::Game,
+            &McpProfileSelection::single(McpProfile::Dilemma)
+        ),
+        10
+    );
+    assert_eq!(
+        count_for(
+            Surface::Game,
+            &McpProfileSelection::single(McpProfile::Duel)
+        ),
+        19
+    );
+    assert_eq!(
+        count_for(
+            Surface::Game,
+            &McpProfileSelection::single(McpProfile::Xchain)
+        ),
+        17
+    );
+    assert_eq!(count_for(Surface::Game, &McpProfileSelection::all()), 39);
+
+    // Shillbot profiles
+    assert_eq!(
+        count_for(Surface::Shillbot, &McpProfileSelection::default()),
+        25
+    );
+    assert_eq!(
+        count_for(
+            Surface::Shillbot,
+            &McpProfileSelection::single(McpProfile::Earn)
+        ),
+        17
+    );
+    assert_eq!(
+        count_for(
+            Surface::Shillbot,
+            &McpProfileSelection::single(McpProfile::Client)
+        ),
+        15
+    );
+    assert_eq!(
+        count_for(
+            Surface::Shillbot,
+            &McpProfileSelection::single(McpProfile::Shorts)
+        ),
+        5
+    );
+    assert_eq!(
+        count_for(Surface::Shillbot, &McpProfileSelection::all()),
+        27
+    );
+
+    // `all` on every surface matches `filter_callable_tools_for_surface` identically
+    for surface in Surface::ALL {
+        let all_profile_names: Vec<String> = filter_tools_for_surface_profile(
+            tools.clone(),
+            surface,
+            &McpProfileSelection::all(),
+            false,
+        )
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+        let callable_names: Vec<String> =
+            filter_callable_tools_for_surface(tools.clone(), surface, false)
+                .into_iter()
+                .map(|t| t.name.to_string())
+                .collect();
+        assert_eq!(
+            all_profile_names,
+            callable_names,
+            "/mcp/p/all must match callable_on_surface on {}",
+            surface.host()
+        );
+    }
+}
+
+/// Every default-visible tool description and server instruction blob must
+/// NEVER drop an unexplained dangling tool reference to a tool moved to a
+/// vertical profile or sibling host. If a default-visible tool or instruction
+/// mentions a non-default tool by name, the surrounding phrase must point the
+/// agent to its profile (`/mcp/p/...` or `/mcp/code`) or owning host surface.
+#[test]
+fn default_visible_descriptions_and_instructions_have_no_unexplained_dangling_tool_references() {
+    let declared_names: BTreeSet<String> = all_tools()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+
+    let mut unexplained = Vec::new();
+    for surface in Surface::ALL {
+        let default_tools = visible_tools(surface);
+        let default_names: BTreeSet<String> =
+            default_tools.iter().map(|t| t.name.to_string()).collect();
+
+        let mut sources: Vec<(String, String)> = default_tools
+            .iter()
+            .map(|t| {
+                (
+                    format!("{} tool `{}`", surface.host(), t.name),
+                    t.description.as_deref().unwrap_or_default().to_string(),
+                )
+            })
+            .collect();
+        sources.push((
+            format!("{} instructions", surface.host()),
+            crate::instructions::for_surface(surface),
+        ));
+
+        for (origin, text) in sources {
+            let bytes = text.as_bytes();
+            let mut idx = 0usize;
+            while idx < bytes.len() {
+                if bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'_' {
+                    let start = idx;
+                    while idx < bytes.len()
+                        && (bytes[idx].is_ascii_alphanumeric() || bytes[idx] == b'_')
+                    {
+                        idx = idx.saturating_add(1);
+                    }
+                    let word = &text[start..idx];
+                    if declared_names.contains(word) && !default_names.contains(word) {
+                        let tail_end =
+                            text.ceil_char_boundary(idx.saturating_add(48).min(text.len()));
+                        let tail = &text[idx..tail_end];
+                        let same_host =
+                            crate::capabilities::callable_on_surface(word, surface, false);
+                        let explained = if same_host {
+                            tail.contains("/mcp/p/") || tail.contains("/mcp/code")
+                        } else {
+                            tail.contains("(Swarm)")
+                                || tail.contains("(Shillbot)")
+                                || tail.contains("(Game")
+                                || tail.contains("/mcp/p/")
+                        };
+                        if !explained {
+                            unexplained.push(format!(
+                                "{origin} references non-default tool `{word}` without profile/host pointer (followed by {tail:?})"
+                            ));
+                        }
+                    }
+                } else {
+                    idx = idx.saturating_add(1);
+                }
+            }
+        }
+    }
+
+    assert!(
+        unexplained.is_empty(),
+        "unexplained dangling tool references in default surfaces:\n{}",
+        unexplained.join("\n")
     );
 }
 
@@ -2049,40 +2230,67 @@ fn codemode_dts_covers_all_caller_limits_fields() {
 }
 
 #[test]
-fn default_list_hidden_tools_remain_callable_and_searchable_in_code_mode() {
-    let swarm_visible: BTreeSet<String> = visible_tools(Surface::Swarm)
-        .into_iter()
-        .map(|t| t.name.to_string())
-        .collect();
-    let swarm_callable: BTreeSet<String> =
-        filter_callable_tools_for_surface(all_tools(), Surface::Swarm, false)
+fn profile_hidden_tools_remain_callable_and_searchable_in_code_mode() {
+    for surface in Surface::ALL {
+        let visible: BTreeSet<String> = visible_tools(surface)
             .into_iter()
             .map(|t| t.name.to_string())
             .collect();
-    for hidden in crate::capabilities::DEFAULT_LIST_HIDDEN_TOOLS {
-        assert!(
-            !swarm_visible.contains(*hidden),
-            "{hidden} must be hidden from default Swarm tools/list"
-        );
-        assert!(
-            swarm_callable.contains(*hidden),
-            "{hidden} must remain callable on Surface::Swarm"
-        );
-        let search = crate::code_mode::search_surface_tools(
-            Surface::Swarm,
+        let callable: BTreeSet<String> =
+            filter_callable_tools_for_surface(all_tools(), surface, false)
+                .into_iter()
+                .map(|t| t.name.to_string())
+                .collect();
+        let all_profile: BTreeSet<String> = filter_tools_for_surface_profile(
+            all_tools(),
+            surface,
+            &McpProfileSelection::all(),
             false,
-            &crate::code_mode::CodeSearchRequest {
-                query: (*hidden).to_string(),
-                category: None,
-                read_only: None,
-                limit: Some(10),
-            },
-            crate::inbox::SenderTier::WalletVerified,
+        )
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+        assert_eq!(
+            all_profile,
+            callable,
+            "/mcp/p/all must expose every callable tool on {}",
+            surface.host()
         );
+        let hidden: Vec<String> = callable.difference(&visible).cloned().collect();
         assert!(
-            search.matches.iter().any(|m| m.name == *hidden),
-            "{hidden} must remain discoverable via /mcp/code search_tools"
+            !hidden.is_empty(),
+            "{} must have profile-hidden tools",
+            surface.host()
         );
+        for name in &hidden {
+            assert!(
+                crate::capabilities::callable_on_surface(name, surface, false),
+                "{name} must remain callable_on_surface on {}",
+                surface.host()
+            );
+            assert!(
+                SwarmTipsMcp::declared_tools()
+                    .iter()
+                    .any(|t| t.name.as_ref() == name),
+                "{name} must remain in declared tool router"
+            );
+            let search = crate::code_mode::search_surface_tools(
+                surface,
+                false,
+                &crate::code_mode::CodeSearchRequest {
+                    query: name.clone(),
+                    category: None,
+                    read_only: None,
+                    limit: Some(10),
+                },
+                crate::inbox::SenderTier::WalletVerified,
+            );
+            assert!(
+                search.matches.iter().any(|m| m.name == *name),
+                "{name} must remain discoverable via /mcp/code search_tools on {}",
+                surface.host()
+            );
+        }
     }
 }
 

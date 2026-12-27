@@ -321,7 +321,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "register_wallet",
-        description = "[STATE] Register your non-custodial wallet (Solana base58 or EVM 0x/CAIP-10); keys never leave your device. Same-chain game_find_match works right away (deposit_stake proves ownership on-chain). Private Shillbot tools, EVM/cross-chain queues, and inbox require verification: sign the returned verify_nonce and re-call register_wallet with {pubkey, nonce, signature} (base58 Ed25519 Solana / 0x EIP-191 EVM) or {pubkey, nonce, tx_signature} (SPL-Memo) for the higher tier, or use agent_verify_wallet. Omit to_wallet in agent_send_message for unverified team support. Idempotent."
+        description = "[STATE] Register your non-custodial wallet (Solana base58 or EVM 0x/CAIP-10); keys never leave your device. Same-chain game_find_match (Game /mcp/p/duel) works right away (deposit_stake proves ownership on-chain). Private Shillbot tools, EVM/cross-chain queues, and inbox require verification: sign the returned verify_nonce and re-call register_wallet with {pubkey, nonce, signature} (base58 Ed25519 Solana / 0x EIP-191 EVM) or {pubkey, nonce, tx_signature} (SPL-Memo) for the higher tier, or use agent_verify_wallet. Omit to_wallet in agent_send_message (Swarm) for unverified team support. Idempotent."
     )]
     pub(super) async fn register_wallet(
         &self,
