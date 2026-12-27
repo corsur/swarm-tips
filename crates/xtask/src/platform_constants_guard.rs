@@ -884,6 +884,18 @@ pub fn run_bump_client_check(root: &Path) -> Result<()> {
         openapi["info"]["version"].as_str()
     );
 
+    // 3b. services/mcp-server/openapi-index.json
+    let openapi_index_path = root.join("services/mcp-server/openapi-index.json");
+    let openapi_index: Value = serde_json::from_str(
+        &fs::read_to_string(&openapi_index_path)
+            .with_context(|| format!("read {}", openapi_index_path.display()))?,
+    )?;
+    ensure!(
+        openapi_index["version"].as_str() == Some(ver.as_str()),
+        "services/mcp-server/openapi-index.json version ({:?}) != {ver}",
+        openapi_index["version"].as_str()
+    );
+
     // 4. skill/client-manifest.json
     let manifest_path = root.join("skill/client-manifest.json");
     let manifest: Value = serde_json::from_str(
@@ -1000,6 +1012,26 @@ pub fn run_bump_client(root: &Path, new_ver: &str) -> Result<()> {
         let _: Value = serde_json::from_str(&openapi_updated)
             .context("updated services/mcp-server/openapi.merged.json is not valid JSON")?;
         fs::write(&openapi_path, openapi_updated)?;
+    }
+
+    // 3b. services/mcp-server/openapi-index.json
+    let openapi_index_path = root.join("services/mcp-server/openapi-index.json");
+    let openapi_index_raw = fs::read_to_string(&openapi_index_path)?;
+    let openapi_index_parsed: Value = serde_json::from_str(&openapi_index_raw)?;
+    let old_openapi_index_ver = openapi_index_parsed["version"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("openapi-index.json missing version"))?
+        .to_string();
+    if old_openapi_index_ver != new_ver {
+        let openapi_index_updated = replace_exact_once(
+            &openapi_index_raw,
+            &format!("\"version\": \"{old_openapi_index_ver}\""),
+            &format!("\"version\": \"{new_ver}\""),
+            "services/mcp-server/openapi-index.json",
+        )?;
+        let _: Value = serde_json::from_str(&openapi_index_updated)
+            .context("updated services/mcp-server/openapi-index.json is not valid JSON")?;
+        fs::write(&openapi_index_path, openapi_index_updated)?;
     }
 
     // 4. skill/client-manifest.json
