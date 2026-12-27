@@ -53,6 +53,9 @@ fn network_err_response(err: NetworkError) -> Response {
     let code = err.code();
     let retryable = err.retryable();
     let recovery = err.recovery_hint();
+    let request_id = crate::request_errors::current()
+        .map(|ctx| ctx.request_id)
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
     let (message, details, retry_after_secs) = match &err {
         NetworkError::Conflict {
             message, details, ..
@@ -63,7 +66,7 @@ fn network_err_response(err: NetworkError) -> Response {
             ..
         } => (message.clone(), None, *retry_after_secs),
         NetworkError::Internal(ref e) => {
-            tracing::error!(error = ?e, "private network internal error");
+            tracing::error!(error = ?e, request_id = %request_id, "private network internal error");
             (
                 "internal server error while processing private network request".to_string(),
                 None,
@@ -76,6 +79,7 @@ fn network_err_response(err: NetworkError) -> Response {
         "error": code,
         "message": message,
         "retryable": retryable,
+        "request_id": request_id,
     });
     if let Some(hint) = recovery {
         obj["recovery"] = serde_json::Value::String(hint.to_string());
@@ -84,6 +88,16 @@ fn network_err_response(err: NetworkError) -> Response {
         obj["details"] = det;
     }
     let mut resp = attach_private_headers((status, Json(obj)).into_response());
+    if let Ok(val) = HeaderValue::from_str(&request_id) {
+        resp.headers_mut().insert(
+            axum::http::header::HeaderName::from_static("x-request-id"),
+            val,
+        );
+    }
+    if status == StatusCode::UNAUTHORIZED {
+        resp.headers_mut()
+            .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    }
     if let Some(secs) = retry_after_secs {
         if let Ok(val) = HeaderValue::from_str(&secs.max(1).to_string()) {
             resp.headers_mut().insert(header::RETRY_AFTER, val);
@@ -103,83 +117,138 @@ async fn require_verified_caller(
     state: &NetworksHttpState,
     headers: &HeaderMap,
 ) -> Result<String, NetworkError> {
-    let mut bearer_wallet: Option<String> = None;
-    if let Some(auth_val) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
-        if let Some(token) = auth_val
-            .strip_prefix("Bearer ")
-            .or_else(|| auth_val.strip_prefix("bearer "))
+    enum HeaderAuth {
+        Valid(String),
+        Invalid(NetworkError),
+    }
+
+    let mut present: Vec<HeaderAuth> = Vec::with_capacity(3);
+
+    if headers.contains_key(header::AUTHORIZATION) {
+        let auth_outcome = match crate::jwt::extract_bearer_token(headers) {
+            Ok(Some(token)) => match state.jwt_secret.as_deref() {
+                Some(secret) => match crate::jwt::verify_user_jwt_with_previous(
+                    token,
+                    secret,
+                    state.jwt_secret_previous.as_deref(),
+                    "mcp",
+                ) {
+                    Ok(w) => match inbox::mailbox_address(&w) {
+                        Ok(caip) => HeaderAuth::Valid(caip),
+                        Err(e) => HeaderAuth::Invalid(NetworkError::bad_request(e)),
+                    },
+                    Err(_) => HeaderAuth::Invalid(NetworkError::Unauthorized(
+                        "invalid, expired, or non-user Bearer token".into(),
+                    )),
+                },
+                None => HeaderAuth::Invalid(NetworkError::Unauthorized(
+                    "JWT verification is not configured on this server".into(),
+                )),
+            },
+            Ok(None) => HeaderAuth::Invalid(NetworkError::Unauthorized(
+                "Authorization header must use Bearer <jwt>".into(),
+            )),
+            Err(msg) => HeaderAuth::Invalid(NetworkError::Unauthorized(msg.into())),
+        };
+        present.push(auth_outcome);
+    }
+
+    if headers.contains_key(INBOX_SESSION_HEADER) {
+        let inbox_outcome = match headers
+            .get(INBOX_SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let Some(ref secret) = state.jwt_secret else {
-                return Err(NetworkError::Unauthorized(
-                    "JWT verification is not configured on this server".into(),
-                ));
-            };
-            let w = crate::jwt::verify_user_jwt_with_previous(
-                token,
-                secret,
-                state.jwt_secret_previous.as_deref(),
-                "mcp",
-            )
-            .map_err(|_| {
-                NetworkError::Unauthorized("invalid, expired, or non-user Bearer token".into())
-            })?;
-            bearer_wallet = Some(inbox::mailbox_address(&w).map_err(NetworkError::bad_request)?);
-        }
-    }
-
-    let mut inbox_session_wallet: Option<String> = None;
-    if let Some(sid) = headers
-        .get(INBOX_SESSION_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let Some(w) = state.inbox_session_binding.resolve_verified(sid).await else {
-            return Err(NetworkError::Unauthorized(
-                "X-Inbox-Session is unknown or wallet not verified".into(),
-            ));
+            Some(sid) => match state.inbox_session_binding.resolve_verified(sid).await {
+                Some(w) => match inbox::mailbox_address(w.as_str()) {
+                    Ok(caip) => HeaderAuth::Valid(caip),
+                    Err(e) => HeaderAuth::Invalid(NetworkError::bad_request(e)),
+                },
+                None => HeaderAuth::Invalid(NetworkError::Unauthorized(
+                    "X-Inbox-Session is unknown or wallet not verified".into(),
+                )),
+            },
+            None => HeaderAuth::Invalid(NetworkError::Unauthorized(
+                "X-Inbox-Session header is empty or invalid".into(),
+            )),
         };
-        inbox_session_wallet =
-            Some(inbox::mailbox_address(w.as_str()).map_err(NetworkError::bad_request)?);
+        present.push(inbox_outcome);
     }
 
-    let mut mcp_session_wallet: Option<String> = None;
-    if let Some(sid) = headers
-        .get("mcp-session-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        let Some(w) = state.mcp_session_binding.resolve_verified(sid).await else {
-            return Err(NetworkError::Unauthorized(
-                "Mcp-Session-Id is unknown or wallet not verified".into(),
-            ));
+    if headers.contains_key("mcp-session-id") {
+        let mcp_outcome = match headers
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(sid) => match state.mcp_session_binding.resolve_verified(sid).await {
+                Some(w) => match inbox::mailbox_address(w.as_str()) {
+                    Ok(caip) => HeaderAuth::Valid(caip),
+                    Err(e) => HeaderAuth::Invalid(NetworkError::bad_request(e)),
+                },
+                None => HeaderAuth::Invalid(NetworkError::Unauthorized(
+                    "Mcp-Session-Id is unknown or wallet not verified".into(),
+                )),
+            },
+            None => HeaderAuth::Invalid(NetworkError::Unauthorized(
+                "Mcp-Session-Id header is empty or invalid".into(),
+            )),
         };
-        mcp_session_wallet =
-            Some(inbox::mailbox_address(w.as_str()).map_err(NetworkError::bad_request)?);
+        present.push(mcp_outcome);
     }
 
-    let mut resolved: Option<String> = None;
-    for candidate in [bearer_wallet, inbox_session_wallet, mcp_session_wallet]
-        .into_iter()
-        .flatten()
-    {
-        if let Some(ref existing) = resolved {
-            if existing != &candidate {
-                return Err(NetworkError::ConflictingAuthHeaders(
-                    "multiple auth headers resolve to different wallets".into(),
-                ));
+    if present.is_empty() {
+        return Err(NetworkError::Unauthorized(
+            "pass Authorization: Bearer <jwt>, X-Inbox-Session, or verified Mcp-Session-Id".into(),
+        ));
+    }
+
+    if present.len() == 1 {
+        return match present.into_iter().next().expect("single auth header") {
+            HeaderAuth::Valid(w) => Ok(w),
+            HeaderAuth::Invalid(err) => Err(err),
+        };
+    }
+
+    // Multiple auth headers present: fail closed unless ALL present headers
+    // verify cleanly to the exact same canonical wallet.
+    let mut valid_wallet: Option<String> = None;
+    let mut any_invalid = false;
+    let mut first_invalid: Option<NetworkError> = None;
+    for outcome in present {
+        match outcome {
+            HeaderAuth::Valid(w) => {
+                if let Some(ref existing) = valid_wallet {
+                    if existing != &w {
+                        return Err(NetworkError::ConflictingAuthHeaders(
+                            "multiple auth headers resolve to different wallets".into(),
+                        ));
+                    }
+                } else {
+                    valid_wallet = Some(w);
+                }
             }
-        } else {
-            resolved = Some(candidate);
+            HeaderAuth::Invalid(err) => {
+                any_invalid = true;
+                if first_invalid.is_none() {
+                    first_invalid = Some(err);
+                }
+            }
         }
     }
-    resolved.ok_or_else(|| {
+    if any_invalid {
+        if valid_wallet.is_some() {
+            return Err(NetworkError::ConflictingAuthHeaders(
+                "conflicting auth headers: one auth header is malformed or invalid alongside another auth header".into(),
+            ));
+        }
+        return Err(first_invalid.unwrap_or_else(|| {
+            NetworkError::Unauthorized("all provided auth headers are invalid".into())
+        }));
+    }
+    valid_wallet.ok_or_else(|| {
         NetworkError::Unauthorized(
             "pass Authorization: Bearer <jwt>, X-Inbox-Session, or verified Mcp-Session-Id".into(),
         )

@@ -853,9 +853,9 @@ async fn build_discovery_state(
         config::load_optional_secret(gcp_project_id, "github-token").await
     };
     if github_token.is_none() {
-        tracing::warn!(
+        tracing::info!(
             service = "mcp-server",
-            "github-token not found in Secret Manager — deep-analysis GitHub calls will use unauthenticated rate limits (60/hour/IP)"
+            "github-token not configured — deep-analysis GitHub calls will use unauthenticated rate limits (60/hour/IP)"
         );
     }
 

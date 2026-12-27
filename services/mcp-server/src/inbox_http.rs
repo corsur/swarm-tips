@@ -844,27 +844,7 @@ fn has_both_auth_headers(headers: &axum::http::HeaderMap) -> bool {
 fn bearer_token_from_headers(
     headers: &axum::http::HeaderMap,
 ) -> Result<Option<&str>, &'static str> {
-    let Some(header_val) = headers.get(axum::http::header::AUTHORIZATION) else {
-        return Ok(None);
-    };
-    let raw = header_val
-        .to_str()
-        .map_err(|_| "invalid Authorization header")?
-        .trim();
-    if raw.is_empty() {
-        return Err("empty Authorization header");
-    }
-    let Some((scheme, token)) = raw.split_once(' ') else {
-        return Err("Authorization header must use Bearer <jwt>");
-    };
-    if !scheme.eq_ignore_ascii_case("bearer") {
-        return Err("Authorization header must use Bearer <jwt>");
-    }
-    let token = token.trim();
-    if token.is_empty() {
-        return Err("Bearer token must not be empty");
-    }
-    Ok(Some(token))
+    crate::jwt::extract_bearer_token(headers)
 }
 
 /// Extract the real client IP behind GCP External HTTPS Load Balancing
@@ -4013,5 +3993,40 @@ mod bearer_and_mute_router_tests {
             StatusCode::UNAUTHORIZED,
             "valid internal key must pass auth gate"
         );
+    }
+
+    #[test]
+    fn rfc7235_case_insensitive_bearer_and_fail_closed_malformed_auth() {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("BEARER tok.abc.def"),
+        );
+        assert_eq!(bearer_token_from_headers(&h), Ok(Some("tok.abc.def")));
+
+        let mut h_tab = axum::http::HeaderMap::new();
+        h_tab.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("bEaReR\ttok.tab"),
+        );
+        assert_eq!(bearer_token_from_headers(&h_tab), Ok(Some("tok.tab")));
+
+        let mut h_bad = axum::http::HeaderMap::new();
+        h_bad.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Basic dXNlcjpwYXNz"),
+        );
+        assert!(bearer_token_from_headers(&h_bad).is_err());
+
+        let mut h_dup = axum::http::HeaderMap::new();
+        h_dup.append(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer tok1"),
+        );
+        h_dup.append(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer tok2"),
+        );
+        assert!(bearer_token_from_headers(&h_dup).is_err());
     }
 }

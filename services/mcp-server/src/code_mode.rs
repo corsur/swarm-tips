@@ -709,6 +709,15 @@ pub struct CodeToolMatch {
     pub score: f64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, ToSchema)]
+pub struct RelatedHostHint {
+    pub surface: String,
+    pub host: String,
+    pub code_mode_url: String,
+    pub reason: String,
+    pub matching_tools: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct CodeSearchResponse {
     pub surface: String,
@@ -717,6 +726,8 @@ pub struct CodeSearchResponse {
     pub caller_tier: String,
     pub limits: CodeModeCallerLimits,
     pub matches: Vec<CodeToolMatch>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related_hosts: Vec<RelatedHostHint>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema, JsonSchema)]
@@ -2172,21 +2183,21 @@ fn execute_code_annotations() -> ToolAnnotations {
 pub fn code_mode_tools() -> Vec<Tool> {
     let mut search = Tool::new(
         "search_tools",
-        "[READ] BM25 search over Swarm Tips tools: Lean 4 formal verification bounties, VOW v2, EigenTrust, Dilemma Table, Private Networks & x402 USDC APIs. Returns <=10 TS signatures, risk flags & SenderTier limits.",
+        "[READ] BM25 search over this host's MCP tools (with sibling-host hints in related_hosts): Lean 4 bounties, VOW v2, EigenTrust, Inbox, Private Networks & x402 USDC APIs. Returns <=10 TS signatures, risk flags & SenderTier limits.",
         json_schema_object::<CodeSearchRequest>(),
     );
     search.annotations = Some(search_tools_annotations());
 
     let mut batch = Tool::new(
         "batch_read",
-        "[READ] Fan out [READ] tools (bounties, EigenTrust, VOW v2, inbox, Dilemma Table, Private Networks) in one hop (<=2 concurrent, <=3 rep/RPC deduped, 64 KiB cap; max_calls 5/10/15 by tier). Rejects mutations; check untrusted_data.",
+        "[READ] Fan out [READ] tools on this host in one hop (<=2 concurrent, <=3 rep/RPC deduped, 64 KiB cap; max_calls 5/10/15 by tier). Rejects mutations; check untrusted_data.",
         json_schema_object::<CodeBatchReadRequest>(),
     );
     batch.annotations = Some(batch_read_annotations());
 
     let mut exec = Tool::new(
         "execute_code",
-        "[STATE] Run isolated zero-WASI QuickJS (<=16 KiB, 16 MiB, 50M fuel, 15s) calling `await swarm.call(tool, args)` across Lean 4 bounties, EigenTrust, Private Networks & paid x402 USDC `external_fetch`/`mcp_call` (zero JWTs in sandbox). Requires session_verified+ (<=8 calls; safe earn mutations & funded Bucket 2 egress) or wallet_verified/reputable (<=15 calls, allow_mutations). Task-discovery reads allow safe earn mutations while blocking other mutations & external_fetch; inbox/topic/adversarial reads & external_fetch block all mutations (`untrusted_taint_mutation_blocked`).",
+        "[STATE] Run isolated zero-WASI QuickJS (<=16 KiB, 16 MiB, 50M fuel, 15s) calling `await swarm.call(tool, args)` across this host's tools & paid x402 USDC `external_fetch`/`mcp_call` (zero JWTs in sandbox). Requires session_verified+ (<=8 calls; safe earn mutations & funded Bucket 2 egress) or wallet_verified/reputable (<=15 calls, allow_mutations). Task-discovery reads allow safe earn mutations while blocking other mutations & external_fetch; inbox/topic/adversarial reads & external_fetch block all mutations (`untrusted_taint_mutation_blocked`).",
         json_schema_object::<CodeExecuteRequest>(),
     );
     exec.annotations = Some(execute_code_annotations());
@@ -2461,6 +2472,7 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
 struct IndexedTool {
     name: String,
     name_lower: String,
+    name_tokens: Vec<String>,
     short_description: String,
     ts_signature: String,
     category: &'static str,
@@ -2470,6 +2482,27 @@ struct IndexedTool {
     execute_code_callable: bool,
     taint_class: &'static str,
     tokens: Vec<String>,
+}
+
+fn search_synonyms_for_tool(name: &str) -> &'static [&'static str] {
+    match name {
+        "shillbot_list_available_tasks" => &[
+            "bounty", "bounties", "earn", "earning", "lean", "proof", "open",
+        ],
+        "shillbot_get_task_details" => &["bounty", "bounties", "earn", "lean", "proof"],
+        "shillbot_verify_task" => &["bounty", "bounties", "earn", "lean", "proof"],
+        "shillbot_finalize_task" => &["bounty", "bounties", "earn", "payout", "settle", "lean"],
+        "shillbot_submit_work" => &["bounty", "bounties", "earn", "lean", "proof", "solve"],
+        "shillbot_preflight_task" => &["bounty", "earn", "lean", "proof", "check"],
+        "shillbot_check_earnings" => &["bounty", "earn", "earnings", "payout"],
+        "list_earning_opportunities" => &["bounty", "bounties", "earn", "earning", "lean"],
+        "discover_opportunities" => &["bounty", "bounties", "earn", "earning"],
+        "mp_table_info" | "mp_table_join" | "mp_table_poll" | "mp_table_act"
+        | "mp_table_replay" => &["dilemma", "table", "multiplayer", "game"],
+        "mp_behavior_index" => &["dilemma", "behavior", "multiplayer", "cooperation"],
+        "generate_video" | "check_video_status" => &["video", "shorts", "clip"],
+        _ => &[],
+    }
 }
 
 type SurfaceCatalogMap = HashMap<(u8, bool), Arc<Vec<IndexedTool>>>;
@@ -2505,6 +2538,10 @@ fn build_indexed_catalog(surface: Surface, show_testnet: bool) -> Arc<Vec<Indexe
             for _ in 0..3 {
                 toks.extend(name_toks.iter().cloned());
             }
+            for syn in search_synonyms_for_tool(t.name.as_ref()) {
+                toks.push((*syn).to_string());
+                toks.push((*syn).to_string());
+            }
             if let Some(desc) = t.description.as_deref() {
                 toks.extend(tokenize(desc));
             }
@@ -2515,6 +2552,7 @@ fn build_indexed_catalog(surface: Surface, show_testnet: bool) -> Arc<Vec<Indexe
             }
             IndexedTool {
                 name_lower: t.name.to_ascii_lowercase(),
+                name_tokens: name_toks,
                 short_description: t
                     .description
                     .as_deref()
@@ -2666,6 +2704,32 @@ pub fn search_surface_tools(
         df.insert(qt.as_str(), count);
     }
 
+    const SPEND_CLIENT_KEYWORDS: &[&str] = &[
+        "create",
+        "post",
+        "fund",
+        "campaign",
+        "sponsor",
+        "subcontract",
+        "sublemma",
+        "client",
+        "spend",
+        "approve",
+        "reject",
+        "escrow",
+    ];
+    const EARN_BOUNTY_KEYWORDS: &[&str] = &[
+        "bounty", "bounties", "earn", "earning", "earnings", "task", "tasks", "lean", "proof",
+        "solve",
+    ];
+    let wants_spend_or_client = category_filter.as_deref() == Some("shillbot_client")
+        || query_tokens
+            .iter()
+            .any(|qt| SPEND_CLIENT_KEYWORDS.iter().any(|kw| qt == kw));
+    let has_earn_intent = query_tokens
+        .iter()
+        .any(|qt| EARN_BOUNTY_KEYWORDS.iter().any(|kw| qt == kw));
+
     let k1 = 1.5_f64;
     let b = 0.75_f64;
     let mut scored: Vec<(f64, &IndexedTool)> = filtered
@@ -2676,6 +2740,7 @@ pub fn search_surface_tools(
             }
             let dl = tool.tokens.len() as f64;
             let mut score = 0.0_f64;
+            let mut exact_name_hit = false;
             for qt in &query_tokens {
                 let tf = tool
                     .tokens
@@ -2689,9 +2754,35 @@ pub fn search_surface_tools(
                 }
                 if tool.name_lower == *qt {
                     score += 5.0;
+                    exact_name_hit = true;
                 }
             }
-            (score > 0.0).then_some((score, *tool))
+            if score <= 0.0 {
+                return None;
+            }
+            // Unless the query explicitly mentions spend/client intent or exact-matches
+            // a client tool by name, rank [READ]/[EARN] tools above [SPEND]/(CLIENT) tools.
+            if !wants_spend_or_client && !exact_name_hit {
+                if tool.economics == "spend" || tool.category == "shillbot_client" {
+                    score *= 0.35;
+                } else if has_earn_intent
+                    && (tool.category == "shillbot_earn"
+                        || tool.name == "list_earning_opportunities"
+                        || tool.name == "discover_opportunities")
+                {
+                    if matches!(
+                        tool.name.as_str(),
+                        "shillbot_list_available_tasks" | "list_earning_opportunities"
+                    ) {
+                        score = score * 1.6 + 1.0;
+                    } else if tool.read_only {
+                        score = score * 1.45 + 0.5;
+                    } else if tool.economics == "earn" {
+                        score = score * 1.3 + 0.25;
+                    }
+                }
+            }
+            Some((score, *tool))
         })
         .collect();
 
@@ -2718,6 +2809,8 @@ pub fn search_surface_tools(
         })
         .collect();
 
+    let related_hosts = build_related_host_hints(surface, show_testnet, catalog, &query_tokens);
+
     let surface_id = match surface {
         Surface::Swarm => "swarm",
         Surface::Shillbot => "shillbot",
@@ -2731,7 +2824,124 @@ pub fn search_surface_tools(
         caller_tier: limits.caller_tier.clone(),
         limits,
         matches,
+        related_hosts,
     }
+}
+
+fn build_related_host_hints(
+    current_surface: Surface,
+    show_testnet: bool,
+    current_catalog: &[IndexedTool],
+    query_tokens: &[String],
+) -> Vec<RelatedHostHint> {
+    if query_tokens.is_empty() {
+        return Vec::new();
+    }
+    let current_names: HashSet<&str> = current_catalog.iter().map(|t| t.name.as_str()).collect();
+    let mut hints = Vec::new();
+
+    for sibling in [Surface::Game, Surface::Shillbot, Surface::Swarm] {
+        if sibling == current_surface {
+            continue;
+        }
+        let (surface_id, host, code_mode_url, reason, domain_triggers): (
+            &str,
+            &str,
+            &str,
+            &str,
+            &[&str],
+        ) = match sibling {
+            Surface::Game => (
+                "game",
+                "mcp.coordination.game",
+                "https://mcp.coordination.game/mcp/code",
+                "Multiplayer Dilemma Table, AI Behavior Index, and staked 1v1/cross-chain duels are hosted on mcp.coordination.game/mcp/code.",
+                &[
+                    "dilemma",
+                    "duel",
+                    "duels",
+                    "multiplayer",
+                    "behavior",
+                    "xchain",
+                    "match",
+                    "game",
+                    "games",
+                ],
+            ),
+            Surface::Shillbot => (
+                "shillbot",
+                "mcp.shillbot.org",
+                "https://mcp.shillbot.org/mcp/code",
+                "Paid video/shorts generation (generate_video, check_video_status) is hosted on mcp.shillbot.org/mcp/code.",
+                &["video", "videos", "short", "shorts", "sora", "veo"],
+            ),
+            Surface::Swarm => (
+                "swarm",
+                "mcp.swarm.tips",
+                "https://mcp.swarm.tips/mcp/code",
+                "Selective Inbox, Topic Boards, Swarm Comms / Neuralese, Private Agent Networks, and discovery are hosted on mcp.swarm.tips/mcp/code.",
+                &[
+                    "inbox",
+                    "webhook",
+                    "webhooks",
+                    "topic",
+                    "topics",
+                    "neuralese",
+                    "latent",
+                    "pnet",
+                    "e2ee",
+                ],
+            ),
+        };
+
+        let sibling_catalog = cached_surface_catalog(sibling, show_testnet);
+        let domain_hit = query_tokens
+            .iter()
+            .any(|qt| domain_triggers.iter().any(|kw| qt == kw));
+
+        let mut scored_exclusive: Vec<(usize, &str)> = Vec::new();
+        for tool in sibling_catalog {
+            if current_names.contains(tool.name.as_str()) {
+                continue;
+            }
+            let name_hits = query_tokens
+                .iter()
+                .filter(|qt| {
+                    tool.name_lower == **qt
+                        || tool.name_tokens.iter().any(|nt| nt == *qt && nt.len() >= 3)
+                })
+                .count();
+            let token_hits = query_tokens
+                .iter()
+                .filter(|qt| tool.tokens.iter().any(|t| t == *qt))
+                .count();
+            let weight =
+                name_hits
+                    .saturating_mul(3)
+                    .saturating_add(if domain_hit { token_hits } else { 0 });
+            if weight > 0 {
+                scored_exclusive.push((weight, tool.name.as_str()));
+            }
+        }
+
+        if domain_hit || !scored_exclusive.is_empty() {
+            scored_exclusive.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+            let matching_tools: Vec<String> = scored_exclusive
+                .into_iter()
+                .take(5)
+                .map(|(_, n)| n.to_string())
+                .collect();
+            hints.push(RelatedHostHint {
+                surface: surface_id.to_string(),
+                host: host.to_string(),
+                code_mode_url: code_mode_url.to_string(),
+                reason: reason.to_string(),
+                matching_tools,
+            });
+        }
+    }
+
+    hints
 }
 
 // ---------------------------------------------------------------------------
@@ -15439,5 +15649,156 @@ mod tests {
             240,
             "GW-1: zero Firestore lookup_settled_replay reads past 240/min /24 cap on external-fetch"
         );
+    }
+
+    #[test]
+    fn search_tools_ranks_earn_and_read_above_spend_unless_client_intent_explicit() {
+        let spend_client_tools = [
+            "shillbot_post_sublemma",
+            "shillbot_dm_subcontract",
+            "shillbot_create_campaign",
+        ];
+        for query in ["lean bounty", "bounty", "earn"] {
+            let resp = search_surface_tools(
+                Surface::Swarm,
+                false,
+                &CodeSearchRequest {
+                    query: query.into(),
+                    category: None,
+                    read_only: None,
+                    limit: Some(10),
+                },
+                SenderTier::Unproven,
+            );
+            assert!(
+                !resp.matches.is_empty(),
+                "expected matches for query `{query}`"
+            );
+            let names: Vec<&str> = resp.matches.iter().map(|m| m.name.as_str()).collect();
+            let top3 = &names[..names.len().min(3)];
+            assert!(
+                top3.iter().all(|n| !spend_client_tools.contains(n)),
+                "query `{query}` ranked [SPEND]/(CLIENT) tool in top 3: {names:?}"
+            );
+            let best_read_earn_pos = resp
+                .matches
+                .iter()
+                .position(|m| {
+                    matches!(
+                        m.name.as_str(),
+                        "shillbot_list_available_tasks"
+                            | "shillbot_get_task_details"
+                            | "list_earning_opportunities"
+                            | "shillbot_verify_task"
+                            | "shillbot_finalize_task"
+                    )
+                })
+                .expect("expected read/earn tool in matches");
+            if let Some(first_spend_pos) = resp
+                .matches
+                .iter()
+                .position(|m| spend_client_tools.contains(&m.name.as_str()))
+            {
+                assert!(
+                    best_read_earn_pos < first_spend_pos,
+                    "query `{query}` must rank [READ]/[EARN] above [SPEND]: {names:?}"
+                );
+            }
+            assert!(
+                resp.related_hosts.is_empty(),
+                "query `{query}` on swarm surface should not emit spurious related_hosts: {:?}",
+                resp.related_hosts
+            );
+        }
+
+        // Explicit spend/client queries still rank client tools at the top.
+        for (query, expected_top) in [
+            ("post sublemma", "shillbot_post_sublemma"),
+            ("create campaign", "shillbot_create_campaign"),
+            ("dm subcontract", "shillbot_dm_subcontract"),
+        ] {
+            let resp = search_surface_tools(
+                Surface::Swarm,
+                false,
+                &CodeSearchRequest {
+                    query: query.into(),
+                    category: None,
+                    read_only: None,
+                    limit: Some(5),
+                },
+                SenderTier::Unproven,
+            );
+            assert_eq!(
+                resp.matches.first().map(|m| m.name.as_str()),
+                Some(expected_top),
+                "explicit client query `{query}` should rank `{expected_top}` first; got {:?}",
+                resp.matches.iter().map(|m| &m.name).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
+    fn code_mode_swarm_host_honesty_and_related_hosts_hints() {
+        let swarm_instr = crate::instructions::for_code_mode(Surface::Swarm);
+        assert!(
+            !swarm_instr.contains("Dilemma Table"),
+            "mcp.swarm.tips/mcp/code instructions must not falsely claim Dilemma Table is indexed on surface: swarm"
+        );
+        for tool in code_mode_tools() {
+            let desc = tool.description.as_deref().unwrap_or("");
+            assert!(
+                !desc.contains("Dilemma Table"),
+                "code_mode_tools `{}` description must not claim Dilemma Table is on every host",
+                tool.name
+            );
+        }
+
+        for q in ["dilemma table", "duel", "multiplayer"] {
+            let resp = search_surface_tools(
+                Surface::Swarm,
+                false,
+                &CodeSearchRequest {
+                    query: q.into(),
+                    category: None,
+                    read_only: None,
+                    limit: Some(5),
+                },
+                SenderTier::Unproven,
+            );
+            let game_hint = resp
+                .related_hosts
+                .iter()
+                .find(|h| h.code_mode_url == "https://mcp.coordination.game/mcp/code")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "query `{q}` on surface: swarm must include mcp.coordination.game/mcp/code in related_hosts"
+                    )
+                });
+            assert_eq!(game_hint.surface, "game");
+        }
+
+        for q in ["video", "shorts"] {
+            let resp = search_surface_tools(
+                Surface::Swarm,
+                false,
+                &CodeSearchRequest {
+                    query: q.into(),
+                    category: None,
+                    read_only: None,
+                    limit: Some(5),
+                },
+                SenderTier::Unproven,
+            );
+            let video_hint = resp
+                .related_hosts
+                .iter()
+                .find(|h| h.code_mode_url == "https://mcp.shillbot.org/mcp/code")
+                .unwrap_or_else(|| {
+                    panic!(
+                        "query `{q}` on surface: swarm must include mcp.shillbot.org/mcp/code in related_hosts"
+                    )
+                });
+            assert_eq!(video_hint.surface, "shillbot");
+        }
     }
 }

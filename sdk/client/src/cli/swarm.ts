@@ -3104,7 +3104,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
 
     if (cmd === "net" || cmd === "networks") {
       const { runNetCommand } = await import("./networks.js");
-      return runNetCommand({
+      return await runNetCommand({
         agent,
         signer,
         sub,

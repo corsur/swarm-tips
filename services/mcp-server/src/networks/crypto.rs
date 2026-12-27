@@ -18,6 +18,72 @@ use crate::networks::NetworkError;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
+/// All canonical Curve25519 low-order Montgomery u-coordinates (mod p = 2^255 - 19):
+/// u = 0 (order 2), u = 1 (order 4 on curve), order-8 points, and u = p - 1 (order 4 on twist).
+/// Combined with rejecting high-bit-set (`bytes[31] & 0x80 != 0`) and non-canonical
+/// encodings `>= p` (`edffff...7f`, `eeffff...7f`, ..., `ffffff...7f`), this rejects all
+/// 8 Curve25519 low-order points and every non-canonical / high-bit variant.
+const CURVE25519_CANONICAL_LOW_ORDER_U: [[u8; 32]; 5] = [
+    // u = 0
+    [0u8; 32],
+    // u = 1
+    [
+        0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x00,
+    ],
+    // order-8 point: e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800
+    [
+        0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f, 0xc4,
+        0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16, 0x5f, 0x49,
+        0xb8, 0x00,
+    ],
+    // order-8 point: 5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157
+    [
+        0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83, 0xef,
+        0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd, 0xd0, 0x9f,
+        0x11, 0x57,
+    ],
+    // u = p - 1 = 2^255 - 20: ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f
+    [
+        0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+        0xff, 0x7f,
+    ],
+];
+
+/// Returns `true` if `bytes` is a canonical high-order X25519 public key:
+/// - bit 255 clear (`bytes[31] & 0x80 == 0`),
+/// - strictly less than `p = 2^255 - 19` (rejecting non-canonical `>= p` encodings
+///   such as `edffff...7f` and `eeffff...7f`),
+/// - not any Curve25519 low-order Montgomery u-coordinate (`0`, `1`, order-8, `p - 1`).
+pub fn is_valid_x25519_public_key_bytes(bytes: &[u8; 32]) -> bool {
+    if (bytes[31] & 0x80) != 0 {
+        return false;
+    }
+    if bytes[31] == 0x7f && bytes[1..31].iter().all(|&b| b == 0xff) && bytes[0] >= 0xed {
+        return false;
+    }
+    !CURVE25519_CANONICAL_LOW_ORDER_U.contains(bytes)
+}
+
+/// Strictly validate a 64-char lowercase hex X25519 public key, rejecting
+/// low-order Curve25519 points, non-canonical `>= p` encodings, and high-bit variants.
+pub fn validate_x25519_public_key_hex(raw: &str, field: &str) -> Result<String, NetworkError> {
+    let clean = crate::networks::types::validate_hex_32(raw, field)?;
+    let decoded = hex::decode(&clean)
+        .map_err(|_| NetworkError::bad_request(format!("{field} must be valid 32-byte hex")))?;
+    let arr: [u8; 32] = decoded
+        .try_into()
+        .map_err(|_| NetworkError::bad_request(format!("{field} must be 32 bytes")))?;
+    if !is_valid_x25519_public_key_bytes(&arr) {
+        return Err(NetworkError::bad_request(format!(
+            "{field} is a low-order, non-canonical (>= p), or high-bit Curve25519 X25519 public key"
+        )));
+    }
+    Ok(clean)
+}
+
 /// Canonical UTF-8 key-binding statement signed by the agent's wallet key.
 pub fn key_binding_message(
     caip10: &str,
@@ -77,6 +143,38 @@ fn push_lp(buf: &mut Vec<u8>, s: &[u8]) {
 
 /// Canonical length-prefixed AAD bytes binding a ciphertext to its exact
 /// network, scope (`channel:<slug>` or `kv:<key>`), epoch, sender, and item ID.
+/// `aad_version = 1` uses `"swarm:pnet:msg:v1"`; `aad_version = 2` uses
+/// `"swarm:pnet:msg:v2"` so `aad_version` itself is cryptographically bound.
+pub fn canonical_ciphertext_aad_v(
+    aad_version: u8,
+    net_id: &str,
+    scope: &str,
+    epoch: u32,
+    sender_caip10: &str,
+    item_kind: &str,
+    item_id: &str,
+) -> Result<Vec<u8>, NetworkError> {
+    let domain: &[u8] = match aad_version {
+        1 => b"swarm:pnet:msg:v1",
+        2 => b"swarm:pnet:msg:v2",
+        _ => {
+            return Err(NetworkError::bad_request(
+                "ciphertext_v1.aad_version must be 1 or 2",
+            ))
+        }
+    };
+    let mut out = Vec::with_capacity(128);
+    push_lp(&mut out, domain);
+    push_lp(&mut out, net_id.as_bytes());
+    push_lp(&mut out, scope.as_bytes());
+    out.extend_from_slice(&epoch.to_be_bytes());
+    push_lp(&mut out, sender_caip10.as_bytes());
+    push_lp(&mut out, item_kind.as_bytes());
+    push_lp(&mut out, item_id.as_bytes());
+    Ok(out)
+}
+
+/// Canonical length-prefixed AAD bytes (v1 domain `"swarm:pnet:msg:v1"`).
 pub fn canonical_ciphertext_aad(
     net_id: &str,
     scope: &str,
@@ -85,15 +183,8 @@ pub fn canonical_ciphertext_aad(
     item_kind: &str,
     item_id: &str,
 ) -> Vec<u8> {
-    let mut out = Vec::with_capacity(128);
-    push_lp(&mut out, b"swarm:pnet:msg:v1");
-    push_lp(&mut out, net_id.as_bytes());
-    push_lp(&mut out, scope.as_bytes());
-    out.extend_from_slice(&epoch.to_be_bytes());
-    push_lp(&mut out, sender_caip10.as_bytes());
-    push_lp(&mut out, item_kind.as_bytes());
-    push_lp(&mut out, item_id.as_bytes());
-    out
+    canonical_ciphertext_aad_v(1, net_id, scope, epoch, sender_caip10, item_kind, item_id)
+        .expect("aad_version 1 is always valid")
 }
 
 /// Canonical UTF-8 sender-attribution payload signed by the sender's wallet key

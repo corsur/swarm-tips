@@ -41,6 +41,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          fetch-depth: 0
           persist-credentials: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
@@ -58,6 +59,33 @@ jobs:
             echo 'Browser library source imports a Node built-in'
             exit 1
           fi
+      - name: Enforce @swarm-tips/client version bump when non-test sdk/client/ changes
+        if: github.event_name == 'pull_request'
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          if ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+            git fetch --no-tags origin "${BASE_REF}"
+            BASE_SHA="$(git rev-parse FETCH_HEAD)"
+          fi
+          if git diff --quiet "${BASE_SHA}" HEAD -- sdk/client ":(exclude)sdk/client/src/**/*.test.ts" ":(exclude)sdk/client/test/**"; then
+            echo "No non-test changes under sdk/client/; version bump not required."
+            exit 0
+          fi
+          head_version="$(node --input-type=module -e "import pkg from './sdk/client/package.json' with { type: 'json' }; process.stdout.write(pkg.version)")"
+          base_version="$(git show "${BASE_SHA}:sdk/client/package.json" | node --input-type=module -e "import { readFileSync } from 'node:fs'; const pkg = JSON.parse(readFileSync(0, 'utf8')); process.stdout.write(pkg.version)")"
+          if [ "${head_version}" = "${base_version}" ]; then
+            echo "ERROR: non-test files in sdk/client/ changed relative to ${BASE_REF} (${BASE_SHA}) without bumping sdk/client/package.json version (still ${head_version})."
+            echo "Run \`cargo run --locked -p xtask -- bump-client <new_version>\` before merging."
+            exit 1
+          fi
+          if npm view "@swarm-tips/client@${head_version}" version >/dev/null 2>&1; then
+            echo "ERROR: @swarm-tips/client@${head_version} is already published on npm; bump to an unpublished version with \`cargo run --locked -p xtask -- bump-client <new_version>\`."
+            exit 1
+          fi
+          echo "Verified sdk/client/package.json bumped from ${base_version} -> ${head_version} (unpublished on npm)."
       - name: Pack and verify the exact artifact
         run: |
           mkdir -p "$RUNNER_TEMP/swarm-client"

@@ -196,6 +196,15 @@ describe("SwarmNetworksClient", () => {
         };
         return new Response(JSON.stringify(lastEntry), { status: 201 });
       }
+      if (method === "POST" && url.endsWith(`/v1/networks/${netId}/kv/batch-get`)) {
+        const keys: string[] = Array.isArray(body?.keys) ? body.keys : [];
+        const entries = lastKv && keys.includes(lastKv.key) ? [lastKv] : [];
+        const missing = keys.filter((k) => !entries.some((e) => e.key === k));
+        return new Response(
+          JSON.stringify({ net_id: netId, entries, missing, untrusted_data: true }),
+          { status: 200 },
+        );
+      }
       if (method === "PUT" && url.endsWith(`/v1/networks/${netId}/kv`)) {
         const nextVersion =
           typeof body.expected_version === "number" ? body.expected_version + 1 : 1;
@@ -232,13 +241,14 @@ describe("SwarmNetworksClient", () => {
     });
 
     // Owner rotates and publishes epoch 1 (verifying each member's key binding signature locally).
-    const { epochKey32 } = await client.rotateAndPublishEpoch({
+    const { epochKey32, skippedMembers } = await client.rotateAndPublishEpoch({
       netId,
       adminCaip10: owner.caip10,
       nextEpoch: 1,
       signMessage: owner.signMessage,
       memberWallets: [owner.caip10, worker.caip10],
     });
+    expect(skippedMembers).toEqual([]);
 
     // Worker fetches epoch 1, verifies admin manifest signature, and unwraps identical 32-byte key.
     const unwrappedByWorker = await client.fetchAndUnwrapEpochKey({
@@ -283,7 +293,7 @@ describe("SwarmNetworksClient", () => {
       }),
     ).rejects.toThrow(/does not contain a wrapped key/i);
 
-    // Owner posts encrypted entry with BiDi override (sanitized on decrypt!).
+    // Owner posts encrypted entry (defaults to aad_version: 2 with BiDi override sanitized on decrypt).
     const entry = await client.publishEncryptedEntry({
       netId,
       channel: "intel",
@@ -292,18 +302,18 @@ describe("SwarmNetworksClient", () => {
       senderCaip10: owner.caip10,
       plaintext: "Private\u202E proof finding",
       signMessage: owner.signMessage,
-      deliveryKey: "dk-1",
+      deliveryKey: "  dk-1  ",
     });
     expect(entry.body).toBeUndefined();
     expect(entry.ciphertext_v1?.alg).toBe("aes-256-gcm-hkdf-sha256");
-    expect(entry.ciphertext_v1?.aad_version).toBe(1);
+    expect(entry.ciphertext_v1?.aad_version).toBe(2);
 
+    // Peer decrypts WITHOUT knowing sender's hidden deliveryKey! (PN-3)
     const decrypted = await client.decryptEntry({
       entry,
       expectedNetId: netId,
       expectedChannel: "intel",
       epochKey32: unwrappedByWorker,
-      deliveryKey: "dk-1",
       expectedEpoch: 1,
     });
     expect(decrypted).toBe("Private proof finding");
@@ -412,7 +422,28 @@ describe("SwarmNetworksClient", () => {
       }),
     ).rejects.toThrow(/KV key mismatch/i);
 
-    // Unversioned KV uses aad_version: 1; rejected when requireVersionBinding is true.
+    // Default putEncryptedKv without expectedVersion auto-resolves version -> aad_version: 2!
+    const kvAutoV2 = await client.putEncryptedKv({
+      netId,
+      key: "tasks/auto-v2",
+      value: { ok: true },
+      epoch: 1,
+      epochKey32,
+      senderCaip10: owner.caip10,
+      signMessage: owner.signMessage,
+    });
+    expect(kvAutoV2.ciphertext_v1?.aad_version).toBe(2);
+    expect(
+      await client.decryptKvEntry({
+        netId,
+        expectedKey: "tasks/auto-v2",
+        entry: kvAutoV2,
+        epochKey32: unwrappedByWorker,
+        requireVersionBinding: true,
+      }),
+    ).toEqual({ ok: true });
+
+    // Explicit legacy aadVersion: 1 KV is rejected when requireVersionBinding is true.
     const kvUnversioned = await client.putEncryptedKv({
       netId,
       key: "tasks/unversioned",
@@ -421,6 +452,7 @@ describe("SwarmNetworksClient", () => {
       epochKey32,
       senderCaip10: owner.caip10,
       signMessage: owner.signMessage,
+      aadVersion: 1,
     });
     expect(kvUnversioned.ciphertext_v1?.aad_version).toBe(1);
     expect(
@@ -440,6 +472,41 @@ describe("SwarmNetworksClient", () => {
         requireVersionBinding: true,
       }),
     ).rejects.toThrow(/requireVersionBinding/i);
+
+    // PN-3: rotateAndPublishEpoch skips missing/invalid member bindings by default, fails on strictAllMembers: true or 0 valid members.
+    const uninitPeer = makeSolanaIdentity(23);
+    const rotatedWithSkip = await client.rotateAndPublishEpoch({
+      netId,
+      adminCaip10: owner.caip10,
+      nextEpoch: 2,
+      signMessage: owner.signMessage,
+      memberWallets: [owner.caip10, uninitPeer.caip10, worker.caip10],
+    });
+    expect(rotatedWithSkip.skippedMembers).toEqual([uninitPeer.caip10]);
+    expect(Object.keys(rotatedWithSkip.bundle.wrapped_keys).sort()).toEqual(
+      [owner.caip10, worker.caip10].sort(),
+    );
+
+    await expect(
+      client.rotateAndPublishEpoch({
+        netId,
+        adminCaip10: owner.caip10,
+        nextEpoch: 3,
+        signMessage: owner.signMessage,
+        memberWallets: [owner.caip10, uninitPeer.caip10],
+        strictAllMembers: true,
+      }),
+    ).rejects.toThrow();
+
+    await expect(
+      client.rotateAndPublishEpoch({
+        netId,
+        adminCaip10: owner.caip10,
+        nextEpoch: 3,
+        signMessage: owner.signMessage,
+        memberWallets: [uninitPeer.caip10],
+      }),
+    ).rejects.toThrow(/zero valid member key bindings/i);
   });
 
   it("PN-AUD-1 & PN-AUD-11: fails closed on plaintext downgrade and sanitizes post-JSON.parse BiDi/tag/proto smuggling", async () => {
@@ -829,5 +896,40 @@ describe("SwarmNetworksClient", () => {
     expect(badCode).toBe(2);
     expect(err).toContain("--invite-token");
     expect(err).not.toContain("sni_secret");
+
+    // CLI --json MUST emit structured JSON on stdout (not empty stdout + bare stderr) on HTTP 401!
+    out = "";
+    err = "";
+    const unauthCode = await runSwarmCli(["net", "list", "--json"], {
+      stdout: { write: (s) => ((out += s), true) },
+      stderr: { write: (s) => ((err += s), true) },
+      env: {},
+      fetch: async () =>
+        new Response(
+          JSON.stringify({
+            error: "unauthorized",
+            message: "pass Authorization: Bearer <jwt>",
+            retryable: false,
+            recovery: "Authenticate with Authorization: Bearer <jwt>",
+            request_id: "req-401-test",
+          }),
+          {
+            status: 401,
+            headers: {
+              "content-type": "application/json",
+              "www-authenticate": "Bearer",
+              "x-request-id": "req-401-test",
+            },
+          },
+        ),
+    });
+    expect(unauthCode).toBe(1);
+    expect(err).toBe("");
+    const parsedErr = JSON.parse(out);
+    expect(parsedErr.ok).toBe(false);
+    expect(parsedErr.status).toBe(401);
+    expect(parsedErr.errorCode).toBe("unauthorized");
+    expect(parsedErr.retryable).toBe(false);
+    expect(parsedErr.recovery).toContain("Bearer");
   });
 });
