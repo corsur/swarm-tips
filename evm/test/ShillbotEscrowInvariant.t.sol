@@ -29,8 +29,27 @@ contract RevertingEscrowActor {
         );
     }
 
+    function cancelTask(uint64 id) external {
+        esc.cancelTask(id);
+    }
+
     function claimTask(uint64 id) external {
         esc.claimTask(id);
+    }
+
+    function commitWork(uint64 id, bytes32 commitHash) external {
+        esc.commitWork(id, commitHash);
+    }
+
+    function submitCommittedWork(
+        uint64 id,
+        bytes32 contentIdHash,
+        bytes32 artifactHash,
+        bytes32 salt,
+        uint64 score,
+        bytes calldata sig
+    ) external {
+        esc.submitCommittedWork(id, contentIdHash, artifactHash, salt, score, sig);
     }
 
     function submitWork(uint64 id, bytes32 contentIdHash, bytes32 artifactHash) external {
@@ -139,9 +158,11 @@ contract Handler is Test {
         if (esc.paused()) return;
         (uint64 id, ShillbotEscrow.Task memory t, bool ok) = _pick(idxSeed);
         if (!ok || t.state != ShillbotEscrow.TaskState.Open || block.timestamp >= t.deadline) return;
+        if (t.verificationKind == VerifyLib.KIND_DETERMINISTIC_ATTESTED && !t.requiresApproval) return;
 
         address claimant = useHostileWorker ? address(hostileWorker) : worker;
-        if (claimant == t.client || claimant == esc.attesterSigner()) return;
+        if (claimant == t.client || claimant == esc.attesterSigner() || claimant == esc.owner()) return;
+        if (esc.workerActiveClaims(claimant) >= esc.maxConcurrentClaims()) return;
 
         // SE-05: guard/warp past per-worker strike cooldown after an OnChainAction
         // or deterministic score-0 reopen so reopened tasks continue their lifecycle.
@@ -153,6 +174,11 @@ contract Handler is Test {
                 vm.warp(cooldownEnd);
             }
         }
+        uint64 taskCooldown = esc.reopenCooldownUntil(id, claimant);
+        if (taskCooldown > 0 && block.timestamp < taskCooldown) {
+            if (taskCooldown >= t.deadline) return;
+            vm.warp(taskCooldown);
+        }
 
         if (useHostileWorker) {
             hostileWorker.claimTask(id);
@@ -160,6 +186,67 @@ contract Handler is Test {
             vm.prank(worker);
             esc.claimTask(id);
         }
+    }
+
+    function commitAndReveal(uint256 idxSeed, bool useHostileWorker) external {
+        if (esc.paused()) return;
+        (uint64 id, ShillbotEscrow.Task memory t, bool ok) = _pick(idxSeed);
+        if (!ok || t.state != ShillbotEscrow.TaskState.Open || block.timestamp >= t.deadline) return;
+        if (t.verificationKind != VerifyLib.KIND_DETERMINISTIC_ATTESTED || t.requiresApproval) return;
+
+        address claimant = useHostileWorker ? address(hostileWorker) : worker;
+        if (claimant == t.client || claimant == esc.attesterSigner() || claimant == esc.owner()) return;
+
+        uint64 attempt = ++submitAttempt[id];
+        bytes32 contentHash = keccak256(abi.encode("cr-content", id, attempt));
+        bytes32 artifactHash = keccak256(abi.encode("cr-artifact", id, attempt));
+        bytes32 salt = keccak256(abi.encode("cr-salt", id, attempt));
+        bytes32 commitHash =
+            keccak256(abi.encode(block.chainid, address(esc), id, claimant, contentHash, artifactHash, salt));
+
+        if (useHostileWorker) {
+            hostileWorker.commitWork(id, commitHash);
+        } else {
+            vm.prank(worker);
+            esc.commitWork(id, commitHash);
+        }
+
+        vm.roll(vm.getBlockNumber() + 1);
+        bytes32 digest = VerifyLib.attestationDigest(
+            esc.CHAIN_TAG(),
+            bytes32(uint256(uint160(address(esc)))),
+            id,
+            VerifyLib.Descriptor(t.verificationKind, t.statementCommitment, t.policyId, artifactHash),
+            VerifyLib.MAX_SCORE
+        );
+        if (esc.usedAttestations(digest)) return;
+        bytes memory sig = _sign(digest);
+        if (useHostileWorker) {
+            hostileWorker.submitCommittedWork(id, contentHash, artifactHash, salt, VerifyLib.MAX_SCORE, sig);
+        } else {
+            vm.prank(worker);
+            esc.submitCommittedWork(id, contentHash, artifactHash, salt, VerifyLib.MAX_SCORE, sig);
+        }
+    }
+
+    function cancel(uint256 idxSeed) external {
+        (uint64 id, ShillbotEscrow.Task memory t, bool ok) = _pick(idxSeed);
+        if (!ok || t.state != ShillbotEscrow.TaskState.Open) return;
+        if (t.client == address(hostileClient)) {
+            hostileClient.cancelTask(id);
+        } else {
+            vm.prank(t.client);
+            esc.cancelTask(id);
+        }
+    }
+
+    function reclaimExpiredClaim(uint256 idxSeed) external {
+        (uint64 id, ShillbotEscrow.Task memory t, bool ok) = _pick(idxSeed);
+        if (!ok || t.state != ShillbotEscrow.TaskState.Claimed) return;
+        uint64 claimedAt = esc.taskClaimedAt(id);
+        if (claimedAt == 0 || block.timestamp <= uint256(claimedAt) + esc.CLAIM_TIMEOUT_SECS()) return;
+        if (block.timestamp > t.deadline) return;
+        esc.reclaimExpiredClaim(id);
     }
 
     function submit(uint256 idxSeed) external {
@@ -417,6 +504,24 @@ contract ShillbotEscrowInvariantTest is Test {
 
     function invariant_taskCounterMatchesHandler() public view {
         assertEq(esc.nextTaskId(), handler.createdCount(), "every created task is counted exactly once");
+    }
+
+    function invariant_activeClaimsAndClaimedAtAccurate() public view {
+        uint256 workerClaims;
+        uint256 hostileClaims;
+        uint64 n = handler.createdCount();
+        for (uint64 i = 0; i < n; i++) {
+            ShillbotEscrow.Task memory t = esc.getTask(i);
+            if (t.state == ShillbotEscrow.TaskState.Claimed) {
+                assertGt(esc.taskClaimedAt(i), 0, "Claimed task must record taskClaimedAt");
+                if (t.worker == handler.worker()) workerClaims++;
+                if (t.worker == address(handler.hostileWorker())) hostileClaims++;
+            } else {
+                assertEq(esc.taskClaimedAt(i), 0, "non-Claimed task must have zero taskClaimedAt");
+            }
+        }
+        assertEq(esc.workerActiveClaims(handler.worker()), workerClaims, "worker active claims exact");
+        assertEq(esc.workerActiveClaims(address(handler.hostileWorker())), hostileClaims, "hostile active claims exact");
     }
 }
 
