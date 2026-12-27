@@ -3710,6 +3710,9 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
           throw new CliUsageError("Specify either --amount-usdc or --amount-micro-usdc, not both.");
         }
         let amountMicroUsdc: number | undefined = rawAmountMicro;
+        if (rawAmountMicro !== undefined && rawAmountMicro <= 0) {
+          throw new CliUsageError("Invalid --amount-micro-usdc: amount must be > 0");
+        }
         if (rawAmountUsdc !== undefined) {
           const { parseUsdcToMicroUsdc } = await import("../x402/parse.js");
           try {
@@ -3734,6 +3737,12 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
             "Flag --auto-pay requires explicit --max-spend-usdc <amount> (C9 fail-closed default is 0).",
           );
         }
+        const effectivePrepaidCapMicroUsdc =
+          maxX402SpendMicroUsdc !== undefined && amountMicroUsdc !== undefined
+            ? BigInt(amountMicroUsdc) < maxX402SpendMicroUsdc
+              ? BigInt(amountMicroUsdc)
+              : maxX402SpendMicroUsdc
+            : maxX402SpendMicroUsdc;
         const depositReq = {
           ...(usdcChain ? { network: usdcChain } : {}),
           ...(amountMicroUsdc !== undefined ? { amount_micro_usdc: amountMicroUsdc } : {}),
@@ -3764,7 +3773,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
                             ? `${amtUsd}0`
                             : amtUsd;
                         const capUsd = (
-                          Number(maxX402SpendMicroUsdc ?? 0n) / 1_000_000
+                          Number(effectivePrepaidCapMicroUsdc ?? 0n) / 1_000_000
                         ).toFixed(2);
                         const gasLabel = preview.network.startsWith("eip155:")
                           ? "$0 gas EIP-3009"

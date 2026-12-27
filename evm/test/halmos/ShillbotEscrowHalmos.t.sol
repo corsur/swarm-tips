@@ -471,12 +471,16 @@ contract ShillbotEscrowHalmos is Test {
     }
 
     /// @notice Symbolic proof (SE-AUD-1): `cancelTask` refunds 100% of `escrow`
-    ///         to `CLIENT` with exact conservation and prevents double-cancel.
-    function check_cancelTask_conservation(uint128 escrow) public {
+    ///         to `CLIENT` for all non-open-competition tasks (`kind == 0 || requiresApproval`)
+    ///         with exact conservation and prevents double-cancel.
+    function check_cancelTask_conservation(uint128 escrow, uint8 kind, bool requiresApproval) public {
         vm.assume(escrow >= MIN_ESCROW && escrow <= MAX_ESCROW);
+        vm.assume(kind <= 1);
+        vm.assume(kind == 0 || requiresApproval);
 
         vm.prank(CLIENT);
-        uint64 id = esc.createTask{value: escrow}(STATEMENT, POLICY, 1, uint64(block.timestamp + 1 days), false);
+        uint64 id =
+            esc.createTask{value: escrow}(STATEMENT, POLICY, kind, uint64(block.timestamp + 1 days), requiresApproval);
 
         vm.prank(CLIENT);
         esc.cancelTask(id);
@@ -488,6 +492,53 @@ contract ShillbotEscrowHalmos is Test {
         vm.prank(CLIENT);
         (bool okDoubleCancel,) = address(esc).call(abi.encodeCall(ShillbotEscrow.cancelTask, (id)));
         assert(!okDoubleCancel);
+    }
+
+    /// @notice Symbolic proof (GHSA-jhx9-j2m3-757w): on open-competition
+    ///         deterministic tasks (`kind == 1 && !requiresApproval`), `cancelTask`
+    ///         reverts both before and after `commitWork` for ALL symbolic
+    ///         `(escrow, commitHash)` and can never rug-pull an honest worker's
+    ///         block B + 1 `submitCommittedWork` reveal.
+    function check_cancelTask_blockedOnOpenCompetitionDeterministic(uint128 escrow, bytes32 commitHash) public {
+        vm.assume(escrow >= MIN_ESCROW && escrow <= MAX_ESCROW);
+        vm.assume(commitHash != bytes32(0));
+
+        vm.prank(CLIENT);
+        uint64 id = esc.createTask{value: escrow}(STATEMENT, POLICY, 1, uint64(block.timestamp + 1 days), false);
+
+        // Before any commitWork: client cannot cancel.
+        vm.prank(CLIENT);
+        (bool okBefore,) = address(esc).call(abi.encodeCall(ShillbotEscrow.cancelTask, (id)));
+        assert(!okBefore);
+        assert(esc.getTask(id).state == ShillbotEscrow.TaskState.Open);
+        assert(esc.withdrawable(CLIENT) == 0);
+
+        // After an arbitrary symbolic commitWork: client STILL cannot cancel.
+        vm.prank(WORKER_2);
+        esc.commitWork(id, commitHash);
+        vm.prank(CLIENT);
+        (bool okAfterSymbolicCommit,) = address(esc).call(abi.encodeCall(ShillbotEscrow.cancelTask, (id)));
+        assert(!okAfterSymbolicCommit);
+        assert(esc.getTask(id).state == ShillbotEscrow.TaskState.Open);
+        assert(esc.withdrawable(CLIENT) == 0);
+
+        // Honest worker commits in block B; client retries cancel in block B + 1
+        // ahead of reveal (reverts), and submitCommittedWork lands cleanly.
+        vm.prank(WORKER);
+        esc.commitWork(id, preComputedCommitHash);
+
+        vm.roll(block.number + 1);
+        vm.prank(CLIENT);
+        (bool okFrontrunCancel,) = address(esc).call(abi.encodeCall(ShillbotEscrow.cancelTask, (id)));
+        assert(!okFrontrunCancel);
+        assert(esc.getTask(id).state == ShillbotEscrow.TaskState.Open);
+        assert(esc.withdrawable(CLIENT) == 0);
+
+        vm.prank(WORKER);
+        esc.submitCommittedWork(id, CONTENT, ARTIFACT, SALT, VerifyLib.MAX_SCORE, preSignedCommitPassSig);
+        assert(esc.getTask(id).state == ShillbotEscrow.TaskState.Verified);
+        assert(esc.getTask(id).worker == WORKER);
+        assert(address(esc).balance == uint256(escrow));
     }
 
     /// @notice Symbolic proof (SE-AUD-1 / SE-AUD-2): commit-reveal rejects
@@ -638,9 +689,19 @@ contract ShillbotEscrowHalmosFuzzBridge is ShillbotEscrowHalmos {
         check_nonParticipantCannotDrain(attacker, escrow);
     }
 
-    function testFuzz_check_cancelTask_conservation(uint128 escrow) public {
+    function testFuzz_check_cancelTask_conservation(uint128 escrow, uint8 kind, bool requiresApproval) public {
         escrow = uint128(bound(escrow, MIN_ESCROW, MAX_ESCROW));
-        check_cancelTask_conservation(escrow);
+        kind = uint8(bound(kind, 0, 1));
+        if (kind == 1) requiresApproval = true;
+        check_cancelTask_conservation(escrow, kind, requiresApproval);
+    }
+
+    function testFuzz_check_cancelTask_blockedOnOpenCompetitionDeterministic(uint128 escrow, bytes32 commitHash)
+        public
+    {
+        escrow = uint128(bound(escrow, MIN_ESCROW, MAX_ESCROW));
+        vm.assume(commitHash != bytes32(0));
+        check_cancelTask_blockedOnOpenCompetitionDeterministic(escrow, commitHash);
     }
 
     function test_check_commitReveal_sameBlockReverts() public {

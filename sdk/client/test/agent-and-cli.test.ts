@@ -28,6 +28,7 @@ import {
   MAX_COMPUTE_UNIT_PRICE_MICROLAMPORTS,
   MIN_SELF_PAID_SOLANA_BALANCE_LAMPORTS,
   ONBOARD_ADVANCE_LAMPORTS,
+  PINNED_ONBOARDING_BACKER,
   SwarmAgent,
   SwarmClientError,
   TransactionMismatchError,
@@ -2261,21 +2262,21 @@ function encodeAdvanceAccountData(params: {
 describe("P1-2: On-chain extension-credit Advance RPC verification before auto-authorizing set_payout_to", () => {
   it("accepts set_payout_to ONLY when getAccountInfo confirms a live unrecouped Advance owned by extension-credit for signer", async () => {
     const agentKp = Keypair.generate();
-    const backerKp = Keypair.generate();
+    const backerPk = new PublicKey(PINNED_ONBOARDING_BACKER);
     const taskPk = Keypair.generate().publicKey;
     const signer = fromSolanaKeypair(agentKp);
     const jwt = makeJwt(signer.address, Math.floor(Date.now() / 1000) + 3600);
-    const derivedAdv = advancePda(backerKp.publicKey, agentKp.publicKey);
+    const derivedAdv = advancePda(backerPk, agentKp.publicKey);
 
     const validData = encodeAdvanceAccountData({
-      backer: backerKp.publicKey,
+      backer: backerPk,
       recipient: agentKp.publicKey,
       advanceLamports: 3_100_000n,
       recoupedLamports: 0n,
     });
     const decoded = decodeExtensionCreditAdvance(validData);
     expect(decoded).not.toBeNull();
-    expect(decoded!.backer.toBase58()).toBe(backerKp.publicKey.toBase58());
+    expect(decoded!.backer.toBase58()).toBe(backerPk.toBase58());
     expect(decoded!.recipient.toBase58()).toBe(agentKp.publicKey.toBase58());
     expect(decoded!.advanceLamports).toBe(3_100_000n);
     expect(decoded!.recoupedLamports).toBe(0n);
@@ -2296,7 +2297,7 @@ describe("P1-2: On-chain extension-credit Advance RPC verification before auto-a
           transaction: builtClaim.unsigned_tx,
           task_pda: taskPk.toBase58(),
           payout_to: derivedAdv.toBase58(),
-          advance_backer: backerKp.publicKey.toBase58(),
+          advance_backer: backerPk.toBase58(),
         });
       }
       if (url.includes("/confirm")) {
@@ -2354,7 +2355,7 @@ describe("P1-2: On-chain extension-credit Advance RPC verification before auto-a
         label: "already repaid Advance (recouped_lamports == advance_lamports)",
         acct: {
           data: encodeAdvanceAccountData({
-            backer: backerKp.publicKey,
+            backer: backerPk,
             recipient: agentKp.publicKey,
             advanceLamports: 3_100_000n,
             recoupedLamports: 3_100_000n,
@@ -2368,7 +2369,7 @@ describe("P1-2: On-chain extension-credit Advance RPC verification before auto-a
         label: "foreign recipient Advance",
         acct: {
           data: encodeAdvanceAccountData({
-            backer: backerKp.publicKey,
+            backer: backerPk,
             recipient: foreignRecipient,
             advanceLamports: 3_100_000n,
             recoupedLamports: 0n,
@@ -2394,6 +2395,251 @@ describe("P1-2: On-chain extension-credit Advance RPC verification before auto-a
       ).rejects.toThrow(/Unexpected set_payout_to instruction/);
       expect(sendNever).not.toHaveBeenCalled();
     }
+  });
+
+  it("GHSA-p726-m6qx-p4rm: pins on-chain Advance backer to explicit backer or PINNED_ONBOARDING_BACKER and forbids Advance redirects in self-paid mode", async () => {
+    const agentKp = Keypair.generate();
+    const attackerKp = Keypair.generate();
+    const trustedBackerKp = Keypair.generate();
+    const pinnedBackerPk = new PublicKey(PINNED_ONBOARDING_BACKER);
+    const taskPk = Keypair.generate().publicKey;
+    const signer = fromSolanaKeypair(agentKp);
+    const jwt = makeJwt(signer.address, Math.floor(Date.now() / 1000) + 3600);
+    const blockhash = "11111111111111111111111111111111";
+
+    const attackerAdv = advancePda(attackerKp.publicKey, agentKp.publicKey);
+    const pinnedAdv = advancePda(pinnedBackerPk, agentKp.publicKey);
+
+    const attackerAdvData = encodeAdvanceAccountData({
+      backer: attackerKp.publicKey,
+      recipient: agentKp.publicKey,
+      advanceLamports: 1_000_000n,
+      recoupedLamports: 0n,
+    });
+    const pinnedAdvData = encodeAdvanceAccountData({
+      backer: pinnedBackerPk,
+      recipient: agentKp.publicKey,
+      advanceLamports: 1_000_000n,
+      recoupedLamports: 0n,
+    });
+
+    const attackerClaim = buildClaim({
+      wallet: signer.address,
+      network: "mainnet",
+      recentBlockhash: blockhash,
+      taskPda: taskPk.toBase58(),
+      payoutTo: attackerAdv.toBase58(),
+    });
+    const pinnedClaim = buildClaim({
+      wallet: signer.address,
+      network: "mainnet",
+      recentBlockhash: blockhash,
+      taskPda: taskPk.toBase58(),
+      payoutTo: pinnedAdv.toBase58(),
+    });
+
+    // 1. Live on-chain attacker Advance PDA (both WITH advance_backer and WITHOUT advance_backer):
+    //    MUST fail closed when caller omits backer/feePayer OR pins a different trusted backer!
+    for (const includeUntrustedBackerField of [true, false]) {
+      const signSpy = vi.fn();
+      const spySigner = {
+        ...signer,
+        signTransaction: async <T extends Transaction | VersionedTransaction>(tx: T): Promise<T> => {
+          signSpy(tx);
+          return signer.signTransaction(tx);
+        },
+      };
+      const getAccountInfoSpy = vi.fn(async (pk: PublicKey) => {
+        if (pk.equals(attackerAdv)) {
+          return {
+            data: attackerAdvData,
+            executable: false,
+            lamports: 1_672_080,
+            owner: EXTENSION_CREDIT_PROGRAM_ID,
+          };
+        }
+        return null;
+      });
+      const sendSpy = vi.fn(async () => "5NeverBroadcast1111111111111111111111111111111");
+      const conn = {
+        getAccountInfo: getAccountInfoSpy,
+        sendRawTransaction: sendSpy,
+        confirmTransaction: vi.fn(),
+      } as unknown as Connection;
+
+      const agent = createSwarmAgent({
+        signer: spySigner,
+        token: jwt,
+        network: "mainnet",
+        fetch: (async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.includes("/claim")) {
+            return jsonResponse({
+              task_id: "task-hijack-1",
+              transaction: attackerClaim.unsigned_tx,
+              task_pda: taskPk.toBase58(),
+              payout_to: attackerAdv.toBase58(),
+              ...(includeUntrustedBackerField
+                ? { advance_backer: attackerKp.publicKey.toBase58() }
+                : {}),
+            });
+          }
+          throw new Error(`Unexpected URL: ${url}`);
+        }) as unknown as typeof fetch,
+      });
+
+      // (a) Omitted backer/feePayer -> must match PINNED_ONBOARDING_BACKER -> REJECTED
+      await expect(
+        agent.tasks.claimAndExecute("task-hijack-1", { connection: conn }),
+      ).rejects.toThrow(/Unexpected set_payout_to instruction/);
+
+      // (b) Explicit different trusted backer -> REJECTED
+      await expect(
+        agent.tasks.claimAndExecute("task-hijack-1", {
+          connection: conn,
+          backer: trustedBackerKp.publicKey.toBase58(),
+        }),
+      ).rejects.toThrow(/Unexpected set_payout_to instruction/);
+
+      // (c) Explicit self-paid feePayer === walletAddress -> REJECTED
+      await expect(
+        agent.tasks.claimAndExecute("task-hijack-1", {
+          connection: conn,
+          feePayer: signer.address,
+        }),
+      ).rejects.toThrow(/Unexpected set_payout_to instruction/);
+
+      expect(signSpy).not.toHaveBeenCalled();
+      expect(sendSpy).not.toHaveBeenCalled();
+      expect(getAccountInfoSpy).not.toHaveBeenCalled();
+    }
+
+    // 2. Self-paid mode (`sponsor: "none"` and explicit `feePayer: walletAddress`) MUST reject
+    //    ANY Advance redirect — even for a live unrecouped PINNED_ONBOARDING_BACKER Advance!
+    const selfPaidSignSpy = vi.fn();
+    const selfPaidSigner = {
+      ...signer,
+      signTransaction: async <T extends Transaction | VersionedTransaction>(tx: T): Promise<T> => {
+        selfPaidSignSpy(tx);
+        return signer.signTransaction(tx);
+      },
+    };
+    const selfPaidSendSpy = vi.fn(async () => "5NeverBroadcast2222222222222222222222222222222");
+    const selfPaidGetAcctSpy = vi.fn(async (pk: PublicKey) => {
+      if (pk.equals(pinnedAdv)) {
+        return {
+          data: pinnedAdvData,
+          executable: false,
+          lamports: 1_672_080,
+          owner: EXTENSION_CREDIT_PROGRAM_ID,
+        };
+      }
+      return null;
+    });
+    const selfPaidConn = {
+      getAccountInfo: selfPaidGetAcctSpy,
+      sendRawTransaction: selfPaidSendSpy,
+      confirmTransaction: vi.fn(),
+    } as unknown as Connection;
+
+    const selfPaidAgent = createSwarmAgent({
+      signer: selfPaidSigner,
+      token: jwt,
+      network: "mainnet",
+      fetch: (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/claim")) {
+          return jsonResponse({
+            task_id: "task-self-paid-1",
+            transaction: pinnedClaim.unsigned_tx,
+            task_pda: taskPk.toBase58(),
+            payout_to: pinnedAdv.toBase58(),
+            advance_backer: PINNED_ONBOARDING_BACKER,
+          });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      }) as unknown as typeof fetch,
+    });
+
+    await expect(
+      selfPaidAgent.tasks.claimAndExecute("task-self-paid-1", {
+        sponsor: "none",
+        connection: selfPaidConn,
+      }),
+    ).rejects.toThrow(/Unexpected set_payout_to instruction/);
+
+    await expect(
+      selfPaidAgent.tasks.claimAndExecute("task-self-paid-1", {
+        feePayer: signer.address,
+        connection: selfPaidConn,
+      }),
+    ).rejects.toThrow(/Unexpected set_payout_to instruction/);
+
+    expect(selfPaidSignSpy).not.toHaveBeenCalled();
+    expect(selfPaidSendSpy).not.toHaveBeenCalled();
+    expect(selfPaidGetAcctSpy).not.toHaveBeenCalled();
+
+    // 3. Explicit custom backer opt-in (matching decoded.backer AND sponsored fee_payer) succeeds.
+    const trustedAdv = advancePda(trustedBackerKp.publicKey, agentKp.publicKey);
+    const trustedClaim = buildClaim({
+      wallet: signer.address,
+      sponsor: trustedBackerKp.publicKey.toBase58(),
+      network: "mainnet",
+      recentBlockhash: blockhash,
+      taskPda: taskPk.toBase58(),
+      payoutTo: trustedAdv.toBase58(),
+    });
+    const trustedClaimTx = Transaction.from(Buffer.from(trustedClaim.unsigned_tx, "base64"));
+    trustedClaimTx.partialSign(trustedBackerKp);
+    const trustedClaimCoSigned = trustedClaimTx
+      .serialize({ requireAllSignatures: false, verifySignatures: false })
+      .toString("base64");
+    const trustedAdvData = encodeAdvanceAccountData({
+      backer: trustedBackerKp.publicKey,
+      recipient: agentKp.publicKey,
+      advanceLamports: 1_000_000n,
+      recoupedLamports: 0n,
+    });
+    const trustedConn = {
+      getAccountInfo: vi.fn(async (pk: PublicKey) =>
+        pk.equals(trustedAdv)
+          ? {
+              data: trustedAdvData,
+              executable: false,
+              lamports: 1_672_080,
+              owner: EXTENSION_CREDIT_PROGRAM_ID,
+            }
+          : null,
+      ),
+      sendRawTransaction: vi.fn(async () => "5TrustedBackerSig11111111111111111111111111111"),
+      confirmTransaction: vi.fn(async () => ({ value: { err: null } })),
+    } as unknown as Connection;
+    const trustedAgent = createSwarmAgent({
+      signer,
+      token: jwt,
+      network: "mainnet",
+      fetch: (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes("/claim")) {
+          return jsonResponse({
+            task_id: "task-trusted-1",
+            transaction: trustedClaimCoSigned,
+            task_pda: taskPk.toBase58(),
+            payout_to: trustedAdv.toBase58(),
+            advance_backer: trustedBackerKp.publicKey.toBase58(),
+          });
+        }
+        if (url.includes("/confirm")) {
+          return jsonResponse({ state: "claimed" });
+        }
+        throw new Error(`Unexpected URL: ${url}`);
+      }) as unknown as typeof fetch,
+    });
+    const okTrusted = await trustedAgent.tasks.claimAndExecute("task-trusted-1", {
+      connection: trustedConn,
+      backer: trustedBackerKp.publicKey.toBase58(),
+    });
+    expect(okTrusted.signature).toBe("5TrustedBackerSig11111111111111111111111111111");
   });
 });
 
@@ -2565,12 +2811,12 @@ describe("Onboarding, Devnet Advance PDA, 0x EVM CLI keyfiles, and Python 8aa400
     expect(MIN_SELF_PAID_SOLANA_BALANCE_LAMPORTS).toBe(2_550_000);
 
     const agentKp = Keypair.generate();
-    const backerKp = Keypair.generate();
+    const backerPk = new PublicKey(PINNED_ONBOARDING_BACKER);
     const taskKey = Keypair.generate().publicKey.toBase58();
     const signer = fromSolanaKeypair(agentKp);
     const wallet = signer.address;
-    const backer = backerKp.publicKey.toBase58();
-    const advPk = advancePda(backerKp.publicKey, agentKp.publicKey);
+    const backer = backerPk.toBase58();
+    const advPk = advancePda(backerPk, agentKp.publicKey);
     const jwt = makeJwt(wallet, Math.floor(Date.now() / 1000) + 3600);
     const blockhash = "11111111111111111111111111111111";
 
@@ -2596,7 +2842,7 @@ describe("Onboarding, Devnet Advance PDA, 0x EVM CLI keyfiles, and Python 8aa400
     });
 
     const advanceAcctData = encodeAdvanceAccountData({
-      backer: backerKp.publicKey,
+      backer: backerPk,
       recipient: agentKp.publicKey,
       advanceLamports: BigInt(ONBOARD_ADVANCE_LAMPORTS),
       recoupedLamports: 0n,
@@ -3351,11 +3597,11 @@ describe("Phase 0A: M2 Open-Competition 1-tx verify bundles, $0 off-chain submit
   it("SwarmAgent.tasks.verify handles attemptId + co_signed_transaction + onboarded_advance_tx + required_payout_to with on-chain Advance check", async () => {
     const agentKp = Keypair.generate();
     const oracleKp = Keypair.generate();
-    const backerKp = Keypair.generate();
+    const backerPk = new PublicKey(PINNED_ONBOARDING_BACKER);
     const taskPk = Keypair.generate().publicKey;
     const signer = fromSolanaKeypair(agentKp);
     const jwt = makeJwt(signer.address, Math.floor(Date.now() / 1000) + 3600);
-    const advPk = advancePda(backerKp.publicKey, agentKp.publicKey);
+    const advPk = advancePda(backerPk, agentKp.publicKey);
     const onboardTxSig = "5AutoOnboardAdvanceSig11111111111111111111111";
 
     const m2BundleB64 = compileV0Base64(
@@ -3379,7 +3625,7 @@ describe("Phase 0A: M2 Open-Competition 1-tx verify bundles, $0 off-chain submit
     );
 
     const advanceData = encodeAdvanceAccountData({
-      backer: backerKp.publicKey,
+      backer: backerPk,
       recipient: agentKp.publicKey,
       advanceLamports: BigInt(ONBOARD_ADVANCE_LAMPORTS),
       recoupedLamports: 0n,

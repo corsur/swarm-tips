@@ -25,8 +25,10 @@ from .crypto import (
 )
 from .decoders.extension import (
     EXTENSION_ACCOUNT_KIND,
+    EXTENSION_CANONICAL_TASK_ID,
     EXTENSION_PROTOCOL,
     EXTENSION_REGISTRY_PROGRAM_ID,
+    EXTENSION_ZERO_HASH,
     decode_extension,
     derive_extension_pda,
     resolve_extension_state,
@@ -188,14 +190,54 @@ def verify_vow(
             max_continuity_pages=max_continuity_pages,
         )
 
-    if (
+    is_extension = (
         isinstance(attestation, dict)
         and attestation.get("account_kind") == EXTENSION_ACCOUNT_KIND
-        and (protocol is None or protocol is EXTENSION_PROTOCOL)
-    ):
+    )
+
+    if is_extension and (protocol is None or protocol is EXTENSION_PROTOCOL):
         resolved_protocol = protocol if protocol is not None else EXTENSION_PROTOCOL
     else:
         resolved_protocol = protocol if protocol is not None else SHILLBOT_PROTOCOL
+
+    # Fail closed BEFORE RPC when hash-binding verification (--statement / --artifact) is
+    # requested on an Extension attestation: Extension PDAs do not anchor content_hash or
+    # artifact_hash on-chain (GHSA-vh8h-hh25-fvwc).
+    if is_extension or resolved_protocol is EXTENSION_PROTOCOL:
+        if statement_bytes is not None or artifact_bytes is not None:
+            checked_at = _now_rfc3339()
+            schema_fail = verify_v1_schema(attestation)
+            if schema_fail is not None:
+                return _failure(
+                    attestation,
+                    checked_at,
+                    rpc_endpoint,
+                    schema_fail,
+                    mode="live_pda",
+                )
+            if statement_bytes is not None:
+                return _failure(
+                    attestation,
+                    checked_at,
+                    rpc_endpoint,
+                    "statement_unsupported_for_extension",
+                    mode="live_pda",
+                    hint=(
+                        "Extension attestations do not anchor a content_hash / statement_commitment "
+                        "on-chain; --statement verification is unsupported for Extension accounts."
+                    ),
+                )
+            return _failure(
+                attestation,
+                checked_at,
+                rpc_endpoint,
+                "artifact_unsupported_for_extension",
+                mode="live_pda",
+                hint=(
+                    "Extension attestations do not anchor an artifact_hash on-chain; "
+                    "--artifact verification is unsupported for Extension accounts."
+                ),
+            )
 
     verdict = verify_v1(
         attestation,
@@ -209,6 +251,18 @@ def verify_vow(
         return verdict
 
     if statement_bytes is not None:
+        if is_extension or resolved_protocol is EXTENSION_PROTOCOL:
+            return _failure(
+                attestation,
+                verdict["checked_at"],
+                verdict["rpc_endpoint"],
+                "statement_unsupported_for_extension",
+                mode="live_pda",
+                hint=(
+                    "Extension attestations do not anchor a content_hash / statement_commitment "
+                    "on-chain; --statement verification is unsupported for Extension accounts."
+                ),
+            )
         actual_stmt = hashlib.sha256(statement_bytes).hexdigest()
         if actual_stmt != attestation["content_hash"]:
             return {
@@ -287,23 +341,53 @@ def verify_extension_on_chain(
     rpc: RpcFetcher,
     *,
     protocol: ProtocolHandler = EXTENSION_PROTOCOL,
+    expected_score_max: Optional[int] = None,
     expected_network: str = "mainnet",
 ) -> Optional[str]:
     """Verify a live ``extension-registry`` ``Extension`` PDA end-to-end."""
+    if a.get("account_kind") != EXTENSION_ACCOUNT_KIND:
+        return "schema_invalid:account_kind"
+
     allowed_genesis = SOLANA_GENESIS_HASHES.get(expected_network)
-    if allowed_genesis is None or a["network"] != expected_network:
+    if allowed_genesis is None or a.get("network") != expected_network:
         return "network_mismatch"
 
     genesis_fail = _verify_cluster_genesis_hash(rpc, expected_network)
     if genesis_fail is not None:
         return genesis_fail
 
-    if protocol.program_id is not None and a["program_id"] != protocol.program_id:
+    if protocol.program_id is not None and a.get("program_id") != protocol.program_id:
         return "owner_mismatch"
+
+    if expected_score_max is not None and (
+        isinstance(expected_score_max, bool)
+        or not isinstance(expected_score_max, int)
+        or a.get("score_max") != str(expected_score_max)
+    ):
+        return "field_mismatch:score_max"
+    if protocol.score_max is not None and (
+        isinstance(protocol.score_max, bool)
+        or not isinstance(protocol.score_max, int)
+        or a.get("score_max") != str(protocol.score_max)
+    ):
+        return "field_mismatch:score_max"
 
     derived_pda = derive_extension_pda(a["client"], a["agent"], a["program_id"])
     if derived_pda != a["account"]:
         return "pda_mismatch"
+
+    # Strictly enforce canonical sentinel values for all VOW v1 fields not anchored on-chain
+    # by the Extension account layout (GHSA-vh8h-hh25-fvwc).
+    if a.get("task_id") != EXTENSION_CANONICAL_TASK_ID:
+        return "field_mismatch:task_id"
+    if a.get("verification_hash") != EXTENSION_ZERO_HASH:
+        return "field_mismatch:verification_hash"
+    if a.get("content_hash") != EXTENSION_ZERO_HASH:
+        return "field_mismatch:content_hash"
+    if a.get("content_id_hash") != EXTENSION_ZERO_HASH:
+        return "field_mismatch:content_id_hash"
+    if a.get("oracle_feed") is not None:
+        return "field_mismatch:oracle_feed"
 
     account = rpc(a["account"])
     if account is None:
@@ -323,22 +407,22 @@ def verify_extension_on_chain(
     except ValueError as exc:
         return f"schema_invalid:{exc}"
 
-    if rec.extender != a["client"]:
+    if rec.extender != a.get("client"):
         return "field_mismatch:client"
-    if rec.recipient != a["agent"]:
+    if rec.recipient != a.get("agent"):
         return "field_mismatch:agent"
-    if rec.extension_type != a["platform"]:
+    if isinstance(a.get("platform"), bool) or rec.extension_type != a.get("platform"):
         return "field_mismatch:platform"
-    if str(rec.bond_lamports) != a["composite_score"]:
+    if str(rec.bond_lamports) != a.get("composite_score"):
         return "field_mismatch:composite_score"
-    if a.get("oracle_feed") is not None:
-        return "field_mismatch:oracle_feed"
+    if str(rec.bond_lamports) != a.get("score_max"):
+        return "field_mismatch:score_max"
 
     wire_seconds = parse_verified_at_seconds(a["verified_at"])
     if abs(wire_seconds - int(rec.created_at)) > 1:
         return "field_mismatch:verified_at"
 
-    state_byte = 1 if rec.unbond_requested_at > 0 else 0
+    state_byte = 1 if rec.unbond_requested_at != 0 else 0
     resolved = protocol.resolve_state(state_byte, EXTENSION_ACCOUNT_KIND)
     if resolved is None or resolved != a["state"]:
         return "field_mismatch:state"
@@ -362,6 +446,7 @@ def verify_v1_on_chain(
             a,
             rpc,
             protocol=protocol,
+            expected_score_max=expected_score_max,
             expected_network=expected_network,
         )
 
@@ -472,6 +557,10 @@ def verify_v2_offline(
     a: VowV2Attestation = attestation
     mode = "live_pda" if a["settlement"]["state"] == "verified" else "tx_finalized"
 
+    # VOW v2 does not support Extension accounts (GHSA-vh8h-hh25-fvwc).
+    if a["account_kind"] == EXTENSION_ACCOUNT_KIND or protocol is EXTENSION_PROTOCOL:
+        return {"ok": False, "reason": "schema_invalid:account_kind", "mode": mode}
+
     score = int(a["composite_score"])
     score_max = int(a["score_max"])
     if score > score_max:
@@ -511,6 +600,8 @@ def verify_v2_offline(
 
     # Shillbot platform <-> verification_kind coupling (mirrors shillbot-core).
     if protocol.program_id == SHILLBOT_PROGRAM_ID or a["program_id"] == SHILLBOT_PROGRAM_ID:
+        if a["account_kind"] != "Task":
+            return {"ok": False, "reason": "schema_invalid:account_kind", "mode": mode}
         plat = a["platform"]
         if plat > _SHILLBOT_PLATFORM_MAX:
             return {"ok": False, "reason": "field_mismatch:platform", "mode": mode}

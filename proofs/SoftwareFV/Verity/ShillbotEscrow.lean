@@ -2,8 +2,8 @@
 -- @verity-rev: 7265baa246a33adfb69164ed9c57c5ada9b369e2
 -- @solc-version: 0.8.30+commit.73712a01
 -- @solidity-source: evm/src/ShillbotEscrow.sol
--- @solidity-source-sha256: c88aa7bc41c18db25f0aa5f7550a6302fb2d964f8f1cbbab2f47b7122a7844b5
--- @verity-source-digest: d856746a0ae481d563b776414fcdb9cd0c6f8210fddfae64d16b91be2191f84a
+-- @solidity-source-sha256: 87c835236c661c98aca267e4a10edd28675f07ea62dd3479c46c2fb0fc55ef91
+-- @verity-source-digest: 8bbc020c1b39abab3df35901ab6c75da8c2df6fe6934a656101e236c8f067c36
 -- DO NOT EDIT BY HAND. Generated deterministically by `cargo xtask extract-verity`.
 
 import Compiler.CompilationModel
@@ -13,7 +13,7 @@ import Compiler.SolidityImport.EntryPointInvariants
 -- Pure AST representation; zero external compiler calls, zero IO, zero trust assumptions.
 
 def shillbotEscrowSourceDigest : String :=
-  "d856746a0ae481d563b776414fcdb9cd0c6f8210fddfae64d16b91be2191f84a"
+  "8bbc020c1b39abab3df35901ab6c75da8c2df6fe6934a656101e236c8f067c36"
 
 def shillbotEscrowModel : Compiler.CompilationModel.CompilationModel :=
 {
@@ -691,26 +691,31 @@ def shillbotEscrowModel : Compiler.CompilationModel.CompilationModel :=
       .letVar "_verity_slice_tmp_2" (.bitAnd (.localVar "_verity_slice_tmp_1") (.literal 255)),
       .letVar "_verity_slice_tmp_3" (.logicalNot (.eq (.localVar "_verity_slice_tmp_2") (.literal 0))),
       .ite (.localVar "_verity_slice_tmp_3") [.requireError (.literal 0) "InvalidStatus" []] [],
-      .letVar "_verity_slice_tmp_4" (.logicalNot (.eq (.bitAnd .caller (.literal 1461501637330902918203684832716283019655932542975)) (.bitAnd (.structMember "_tasks" (.param "taskId") "client") (.literal 1461501637330902918203684832716283019655932542975)))),
-      .ite (.localVar "_verity_slice_tmp_4") [.requireError (.literal 0) "NotParticipant" []] [],
-      .letVar "escrow" (.bitAnd (.structMember "_tasks" (.param "taskId") "escrowWei") (.literal 340282366920938463463374607431768211455)),
-      .letVar "_verity_slice_tmp_5" (.eq (.bitAnd (.structMember "_tasks" (.param "taskId") "paymentWei") (.literal 340282366920938463463374607431768211455)) (.literal 0)),
+      .letVar "_verity_slice_tmp_4" (.eq (.bitAnd (.structMember "_tasks" (.param "taskId") "verificationKind") (.literal 255)) (.literal 1)),
+      .letVar "_verity_slice_tmp_5" (.localVar "_verity_slice_tmp_4"),
+      .ite (.localVar "_verity_slice_tmp_4") [.assignVar "_verity_slice_tmp_5" (.logicalNot (.logicalNot (.logicalNot (.structMember "_tasks" (.param "taskId") "requiresApproval"))))] [],
       .letVar "_verity_slice_tmp_6" (.localVar "_verity_slice_tmp_5"),
-      .ite (.localVar "_verity_slice_tmp_5") [.assignVar "_verity_slice_tmp_6" (.eq (.bitAnd (.structMember "_tasks" (.param "taskId") "feeWei") (.literal 340282366920938463463374607431768211455)) (.literal 0))] [],
-      .letVar "_verity_slice_tmp_7" (.localVar "_verity_slice_tmp_6"),
-      .ite (.localVar "_verity_slice_tmp_7") [] [.panicCode (.literal 1)],
+      .ite (.localVar "_verity_slice_tmp_6") [.requireError (.literal 0) "InvalidStatus" []] [],
+      .letVar "_verity_slice_tmp_7" (.logicalNot (.eq (.bitAnd .caller (.literal 1461501637330902918203684832716283019655932542975)) (.bitAnd (.structMember "_tasks" (.param "taskId") "client") (.literal 1461501637330902918203684832716283019655932542975)))),
+      .ite (.localVar "_verity_slice_tmp_7") [.requireError (.literal 0) "NotParticipant" []] [],
+      .letVar "escrow" (.bitAnd (.structMember "_tasks" (.param "taskId") "escrowWei") (.literal 340282366920938463463374607431768211455)),
+      .letVar "_verity_slice_tmp_8" (.eq (.bitAnd (.structMember "_tasks" (.param "taskId") "paymentWei") (.literal 340282366920938463463374607431768211455)) (.literal 0)),
+      .letVar "_verity_slice_tmp_9" (.localVar "_verity_slice_tmp_8"),
+      .ite (.localVar "_verity_slice_tmp_8") [.assignVar "_verity_slice_tmp_9" (.eq (.bitAnd (.structMember "_tasks" (.param "taskId") "feeWei") (.literal 340282366920938463463374607431768211455)) (.literal 0))] [],
+      .letVar "_verity_slice_tmp_10" (.localVar "_verity_slice_tmp_9"),
+      .ite (.localVar "_verity_slice_tmp_10") [] [.panicCode (.literal 1)],
       .setStructMember "_tasks" (.param "taskId") "state" (.literal 6),
-      .letVar "_verity_slice_tmp_8" (.structMember "_tasks" (.param "taskId") "client"),
-      .letVar "_verity_slice_tmp_10" (.localVar "escrow"),
-      .letVar "_verity_slice_tmp_9" (.bitAnd (.localVar "_verity_slice_tmp_8") (.literal 1461501637330902918203684832716283019655932542975)),
-      .letVar "_verity_slice_tmp_11" (.structMember "withdrawable" (.localVar "_verity_slice_tmp_9") "__solidity_value"),
-      .letVar "_verity_slice_tmp_12" (.literal 0),
-      .ite (.lt (.add (.localVar "_verity_slice_tmp_11") (.localVar "_verity_slice_tmp_10")) (.localVar "_verity_slice_tmp_11")) [.panic .arithmeticOverflow] [.assignVar "_verity_slice_tmp_12" (.add (.localVar "_verity_slice_tmp_11") (.localVar "_verity_slice_tmp_10"))],
-      .setStructMember "withdrawable" (.localVar "_verity_slice_tmp_9") "__solidity_value" (.localVar "_verity_slice_tmp_12"),
-      .letVar "_verity_slice_tmp_13" (.bitAnd (.structMember "_tasks" (.param "taskId") "client") (.literal 1461501637330902918203684832716283019655932542975)),
-      .letVar "_verity_slice_tmp_14" (.bitAnd (.localVar "escrow") (.literal 340282366920938463463374607431768211455)),
-      .letVar "_verity_slice_tmp_15" (.bitAnd (.localVar "_verity_slice_tmp_14") (.literal 340282366920938463463374607431768211455)),
-      .emit "TaskCancelled" [(.param "taskId"), (.localVar "_verity_slice_tmp_13"), (.localVar "_verity_slice_tmp_15")],
+      .letVar "_verity_slice_tmp_11" (.structMember "_tasks" (.param "taskId") "client"),
+      .letVar "_verity_slice_tmp_13" (.localVar "escrow"),
+      .letVar "_verity_slice_tmp_12" (.bitAnd (.localVar "_verity_slice_tmp_11") (.literal 1461501637330902918203684832716283019655932542975)),
+      .letVar "_verity_slice_tmp_14" (.structMember "withdrawable" (.localVar "_verity_slice_tmp_12") "__solidity_value"),
+      .letVar "_verity_slice_tmp_15" (.literal 0),
+      .ite (.lt (.add (.localVar "_verity_slice_tmp_14") (.localVar "_verity_slice_tmp_13")) (.localVar "_verity_slice_tmp_14")) [.panic .arithmeticOverflow] [.assignVar "_verity_slice_tmp_15" (.add (.localVar "_verity_slice_tmp_14") (.localVar "_verity_slice_tmp_13"))],
+      .setStructMember "withdrawable" (.localVar "_verity_slice_tmp_12") "__solidity_value" (.localVar "_verity_slice_tmp_15"),
+      .letVar "_verity_slice_tmp_16" (.bitAnd (.structMember "_tasks" (.param "taskId") "client") (.literal 1461501637330902918203684832716283019655932542975)),
+      .letVar "_verity_slice_tmp_17" (.bitAnd (.localVar "escrow") (.literal 340282366920938463463374607431768211455)),
+      .letVar "_verity_slice_tmp_18" (.bitAnd (.localVar "_verity_slice_tmp_17") (.literal 340282366920938463463374607431768211455)),
+      .emit "TaskCancelled" [(.param "taskId"), (.localVar "_verity_slice_tmp_16"), (.localVar "_verity_slice_tmp_18")],
       .stop
     ],
     localObligations := [{ name := "solidity_scalar_abi_entry", obligation := "Raw source scalar and memory-struct words are validated before source execution; calldata-struct fields are validated at their reads. Failed guards use an explicit zero-byte revert independently of the current EIP-211 returndata buffer. The solc-to-model boundary is checked differentially, not proved.", proofStatus := .unchecked }]
