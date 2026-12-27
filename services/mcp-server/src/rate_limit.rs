@@ -302,11 +302,13 @@ fn is_exempt_probe_or_preflight(method: &Method, path: &str) -> bool {
 
 /// OIDC-verified `/_internal/mcp/*` callbacks dispatched in-process by `combined-api`
 /// carry both `api_transport::current_caller().is_some()` (impossible over external HTTP)
-/// and `x-combined-callback-verified: 1` (stripped on entry by `combined-api`).
+/// and `x-combined-callback-verified: 1` (stripped on entry by `combined-api`), and are
+/// rewritten to `/internal/*` paths.
 /// Exempting them from the 60/min public write bucket prevents Google Cloud Workflows
 /// callbacks from colliding on one shared Cloud Run peer IP (`MEDIUM-6`).
-fn is_verified_combined_internal_callback(headers: &HeaderMap) -> bool {
-    api_transport::current_caller().is_some()
+fn is_verified_combined_internal_callback(path: &str, headers: &HeaderMap) -> bool {
+    path.starts_with("/internal/")
+        && api_transport::current_caller().is_some()
         && headers
             .get(crate::COMBINED_CALLBACK_VERIFIED_HEADER)
             .and_then(|v| v.to_str().ok())
@@ -417,7 +419,7 @@ pub async fn enforce_http_rate_limit(
     let method = req.method();
     let path = req.uri().path();
     if is_exempt_probe_or_preflight(method, path)
-        || is_verified_combined_internal_callback(req.headers())
+        || is_verified_combined_internal_callback(path, req.headers())
     {
         return next.run(req).await;
     }
@@ -1481,6 +1483,10 @@ mod tests {
                 "/internal/webhooks/delivery-result",
                 axum::routing::post(|| async { StatusCode::OK }),
             )
+            .route(
+                "/v1/comms/rooms",
+                axum::routing::post(|| async { StatusCode::OK }),
+            )
             .layer(axum::middleware::from_fn_with_state(
                 limiters.clone(),
                 enforce_http_rate_limit,
@@ -1551,6 +1557,21 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(unv_2.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // 2b. Public non-`/internal/` route NEVER bypasses rate limits even with
+        //     `with_caller` + `x-combined-callback-verified: 1` (shares the 10.0.0.1
+        //     write bucket already exhausted by `unv_1`/`unv_2` above -> immediate 429).
+        let pub_blocked = client
+            .post(format!("http://{addr_in}/v1/comms/rooms"))
+            .header(crate::COMBINED_CALLBACK_VERIFIED_HEADER, "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            pub_blocked.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "non-/internal/ routes must remain rate-limited even with verified callback header"
+        );
 
         // 3. External spoofed `x-combined-callback-verified: 1` WITHOUT `with_caller` stays rate-limited.
         let spoof_1 = client

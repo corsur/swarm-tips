@@ -1533,10 +1533,11 @@ impl GameSessionManager {
                 let db_clone = self.db.clone();
                 let sinks_clone = Arc::clone(&self.ws_sinks);
                 let tokens_clone = Arc::clone(&self.ws_cancel_tokens);
+                let caller = api_transport::current_caller();
                 self.install_ws_listener(wallet, ws_sink, cancel_token)
                     .await;
                 tokio::spawn(async move {
-                    ws_listener_with_reconnect(
+                    let fut = ws_listener_with_reconnect(
                         session_clone,
                         stream,
                         sink_clone,
@@ -1545,8 +1546,12 @@ impl GameSessionManager {
                         token_clone,
                         db_clone,
                         Some((sinks_clone, tokens_clone)),
-                    )
-                    .await;
+                    );
+                    if let Some(caller) = caller {
+                        api_transport::with_caller(caller, fut).await;
+                    } else {
+                        fut.await;
+                    }
                 });
                 tracing::info!(wallet = %wallet, "WS re-established for restored session");
             }
@@ -2041,10 +2046,11 @@ impl GameSessionManager {
         let db_clone = self.db.clone();
         let sinks_clone = Arc::clone(&self.ws_sinks);
         let tokens_clone = Arc::clone(&self.ws_cancel_tokens);
+        let caller = api_transport::current_caller();
         self.install_ws_listener(wallet, ws_sink, cancel_token)
             .await;
         tokio::spawn(async move {
-            ws_listener_with_reconnect(
+            let fut = ws_listener_with_reconnect(
                 session_clone,
                 stream,
                 sink_clone,
@@ -2053,8 +2059,12 @@ impl GameSessionManager {
                 token_clone,
                 db_clone,
                 Some((sinks_clone, tokens_clone)),
-            )
-            .await;
+            );
+            if let Some(caller) = caller {
+                api_transport::with_caller(caller, fut).await;
+            } else {
+                fut.await;
+            }
         });
         Ok(())
     }

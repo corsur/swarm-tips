@@ -1435,12 +1435,9 @@ impl McpServices {
         }
         // Defense-in-depth (`CA-H1` / `F-01`): stateless `mcp-server` is POST-only
         // JSON-RPC (`NeverSessionManager` + `with_json_response(true)`). Never await
-        // a request body on `GET`/`HEAD` so slow-dribbled `GET /mcp*` requests cannot
-        // stall before returning 405 Method Not Allowed.
-        let bytes = if matches!(
-            parts.method,
-            axum::http::Method::GET | axum::http::Method::HEAD
-        ) {
+        // a request body on non-`POST` methods (`GET`/`HEAD`/`DELETE`/`PUT`/`PATCH`)
+        // so slow-dribbled bodies cannot stall before returning 405 Method Not Allowed.
+        let bytes = if parts.method != axum::http::Method::POST {
             axum::body::Bytes::new()
         } else {
             match axum::body::to_bytes(body, MAX_MCP_REQUEST_BYTES).await {
