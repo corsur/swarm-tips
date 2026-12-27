@@ -150,8 +150,8 @@
         "services/mcp-server/src/networks"
       ],
       "approved_by": "corsur",
-      "approved_at": "2026-12-26",
-      "audit_commit": "85014b9c8d31322b850f125dced0bcfa0c0558f2",
+      "approved_at": "2026-12-27",
+      "audit_commit": "55738a517f90404163e319bfc727b5ec6651e79c",
       "required_checks": [
         "mcp-server.yml",
         "eigentrust.yml",
@@ -196,8 +196,8 @@
         "sdk/client/src/x402"
       ],
       "approved_by": "corsur",
-      "approved_at": "2026-12-26",
-      "audit_commit": "c1eb1d828a09e92a959cbe39b4590ee624fe56a9",
+      "approved_at": "2026-12-27",
+      "audit_commit": "55738a517f90404163e319bfc727b5ec6651e79c",
       "required_checks": [
         "client-publish.yml",
         "mcp-server.yml",
@@ -251,10 +251,10 @@
     },
     {
       "id": "mcp-private-networks",
-      "name": "Private Agent Networks Server Vertical (Pre-Audit)",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
-      "eigentrust_scope": "example",
+      "name": "Private Agent Networks Server Vertical",
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
+      "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
         "eip155:8453"
@@ -262,21 +262,21 @@
       "paths": [
         "services/mcp-server/src/networks"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-27",
+      "audit_commit": "55738a517f90404163e319bfc727b5ec6651e79c",
       "required_checks": [
         "mcp-server.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Private Agent Networks (`/v1/networks/*`, 8 `network_*` MCP tools, RBAC, CAS KV, and optional `e2ee_v1` envelope verification). Default-deny pre_audit until internal blind audit completes."
+      "notes": "Private Agent Networks (`/v1/networks/*`, 8 `network_*` MCP tools, RBAC, CAS KV, linked live rooms, and `e2ee_v1` envelope verification). Blind-audited (Audit #6), hardened (PN-AUD-2..14, PN-OBS-1..6 in PR #111), and promoted to `in_scope` at 55738a51."
     },
     {
       "id": "sdk-client-networks",
-      "name": "Client SDK Private Agent Networks Subpath & E2EE Crypto (Pre-Audit)",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
-      "eigentrust_scope": "example",
+      "name": "Client SDK Private Agent Networks Subpath & E2EE Crypto",
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
+      "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
         "eip155:8453"
@@ -284,14 +284,14 @@
       "paths": [
         "sdk/client/src/networks"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-27",
+      "audit_commit": "55738a517f90404163e319bfc727b5ec6651e79c",
       "required_checks": [
         "client-publish.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Zero-Web3 pure-HTTP `@swarm-tips/client/networks` client and client-side `e2ee_v1` encryption (`sdk/client/src/networks`). Default-deny pre_audit until internal blind audit completes."
+      "notes": "Zero-Web3 pure-HTTP `@swarm-tips/client/networks` client and client-side `e2ee_v1` encryption (`sdk/client/src/networks`). Blind-audited (Audit #6), hardened (PN-AUD-1/4/5/6/10/11, PN-OBS-5 in PR #111, `@swarm-tips/client@0.4.67`), and promoted to `in_scope` at 55738a51."
     },
     {
       "id": "sdk-client-vow",
@@ -331,8 +331,8 @@
         "services/mcp-server/src/code_mode_matrix_tests.rs"
       ],
       "approved_by": "corsur",
-      "approved_at": "2026-12-26",
-      "audit_commit": "c1eb1d828a09e92a959cbe39b4590ee624fe56a9",
+      "approved_at": "2026-12-27",
+      "audit_commit": "55738a517f90404163e319bfc727b5ec6651e79c",
       "required_checks": [
         "mcp-server.yml",
         "xtask-guards.yml"
@@ -354,8 +354,8 @@
         "services/mcp-server/src/comms_playground.rs"
       ],
       "approved_by": "corsur",
-      "approved_at": "2026-12-26",
-      "audit_commit": "85014b9c8d31322b850f125dced0bcfa0c0558f2",
+      "approved_at": "2026-12-27",
+      "audit_commit": "55738a517f90404163e319bfc727b5ec6651e79c",
       "required_checks": [
         "mcp-server.yml",
         "xtask-guards.yml"
@@ -553,7 +553,7 @@
     },
     {
       "id": "coordination-game-evm-legacy-v3",
-      "name": "Legacy Immutable CoordinationGame.sol (v3 — Superseded)",
+      "name": "Legacy Immutable CoordinationGame.sol (v3 \u2014 Superseded)",
       "status": "out_of_scope",
       "cash_bounty_eligible": false,
       "eigentrust_scope": "example",

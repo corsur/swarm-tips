@@ -28,13 +28,15 @@ Canonical machine-readable allowlist: [`policies/bounty-scope.json`](../policies
 | `shillbot-solana` | `programs/shillbot`, `crates/shillbot-core`, `crates/shillbot-chain`, `crates/protocol-math`, `crates/lean-check`, `crates/proof-registry` (excluding `crates/lean-check/src/spec_wall.rs`) | `solana:mainnet` | corsur (2026-12-26) | `c1eb1d82` |
 | `coordination-game-solana` | `programs/coordination-game`, `crates/xchain-core`, `crates/game-chain` | `solana:mainnet` | corsur (2026-12-26) | `c1eb1d82` |
 | `coordination-game-evm` | `evm/src/CoordinationGameV4.sol`, `evm/src/CrossChainGame.sol`, `evm/src/SeasonPot.sol`, `evm/src/CertLib.sol`, `evm/src/VerifyLib.sol`, `evm/src/base` | `eip155:8453`, `eip155:1` | corsur (2026-12-26) | `c1eb1d82` |
-| `mcp-server-and-reputation` | `services/mcp-server`, `services/eigentrust`, `crates/api-transport`, `crates/chain-core`, `crates/chain-registry`, `crates/evm-chain`, `crates/game-api-client`, `crates/reputation-indexer`, `crates/safe-http-fetch`, `crates/shared` (excluding `services/mcp-server/src/code_mode.rs`, `services/mcp-server/src/code_mode_gateway.rs`, `services/mcp-server/src/code_mode_idempotency.rs`, `services/mcp-server/src/code_mode_matrix_tests.rs`, `services/mcp-server/src/comms.rs`, `services/mcp-server/src/comms_http.rs`, `services/mcp-server/src/comms_playground.rs`, `services/mcp-server/src/networks`) | `solana:mainnet`, `eip155:8453`, `eip155:1` | corsur (2026-12-26) | `85014b9c` |
-| `sdk-client` | `sdk/client` (excluding `sdk/client/src/codemode`, `sdk/client/src/networks`, `sdk/client/src/vow`, `sdk/client/src/x402`) | `solana:mainnet`, `eip155:8453`, `eip155:1` | corsur (2026-12-26) | `c1eb1d82` |
+| `mcp-server-and-reputation` | `services/mcp-server`, `services/eigentrust`, `crates/api-transport`, `crates/chain-core`, `crates/chain-registry`, `crates/evm-chain`, `crates/game-api-client`, `crates/reputation-indexer`, `crates/safe-http-fetch`, `crates/shared` (excluding `services/mcp-server/src/code_mode.rs`, `services/mcp-server/src/code_mode_gateway.rs`, `services/mcp-server/src/code_mode_idempotency.rs`, `services/mcp-server/src/code_mode_matrix_tests.rs`, `services/mcp-server/src/comms.rs`, `services/mcp-server/src/comms_http.rs`, `services/mcp-server/src/comms_playground.rs`, `services/mcp-server/src/networks`) | `solana:mainnet`, `eip155:8453`, `eip155:1` | corsur (2026-12-27) | `55738a51` |
+| `sdk-client` | `sdk/client` (excluding `sdk/client/src/codemode`, `sdk/client/src/networks`, `sdk/client/src/vow`, `sdk/client/src/x402`) | `solana:mainnet`, `eip155:8453`, `eip155:1` | corsur (2026-12-27) | `55738a51` |
 | `sdk-client-x402` | `sdk/client/src/x402` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-26) | `c1eb1d82` |
 | `sdk-client-codemode` | `sdk/client/src/codemode` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-26) | `c1eb1d82` |
+| `mcp-private-networks` | `services/mcp-server/src/networks` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-27) | `55738a51` |
+| `sdk-client-networks` | `sdk/client/src/networks` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-27) | `55738a51` |
 | `sdk-client-vow` | `sdk/client/src/vow` | `solana:mainnet` | corsur (2026-12-26) | `c1eb1d82` |
-| `mcp-code-mode-gateway` | `services/mcp-server/src/code_mode.rs`, `services/mcp-server/src/code_mode_gateway.rs`, `services/mcp-server/src/code_mode_idempotency.rs`, `services/mcp-server/src/code_mode_matrix_tests.rs` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-26) | `c1eb1d82` |
-| `mcp-comms-http` | `services/mcp-server/src/comms.rs`, `services/mcp-server/src/comms_http.rs`, `services/mcp-server/src/comms_playground.rs` | `solana:mainnet` | corsur (2026-12-26) | `85014b9c` |
+| `mcp-code-mode-gateway` | `services/mcp-server/src/code_mode.rs`, `services/mcp-server/src/code_mode_gateway.rs`, `services/mcp-server/src/code_mode_idempotency.rs`, `services/mcp-server/src/code_mode_matrix_tests.rs` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-27) | `55738a51` |
+| `mcp-comms-http` | `services/mcp-server/src/comms.rs`, `services/mcp-server/src/comms_http.rs`, `services/mcp-server/src/comms_playground.rs` | `solana:mainnet` | corsur (2026-12-27) | `55738a51` |
 | `lean-check-spec-wall` | `crates/lean-check/src/spec_wall.rs` | `solana:mainnet` | corsur (2026-12-26) | `c1eb1d82` |
 | `shillbot-escrow-evm` | `evm/src/ShillbotEscrow.sol` | `eip155:84532` | corsur (2026-12-26) | `85014b9c` |
 | `extension-programs-solana` | `programs/extension-registry`, `programs/extension-credit`, `crates/extension-credit-core` | `solana:mainnet`, `solana:devnet` | corsur (2026-12-26) | `c1eb1d82` |
@@ -48,8 +50,7 @@ Canonical machine-readable allowlist: [`policies/bounty-scope.json`](../policies
 
 | Component ID | Paths | Notes |
 |---|---|---|
-| `mcp-private-networks` | `services/mcp-server/src/networks` | Private Agent Networks (`/v1/networks/*`, 8 `network_*` MCP tools, RBAC, CAS KV, and optional `e2ee_v1` envelope verification). Default-deny pre_audit until internal blind audit completes. |
-| `sdk-client-networks` | `sdk/client/src/networks` | Zero-Web3 pure-HTTP `@swarm-tips/client/networks` client and client-side `e2ee_v1` encryption (`sdk/client/src/networks`). Default-deny pre_audit until internal blind audit completes. |
+| _(none)_ | — | All registered production components are currently `in_scope`; any newly added component starts as `pre_audit` by default. |
 
 ### Out of Scope (No Cash Bounties)
 
