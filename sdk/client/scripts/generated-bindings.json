@@ -5,7 +5,7 @@
   "src/contracts/generated/shillbot.ts": "3caf8ce12b3a9fa1782512cd90f0bc59e7c5b88b0b35f3608c970f6a041dab7f",
   "src/version.ts": "80ea51ff9d595f3b2e23545b3390303aea8e162fcc035778d9d1a267433946f2",
   "src/generated/openapi.ts": "c5a3d1615f6342c41fcf9740a8f07404795bb4c8b52168a83cce3b8c709bd8c9",
-  "src/generated/codemode-dts.ts": "fb1a96ba9ac1e817892080af9e45931a93b24899a0b16c2f6f78530fd15468cc",
+  "src/generated/codemode-dts.ts": "54490b17ef18c32ef0c7ae5d2a91657299e3b11c33fb4b61f9d18de0d3c37877",
   "src/generated/lean-policies.ts": "73f662a1b86fc19e91054475bd95c3fd09b9711ab9745238edefcd27b4943a54",
   "src/generated/platform-constants.ts": "867e836886470c0914ee9aee6eecf8659bd64384f0c5fd73c7658c7353b09698",
   "src/generated/swarm-comms-contract.ts": "10b889cab92c009191e7e6038add137bf0e8a1176c8eb8991190b223e4fbd1d8",

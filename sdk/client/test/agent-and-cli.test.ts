@@ -2211,16 +2211,30 @@ describe("Public task inspection: ShillbotApiClient.getTask, agent.tasks.get, an
     expect(missingIdCode).toBe(2);
     expect(errOut).toContain("Usage: swarm tasks get <task_id>");
 
-    // 4. `--help` advertises `get <id>` and `submitted_at + verification_timeout` on `tasks expire`
-    let helpOut = "";
-    const helpCode = await runSwarmCli(["--help"], {
-      stdout: { write: (s) => ((helpOut += s), true), isTTY: true },
+    // 4. Root `--help` stays compact with `tasks`, while `tasks --help` & `help all` advertise
+    //    `get <id>`, `tasks reject`, and `submitted_at + verification_timeout` on `tasks expire`
+    let rootHelpOut = "";
+    const rootHelpCode = await runSwarmCli(["--help"], {
+      stdout: { write: (s) => ((rootHelpOut += s), true), isTTY: true },
       stderr: { write: () => true },
       env: {},
     });
-    expect(helpCode).toBe(0);
-    expect(helpOut).toContain("get <id>");
-    expect(helpOut).toContain("submitted_at + verification_timeout");
+    expect(rootHelpCode).toBe(0);
+    expect(rootHelpOut).toContain("tasks");
+    expect(rootHelpOut).toContain("expire");
+
+    for (const argv of [["tasks", "--help"], ["help", "all"]]) {
+      let helpOut = "";
+      const helpCode = await runSwarmCli(argv, {
+        stdout: { write: (s) => ((helpOut += s), true), isTTY: true },
+        stderr: { write: () => true },
+        env: {},
+      });
+      expect(helpCode).toBe(0);
+      expect(helpOut).toContain("get <id>");
+      expect(helpOut).toContain("tasks reject <id>");
+      expect(helpOut).toContain("submitted_at + verification_timeout");
+    }
   });
 });
 
@@ -4173,9 +4187,80 @@ describe("Phase 0A: M2 Open-Competition 1-tx verify bundles, $0 off-chain submit
         cwd: outsideDir,
       });
       expect(rootCode).toBe(0);
-      expect(rootHelp).not.toContain("fv extract-rust");
-      expect(rootHelp).not.toContain("fv extract-solidity");
+      expect(rootHelp).not.toContain("extract-rust");
+      expect(rootHelp).not.toContain("extract-solidity");
       expect(rootHelp).toContain("--max-spend-usdc");
+      expect(rootHelp.split("\n").length).toBeLessThanOrEqual(52);
+
+      // Verify `--help --json` emits compact command catalog for all 23 active groups
+      let jsonHelp = "";
+      const jsonCode = await runSwarmCli(["--help", "--json"], {
+        stdout: { write: (s) => ((jsonHelp += s), true), isTTY: true },
+        stderr: { write: () => true },
+        env: {},
+        cwd: outsideDir,
+      });
+      expect(jsonCode).toBe(0);
+      const parsedHelp = JSON.parse(jsonHelp) as {
+        version: string;
+        commands: Array<{ name: string; group: string; summary: string; subcommands: string[] }>;
+      };
+      expect(parsedHelp.version).toMatch(/^\d+\.\d+\.\d+/);
+      expect(parsedHelp.commands.length).toBe(23);
+      const fvEntry = parsedHelp.commands.find((c) => c.name === "fv");
+      expect(fvEntry?.subcommands).toEqual(["policies"]);
+      const codeEntry = parsedHelp.commands.find((c) => c.name === "code");
+      expect(codeEntry?.subcommands).toEqual(
+        expect.arrayContaining(["providers", "mcp-call"]),
+      );
+      const topicsEntry = parsedHelp.commands.find((c) => c.name === "topics");
+      expect(topicsEntry?.subcommands).toEqual(
+        expect.arrayContaining(["report", "delete"]),
+      );
+      const discoveryEntry = parsedHelp.commands.find((c) => c.name === "discovery");
+      expect(discoveryEntry?.subcommands).toContain("candidates");
+
+      // Verify 24/24 per-command `--help` coverage (all 23 active groups + retired `onboard`)
+      for (const cmdName of [
+        "auth",
+        "claude",
+        "onboard",
+        "listings",
+        "discovery",
+        "reputation",
+        "tasks",
+        "campaigns",
+        "proofs",
+        "fv",
+        "inbox",
+        "webhooks",
+        "topics",
+        "mp",
+        "comms",
+        "shorts",
+        "games",
+        "code",
+        "mcp",
+        "vendor",
+        "credits",
+        "net",
+        "tx",
+        "vow-verify",
+      ]) {
+        let cmdHelpOut = "";
+        const cCode = await runSwarmCli([cmdName, "--help"], {
+          stdout: { write: (s) => ((cmdHelpOut += s), true), isTTY: true },
+          stderr: { write: () => true },
+          env: {},
+          cwd: outsideDir,
+        });
+        expect(cCode, `${cmdName} --help failed`).toBe(0);
+        expect(cmdHelpOut, `${cmdName} --help must contain Usage:`).toContain("Usage:");
+        expect(
+          cmdHelpOut,
+          `${cmdName} --help must be command-specific, not root help`,
+        ).not.toContain("Discovery, Code Mode & Commerce:");
+      }
     } finally {
       rmSync(outsideDir, { recursive: true, force: true });
     }

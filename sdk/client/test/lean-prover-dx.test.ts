@@ -1549,9 +1549,18 @@ describe("Canonical Lean Policy SSOT (1..=8) contract & swarm fv CLI helpers", (
       env: {},
     });
     expect(globalCode).toBe(0);
-    expect(globalHelp).toContain("fv policies");
-    expect(globalHelp).toContain("fv extract-rust");
-    expect(globalHelp).toContain("fv extract-solidity");
+    expect(globalHelp).toMatch(/fv\s+policies \| extract-rust \| extract-solidity/);
+
+    let fullHelp = "";
+    const fullCode = await runSwarmCli(["help", "all"], {
+      stdout: { write: (s) => ((fullHelp += s), true), isTTY: true },
+      stderr: { write: () => true },
+      env: {},
+    });
+    expect(fullCode).toBe(0);
+    expect(fullHelp).toContain("fv policies");
+    expect(fullHelp).toContain("fv extract-rust");
+    expect(fullHelp).toContain("fv extract-solidity");
   });
 
   it("delegates `swarm fv extract-rust` / `extract-solidity` to workspace xtask and reports actionable error outside a Rust workspace", async () => {

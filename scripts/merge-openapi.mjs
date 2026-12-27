@@ -187,6 +187,118 @@ function pruneInternalAuthRoutes(pathsObj) {
   return { paths: pruned, removedOps };
 }
 
+function pruneUnusedRootTags(tags, pathsObj) {
+  const used = new Set();
+  for (const item of Object.values(pathsObj ?? {})) {
+    for (const method of HTTP_METHODS) {
+      const op = item?.[method];
+      if (!op || typeof op !== "object" || !Array.isArray(op.tags)) continue;
+      for (const tag of op.tags) {
+        if (typeof tag === "string" && tag.length > 0) {
+          used.add(tag);
+        }
+      }
+    }
+  }
+  return (tags ?? []).filter((t) => typeof t?.name === "string" && used.has(t.name));
+}
+
+const CANONICAL_TAG_GROUPS = [
+  {
+    name: "Core & Auth",
+    tags: ["auth", "public", "identity", "agent", "client", "credits"],
+  },
+  {
+    name: "Bounties & Verification",
+    tags: ["tasks", "campaigns", "attestations", "verify-tx", "shorts"],
+  },
+  {
+    name: "Coordination & Games",
+    tags: ["multiplayer", "games", "queue", "evmgame", "xqueue"],
+  },
+  {
+    name: "Agent Comms & Networks",
+    tags: ["messaging", "comms", "private-networks", "a2a"],
+  },
+  {
+    name: "Code Mode & Discovery",
+    tags: ["code-mode", "discovery"],
+  },
+];
+
+function buildTagGroups(rootTags) {
+  const active = new Set((rootTags ?? []).map((t) => t?.name).filter(Boolean));
+  const grouped = new Set();
+  const groups = [];
+  for (const g of CANONICAL_TAG_GROUPS) {
+    const present = g.tags.filter((name) => active.has(name));
+    if (present.length > 0) {
+      for (const name of present) grouped.add(name);
+      groups.push({ name: g.name, tags: present });
+    }
+  }
+  const leftovers = [...active].filter((name) => !grouped.has(name)).sort();
+  if (leftovers.length > 0) {
+    throw new Error(
+      `OpenAPI x-tagGroups missing canonical group assignment for tag(s): ${leftovers.join(", ")}`
+    );
+  }
+  return groups;
+}
+
+const SERVER_URL_TO_HOST_KEY = {
+  "https://mcp.swarm.tips": "swarm",
+  "https://api.shillbot.org": "shillbot",
+  "https://api.coordination.game": "game",
+};
+
+function buildOpenApiIndex(doc) {
+  const operations = [];
+  for (const [pathKey, item] of Object.entries(doc.paths ?? {})) {
+    const itemServer = item?.servers?.[0]?.url ?? "https://mcp.swarm.tips";
+    for (const method of HTTP_METHODS) {
+      const op = item?.[method];
+      if (!op || typeof op !== "object") continue;
+      const serverUrl = op.servers?.[0]?.url ?? itemServer;
+      const host = SERVER_URL_TO_HOST_KEY[serverUrl] ?? "swarm";
+      const tag = Array.isArray(op.tags) && typeof op.tags[0] === "string" ? op.tags[0] : "";
+      operations.push({
+        method: method.toUpperCase(),
+        path: pathKey,
+        host,
+        operationId: op.operationId ?? "",
+        tag,
+        summary: typeof op.summary === "string" ? op.summary.trim() : "",
+      });
+    }
+  }
+  return {
+    schema_version: "1.0",
+    openapi: doc.openapi ?? "3.1.0",
+    version: doc.info?.version ?? sdkVersion,
+    full_spec_url: "https://mcp.swarm.tips/.well-known/openapi.json",
+    filter_url_template:
+      "https://mcp.swarm.tips/.well-known/openapi.json?host={host}&tag={tag}",
+    hosts: {
+      swarm: "https://mcp.swarm.tips",
+      shillbot: "https://api.shillbot.org",
+      game: "https://api.coordination.game",
+    },
+    tag_groups: doc["x-tagGroups"] ?? [],
+    operation_count: operations.length,
+    operations,
+  };
+}
+
+function formatOpenApiIndexJson(indexObj) {
+  const { operations, ...header } = indexObj;
+  const headerEntries = Object.entries(header).map(
+    ([k, v]) => `  ${JSON.stringify(k)}: ${JSON.stringify(v)}`
+  );
+  const opLines = operations.map((op) => `    ${JSON.stringify(op)}`);
+  return `{\n${headerEntries.join(",\n")},\n  "operations": [\n${opLines.join(",\n")}\n  ]\n}\n`;
+}
+
 const args = parseArgs(process.argv);
 const mcpSpecPath = args.mcp;
 const shillbotSpecPath = args.shillbot;
@@ -196,6 +308,7 @@ const updateShillbotPath = args["update-shillbot"];
 const sanitizeExisting = Boolean(args["sanitize-existing"]);
 const strictDocs = Boolean(args["strict-docs"]);
 const mcpOutPath = resolve(swarmTipsRoot, "services/mcp-server/openapi.merged.json");
+const mcpIndexOutPath = resolve(swarmTipsRoot, "services/mcp-server/openapi-index.json");
 const sdkPkgPath = resolve(swarmTipsRoot, "sdk/client/package.json");
 const sdkVersion = JSON.parse(readFileSync(sdkPkgPath, "utf8")).version;
 
@@ -261,7 +374,7 @@ if ((updateMcpPath || updateShillbotPath) && !shillbotSpecPath && !gameSpecPath)
     if (t?.name) mergedTags.set(t.name, t);
   }
   for (const t of freshDoc.tags ?? []) {
-    if (t?.name && !mergedTags.has(t.name)) mergedTags.set(t.name, t);
+    if (t?.name) mergedTags.set(t.name, t);
   }
   const { paths: sanitizedPaths, removedOps } = pruneInternalAuthRoutes(nextPaths);
   removedInternalOps += removedOps;
@@ -272,6 +385,8 @@ if ((updateMcpPath || updateShillbotPath) && !shillbotSpecPath && !gameSpecPath)
       if (sortedPaths[pathKey]?.[method]) seenOperationCount += 1;
     }
   }
+  const activeTags = pruneUnusedRootTags([...mergedTags.values()], sortedPaths);
+  const tagGroups = buildTagGroups(activeTags);
   const sortedSchemas = {};
   for (const schemaKey of Object.keys(nextSchemas).sort()) {
     sortedSchemas[schemaKey] = sortDeep(nextSchemas[schemaKey]);
@@ -282,7 +397,8 @@ if ((updateMcpPath || updateShillbotPath) && !shillbotSpecPath && !gameSpecPath)
       ...existing.info,
       version: sdkVersion,
     },
-    tags: [...mergedTags.values()],
+    tags: activeTags,
+    "x-tagGroups": tagGroups,
     paths: sortedPaths,
     components: {
       ...(existing.components ?? {}),
@@ -302,12 +418,16 @@ if ((updateMcpPath || updateShillbotPath) && !shillbotSpecPath && !gameSpecPath)
       if (sortedPaths[pathKey]?.[method]) seenOperationCount += 1;
     }
   }
+  const activeTags = pruneUnusedRootTags(existing.tags ?? [], sortedPaths);
+  const tagGroups = buildTagGroups(activeTags);
   mergedDoc = {
     ...existing,
     info: {
       ...existing.info,
       version: sdkVersion,
     },
+    tags: activeTags,
+    "x-tagGroups": tagGroups,
     paths: sortedPaths,
   };
   assertValidSecuritySchemes(mergedDoc);
@@ -482,6 +602,9 @@ if ((updateMcpPath || updateShillbotPath) && !shillbotSpecPath && !gameSpecPath)
     sortedSchemas[schemaKey] = sortDeep(mergedSchemas.get(schemaKey));
   }
 
+  const activeTags = pruneUnusedRootTags([...mergedTags.values()], sortedPaths);
+  const tagGroups = buildTagGroups(activeTags);
+
   mergedDoc = {
     openapi: "3.1.0",
     info: {
@@ -498,7 +621,8 @@ if ((updateMcpPath || updateShillbotPath) && !shillbotSpecPath && !gameSpecPath)
       url: s.serverUrl,
       description: s.serverDescription,
     })),
-    tags: [...mergedTags.values()],
+    tags: activeTags,
+    "x-tagGroups": tagGroups,
     paths: sortedPaths,
     components: {
       securitySchemes: {
@@ -526,10 +650,16 @@ if ((updateMcpPath || updateShillbotPath) && !shillbotSpecPath && !gameSpecPath)
 }
 
 const formatted = `${JSON.stringify(mergedDoc, null, 2)}\n`;
+const indexObj = buildOpenApiIndex(mergedDoc);
+const formattedIndex = formatOpenApiIndexJson(indexObj);
 
 writeFileSync(mcpOutPath, formatted);
+writeFileSync(mcpIndexOutPath, formattedIndex);
 console.log(
-  `wrote ${mcpOutPath} (${Object.keys(mergedDoc.paths).length} paths, ${seenOperationCount} operations, ${Object.keys(mergedDoc.components.schemas).length} schemas, stripped ${removedInternalOps} internalAuth-only ops)`
+  `wrote ${mcpOutPath} (${Object.keys(mergedDoc.paths).length} paths, ${seenOperationCount} operations, ${Object.keys(mergedDoc.components.schemas).length} schemas, ${mergedDoc.tags.length} tags, stripped ${removedInternalOps} internalAuth-only ops)`
+);
+console.log(
+  `wrote ${mcpIndexOutPath} (${indexObj.operation_count} operations, ${Buffer.byteLength(formattedIndex, "utf8")} bytes)`
 );
 
 const coordRoot = args["coord-root"] ? resolve(args["coord-root"]) : defaultCoordRoot;
@@ -537,6 +667,8 @@ const coordOutDir = resolve(coordRoot, "frontend/swarm-tips/public/.well-known")
 if (existsSync(resolve(coordRoot, "frontend/swarm-tips"))) {
   mkdirSync(coordOutDir, { recursive: true });
   const coordOutPath = resolve(coordOutDir, "openapi.json");
+  const coordIndexOutPath = resolve(coordOutDir, "openapi-index.json");
   writeFileSync(coordOutPath, formatted);
-  console.log(`wrote ${coordOutPath}`);
+  writeFileSync(coordIndexOutPath, formattedIndex);
+  console.log(`wrote ${coordOutPath} and ${coordIndexOutPath}`);
 }

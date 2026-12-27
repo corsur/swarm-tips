@@ -403,9 +403,9 @@ describe("LocalCodeModeMcpServer, stdio --report, --print-config & AndPay", () =
       },
     );
     expect(outLines.length).toBe(2);
-    expect(errLines.join("")).toContain("Saved 21.7k tokens");
+    expect(errLines.join("")).toContain("Saved 24.4k tokens");
     expect(formatCodeModeReportLine(10_000)).toBe(
-      "Saved 21.7k tokens | Spent $0.01 | $0 billed on faults",
+      "Saved 24.4k tokens | Spent $0.01 | $0 billed on faults",
     );
 
     // Concurrent `run_tools` RPC calls on the same server instance cannot race past `maxSpendMicroUsdc`.

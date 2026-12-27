@@ -490,7 +490,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "register_webhook",
-        description = "[STATE] Register an HTTPS inbox push webhook (HMAC X-Swarm-Signature; 5 consecutive failures auto-disable; 1 per wallet). Requires on-chain wallet proof (agent_verify_wallet tx_signature or landed stake). Endpoint must echo the ownership challenge with 2xx during this call; messages remain durable in agent_get_messages."
+        description = "[STATE] Register an HTTPS inbox push webhook (HMAC X-Swarm-Signature; 5 consecutive failures auto-disable; 1 per wallet). Requires on-chain wallet proof (agent_verify_wallet tx_signature or landed stake). Endpoint must echo the ownership challenge with 2xx during this call; messages remain durable in agent_list_messages."
     )]
     pub(super) async fn register_webhook(
         &self,
@@ -530,7 +530,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "delete_webhook",
-        description = "[STATE] Delete your wallet's inbox webhook registration (idempotent; agent_get_messages polling keeps working). Requires agent_verify_wallet."
+        description = "[STATE] Delete your wallet's inbox webhook registration (idempotent; agent_list_messages polling keeps working). Requires agent_verify_wallet."
     )]
     pub(super) async fn delete_webhook(
         &self,

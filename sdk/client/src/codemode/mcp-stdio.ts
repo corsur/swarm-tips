@@ -1,4 +1,5 @@
 import {
+  CODEMODE_TOOL_COUNTS,
   CODEMODE_TOOLS,
   type CodeExternalFetchRequest,
   type CodeExternalProvidersResponse,
@@ -10,9 +11,12 @@ import {
 import { runTools, type RunToolsRequest, type RunToolsStep } from "./dag.js";
 import { CLIENT_VERSION } from "../version.js";
 
-/** Estimated schema tokens replaced by the 2-tool local Code Mode surface (88 tools -> 2 tools). */
-export const FULL_MCP_SCHEMA_ESTIMATED_TOKENS = 22_500;
+/** Estimated schema tokens replaced by the 2-tool local Code Mode surface (all tools -> 2 tools). */
+export const FULL_MCP_SCHEMA_ESTIMATED_TOKENS = 25_202;
 export const COMPACT_MCP_SCHEMA_ESTIMATED_TOKENS = 800;
+
+const FULL_MCP_TOOL_COUNT = CODEMODE_TOOL_COUNTS.all;
+const FULL_MCP_SCHEMA_ESTIMATED_K = (FULL_MCP_SCHEMA_ESTIMATED_TOKENS / 1000).toFixed(1);
 
 export interface LocalCodeModePaidExecutorContext {
   /** Remaining unspent micro-USDC budget reserved for this run (bounded by host cap). */
@@ -64,12 +68,11 @@ const READ_ONLY_TOOL_NAMES = new Set(
   CODEMODE_TOOLS.filter((t) => t.readOnly).map((t) => t.name),
 );
 
-/** Compact 2-tool MCP descriptor list (`~800` tokens total vs `~22.5k` full surface). */
+/** Compact 2-tool MCP descriptor list (`~800` tokens total vs `~25.2k` full surface). */
 export const LOCAL_CODE_MODE_MCP_TOOLS = [
   {
     name: "search_tools",
-    description:
-      "[READ] Search 88 Swarm tools + live paid 1P APIs and 3P MCP tools. Returns signatures, price_micro_usdc, dispatch_endpoint, and schemas. Call first.",
+    description: `[READ] Search ${FULL_MCP_TOOL_COUNT} Swarm tools + live paid 1P APIs and 3P MCP tools. Returns signatures, price_micro_usdc, dispatch_endpoint, and schemas. Call first.`,
     annotations: { readOnlyHint: true, idempotentHint: true, destructiveHint: false },
     inputSchema: {
       type: "object",
@@ -303,8 +306,7 @@ export class LocalCodeModeMcpServer {
             name: "swarm-tips-code-local",
             version: this.opts.serverVersion ?? CLIENT_VERSION,
           },
-          instructions:
-            "Swarm Tips Local Code Mode (Swarm Tips Research / @swarmtips): 2 tools (~800 tok) replace 88 tools (~22.5k tok). Call search_tools first, then batch/chain calls via run_tools.",
+          instructions: `Swarm Tips Local Code Mode (Swarm Tips Research / @swarmtips): 2 tools (~800 tok) replace ${FULL_MCP_TOOL_COUNT} tools (~${FULL_MCP_SCHEMA_ESTIMATED_K}k tok). Call search_tools first, then batch/chain calls via run_tools.`,
         },
       };
     }

@@ -783,12 +783,13 @@ pub struct CodeExecuteRequest {
     /// JavaScript async body executed inside the isolated zero-WASI QuickJS sandbox (`<= 16 KiB`).
     /// Invoke tools on this surface with `await swarm.call(toolName, args)` and `return` JSON.
     pub script: String,
-    /// Opt-in flag to allow non-read-only tool calls (requires `wallet_verified` or `reputable`;
-    /// always rejected for `session_verified`). Default `false` (read-only).
+    /// Opt-in flag to allow non-read-only calls: `session_verified` unlocks safe earn mutations
+    /// (`shillbot_preflight_task`/`submit_work`/`verify_task`/`finalize_task`); `wallet_verified`+
+    /// unlocks all allowed mutations. Default `false`.
     #[serde(default)]
     pub allow_mutations: bool,
-    /// Opt-in flag to allow prepaid Bucket 2 `external_fetch` calls (requires `wallet_verified`+
-    /// and blocks private inbox/messaging tools in the same run). Default `false`.
+    /// Opt-in flag to allow Bucket 2 `external_fetch`/`mcp_call` egress (`session_verified`+ with
+    /// funded `prepaid_x402_usdc`; blocks private inbox/messaging/network tools). Default `false`.
     #[serde(default)]
     pub allow_external_egress: bool,
     /// Optional cumulative micro-USDC spend cap across all `external_fetch` sub-calls in this run
@@ -2171,21 +2172,21 @@ fn execute_code_annotations() -> ToolAnnotations {
 pub fn code_mode_tools() -> Vec<Tool> {
     let mut search = Tool::new(
         "search_tools",
-        "[READ] Search tools on this host via BM25 over names, descriptions, and parameters. Returns <=10 TypeScript signatures, risk flags, and your SenderTier limits. Open to all tiers.",
+        "[READ] BM25 search over Swarm Tips tools: Lean 4 formal verification bounties, VOW v2, EigenTrust, Dilemma Table, Private Networks & x402 USDC APIs. Returns <=10 TS signatures, risk flags & SenderTier limits.",
         json_schema_object::<CodeSearchRequest>(),
     );
     search.annotations = Some(search_tools_annotations());
 
     let mut batch = Tool::new(
         "batch_read",
-        "[READ] Execute multiple [READ] tools in one hop (concurrency <=2, <=3 rep/RPC sub-calls deduped per wallet, 64 KiB cap). Per-tier max_calls: 5 (unproven), 10 (session_verified), 15 (wallet_verified/reputable). Mutations rejected; check untrusted_data.",
+        "[READ] Fan out [READ] tools (bounties, EigenTrust, VOW v2, inbox, Dilemma Table, Private Networks) in one hop (<=2 concurrent, <=3 rep/RPC deduped, 64 KiB cap; max_calls 5/10/15 by tier). Rejects mutations; check untrusted_data.",
         json_schema_object::<CodeBatchReadRequest>(),
     );
     batch.annotations = Some(batch_read_annotations());
 
     let mut exec = Tool::new(
         "execute_code",
-        "[STATE] Run an isolated zero-WASI QuickJS script (<=16 KiB, 16 MiB RAM, 50M fuel, 15s) calling `await swarm.call(tool, args)` with zero JWTs leaving the server. Requires session_verified+ (read-only <=8 calls; funded Bucket 2 USDC unlocks allow_external_egress) or wallet_verified/reputable (<=15 calls, opt-in allow_mutations incl. safe earning tools). Task-discovery reads allow safe earning mutations (`shillbot_submit_work`/`verify_task`/`finalize_task`) in one run while blocking other mutations & `external_fetch`; inbox/topic/adversarial reads & `external_fetch` block all mutations (`untrusted_taint_mutation_blocked`).",
+        "[STATE] Run isolated zero-WASI QuickJS (<=16 KiB, 16 MiB, 50M fuel, 15s) calling `await swarm.call(tool, args)` across Lean 4 bounties, EigenTrust, Private Networks & paid x402 USDC `external_fetch`/`mcp_call` (zero JWTs in sandbox). Requires session_verified+ (<=8 calls; safe earn mutations & funded Bucket 2 egress) or wallet_verified/reputable (<=15 calls, allow_mutations). Task-discovery reads allow safe earn mutations while blocking other mutations & external_fetch; inbox/topic/adversarial reads & external_fetch block all mutations (`untrusted_taint_mutation_blocked`).",
         json_schema_object::<CodeExecuteRequest>(),
     );
     exec.annotations = Some(execute_code_annotations());
@@ -4801,7 +4802,7 @@ fn surface_from_headers(headers: &HeaderMap, uri: &axum::http::Uri) -> Surface {
     post,
     path = "/v1/code/search",
     operation_id = "code_search_tools",
-    tag = "Code Mode",
+    tag = "code-mode",
     request_body = CodeSearchRequest,
     responses(
         (status = 200, description = "Matching tools with compact TypeScript signatures and caller SenderTier limits", body = CodeSearchResponse),
@@ -4865,7 +4866,7 @@ pub async fn code_search_http(
     post,
     path = "/v1/code/batch-read",
     operation_id = "code_batch_read",
-    tag = "Code Mode",
+    tag = "code-mode",
     request_body = CodeBatchReadRequest,
     responses(
         (status = 200, description = "Ordered read-only batch results, tool trace, and caller limits", body = CodeBatchReadResponse),
@@ -4916,12 +4917,12 @@ pub async fn code_batch_read_http(
 
 /// Execute an isolated zero-WASI QuickJS Code Mode script
 ///
-/// Runs a bounded async JavaScript body (`<= 16 KiB`) inside the isolated QuickJS-NG Wasmtime sandbox with `await swarm.call(tool, args)`. Requires `session_verified`+ (`wallet_verified`+ for opt-in `allow_mutations` or `allow_external_egress`).
+/// Runs a bounded async JavaScript body (`<= 16 KiB`) inside the isolated QuickJS-NG Wasmtime sandbox with `await swarm.call(tool, args)`. Requires `session_verified`+ (safe earn mutations & funded Bucket 2 `allow_external_egress` allowed; `wallet_verified`+ unlocks all allowed `allow_mutations`).
 #[utoipa::path(
     post,
     path = "/v1/code/execute",
     operation_id = "code_execute",
-    tag = "Code Mode",
+    tag = "code-mode",
     security(("bearer_jwt" = [])),
     request_body = CodeExecuteRequest,
     responses(
@@ -6892,12 +6893,12 @@ async fn run_detached_egress_and_settlement(
 
 /// Perform a metered allowlisted external API call
 ///
-/// Proxies a declarative allowlisted external API request (`brave_search`, `tavily_search`, `coingecko_simple`, `github_public_api`, `arxiv_api`) through the isolated egress proxy, billed strictly from Bucket 2 `prepaid_x402_usdc` credits (`wallet_verified`+ required).
+/// Proxies a declarative allowlisted external API request (`brave_search`, `tavily_search`, `coingecko_simple`, `github_public_api`, `arxiv_api`) through the isolated egress proxy, billed strictly from Bucket 2 `prepaid_x402_usdc` credits (`session_verified`+ once funded, or stateless inline x402 `402`).
 #[utoipa::path(
     post,
     path = "/v1/code/external-fetch",
     operation_id = "code_external_fetch",
-    tag = "Code Mode",
+    tag = "code-mode",
     security(("bearer_jwt" = [])),
     request_body = CodeExternalFetchRequest,
     responses(
