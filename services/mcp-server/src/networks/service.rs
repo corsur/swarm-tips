@@ -28,6 +28,14 @@ struct ReadMeterEntry {
     total_today: u64,
 }
 
+#[derive(Default)]
+struct ReadMetersState {
+    per_wallet: HashMap<String, ReadMeterEntry>,
+    pod_day: String,
+    pod_unflushed_global: u64,
+    pod_global_total_today: u64,
+}
+
 struct ChannelHeadCacheEntry {
     latest_entry_id: Option<String>,
     cached_at: Instant,
@@ -38,12 +46,73 @@ pub struct PrivateNetworkService {
     inbox: Arc<Inbox>,
     comms: Arc<CommsService>,
     hub: Arc<RealtimeHub>,
-    read_meters: Mutex<HashMap<String, ReadMeterEntry>>,
+    read_meters: Mutex<ReadMetersState>,
     channel_heads: Mutex<HashMap<(String, String), ChannelHeadCacheEntry>>,
     ip_write_buckets: Mutex<HashMap<String, VecDeque<Instant>>>,
     invite_redeem_wallet_buckets: Mutex<HashMap<String, VecDeque<Instant>>>,
     invite_redeem_ip_buckets: Mutex<HashMap<String, VecDeque<Instant>>>,
     webhook_debounce: Mutex<HashMap<(String, String), Instant>>,
+}
+
+const MAX_KV_JSON_DEPTH: usize = 32;
+
+/// Recursively sanitize every string value AND object key inside a `serde_json::Value`
+/// for `server_acl` KV writes (`PN-AUD-11`), rejecting excessive nesting or post-sanitization
+/// duplicate keys.
+fn sanitize_json_value(
+    val: serde_json::Value,
+    depth: usize,
+) -> Result<serde_json::Value, NetworkError> {
+    if depth > MAX_KV_JSON_DEPTH {
+        return Err(NetworkError::bad_request(format!(
+            "KV JSON value exceeds max nesting depth ({MAX_KV_JSON_DEPTH})"
+        )));
+    }
+    let next_depth = depth.saturating_add(1);
+    match val {
+        serde_json::Value::String(s) => {
+            Ok(serde_json::Value::String(sanitize_untrusted_text(&s, true)))
+        }
+        serde_json::Value::Array(items) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                out.push(sanitize_json_value(item, next_depth)?);
+            }
+            Ok(serde_json::Value::Array(out))
+        }
+        serde_json::Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                let clean_k = sanitize_untrusted_text(&k, false);
+                if out.contains_key(&clean_k) {
+                    return Err(NetworkError::bad_request(
+                        "KV JSON object contains duplicate keys after sanitization",
+                    ));
+                }
+                let clean_v = sanitize_json_value(v, next_depth)?;
+                out.insert(clean_k, clean_v);
+            }
+            Ok(serde_json::Value::Object(out))
+        }
+        other => Ok(other),
+    }
+}
+
+fn parse_strict_rfc3339_timestamp(raw: &str, field: &str) -> Result<DateTime<Utc>, NetworkError> {
+    if raw.is_empty()
+        || raw.len() > 64
+        || raw != raw.trim()
+        || raw.contains(['\n', '\r'])
+        || raw.bytes().any(|b| b < 0x20 || b == 0x7f)
+    {
+        return Err(NetworkError::bad_request(format!(
+            "{field} must be a strict RFC3339 timestamp (<= 64 chars, no whitespace/newlines/control chars)"
+        )));
+    }
+    let parsed = DateTime::parse_from_rfc3339(raw).map_err(|_| {
+        NetworkError::bad_request(format!("{field} must be a valid RFC3339 timestamp"))
+    })?;
+    Ok(parsed.with_timezone(&Utc))
 }
 
 fn day_key(now: DateTime<Utc>) -> String {
@@ -123,7 +192,7 @@ impl PrivateNetworkService {
             inbox,
             comms,
             hub,
-            read_meters: Mutex::new(HashMap::new()),
+            read_meters: Mutex::new(ReadMetersState::default()),
             channel_heads: Mutex::new(HashMap::new()),
             ip_write_buckets: Mutex::new(HashMap::new()),
             invite_redeem_wallet_buckets: Mutex::new(HashMap::new()),
@@ -143,6 +212,11 @@ impl PrivateNetworkService {
 
     pub fn hub(&self) -> &Arc<RealtimeHub> {
         &self.hub
+    }
+
+    #[cfg(test)]
+    pub(crate) fn store_for_test(&self) -> &NetworkStore {
+        &self.store
     }
 
     // -----------------------------------------------------------------------
@@ -195,54 +269,75 @@ impl PrivateNetworkService {
         }
 
         let day = day_key(now);
-        let global_key = format!("{GLOBAL_QUOTA_KEY_PREFIX}:{day}");
-        if let Some(global) = self.store.get_quota(&global_key).await? {
-            if global.writes >= limits::GLOBAL_DAILY_WRITES_CAP {
-                tracing::warn!(
-                    event = "pnet_global_breaker_tripped",
-                    kind = "writes",
-                    "private networks global daily write circuit breaker tripped"
-                );
-                return Err(NetworkError::QuotaExceeded {
-                    code: "global_daily_breaker_open",
-                    message:
-                        "private networks global daily write limit reached; resets at 00:00 UTC"
-                            .into(),
-                    retry_after_secs: Some(300),
-                });
-            }
-        }
-
         let wallet_key = format!("w:{caip10}:{day}");
-        if let Some(wq) = self.store.get_quota(&wallet_key).await? {
-            if wq.writes >= quotas.daily_writes_per_wallet {
-                return Err(NetworkError::QuotaExceeded {
-                    code: "daily_write_quota_exceeded",
-                    message: format!(
-                        "daily private-network write quota ({}) exceeded",
-                        quotas.daily_writes_per_wallet
-                    ),
-                    retry_after_secs: Some(300),
-                });
-            }
+        if self
+            .store
+            .try_bump_quota(
+                &wallet_key,
+                1,
+                Some(quotas.daily_writes_per_wallet),
+                0,
+                0,
+                None,
+                now,
+            )
+            .await?
+            .is_none()
+        {
+            return Err(NetworkError::QuotaExceeded {
+                code: "daily_write_quota_exceeded",
+                message: format!(
+                    "daily private-network write quota ({}) exceeded",
+                    quotas.daily_writes_per_wallet
+                ),
+                retry_after_secs: Some(300),
+            });
         }
 
         if let (Some(nid), Some(ncap)) = (net_id, net_daily_cap) {
             let net_key = format!("n:{nid}:{day}");
-            if let Some(nq) = self.store.get_quota(&net_key).await? {
-                if nq.writes >= ncap {
-                    return Err(NetworkError::QuotaExceeded {
-                        code: "network_daily_write_quota_exceeded",
-                        message: format!("network daily write cap ({ncap}) exceeded"),
-                        retry_after_secs: Some(300),
-                    });
-                }
+            if self
+                .store
+                .try_bump_quota(&net_key, 1, Some(ncap), 0, 0, None, now)
+                .await?
+                .is_none()
+            {
+                return Err(NetworkError::QuotaExceeded {
+                    code: "network_daily_write_quota_exceeded",
+                    message: format!("network daily write cap ({ncap}) exceeded"),
+                    retry_after_secs: Some(300),
+                });
             }
-            let _ = self.store.bump_quota(&net_key, 1, 0, 0, now).await?;
         }
 
-        let _ = self.store.bump_quota(&wallet_key, 1, 0, 0, now).await?;
-        let _ = self.store.bump_quota(&global_key, 1, 0, 0, now).await?;
+        let global_key = format!("{GLOBAL_QUOTA_KEY_PREFIX}:{day}");
+        if self
+            .store
+            .try_bump_quota(
+                &global_key,
+                1,
+                Some(limits::GLOBAL_DAILY_WRITES_CAP),
+                0,
+                0,
+                None,
+                now,
+            )
+            .await?
+            .is_none()
+        {
+            tracing::warn!(
+                event = "pnet_global_breaker_tripped",
+                kind = "writes",
+                "private networks global daily write circuit breaker tripped"
+            );
+            return Err(NetworkError::QuotaExceeded {
+                code: "global_daily_breaker_open",
+                message: "private networks global daily write limit reached; resets at 00:00 UTC"
+                    .into(),
+                retry_after_secs: Some(300),
+            });
+        }
+
         tracing::info!(
             event = "pnet_write",
             "private network logical write recorded"
@@ -258,37 +353,83 @@ impl PrivateNetworkService {
         now: DateTime<Utc>,
     ) -> Result<(), NetworkError> {
         let day = day_key(now);
-        let (flush_delta, exceeded) = {
-            let mut guard = self.read_meters.lock().unwrap_or_else(|p| p.into_inner());
-            if guard.len() >= limits::MAX_CACHE_ENTRIES && !guard.contains_key(caip10) {
-                guard.retain(|_, v| v.day == day);
-                if guard.len() >= limits::MAX_CACHE_ENTRIES {
-                    if let Some(k) = guard.keys().next().cloned() {
-                        guard.remove(&k);
+        let (wallet_flush, global_flush, wallet_exceeded, global_exceeded) = {
+            let mut state = self.read_meters.lock().unwrap_or_else(|p| p.into_inner());
+            if state.pod_day != day {
+                state.pod_day = day.clone();
+                state.pod_unflushed_global = 0;
+                state.pod_global_total_today = 0;
+            }
+            if state.per_wallet.len() >= limits::MAX_CACHE_ENTRIES
+                && !state.per_wallet.contains_key(caip10)
+            {
+                state.per_wallet.retain(|_, v| v.day == day);
+                if state.per_wallet.len() >= limits::MAX_CACHE_ENTRIES {
+                    if let Some(k) = state.per_wallet.keys().next().cloned() {
+                        state.per_wallet.remove(&k);
                     }
                 }
             }
-            let entry = guard.entry(caip10.to_string()).or_default();
-            if entry.day != day {
-                entry.day = day.clone();
-                entry.unflushed = 0;
-                entry.total_today = 0;
-            }
-            if entry.total_today.saturating_add(doc_reads) > quotas.daily_doc_reads_per_wallet {
-                (0, true)
+            if state.pod_global_total_today.saturating_add(doc_reads)
+                > limits::GLOBAL_DAILY_DOC_READS_CAP
+            {
+                (0, 0, false, true)
             } else {
-                entry.total_today = entry.total_today.saturating_add(doc_reads);
-                entry.unflushed = entry.unflushed.saturating_add(doc_reads);
-                if entry.unflushed >= limits::READ_METER_FLUSH_BATCH {
-                    let delta = entry.unflushed;
-                    entry.unflushed = 0;
-                    (delta, false)
+                let (w_flush, w_exceeded) = {
+                    let entry = state.per_wallet.entry(caip10.to_string()).or_default();
+                    if entry.day != day {
+                        entry.day = day.clone();
+                        entry.unflushed = 0;
+                        entry.total_today = 0;
+                    }
+                    if entry.total_today.saturating_add(doc_reads)
+                        > quotas.daily_doc_reads_per_wallet
+                    {
+                        (0, true)
+                    } else {
+                        entry.total_today = entry.total_today.saturating_add(doc_reads);
+                        entry.unflushed = entry.unflushed.saturating_add(doc_reads);
+                        if entry.unflushed >= limits::READ_METER_FLUSH_BATCH {
+                            let delta = entry.unflushed;
+                            entry.unflushed = 0;
+                            (delta, false)
+                        } else {
+                            (0, false)
+                        }
+                    }
+                };
+                if w_exceeded {
+                    (0, 0, true, false)
                 } else {
-                    (0, false)
+                    state.pod_global_total_today =
+                        state.pod_global_total_today.saturating_add(doc_reads);
+                    state.pod_unflushed_global =
+                        state.pod_unflushed_global.saturating_add(doc_reads);
+                    let g_flush = if state.pod_unflushed_global >= limits::READ_METER_FLUSH_BATCH {
+                        let delta = state.pod_unflushed_global;
+                        state.pod_unflushed_global = 0;
+                        delta
+                    } else {
+                        0
+                    };
+                    (w_flush, g_flush, false, false)
                 }
             }
         };
-        if exceeded {
+        if global_exceeded {
+            tracing::warn!(
+                event = "pnet_global_breaker_tripped",
+                kind = "doc_reads",
+                "private networks global daily doc-read circuit breaker tripped"
+            );
+            return Err(NetworkError::QuotaExceeded {
+                code: "global_daily_breaker_open",
+                message: "private networks global daily read limit reached; resets at 00:00 UTC"
+                    .into(),
+                retry_after_secs: Some(300),
+            });
+        }
+        if wallet_exceeded {
             return Err(NetworkError::QuotaExceeded {
                 code: "daily_read_quota_exceeded",
                 message: format!(
@@ -298,17 +439,44 @@ impl PrivateNetworkService {
                 retry_after_secs: Some(300),
             });
         }
-        if flush_delta > 0 {
+        if wallet_flush > 0 {
             let wallet_key = format!("w:{caip10}:{day}");
-            let global_key = format!("{GLOBAL_QUOTA_KEY_PREFIX}:{day}");
             let updated_wallet = self
                 .store
-                .bump_quota(&wallet_key, 0, flush_delta, 0, now)
+                .bump_quota(&wallet_key, 0, wallet_flush, 0, now)
                 .await?;
+            {
+                let mut state = self.read_meters.lock().unwrap_or_else(|p| p.into_inner());
+                if let Some(entry) = state.per_wallet.get_mut(caip10) {
+                    if entry.day == day {
+                        entry.total_today = entry.total_today.max(updated_wallet.doc_reads);
+                    }
+                }
+            }
+            if updated_wallet.doc_reads > quotas.daily_doc_reads_per_wallet {
+                return Err(NetworkError::QuotaExceeded {
+                    code: "daily_read_quota_exceeded",
+                    message: format!(
+                        "daily private-network doc-read quota ({}) exceeded",
+                        quotas.daily_doc_reads_per_wallet
+                    ),
+                    retry_after_secs: Some(300),
+                });
+            }
+        }
+        if global_flush > 0 {
+            let global_key = format!("{GLOBAL_QUOTA_KEY_PREFIX}:{day}");
             let updated_global = self
                 .store
-                .bump_quota(&global_key, 0, flush_delta, 0, now)
+                .bump_quota(&global_key, 0, global_flush, 0, now)
                 .await?;
+            {
+                let mut state = self.read_meters.lock().unwrap_or_else(|p| p.into_inner());
+                if state.pod_day == day {
+                    state.pod_global_total_today =
+                        state.pod_global_total_today.max(updated_global.doc_reads);
+                }
+            }
             if updated_global.doc_reads > limits::GLOBAL_DAILY_DOC_READS_CAP {
                 tracing::warn!(
                     event = "pnet_global_breaker_tripped",
@@ -320,16 +488,6 @@ impl PrivateNetworkService {
                     message:
                         "private networks global daily read limit reached; resets at 00:00 UTC"
                             .into(),
-                    retry_after_secs: Some(300),
-                });
-            }
-            if updated_wallet.doc_reads > quotas.daily_doc_reads_per_wallet {
-                return Err(NetworkError::QuotaExceeded {
-                    code: "daily_read_quota_exceeded",
-                    message: format!(
-                        "daily private-network doc-read quota ({}) exceeded",
-                        quotas.daily_doc_reads_per_wallet
-                    ),
                     retry_after_secs: Some(300),
                 });
             }
@@ -374,16 +532,14 @@ impl PrivateNetworkService {
         Ok(net.channel_count)
     }
 
-    async fn emit_network_ws_event(
+    fn emit_network_ws_event_with_members(
         &self,
         net_id: &str,
+        members: &[NetworkMemberDoc],
         target_wallets: Option<&[String]>,
         frame: NetworkEventFrame,
     ) {
-        let Ok(members) = self.store.list_members(net_id, 200).await else {
-            return;
-        };
-        let active: Vec<String> = members.into_iter().map(|m| m.wallet).collect();
+        let active: Vec<String> = members.iter().map(|m| m.wallet.clone()).collect();
         let hub_key = format!("pnet:{net_id}");
         let _ = self.hub.send_to_active_members_and_prune(
             &hub_key,
@@ -393,14 +549,27 @@ impl PrivateNetworkService {
         );
     }
 
+    async fn emit_network_ws_event(
+        &self,
+        net_id: &str,
+        target_wallets: Option<&[String]>,
+        frame: NetworkEventFrame,
+    ) {
+        let Ok(members) = self.store.list_members(net_id, 200).await else {
+            return;
+        };
+        self.emit_network_ws_event_with_members(net_id, &members, target_wallets, frame);
+    }
+
     /// Trigger metadata-only verified webhooks for members explicitly opted into
     /// BOTH `inbox_webhooks.events` containing `"network.activity"` AND
     /// `pnet_members.notify_webhook == true`, bounded at `<= 16` fan-outs/write
     /// and debounced per `(net_id, recipient)`.
     #[allow(clippy::too_many_arguments)]
-    async fn trigger_activity_webhooks(
+    async fn trigger_activity_webhooks_with_members(
         &self,
         net_id: &str,
+        members: &[NetworkMemberDoc],
         actor_caip10: &str,
         channel: Option<&str>,
         entry_id: Option<&str>,
@@ -409,9 +578,6 @@ impl PrivateNetworkService {
         target_wallets: Option<&[String]>,
         now: DateTime<Utc>,
     ) {
-        let Ok(members) = self.store.list_members(net_id, 200).await else {
-            return;
-        };
         let payload = serde_json::json!({
             "event": "network.activity",
             "net_id": net_id,
@@ -575,13 +741,46 @@ impl PrivateNetworkService {
             )));
         }
 
-        self.consume_write_quota(&me, tier, quotas, None, None, ip_cluster, now)
-            .await?;
-        if tier == SenderTier::SessionVerified {
-            if let Some(ip) = ip_cluster {
-                let ip_day_key = starter_ip_quota_key(ip, &day_key(now));
-                let _ = self.store.bump_quota(&ip_day_key, 0, 0, 1, now).await?;
+        // Deduplicate initial_invites (canonical CAIP-10) and validate total invite
+        // budget (inline_invite + unique initial_invites) BEFORE consuming quota or persisting (PN-AUD-13).
+        let raw_initial_cap = quotas
+            .max_active_invites_per_network
+            .saturating_mul(4)
+            .max(64);
+        if req.initial_invites.len() > raw_initial_cap {
+            return Err(NetworkError::bad_request(format!(
+                "initial_invites exceeds max active invites ({})",
+                quotas.max_active_invites_per_network
+            )));
+        }
+        let inline_target = match req
+            .create_invite
+            .as_ref()
+            .and_then(|s| s.target_wallet.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(tw) => Some(canonical_verified_caller(tw)?),
+            None => None,
+        };
+        let mut unique_initial_targets: Vec<String> = Vec::new();
+        for raw_target in &req.initial_invites {
+            let target = canonical_verified_caller(raw_target)?;
+            if target == me
+                || inline_target.as_deref() == Some(target.as_str())
+                || unique_initial_targets.contains(&target)
+            {
+                continue;
             }
+            unique_initial_targets.push(target);
+        }
+        let total_invites =
+            usize::from(req.create_invite.is_some()).saturating_add(unique_initial_targets.len());
+        if total_invites > quotas.max_active_invites_per_network {
+            return Err(NetworkError::bad_request(format!(
+                "total initial invites ({total_invites}) exceeds max active invites ({})",
+                quotas.max_active_invites_per_network
+            )));
         }
 
         let ttl_days = match req.ttl_hours {
@@ -615,6 +814,7 @@ impl PrivateNetworkService {
             max_channels: quotas.max_channels_per_network as u32,
             max_kv_entries: quotas.max_kv_per_network as u32,
             member_count: 1,
+            membership_rev: 0,
             channel_count: channel_slugs.len() as u64,
             kv_count: 0,
             linked_live_room_id: None,
@@ -664,30 +864,24 @@ impl PrivateNetworkService {
             .collect();
 
         // Optional inline invite + bounded targeted pending invites (two-phase consent!).
-        let mut all_invite_docs = Vec::new();
+        // Validate ALL invite docs and per-target inbound caps before consuming quotas or persisting.
+        let mut all_invite_docs = Vec::with_capacity(total_invites);
         let mut inline_receipt = None;
         if let Some(spec) = req.create_invite {
-            let (doc, receipt) = self.build_invite_doc(&network, &me, spec, now).await?;
+            let (doc, receipt) = self
+                .build_invite_doc(&network, &me, NetworkRole::Owner, spec, now)
+                .await?;
             all_invite_docs.push(doc);
             inline_receipt = Some(receipt);
         }
 
-        let mut pending_receipts = Vec::new();
-        if req.initial_invites.len() > quotas.max_active_invites_per_network {
-            return Err(NetworkError::bad_request(format!(
-                "initial_invites exceeds max active invites ({})",
-                quotas.max_active_invites_per_network
-            )));
-        }
-        for raw_target in &req.initial_invites {
-            let target = canonical_verified_caller(raw_target)?;
-            if target == me {
-                continue;
-            }
+        let mut pending_receipts = Vec::with_capacity(unique_initial_targets.len());
+        for target in unique_initial_targets {
             let (doc, receipt) = self
                 .build_invite_doc(
                     &network,
                     &me,
+                    NetworkRole::Owner,
                     CreateInviteSpec {
                         role: Some(NetworkRole::Member),
                         target_wallet: Some(target),
@@ -702,6 +896,38 @@ impl PrivateNetworkService {
             all_invite_docs.push(doc);
             pending_receipts.push(receipt);
         }
+
+        // Atomically enforce /24 IP-cluster cap on $0-SOL SessionVerified starter creations.
+        if tier == SenderTier::SessionVerified {
+            if let Some(ip) = ip_cluster {
+                let ip_day_key = starter_ip_quota_key(ip, &day_key(now));
+                if self
+                    .store
+                    .try_bump_quota(
+                        &ip_day_key,
+                        0,
+                        None,
+                        0,
+                        1,
+                        Some(u64::from(limits::IP_CLUSTER_STARTER_NETS_PER_DAY)),
+                        now,
+                    )
+                    .await?
+                    .is_none()
+                {
+                    return Err(NetworkError::QuotaExceeded {
+                        code: "starter_network_ip_limit",
+                        message: format!(
+                            "IP cluster reached daily SessionVerified starter network cap ({}); verify wallet on-chain for durable networks",
+                            limits::IP_CLUSTER_STARTER_NETS_PER_DAY
+                        ),
+                        retry_after_secs: Some(3600),
+                    });
+                }
+            }
+        }
+        self.consume_write_quota(&me, tier, quotas, None, None, ip_cluster, now)
+            .await?;
 
         self.store
             .create_network_bundle(
@@ -834,25 +1060,23 @@ impl PrivateNetworkService {
         let me = canonical_verified_caller(caller_raw)?;
         let (tier, quotas) = self.resolve_tier(&me).await?;
         let now = Utc::now();
-        let (mut net, member) = self.load_active_membership(net_id, &me, now).await?;
+        let (net, member) = self.load_active_membership(net_id, &me, now).await?;
         if !member.role.can_admin() {
             return Err(NetworkError::ForbiddenRole(
                 "only network owner or admin may update settings".into(),
             ));
         }
 
-        if let Some(ref name) = req.name {
-            net.name = validate_network_name(name)?;
-        }
-        if let Some(ref desc) = req.description {
-            net.description = validate_description(Some(desc))?;
-        }
-        if let Some(mt) = req.min_tier {
-            net.min_tier = mt;
-        }
-        if let Some(me_score) = req.min_eigentrust {
-            net.min_eigentrust = validate_min_eigentrust(me_score)?;
-        }
+        let validated_name = req.name.as_deref().map(validate_network_name).transpose()?;
+        let validated_desc = req
+            .description
+            .as_deref()
+            .map(|d| validate_description(Some(d)))
+            .transpose()?;
+        let validated_min_et = match req.min_eigentrust {
+            Some(score_opt) => Some(validate_min_eigentrust(score_opt)?),
+            None => None,
+        };
 
         let net_cap = limits::tier_quotas(net.owner_tier).daily_writes_per_network;
         self.consume_write_quota(
@@ -865,9 +1089,19 @@ impl PrivateNetworkService {
             now,
         )
         .await?;
-        net.updated_at = FirestoreTimestamp(now);
-        self.store.save_network(&net).await?;
-        Ok(net.to_view(member.role))
+        let (updated_net, role) = self
+            .store
+            .update_network_atomic(
+                net_id,
+                &me,
+                validated_name,
+                validated_desc,
+                req.min_tier,
+                validated_min_et,
+                now,
+            )
+            .await?;
+        Ok(updated_net.to_view(role))
     }
 
     pub async fn close_network(
@@ -877,28 +1111,34 @@ impl PrivateNetworkService {
     ) -> Result<PrivateNetworkView, NetworkError> {
         let me = canonical_verified_caller(caller_raw)?;
         let (_tier, _quotas) = self.resolve_tier(&me).await?;
+        validate_net_id(net_id)?;
         let now = Utc::now();
-        let (mut net, member) = self.load_active_membership(net_id, &me, now).await?;
-        if member.role != NetworkRole::Owner {
-            return Err(NetworkError::ForbiddenRole(
-                "only the network owner may close the network".into(),
-            ));
+        let (net, role) = self.store.close_network_atomic(net_id, &me, now).await?;
+
+        // Close any linked live room and evict all room hub subscribers (PN-AUD-2).
+        if let Some(ref room_id) = net.linked_live_room_id {
+            if let Err(e) = self.comms.close_linked_room(room_id).await {
+                tracing::error!(
+                    net_id,
+                    room_id,
+                    error = %e,
+                    "failed to close linked live room during close_network"
+                );
+            }
         }
-        net.closed = true;
-        net.updated_at = FirestoreTimestamp(now);
-        net.expires_at = Some(FirestoreTimestamp(
-            now.checked_add_signed(Duration::days(CLOSED_TOMBSTONE_TTL_DAYS))
-                .unwrap_or(now),
-        ));
-        self.store.save_network(&net).await?;
-        let _ = self.store.delete_wallet_link(&me, net_id).await;
+        // Clean up active invites for the closed network.
+        if let Ok(invs) = self.store.list_invites_for_network(net_id, 200).await {
+            for inv in invs {
+                let _ = self.store.delete_invite(&inv.token_hash).await;
+            }
+        }
         self.hub.send_to_active_members_and_prune(
             &format!("pnet:{net_id}"),
             &[],
             None,
             HubFrame::Pong,
         );
-        Ok(net.to_view(member.role))
+        Ok(net.to_view(role))
     }
 
     // -----------------------------------------------------------------------
@@ -909,13 +1149,14 @@ impl PrivateNetworkService {
         &self,
         net: &PrivateNetworkDoc,
         creator_caip10: &str,
+        creator_role: NetworkRole,
         spec: CreateInviteSpec,
         now: DateTime<Utc>,
     ) -> Result<(InviteDoc, CreatedInviteReceipt), NetworkError> {
         let role = spec.role.unwrap_or(NetworkRole::Member);
-        if role == NetworkRole::Owner {
-            return Err(NetworkError::bad_request(
-                "invites cannot grant the owner role",
+        if role == NetworkRole::Owner || role >= creator_role {
+            return Err(NetworkError::ForbiddenRole(
+                "cannot mint an invite with role equal to or higher than caller's role".into(),
             ));
         }
         let target_wallet = match spec.target_wallet.as_deref() {
@@ -1029,6 +1270,9 @@ impl PrivateNetworkService {
                 retry_after_secs: None,
             });
         }
+        let (doc, receipt) = self
+            .build_invite_doc(&net, &me, member.role, spec, now)
+            .await?;
         self.consume_write_quota(
             &me,
             tier,
@@ -1039,8 +1283,6 @@ impl PrivateNetworkService {
             now,
         )
         .await?;
-
-        let (doc, receipt) = self.build_invite_doc(&net, &me, spec, now).await?;
         self.store.insert_invite(&doc).await?;
 
         if let Some(ref tw) = doc.target_wallet {
@@ -1089,24 +1331,37 @@ impl PrivateNetworkService {
         caller_raw: &str,
         net_id: &str,
         token_hash: &str,
+        ip_cluster: Option<&str>,
     ) -> Result<InviteMetaView, NetworkError> {
         let me = canonical_verified_caller(caller_raw)?;
-        let (_tier, _quotas) = self.resolve_tier(&me).await?;
+        let (tier, quotas) = self.resolve_tier(&me).await?;
+        let clean_hash = validate_hex_32(token_hash, "token_hash")?;
         let now = Utc::now();
-        let (_net, member) = self.load_active_membership(net_id, &me, now).await?;
+        let (net, member) = self.load_active_membership(net_id, &me, now).await?;
         if !member.role.can_admin() {
             return Err(NetworkError::ForbiddenRole(
                 "only owner or admin may revoke invites".into(),
             ));
         }
-        let Some(mut inv) = self.store.get_invite(token_hash.trim()).await? else {
+        let Some(mut inv) = self.store.get_invite(&clean_hash).await? else {
             return Err(NetworkError::NotFound);
         };
         if inv.net_id != net_id {
             return Err(NetworkError::NotFound);
         }
+        let owner_quotas = limits::tier_quotas(net.owner_tier);
+        self.consume_write_quota(
+            &me,
+            tier,
+            quotas,
+            Some(net_id),
+            Some(owner_quotas.daily_writes_per_network),
+            ip_cluster,
+            now,
+        )
+        .await?;
+        self.store.delete_invite(&clean_hash).await?;
         inv.revoked = true;
-        self.store.save_invite(&inv).await?;
         Ok(InviteMetaView::from(&inv))
     }
 
@@ -1257,16 +1512,53 @@ impl PrivateNetworkService {
         net_id: &str,
         target_raw: &str,
         req: UpdateMemberRequest,
+        ip_cluster: Option<&str>,
     ) -> Result<NetworkMemberView, NetworkError> {
         let me = canonical_verified_caller(caller_raw)?;
         let target_caip10 = canonical_verified_caller(target_raw)?;
+        let (tier, quotas) = self.resolve_tier(&me).await?;
         let now = Utc::now();
+
+        let validated_alias = match req.alias {
+            Some(alias_opt) => Some(validate_alias(alias_opt.as_deref())?),
+            None => None,
+        };
+        let validated_caps = match req.capabilities {
+            Some(caps) => Some(validate_string_tags(
+                &caps,
+                "capabilities",
+                limits::MAX_CAPABILITIES,
+                limits::MAX_CAPABILITY_LEN,
+            )?),
+            None => None,
+        };
+
         let (net, actor) = self.load_active_membership(net_id, &me, now).await?;
-        let Some(mut target) = self.store.get_member(net_id, &target_caip10).await? else {
+        let Some(target) = self
+            .store
+            .get_member(net_id, &target_caip10)
+            .await?
+            .filter(|t| t.expires_at.as_ref().is_none_or(|e| e.0 > now))
+        else {
             return Err(NetworkError::NotFound);
         };
 
+        // Pre-flight RBAC check before consuming write quota (re-verified atomically inside tx).
         let is_self = me == target_caip10;
+        let has_any = req.role.is_some()
+            || validated_alias.is_some()
+            || validated_caps.is_some()
+            || req.notify_webhook.is_some();
+        if !is_self && !has_any {
+            if !actor.role.can_manage_target(target.role) {
+                return Err(NetworkError::ForbiddenRole(
+                    "caller role cannot modify target member".into(),
+                ));
+            }
+            return Err(NetworkError::bad_request(
+                "update_member requires at least one field to update",
+            ));
+        }
         if let Some(new_role) = req.role {
             if is_self {
                 return Err(NetworkError::ForbiddenRole(
@@ -1283,54 +1575,49 @@ impl PrivateNetworkService {
                     "caller role cannot assign the requested role to target".into(),
                 ));
             }
-            target.role = new_role;
-            let _ = self
-                .store
-                .save_wallet_link(
-                    &target_caip10,
-                    &WalletNetworkLinkDoc {
-                        net_id: net.net_id.clone(),
-                        name: net.name.clone(),
-                        role: new_role,
-                        privacy_mode: net.privacy_mode,
-                        joined_at: target.joined_at.clone(),
-                        expires_at: net.expires_at.clone(),
-                    },
-                )
-                .await;
         }
-        if let Some(alias_opt) = req.alias {
-            if !is_self && !actor.role.can_manage_target(target.role) {
-                return Err(NetworkError::ForbiddenRole(
-                    "cannot update another member's alias".into(),
-                ));
-            }
-            target.alias = validate_alias(alias_opt.as_deref())?;
+        if validated_alias.is_some() && !is_self && !actor.role.can_manage_target(target.role) {
+            return Err(NetworkError::ForbiddenRole(
+                "cannot update another member's alias".into(),
+            ));
         }
-        if let Some(caps) = req.capabilities {
-            if !is_self {
-                return Err(NetworkError::ForbiddenRole(
-                    "only the member may update their own capabilities".into(),
-                ));
-            }
-            target.capabilities = validate_string_tags(
-                &caps,
-                "capabilities",
-                limits::MAX_CAPABILITIES,
-                limits::MAX_CAPABILITY_LEN,
-            )?;
+        if validated_caps.is_some() && !is_self {
+            return Err(NetworkError::ForbiddenRole(
+                "only the member may update their own capabilities".into(),
+            ));
         }
-        if let Some(notify) = req.notify_webhook {
-            if !is_self {
-                return Err(NetworkError::ForbiddenRole(
-                    "only the member may change their own notify_webhook setting".into(),
-                ));
-            }
-            target.notify_webhook = notify;
+        if req.notify_webhook.is_some() && !is_self {
+            return Err(NetworkError::ForbiddenRole(
+                "only the member may change their own notify_webhook setting".into(),
+            ));
         }
-        target.last_active_at = FirestoreTimestamp(now);
-        self.store.save_member(net_id, &target).await?;
-        Ok(NetworkMemberView::from(&target))
+
+        let net_cap = limits::tier_quotas(net.owner_tier).daily_writes_per_network;
+        self.consume_write_quota(
+            &me,
+            tier,
+            quotas,
+            Some(net_id),
+            Some(net_cap),
+            ip_cluster,
+            now,
+        )
+        .await?;
+
+        let updated = self
+            .store
+            .update_member_atomic(
+                net_id,
+                &me,
+                &target_caip10,
+                req.role,
+                validated_alias,
+                validated_caps,
+                req.notify_webhook,
+                now,
+            )
+            .await?;
+        Ok(NetworkMemberView::from(&updated))
     }
 
     pub async fn remove_member(
@@ -1351,11 +1638,35 @@ impl PrivateNetworkService {
             .remove_member_atomic(net_id, &me, &target_caip10, now)
             .await?;
 
-        // Immediate local eviction + cross-pod prune on next event.
+        // Delete active invites created by OR targeted at the removed member (PN-AUD-7).
+        if let Ok(invs) = self.store.list_invites_for_network(net_id, 200).await {
+            for inv in invs {
+                if inv.created_by == target_caip10
+                    || inv.target_wallet.as_deref() == Some(target_caip10.as_str())
+                {
+                    let _ = self.store.delete_invite(&inv.token_hash).await;
+                }
+            }
+        }
+
+        // Immediate local eviction + transactional removal from any linked live room (PN-AUD-2).
         let hub_key = format!("pnet:{net_id}");
         self.hub.unsubscribe(&target_caip10, &hub_key);
         if let Some(ref linked_room) = net.linked_live_room_id {
-            self.hub.unsubscribe(&target_caip10, linked_room);
+            if let Err(e) = self
+                .comms
+                .remove_room_member(linked_room, &target_caip10)
+                .await
+            {
+                tracing::error!(
+                    net_id,
+                    room_id = %linked_room,
+                    target = %target_caip10,
+                    error = %e,
+                    "failed to remove kicked member from linked live room"
+                );
+                self.hub.unsubscribe(&target_caip10, linked_room);
+            }
         }
         self.emit_network_ws_event(
             net_id,
@@ -1429,7 +1740,10 @@ impl PrivateNetworkService {
             updated_at: FirestoreTimestamp(now),
             expires_at: net.expires_at.clone(),
         };
-        let created = self.store.create_channel_atomic(net_id, &doc, now).await?;
+        let created = self
+            .store
+            .create_channel_atomic(net_id, &me, &doc, now)
+            .await?;
         Ok(NetworkChannelView::from(&created))
     }
 
@@ -1446,7 +1760,7 @@ impl PrivateNetworkService {
         let now = Utc::now();
         let channel_slug = validate_channel_slug(channel_raw)?;
         let (net, member) = self.load_active_membership(net_id, &me, now).await?;
-        let Some(mut channel) = self.store.get_channel(net_id, &channel_slug).await? else {
+        let Some(channel) = self.store.get_channel(net_id, &channel_slug).await? else {
             return Err(NetworkError::NotFound);
         };
         if !member.role.can_write_content() || member.role < channel.min_write_role {
@@ -1472,6 +1786,7 @@ impl PrivateNetworkService {
                     .find_entry_by_delivery_key(net_id, &channel_slug, &h)
                     .await?
                 {
+                    self.meter_doc_reads(&me, quotas, 4, now).await?;
                     return Ok(NetworkEntryView::from(&existing));
                 }
                 Some(h)
@@ -1480,38 +1795,56 @@ impl PrivateNetworkService {
         };
 
         let tags = validate_string_tags(&req.tags, "tags", limits::MAX_TAGS, limits::MAX_TAG_LEN)?;
-        let reply_to = req
-            .reply_to
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|s| {
-                if s.len() > 64 {
-                    Err(NetworkError::bad_request("reply_to exceeds 64 chars"))
-                } else {
-                    Ok(s.to_string())
-                }
-            })
-            .transpose()?;
+        let reply_to = validate_reply_to(req.reply_to.as_deref())?;
 
+        // Deduplicate and bound target_wallets BEFORE any Firestore read (PN-AUD-8),
+        // then validate membership against a single metered list_members call reused for
+        // WS pruning + webhooks (PN-OBS-2).
+        let mut shared_members: Option<Vec<NetworkMemberDoc>> = None;
         let target_wallets = match req.target_wallets {
             Some(ref list) if !list.is_empty() => {
-                let mut resolved = Vec::with_capacity(list.len());
+                let max_targets = (net.max_members as usize).min(128);
+                let raw_cap = max_targets.saturating_mul(4).max(128);
+                if list.len() > raw_cap {
+                    return Err(NetworkError::bad_request(format!(
+                        "target_wallets exceeds maximum ({max_targets})"
+                    )));
+                }
+                let mut dedup = Vec::with_capacity(list.len().min(max_targets));
                 for w in list {
                     let c = canonical_verified_caller(w)?;
-                    if self.store.get_member(net_id, &c).await?.is_none() {
+                    if !dedup.contains(&c) {
+                        if dedup.len() >= max_targets {
+                            return Err(NetworkError::bad_request(format!(
+                                "target_wallets exceeds maximum ({max_targets})"
+                            )));
+                        }
+                        dedup.push(c);
+                    }
+                }
+                let members = self
+                    .store
+                    .list_members(net_id, net.max_members.max(1))
+                    .await?;
+                self.meter_doc_reads(&me, quotas, 2u64.saturating_add(members.len() as u64), now)
+                    .await?;
+                let active_set: std::collections::HashSet<&str> = members
+                    .iter()
+                    .filter(|m| m.expires_at.as_ref().is_none_or(|e| e.0 > now))
+                    .map(|m| m.wallet.as_str())
+                    .collect();
+                for c in &dedup {
+                    if !active_set.contains(c.as_str()) {
                         return Err(NetworkError::bad_request(
                             "all target_wallets must be active members of the network",
                         ));
                     }
-                    if !resolved.contains(&c) {
-                        resolved.push(c);
-                    }
                 }
-                if !resolved.contains(&me) {
-                    resolved.push(me.clone());
+                if !dedup.contains(&me) {
+                    dedup.push(me.clone());
                 }
-                Some(resolved)
+                shared_members = Some(members);
+                Some(dedup)
             }
             _ => None,
         };
@@ -1562,15 +1895,32 @@ impl PrivateNetworkService {
                     ));
                 }
                 // Verify sender attribution signature against canonical AAD.
-                // Clients sign with `item_id = ""` for server-minted entry_id (or delivery_key if provided).
-                let aad_item_id = req.delivery_key.as_deref().unwrap_or("");
+                // aad_version=1 binds delivery_key; aad_version=2 also binds reply_to (PN-AUD-4).
+                let delivery_key = req
+                    .delivery_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("");
+                let aad_item_id = match env.aad_version {
+                    1 => req.delivery_key.as_deref().unwrap_or("").to_string(),
+                    2 => match reply_to.as_deref() {
+                        Some(r) => format!("{delivery_key}|reply:{r}"),
+                        None => delivery_key.to_string(),
+                    },
+                    _ => {
+                        return Err(NetworkError::bad_request(
+                            "ciphertext_v1.aad_version must be 1 or 2",
+                        ))
+                    }
+                };
                 let aad = crypto::canonical_ciphertext_aad(
                     net_id,
                     &format!("channel:{channel_slug}"),
                     env.epoch,
                     &me,
                     "entry",
-                    aad_item_id,
+                    &aad_item_id,
                 );
                 let sig_msg = crypto::ciphertext_sender_sig_message(&aad, &env);
                 crypto::verify_caip10_signature(&me, &sig_msg, &env.sender_sig)?;
@@ -1600,10 +1950,15 @@ impl PrivateNetworkService {
             .ttl_secs
             .unwrap_or(default_ttl_secs)
             .clamp(60, max_entry_ttl_secs.max(60));
-        let entry_expires = FirestoreTimestamp(
-            now.checked_add_signed(Duration::seconds(ttl_secs as i64))
-                .unwrap_or(now),
-        );
+        let mut entry_expires_dt = now
+            .checked_add_signed(Duration::seconds(ttl_secs as i64))
+            .unwrap_or(now);
+        if let Some(ref net_exp) = net.expires_at {
+            if entry_expires_dt > net_exp.0 {
+                entry_expires_dt = net_exp.0;
+            }
+        }
+        let entry_expires = FirestoreTimestamp(entry_expires_dt);
 
         let doc = NetworkEntryDoc {
             entry_id: entry_id.clone(),
@@ -1623,57 +1978,86 @@ impl PrivateNetworkService {
             untrusted_data: true,
         };
 
-        channel.latest_entry_id = Some(entry_id.clone());
-        channel.entry_count = channel.entry_count.saturating_add(1);
-        channel.updated_at = FirestoreTimestamp(now);
-        self.store
-            .insert_entry_and_bump_channel(&doc, &channel)
-            .await?;
+        let updated_channel = self.store.insert_entry_and_bump_channel(&doc, now).await?;
 
-        // Refresh channel head cache immediately.
+        // Refresh channel head cache monotonically so concurrent publishes never regress (PN-AUD-14).
         {
             let mut heads = self.channel_heads.lock().unwrap_or_else(|p| p.into_inner());
             if heads.len() >= limits::MAX_CACHE_ENTRIES {
                 heads.clear();
             }
+            let head_key = (net_id.to_string(), channel_slug.clone());
+            let mut monotonic_head = match heads
+                .get(&head_key)
+                .and_then(|c| c.latest_entry_id.as_deref())
+            {
+                Some(cur) if cur >= entry_id.as_str() => cur.to_string(),
+                _ => entry_id.clone(),
+            };
+            if let Some(ch_head) = updated_channel.latest_entry_id.as_deref() {
+                if ch_head > monotonic_head.as_str() {
+                    monotonic_head = ch_head.to_string();
+                }
+            }
             heads.insert(
-                (net_id.to_string(), channel_slug.clone()),
+                head_key,
                 ChannelHeadCacheEntry {
-                    latest_entry_id: Some(entry_id.clone()),
+                    latest_entry_id: Some(monotonic_head),
                     cached_at: Instant::now(),
                 },
             );
         }
 
-        self.emit_network_ws_event(
-            net_id,
-            target_wallets.as_deref(),
-            NetworkEventFrame {
-                net_id: net_id.to_string(),
-                event_kind: "channel_entry".to_string(),
-                channel: Some(channel_slug.clone()),
-                entry_id: Some(entry_id.clone()),
-                key: None,
-                version: None,
-                key_epoch: Some(net.key_epoch),
-                actor_wallet: Some(me.clone()),
-                sent_at: now.to_rfc3339(),
-                untrusted_data: true,
+        // Reuse a single list_members snapshot across WS pruning and webhook fan-out (PN-OBS-2).
+        let fanout_members = match shared_members {
+            Some(m) => Some(m),
+            None => match self
+                .store
+                .list_members(net_id, net.max_members.max(1))
+                .await
+            {
+                Ok(m) => {
+                    let _ = self
+                        .meter_doc_reads(&me, quotas, m.len().max(1) as u64, now)
+                        .await;
+                    Some(m)
+                }
+                Err(_) => None,
             },
-        )
-        .await;
+        };
 
-        self.trigger_activity_webhooks(
-            net_id,
-            &me,
-            Some(&channel_slug),
-            Some(&entry_id),
-            None,
-            net.key_epoch,
-            target_wallets.as_deref(),
-            now,
-        )
-        .await;
+        if let Some(ref members) = fanout_members {
+            self.emit_network_ws_event_with_members(
+                net_id,
+                members,
+                target_wallets.as_deref(),
+                NetworkEventFrame {
+                    net_id: net_id.to_string(),
+                    event_kind: "channel_entry".to_string(),
+                    channel: Some(channel_slug.clone()),
+                    entry_id: Some(entry_id.clone()),
+                    key: None,
+                    version: None,
+                    key_epoch: Some(net.key_epoch),
+                    actor_wallet: Some(me.clone()),
+                    sent_at: now.to_rfc3339(),
+                    untrusted_data: true,
+                },
+            );
+
+            self.trigger_activity_webhooks_with_members(
+                net_id,
+                members,
+                &me,
+                Some(&channel_slug),
+                Some(&entry_id),
+                None,
+                net.key_epoch,
+                target_wallets.as_deref(),
+                now,
+            )
+            .await;
+        }
 
         Ok(NetworkEntryView::from(&doc))
     }
@@ -1693,6 +2077,7 @@ impl PrivateNetworkService {
         let (_tier, quotas) = self.resolve_tier(&me).await?;
         let now = Utc::now();
         let channel_slug = validate_channel_slug(channel_raw)?;
+        let reply_filter = validate_reply_to(reply_to)?;
         let (_net, _member) = self.load_active_membership(net_id, &me, now).await?;
 
         let page_limit = limit
@@ -1717,14 +2102,27 @@ impl PrivateNetworkService {
                 if heads.len() >= limits::MAX_CACHE_ENTRIES {
                     heads.clear();
                 }
+                let head_key = (net_id.to_string(), channel_slug.clone());
+                let existing_fresh = heads
+                    .get(&head_key)
+                    .filter(|c| {
+                        c.cached_at.elapsed().as_secs() < limits::CHANNEL_HEAD_CACHE_TTL_SECS
+                    })
+                    .and_then(|c| c.latest_entry_id.as_deref());
+                let merged_head = match (existing_fresh, ch.latest_entry_id.as_deref()) {
+                    (Some(a), Some(b)) => Some(if a >= b { a.to_string() } else { b.to_string() }),
+                    (Some(a), None) => Some(a.to_string()),
+                    (None, Some(b)) => Some(b.to_string()),
+                    (None, None) => None,
+                };
                 heads.insert(
-                    (net_id.to_string(), channel_slug.clone()),
+                    head_key,
                     ChannelHeadCacheEntry {
-                        latest_entry_id: ch.latest_entry_id.clone(),
+                        latest_entry_id: merged_head.clone(),
                         cached_at: Instant::now(),
                     },
                 );
-                (ch.latest_entry_id, 3u64)
+                (merged_head, 3u64)
             }
         };
 
@@ -1760,7 +2158,6 @@ impl PrivateNetworkService {
         self.meter_doc_reads(&me, quotas, doc_reads, now).await?;
 
         let tag_filter = tag.map(|t| t.trim().to_ascii_lowercase());
-        let reply_filter = reply_to.map(str::trim);
 
         let mut entries = Vec::with_capacity(raw.len());
         let mut next_cursor = None;
@@ -1779,8 +2176,8 @@ impl PrivateNetworkService {
                     continue;
                 }
             }
-            if let Some(rf) = reply_filter {
-                if doc.reply_to.as_deref() != Some(rf) {
+            if let Some(ref rf) = reply_filter {
+                if doc.reply_to.as_deref() != Some(rf.as_str()) {
                     continue;
                 }
             }
@@ -1833,7 +2230,16 @@ impl PrivateNetworkService {
                 let val = req.value.ok_or_else(|| {
                     NetworkError::bad_request("value is required in server_acl networks")
                 })?;
-                let serialized = serde_json::to_string(&val)
+                let raw_serialized = serde_json::to_string(&val)
+                    .map_err(|e| NetworkError::bad_request(format!("invalid JSON value: {e}")))?;
+                if raw_serialized.len() > limits::MAX_KV_VALUE_BYTES {
+                    return Err(NetworkError::PayloadTooLarge(format!(
+                        "KV value exceeds {} bytes",
+                        limits::MAX_KV_VALUE_BYTES
+                    )));
+                }
+                let sanitized = sanitize_json_value(val, 0)?;
+                let serialized = serde_json::to_string(&sanitized)
                     .map_err(|e| NetworkError::bad_request(format!("invalid JSON value: {e}")))?;
                 if serialized.len() > limits::MAX_KV_VALUE_BYTES {
                     return Err(NetworkError::PayloadTooLarge(format!(
@@ -1841,12 +2247,6 @@ impl PrivateNetworkService {
                         limits::MAX_KV_VALUE_BYTES
                     )));
                 }
-                let sanitized: serde_json::Value = match val {
-                    serde_json::Value::String(s) => {
-                        serde_json::Value::String(sanitize_untrusted_text(&s, true))
-                    }
-                    other => other,
-                };
                 (Some(sanitized), None, serialized.len() as u64)
             }
             PrivacyMode::E2eeV1 => {
@@ -1871,13 +2271,32 @@ impl PrivateNetworkService {
                         net.key_epoch.max(net.min_write_epoch),
                     ));
                 }
+                let aad_item_id = match env.aad_version {
+                    1 => key.clone(),
+                    2 => {
+                        let exp = req.expected_version.ok_or_else(|| {
+                            NetworkError::bad_request(
+                                "expected_version is required for e2ee_v1 KV writes with aad_version=2",
+                            )
+                        })?;
+                        let target_version = exp.checked_add(1).ok_or_else(|| {
+                            NetworkError::bad_request("expected_version overflow")
+                        })?;
+                        format!("{key}@v{target_version}")
+                    }
+                    _ => {
+                        return Err(NetworkError::bad_request(
+                            "ciphertext_v1.aad_version must be 1 or 2",
+                        ))
+                    }
+                };
                 let aad = crypto::canonical_ciphertext_aad(
                     net_id,
                     &format!("kv:{key}"),
                     env.epoch,
                     &me,
                     "kv",
-                    &key,
+                    &aad_item_id,
                 );
                 let sig_msg = crypto::ciphertext_sender_sig_message(&aad, &env);
                 crypto::verify_caip10_signature(&me, &sig_msg, &env.sender_sig)?;
@@ -1912,9 +2331,14 @@ impl PrivateNetworkService {
             .ttl_secs
             .unwrap_or(default_ttl_secs)
             .clamp(30, max_ttl_secs.max(30));
-        let expires_at = now
+        let mut expires_at = now
             .checked_add_signed(Duration::seconds(ttl_secs as i64))
             .unwrap_or(now);
+        if let Some(ref net_exp) = net.expires_at {
+            if expires_at > net_exp.0 {
+                expires_at = net_exp.0;
+            }
+        }
 
         let doc = self
             .store
@@ -1933,35 +2357,46 @@ impl PrivateNetworkService {
             )
             .await?;
 
-        self.emit_network_ws_event(
-            net_id,
-            None,
-            NetworkEventFrame {
-                net_id: net_id.to_string(),
-                event_kind: "kv_updated".to_string(),
-                channel: None,
-                entry_id: None,
-                key: Some(key.clone()),
-                version: Some(doc.version),
-                key_epoch: Some(net.key_epoch),
-                actor_wallet: Some(me.clone()),
-                sent_at: now.to_rfc3339(),
-                untrusted_data: true,
-            },
-        )
-        .await;
+        // Share a single metered list_members snapshot across WS pruning and webhooks (PN-OBS-2).
+        if let Ok(members) = self
+            .store
+            .list_members(net_id, net.max_members.max(1))
+            .await
+        {
+            let _ = self
+                .meter_doc_reads(&me, quotas, members.len().max(1) as u64, now)
+                .await;
+            self.emit_network_ws_event_with_members(
+                net_id,
+                &members,
+                None,
+                NetworkEventFrame {
+                    net_id: net_id.to_string(),
+                    event_kind: "kv_updated".to_string(),
+                    channel: None,
+                    entry_id: None,
+                    key: Some(key.clone()),
+                    version: Some(doc.version),
+                    key_epoch: Some(net.key_epoch),
+                    actor_wallet: Some(me.clone()),
+                    sent_at: now.to_rfc3339(),
+                    untrusted_data: true,
+                },
+            );
 
-        self.trigger_activity_webhooks(
-            net_id,
-            &me,
-            None,
-            None,
-            Some(&key),
-            net.key_epoch,
-            None,
-            now,
-        )
-        .await;
+            self.trigger_activity_webhooks_with_members(
+                net_id,
+                &members,
+                &me,
+                None,
+                None,
+                Some(&key),
+                net.key_epoch,
+                None,
+                now,
+            )
+            .await;
+        }
 
         Ok(NetworkKvEntry::from(&doc))
     }
@@ -1996,7 +2431,7 @@ impl PrivateNetworkService {
         )
         .await?;
         self.store
-            .delete_kv_atomic(net_id, &key, expected_version, now)
+            .delete_kv_atomic(net_id, &me, &key, expected_version, now)
             .await
     }
 
@@ -2107,10 +2542,12 @@ impl PrivateNetworkService {
         caller_raw: &str,
         net_id: &str,
         req: OpenLiveRoomRequest,
+        ip_cluster: Option<&str>,
     ) -> Result<crate::comms::CommsRoomDoc, NetworkError> {
         let me = canonical_verified_caller(caller_raw)?;
+        let (tier, quotas) = self.resolve_tier(&me).await?;
         let now = Utc::now();
-        let (mut net, member) = self.load_active_membership(net_id, &me, now).await?;
+        let (net, member) = self.load_active_membership(net_id, &me, now).await?;
         if !member.role.can_admin() {
             return Err(NetworkError::ForbiddenRole(
                 "only owner or admin may open a linked live room".into(),
@@ -2120,12 +2557,28 @@ impl PrivateNetworkService {
             .store
             .list_members(net_id, swarm_comms::MAX_ROOM_MEMBERS as u32)
             .await?;
-        if members.len() < 2 {
+        let active_members: Vec<NetworkMemberDoc> = members
+            .into_iter()
+            .filter(|m| m.expires_at.as_ref().is_none_or(|e| e.0 > now))
+            .collect();
+        if active_members.len() < 2 {
             return Err(NetworkError::bad_request(
                 "at least 2 active network members are required to open a linked live room",
             ));
         }
-        let room_members: Vec<RoomMember> = members
+        let owner_quotas = limits::tier_quotas(net.owner_tier);
+        self.consume_write_quota(
+            &me,
+            tier,
+            quotas,
+            Some(net_id),
+            Some(owner_quotas.daily_writes_per_network),
+            ip_cluster,
+            now,
+        )
+        .await?;
+
+        let room_members: Vec<RoomMember> = active_members
             .into_iter()
             .take(swarm_comms::MAX_ROOM_MEMBERS)
             .map(|m| RoomMember {
@@ -2143,10 +2596,29 @@ impl PrivateNetworkService {
             })
             .collect();
 
+        // Enforce at most ONE active linked live room per network (PN-AUD-2):
+        // if an existing linked room is open and non-expired, sync its active members
+        // and return it without creating a duplicate. If closed/expired, close it first.
+        if let Some(ref existing_room_id) = net.linked_live_room_id {
+            if let Ok(Some(_active)) = self
+                .comms
+                .get_active_linked_room(existing_room_id, net_id)
+                .await
+            {
+                return self
+                    .comms
+                    .sync_linked_room_members(existing_room_id, net_id, room_members)
+                    .await
+                    .map_err(|e| NetworkError::bad_request(e.to_string()));
+            }
+            let _ = self.comms.close_linked_room(existing_room_id).await;
+        }
+
+        // Set linked room owner_wallet to the network owner (NOT the calling admin) (PN-AUD-2).
         let room = self
             .comms
             .create_linked_network_room(
-                &me,
+                &net.owner_wallet,
                 net_id,
                 room_members,
                 req.allowed_modalities,
@@ -2155,10 +2627,42 @@ impl PrivateNetworkService {
             .await
             .map_err(|e| NetworkError::bad_request(e.to_string()))?;
 
-        net.linked_live_room_id = Some(room.room_id.clone());
-        net.updated_at = FirestoreTimestamp(now);
-        self.store.save_network(&net).await?;
-        Ok(room)
+        match self
+            .store
+            .set_linked_live_room_atomic(
+                net_id,
+                &me,
+                net.linked_live_room_id.as_deref(),
+                &room.room_id,
+                now,
+            )
+            .await
+        {
+            Ok(_updated_net) => Ok(room),
+            Err(err) => {
+                // Prevent orphaned linked live rooms on conflict, kick, or close race.
+                let _ = self.comms.close_linked_room(&room.room_id).await;
+                if let NetworkError::Conflict {
+                    code: "linked_room_conflict",
+                    ref details,
+                    ..
+                } = err
+                {
+                    if let Some(winner_id) = details
+                        .as_ref()
+                        .and_then(|d| d.get("linked_live_room_id"))
+                        .and_then(|v| v.as_str())
+                    {
+                        if let Ok(Some(winner)) =
+                            self.comms.get_active_linked_room(winner_id, net_id).await
+                        {
+                            return Ok(winner);
+                        }
+                    }
+                }
+                Err(err)
+            }
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -2169,14 +2673,50 @@ impl PrivateNetworkService {
         &self,
         caller_raw: &str,
         req: PutKeyBindingRequest,
+        ip_cluster: Option<&str>,
     ) -> Result<KeyBindingDoc, NetworkError> {
         let me = canonical_verified_caller(caller_raw)?;
-        let (_tier, _quotas) = self.resolve_tier(&me).await?;
+        let (tier, quotas) = self.resolve_tier(&me).await?;
         let now = Utc::now();
         let enc_pk_hex = validate_hex_32(&req.enc_pk_hex, "enc_pk_hex")?;
         if req.key_version == 0 {
             return Err(NetworkError::bad_request("key_version must be >= 1"));
         }
+
+        // Strict RFC3339 timestamp validation & bounds (PN-AUD-5).
+        let issued_utc = parse_strict_rfc3339_timestamp(&req.issued_at, "issued_at")?;
+        let expires_utc = parse_strict_rfc3339_timestamp(&req.expires_at_iso, "expires_at_iso")?;
+        let max_issued = now.checked_add_signed(Duration::minutes(5)).unwrap_or(now);
+        if issued_utc > max_issued {
+            return Err(NetworkError::bad_request(
+                "issued_at cannot be more than 5 minutes in the future",
+            ));
+        }
+        if expires_utc <= now {
+            return Err(NetworkError::bad_request(
+                "expires_at_iso must be in the future",
+            ));
+        }
+        if expires_utc <= issued_utc {
+            return Err(NetworkError::bad_request(
+                "expires_at_iso must be strictly after issued_at",
+            ));
+        }
+        if expires_utc.signed_duration_since(issued_utc) > Duration::days(366) {
+            return Err(NetworkError::bad_request(
+                "key binding lifetime (expires_at_iso - issued_at) cannot exceed 366 days",
+            ));
+        }
+
+        let msg = crypto::key_binding_message(
+            &me,
+            &enc_pk_hex,
+            req.key_version,
+            &req.issued_at,
+            &req.expires_at_iso,
+        );
+        crypto::verify_caip10_signature(&me, &msg, &req.wallet_sig)?;
+
         if let Some(existing) = self.store.get_key_binding(&me).await? {
             if req.key_version < existing.key_version {
                 return Err(NetworkError::Conflict {
@@ -2188,16 +2728,33 @@ impl PrivateNetworkService {
                     details: None,
                 });
             }
+            if req.key_version == existing.key_version {
+                if enc_pk_hex == existing.enc_pk_hex
+                    && req.issued_at == existing.issued_at
+                    && req.expires_at_iso == existing.expires_at_iso
+                    && req.wallet_sig.trim() == existing.wallet_sig.trim()
+                {
+                    self.meter_doc_reads(&me, quotas, 1, now).await?;
+                    return Ok(existing);
+                }
+                return Err(NetworkError::Conflict {
+                    code: "key_version_conflict",
+                    message: format!(
+                        "key_version {} already exists with a different binding; increment key_version to rotate",
+                        existing.key_version
+                    ),
+                    details: None,
+                });
+            }
         }
-        let msg = crypto::key_binding_message(
-            &me,
-            &enc_pk_hex,
-            req.key_version,
-            &req.issued_at,
-            &req.expires_at_iso,
-        );
-        crypto::verify_caip10_signature(&me, &msg, &req.wallet_sig)?;
 
+        self.consume_write_quota(&me, tier, quotas, None, None, ip_cluster, now)
+            .await?;
+
+        let max_ttl = now
+            .checked_add_signed(Duration::days(limits::KEY_BINDING_TTL_DAYS))
+            .unwrap_or(now);
+        let ttl_ts = expires_utc.min(max_ttl);
         let doc = KeyBindingDoc {
             wallet: me,
             enc_pk_hex,
@@ -2205,13 +2762,10 @@ impl PrivateNetworkService {
             issued_at: req.issued_at,
             expires_at_iso: req.expires_at_iso,
             wallet_sig: req.wallet_sig,
-            expires_at: Some(FirestoreTimestamp(
-                now.checked_add_signed(Duration::days(limits::KEY_BINDING_TTL_DAYS))
-                    .unwrap_or(now),
-            )),
+            expires_at: Some(FirestoreTimestamp(ttl_ts)),
         };
-        self.store.save_key_binding(&doc).await?;
-        Ok(doc)
+        let (saved, _written) = self.store.put_key_binding_atomic(&doc).await?;
+        Ok(saved)
     }
 
     pub async fn get_key_binding(
@@ -2219,11 +2773,15 @@ impl PrivateNetworkService {
         caller_raw: &str,
         target_raw: &str,
     ) -> Result<KeyBindingDoc, NetworkError> {
-        let _me = canonical_verified_caller(caller_raw)?;
+        let me = canonical_verified_caller(caller_raw)?;
+        let (_tier, quotas) = self.resolve_tier(&me).await?;
         let target = canonical_verified_caller(target_raw)?;
+        let now = Utc::now();
+        self.meter_doc_reads(&me, quotas, 1, now).await?;
         self.store
             .get_key_binding(&target)
             .await?
+            .filter(|d| d.expires_at.as_ref().is_none_or(|e| e.0 > now))
             .ok_or(NetworkError::NotFound)
     }
 
@@ -2232,10 +2790,13 @@ impl PrivateNetworkService {
         caller_raw: &str,
         net_id: &str,
         req: PublishEpochRequest,
+        ip_cluster: Option<&str>,
     ) -> Result<EpochBundleDoc, NetworkError> {
         let me = canonical_verified_caller(caller_raw)?;
+        let (tier, quotas) = self.resolve_tier(&me).await?;
         let now = Utc::now();
         let (net, member) = self.load_active_membership(net_id, &me, now).await?;
+        let expected_membership_rev = net.membership_rev;
         if net.privacy_mode != PrivacyMode::E2eeV1 {
             return Err(NetworkError::bad_request(
                 "epoch key bundles are only valid on privacy_mode='e2ee_v1' networks",
@@ -2252,13 +2813,24 @@ impl PrivateNetworkService {
             ));
         }
 
-        // Validate canonical CAIP-10 keys and active membership for every wrapped entry.
+        // Validate canonical CAIP-10 keys, active membership, and strict WrappedEpochKey
+        // encodings (PN-AUD-9) for every wrapped entry.
         let active_members = self
             .store
             .list_members(net_id, net.max_members.max(1))
             .await?;
-        let active_set: std::collections::HashSet<&str> =
-            active_members.iter().map(|m| m.wallet.as_str()).collect();
+        self.meter_doc_reads(
+            &me,
+            quotas,
+            2u64.saturating_add(active_members.len() as u64),
+            now,
+        )
+        .await?;
+        let active_set: std::collections::HashSet<&str> = active_members
+            .iter()
+            .filter(|m| m.expires_at.as_ref().is_none_or(|e| e.0 > now))
+            .map(|m| m.wallet.as_str())
+            .collect();
         let mut normalized_wraps = std::collections::BTreeMap::new();
         for (raw_w, wk) in req.wrapped_keys {
             let w = canonical_verified_caller(&raw_w)?;
@@ -2267,20 +2839,25 @@ impl PrivateNetworkService {
                     "wrapped_keys contains non-member `{w}`"
                 )));
             }
-            let eph = validate_hex_32(&wk.ephemeral_pk_hex, "ephemeral_pk_hex")?;
-            normalized_wraps.insert(
-                w,
-                WrappedEpochKey {
-                    ephemeral_pk_hex: eph,
-                    iv_b64: wk.iv_b64.trim().to_string(),
-                    ct_b64: wk.ct_b64.trim().to_string(),
-                },
-            );
+            let valid_wk = wk.validate_canonical()?;
+            normalized_wraps.insert(w, valid_wk);
         }
 
         let manifest_msg =
             crypto::epoch_manifest_message(net_id, req.epoch, &me, &normalized_wraps);
         crypto::verify_caip10_signature(&me, &manifest_msg, &req.manifest_sig)?;
+
+        let owner_quotas = limits::tier_quotas(net.owner_tier);
+        self.consume_write_quota(
+            &me,
+            tier,
+            quotas,
+            Some(net_id),
+            Some(owner_quotas.daily_writes_per_network),
+            ip_cluster,
+            now,
+        )
+        .await?;
 
         let bundle = EpochBundleDoc {
             net_id: net_id.to_string(),
@@ -2291,10 +2868,14 @@ impl PrivateNetworkService {
             created_at: now,
             expires_at: net.expires_at.clone(),
         };
-        let _updated = self.store.publish_epoch_atomic(&bundle, now).await?;
+        let _updated = self
+            .store
+            .publish_epoch_atomic(&bundle, expected_membership_rev, now)
+            .await?;
 
-        self.emit_network_ws_event(
+        self.emit_network_ws_event_with_members(
             net_id,
+            &active_members,
             None,
             NetworkEventFrame {
                 net_id: net_id.to_string(),
@@ -2308,8 +2889,7 @@ impl PrivateNetworkService {
                 sent_at: now.to_rfc3339(),
                 untrusted_data: false,
             },
-        )
-        .await;
+        );
 
         Ok(bundle)
     }

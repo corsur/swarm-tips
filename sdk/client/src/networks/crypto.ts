@@ -28,6 +28,22 @@ import bs58 from "bs58";
 
 export const INVITE_HASH_DOMAIN = "swarm:pnet:invite:v1:";
 export const E2EE_ALG_AES_GCM_HKDF = "aes-256-gcm-hkdf-sha256" as const;
+export const CANONICAL_SOLANA_CAIP2 = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp" as const;
+export const CANONICAL_EVM_CAIP2 = "eip155:8453" as const;
+
+const SECP256K1_N =
+  0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
+const SECP256K1_HALF_N =
+  0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0n;
+
+const STRICT_HEX_64_RE = /^[0-9a-f]{64}$/;
+const ALL_ZERO_HEX_64 = "0".repeat(64);
+const STRICT_CANONICAL_B64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
+const STRICT_RFC3339_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
+const MAX_KEY_BINDING_CLOCK_SKEW_MS = 5 * 60_000;
+const MAX_KEY_BINDING_TTL_MS = 366 * 86_400_000;
+const FORBIDDEN_JSON_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 export interface CiphertextV1Envelope {
   alg: "aes-256-gcm-hkdf-sha256" | "xchacha20-poly1305";
@@ -35,9 +51,16 @@ export interface CiphertextV1Envelope {
   salt_b64: string;
   iv_b64: string;
   ct_b64: string;
-  aad_version: 1;
+  aad_version: 1 | 2;
   sender_sig: string;
   blind_tags?: string[];
+}
+
+export interface VerifyKeyBindingOptions {
+  /** Reference wall-clock timestamp in epoch milliseconds (defaults to `Date.now()`). */
+  nowMs?: number;
+  /** Optional minimum required `key_version` (anti-downgrade). */
+  minKeyVersion?: number;
 }
 
 export interface KeyBindingDoc {
@@ -111,6 +134,195 @@ export function base64ToBytes(b64: string): Uint8Array {
   return out;
 }
 
+function strictBase64ToBytes(
+  b64: string,
+  expectedByteLen?: number,
+  label = "base64 field",
+): Uint8Array {
+  if (typeof b64 !== "string" || b64.length === 0) {
+    throw new Error(`${label} must be a non-empty canonical base64 string`);
+  }
+  if (/[\s:\r\n]/.test(b64) || b64.length % 4 !== 0 || !STRICT_CANONICAL_B64_RE.test(b64)) {
+    throw new Error(`${label} contains invalid or non-canonical base64 characters`);
+  }
+  let binary: string;
+  try {
+    binary = atob(b64);
+  } catch {
+    throw new Error(`${label} is not valid base64`);
+  }
+  const out = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    out[i] = binary.charCodeAt(i);
+  }
+  if (bytesToBase64(out) !== b64) {
+    throw new Error(`${label} is not canonical RFC 4648 base64`);
+  }
+  if (expectedByteLen !== undefined && out.length !== expectedByteLen) {
+    throw new Error(
+      `${label} must decode to exactly ${expectedByteLen} bytes (got ${out.length})`,
+    );
+  }
+  return out;
+}
+
+function bytesToBigIntBE(bytes: Uint8Array): bigint {
+  let acc = 0n;
+  for (let i = 0; i < bytes.length; i += 1) {
+    acc = (acc << 8n) | BigInt(bytes[i]!);
+  }
+  return acc;
+}
+
+function parseStrictRfc3339Ms(value: string): number | null {
+  if (typeof value !== "string" || /[\r\n]/.test(value)) return null;
+  const match = STRICT_RFC3339_RE.exec(value);
+  if (!match) return null;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const fracRaw = match[7] ?? "";
+  const tzRaw = match[8]!;
+
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
+  ) {
+    return null;
+  }
+  const calendarCheck = new Date(Date.UTC(year, month - 1, day));
+  if (
+    calendarCheck.getUTCFullYear() !== year ||
+    calendarCheck.getUTCMonth() !== month - 1 ||
+    calendarCheck.getUTCDate() !== day
+  ) {
+    return null;
+  }
+
+  let tzOffsetMs = 0;
+  if (tzRaw !== "Z") {
+    const sign = tzRaw[0] === "+" ? 1 : -1;
+    const tzHours = Number(tzRaw.slice(1, 3));
+    const tzMinutes = Number(tzRaw.slice(4, 6));
+    if (tzHours > 23 || tzMinutes > 59) return null;
+    tzOffsetMs = sign * (tzHours * 60 + tzMinutes) * 60_000;
+  }
+
+  const fracMs = fracRaw.length > 0 ? Number(fracRaw.slice(0, 3).padEnd(3, "0")) : 0;
+  const ms = Date.UTC(year, month - 1, day, hour, minute, second, fracMs) - tzOffsetMs;
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function decodeCanonicalSolanaPubkey(addr: string): Uint8Array | null {
+  if (!addr || /[\s:\r\n]/.test(addr)) return null;
+  try {
+    const decoded = bs58.decode(addr);
+    if (decoded.length !== 32) return null;
+    if (bs58.encode(decoded) !== addr) return null;
+    return decoded;
+  } catch {
+    return null;
+  }
+}
+
+function isValidCaip10(caip10: string): boolean {
+  if (typeof caip10 !== "string" || caip10.length === 0 || /[\s\r\n]/.test(caip10)) {
+    return false;
+  }
+  const parts = caip10.split(":");
+  if (parts.length !== 3) return false;
+  const [ns, ref, addr] = parts;
+  if (ns === "solana") {
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(ref!)) return false;
+    return decodeCanonicalSolanaPubkey(addr!) !== null;
+  }
+  if (ns === "eip155") {
+    if (!/^[1-9]\d*$/.test(ref!)) return false;
+    return /^0[xX][0-9a-fA-F]{40}$/.test(addr!);
+  }
+  return false;
+}
+
+/**
+ * Normalize a raw wallet address or CAIP-10 identifier into the server-canonical
+ * Private Agent Networks CAIP-10 form (exact parity with Rust `inbox::mailbox_address`):
+ * - EVM (`0x...` or `eip155:<chainId>:0x...`) -> `eip155:8453:<lowercase 0x...>`
+ * - Solana (`<base58>` or `solana:<ref>:<base58>`) -> `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:<base58>`
+ */
+export function canonicalNetworkCaip10(wallet: string): string {
+  if (typeof wallet !== "string") {
+    throw new Error("Wallet identifier must be a string");
+  }
+  if (/[\r\n]/.test(wallet)) {
+    throw new Error("Wallet identifier must not contain newline or carriage-return characters");
+  }
+  const trimmed = wallet.trim();
+  if (!trimmed || /\s/.test(trimmed)) {
+    throw new Error("Wallet identifier must not be empty or contain whitespace");
+  }
+  if (/^0[xX]/.test(trimmed)) {
+    const hex = trimmed.slice(2);
+    if (!/^[0-9a-fA-F]{40}$/.test(hex)) {
+      throw new Error("EVM address must be 0x followed by 40 hex characters");
+    }
+    return `${CANONICAL_EVM_CAIP2}:0x${hex.toLowerCase()}`;
+  }
+  if (trimmed.includes(":")) {
+    const parts = trimmed.split(":");
+    if (parts.length !== 3) {
+      throw new Error(`Invalid CAIP-10 wallet identifier: "${wallet}"`);
+    }
+    const [ns, ref, addr] = parts;
+    if (ns === "eip155") {
+      if (!/^[1-9]\d*$/.test(ref!) || !/^0[xX][0-9a-fA-F]{40}$/.test(addr!)) {
+        throw new Error(`Invalid EVM CAIP-10 wallet identifier: "${wallet}"`);
+      }
+      return `${CANONICAL_EVM_CAIP2}:0x${addr!.slice(2).toLowerCase()}`;
+    }
+    if (ns === "solana") {
+      if (!/^[A-Za-z0-9_-]{1,64}$/.test(ref!) || !decodeCanonicalSolanaPubkey(addr!)) {
+        throw new Error(`Invalid Solana CAIP-10 wallet identifier: "${wallet}"`);
+      }
+      return `${CANONICAL_SOLANA_CAIP2}:${addr!}`;
+    }
+    throw new Error(`Unsupported CAIP-10 namespace "${ns}" in "${wallet}"`);
+  }
+  if (!decodeCanonicalSolanaPubkey(trimmed)) {
+    throw new Error(`Invalid Solana base58 public key: "${wallet}"`);
+  }
+  return `${CANONICAL_SOLANA_CAIP2}:${trimmed}`;
+}
+
+function validateWrappedEpochKey(wrapped: WrappedEpochKey): {
+  ephPk: Uint8Array;
+  iv: Uint8Array;
+  ct: Uint8Array;
+} {
+  if (!wrapped || typeof wrapped !== "object" || Array.isArray(wrapped)) {
+    throw new Error("WrappedEpochKey must be an object");
+  }
+  if (
+    typeof wrapped.ephemeral_pk_hex !== "string" ||
+    !STRICT_HEX_64_RE.test(wrapped.ephemeral_pk_hex)
+  ) {
+    throw new Error(
+      "WrappedEpochKey.ephemeral_pk_hex must be exactly 64 lowercase hex characters",
+    );
+  }
+  const ephPk = hexToBytes(wrapped.ephemeral_pk_hex);
+  const iv = strictBase64ToBytes(wrapped.iv_b64, 12, "WrappedEpochKey.iv_b64");
+  const ct = strictBase64ToBytes(wrapped.ct_b64, 48, "WrappedEpochKey.ct_b64");
+  return { ephPk, iv, ct };
+}
+
 function randomBytes(len: number): Uint8Array {
   const buf = new Uint8Array(len);
   globalThis.crypto.getRandomValues(buf);
@@ -167,12 +379,62 @@ export function sanitizeUntrustedText(input: string, multiline = true): string {
       (cp >= 0x200b && cp <= 0x200f) ||
       (cp >= 0x202a && cp <= 0x202e) ||
       (cp >= 0x2060 && cp <= 0x206f) ||
+      (cp >= 0xd800 && cp <= 0xdfff) ||
       cp === 0xfeff ||
       (cp >= 0xfff9 && cp <= 0xfffb) ||
       (cp >= 0xe0000 && cp <= 0xe007f);
     if (!forbidden) out += ch;
   }
   return out;
+}
+
+/**
+ * Recursively sanitize an untrusted parsed JSON value: strips BiDi/invisible/control
+ * characters from every string value and object key, drops prototype-pollution keys
+ * (`__proto__`, `constructor`, `prototype`, both before and after key sanitization),
+ * and enforces a strict nesting depth limit (`default 32`).
+ */
+export function sanitizeUntrustedJsonValue(
+  value: unknown,
+  maxDepth = 32,
+  depth = 0,
+): unknown {
+  if (depth > maxDepth) {
+    throw new Error(`Untrusted JSON value exceeds maximum nesting depth of ${maxDepth}`);
+  }
+  if (
+    value === null ||
+    value === undefined ||
+    typeof value === "boolean" ||
+    typeof value === "number"
+  ) {
+    return value;
+  }
+  if (typeof value === "string") {
+    return sanitizeUntrustedText(value, true);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeUntrustedJsonValue(item, maxDepth, depth + 1));
+  }
+  if (typeof value === "object") {
+    const src = value as Record<string, unknown>;
+    const out: Record<string, unknown> = {};
+    for (const rawKey of Object.keys(src)) {
+      const cleanKey = sanitizeUntrustedText(rawKey, false);
+      if (FORBIDDEN_JSON_KEYS.has(rawKey) || FORBIDDEN_JSON_KEYS.has(cleanKey)) {
+        continue;
+      }
+      const sanitizedVal = sanitizeUntrustedJsonValue(src[rawKey], maxDepth, depth + 1);
+      Object.defineProperty(out, cleanKey, {
+        value: sanitizedVal,
+        enumerable: true,
+        writable: true,
+        configurable: true,
+      });
+    }
+    return out;
+  }
+  return value;
 }
 
 export function hashInviteToken(rawToken: string): string {
@@ -298,22 +560,39 @@ function eip191Digest(messageBytes: Uint8Array): Uint8Array {
 }
 
 /**
- * Locally verify a Solana Ed25519 or EVM EIP-191 wallet signature against a
- * canonical CAIP-10 wallet address.
+ * Locally verify a Solana Ed25519 (strict RFC 8032 / `zip215: false`, rejecting
+ * small-order points) or EVM EIP-191 (canonical low-S secp256k1) wallet signature
+ * against a canonical CAIP-10 wallet address.
  */
 export function verifyCaip10Signature(
   caip10: string,
   messageUtf8: string,
   signatureStr: string,
 ): boolean {
+  if (
+    typeof caip10 !== "string" ||
+    typeof messageUtf8 !== "string" ||
+    typeof signatureStr !== "string"
+  ) {
+    return false;
+  }
+  if (!isValidCaip10(caip10)) {
+    return false;
+  }
   const msgBytes = encoder.encode(messageUtf8);
   const addr = caip10Address(caip10);
   if (caip10.startsWith("solana:")) {
     try {
-      const pk = bs58.decode(addr);
+      const pk = decodeCanonicalSolanaPubkey(addr);
+      if (!pk) return false;
       const sig = bs58.decode(signatureStr.trim());
-      if (pk.length !== 32 || sig.length !== 64) return false;
-      return ed25519.verify(sig, msgBytes, pk);
+      if (sig.length !== 64) return false;
+      // Reject small-order R component in addition to zip215:false small-order A rejection
+      // (full parity with Rust ed25519_dalek::VerifyingKey::verify_strict).
+      if (ed25519.Point.fromBytes(sig.subarray(0, 32), false).isSmallOrder()) {
+        return false;
+      }
+      return ed25519.verify(sig, msgBytes, pk, { zip215: false });
     } catch {
       return false;
     }
@@ -321,9 +600,13 @@ export function verifyCaip10Signature(
   if (caip10.startsWith("eip155:")) {
     try {
       const expected = addr.replace(/^0x/i, "").toLowerCase();
-      if (expected.length !== 40) return false;
+      if (!/^[0-9a-f]{40}$/.test(expected)) return false;
       const sigBytes = hexToBytes(signatureStr);
       if (sigBytes.length !== 65) return false;
+      const r = bytesToBigIntBE(sigBytes.subarray(0, 32));
+      const s = bytesToBigIntBE(sigBytes.subarray(32, 64));
+      if (r <= 0n || r >= SECP256K1_N) return false;
+      if (s <= 0n || s > SECP256K1_HALF_N) return false;
       const v = sigBytes[64]!;
       const recovery = v >= 27 ? v - 27 : v;
       if (recovery !== 0 && recovery !== 1) return false;
@@ -347,7 +630,37 @@ export function verifyCaip10Signature(
   return false;
 }
 
-export function verifyKeyBinding(binding: KeyBindingDoc): boolean {
+export function verifyKeyBinding(
+  binding: KeyBindingDoc,
+  opts?: VerifyKeyBindingOptions,
+): boolean {
+  if (!binding || typeof binding !== "object") return false;
+  if (!isValidCaip10(binding.wallet)) return false;
+  if (
+    typeof binding.enc_pk_hex !== "string" ||
+    !STRICT_HEX_64_RE.test(binding.enc_pk_hex) ||
+    binding.enc_pk_hex === ALL_ZERO_HEX_64
+  ) {
+    return false;
+  }
+  if (!Number.isSafeInteger(binding.key_version) || binding.key_version < 1) {
+    return false;
+  }
+  if (opts?.minKeyVersion !== undefined) {
+    if (!Number.isSafeInteger(opts.minKeyVersion) || binding.key_version < opts.minKeyVersion) {
+      return false;
+    }
+  }
+  const issuedMs = parseStrictRfc3339Ms(binding.issued_at);
+  const expiresMs = parseStrictRfc3339Ms(binding.expires_at_iso);
+  if (issuedMs === null || expiresMs === null) return false;
+  const nowMs = opts?.nowMs ?? Date.now();
+  if (!Number.isFinite(nowMs)) return false;
+  if (issuedMs > nowMs + MAX_KEY_BINDING_CLOCK_SKEW_MS) return false;
+  if (expiresMs <= nowMs) return false;
+  if (expiresMs <= issuedMs) return false;
+  if (expiresMs - issuedMs > MAX_KEY_BINDING_TTL_MS) return false;
+
   const msg = keyBindingMessage(
     binding.wallet,
     binding.enc_pk_hex,
@@ -359,6 +672,39 @@ export function verifyKeyBinding(binding: KeyBindingDoc): boolean {
 }
 
 export function verifyEpochBundle(bundle: EpochBundleDoc): boolean {
+  if (!bundle || typeof bundle !== "object") return false;
+  if (
+    typeof bundle.net_id !== "string" ||
+    bundle.net_id.length === 0 ||
+    /[\s:\r\n]/.test(bundle.net_id)
+  ) {
+    return false;
+  }
+  if (!Number.isSafeInteger(bundle.epoch) || bundle.epoch < 1) {
+    return false;
+  }
+  if (!isValidCaip10(bundle.admin_wallet)) {
+    return false;
+  }
+  if (
+    !bundle.wrapped_keys ||
+    typeof bundle.wrapped_keys !== "object" ||
+    Array.isArray(bundle.wrapped_keys)
+  ) {
+    return false;
+  }
+  const wallets = Object.keys(bundle.wrapped_keys);
+  if (wallets.length === 0) return false;
+  for (const w of wallets) {
+    if (FORBIDDEN_JSON_KEYS.has(w) || !isValidCaip10(w)) {
+      return false;
+    }
+    try {
+      validateWrappedEpochKey(bundle.wrapped_keys[w]!);
+    } catch {
+      return false;
+    }
+  }
   const msg = epochManifestMessage(
     bundle.net_id,
     bundle.epoch,
@@ -432,9 +778,15 @@ export async function wrapEpochKeyForMember(params: {
   if (params.epochKey32.length !== 32) {
     throw new Error("epochKey32 must be 32 bytes");
   }
+  if (!Number.isSafeInteger(params.epoch) || params.epoch < 1) {
+    throw new Error("epoch must be a positive safe integer (>= 1)");
+  }
   const ephSk = x25519.utils.randomSecretKey();
   const ephPk = x25519.getPublicKey(ephSk);
   const memberPk = hexToBytes(params.memberEncPkHex);
+  if (memberPk.length !== 32) {
+    throw new Error("memberEncPkHex must decode to 32 bytes");
+  }
   const shared = x25519.getSharedSecret(ephSk, memberPk);
   const info = encoder.encode(
     `swarm:pnet:wrap:v1|${params.netId}|${params.epoch}|${params.memberCaip10}`,
@@ -460,16 +812,20 @@ export async function unwrapEpochKey(params: {
   epoch: number;
   myCaip10: string;
 }): Promise<Uint8Array> {
+  if (!Number.isSafeInteger(params.epoch) || params.epoch < 1) {
+    throw new Error("epoch must be a positive safe integer (>= 1)");
+  }
+  const { ephPk, iv, ct } = validateWrappedEpochKey(params.wrapped);
   const mySk = hexToBytes(params.myX25519PrivateKeyHex);
+  if (mySk.length !== 32) {
+    throw new Error("myX25519PrivateKeyHex must decode to 32 bytes");
+  }
   const myPk = x25519.getPublicKey(mySk);
-  const ephPk = hexToBytes(params.wrapped.ephemeral_pk_hex);
   const shared = x25519.getSharedSecret(mySk, ephPk);
   const info = encoder.encode(
     `swarm:pnet:wrap:v1|${params.netId}|${params.epoch}|${params.myCaip10}`,
   );
   const wrapKey = hkdf(sha256, shared, concatBytes(ephPk, myPk), info, 32);
-  const iv = base64ToBytes(params.wrapped.iv_b64);
-  const ct = base64ToBytes(params.wrapped.ct_b64);
   const unwrapped = await aesGcmDecrypt(wrapKey, iv, ct, info);
   if (unwrapped.length !== 32) {
     throw new Error("Unwrapped epoch key length mismatch");
@@ -493,7 +849,18 @@ export async function encryptPayloadV1(params: {
   plaintextUtf8: string;
   signMessage: MessageSigner;
   blindTags?: string[];
+  aadVersion?: 1 | 2;
 }): Promise<CiphertextV1Envelope> {
+  if (params.epochKey32.length !== 32) {
+    throw new Error("epochKey32 must be 32 bytes");
+  }
+  if (!Number.isSafeInteger(params.epoch) || params.epoch < 1) {
+    throw new Error("epoch must be a positive safe integer (>= 1)");
+  }
+  const aadVersion = params.aadVersion ?? 1;
+  if (aadVersion !== 1 && aadVersion !== 2) {
+    throw new Error(`Unsupported e2ee_v1 aad_version: ${String(aadVersion)}`);
+  }
   const aad = canonicalCiphertextAad(
     params.netId,
     params.scope,
@@ -524,7 +891,7 @@ export async function encryptPayloadV1(params: {
   const blind_tags = params.blindTags?.map((t) => computeBlindTag(params.epochKey32, t));
   return {
     ...draft,
-    aad_version: 1,
+    aad_version: aadVersion,
     sender_sig,
     ...(blind_tags && blind_tags.length > 0 ? { blind_tags } : {}),
   };
@@ -542,10 +909,47 @@ export async function decryptPayloadV1(params: {
   itemKind: "entry" | "kv";
   itemId: string;
   envelope: CiphertextV1Envelope;
+  expectedEpoch?: number;
+  minEpoch?: number;
   sanitize?: boolean;
 }): Promise<string> {
+  if (params.epochKey32.length !== 32) {
+    throw new Error("epochKey32 must be 32 bytes");
+  }
   if (params.envelope.alg !== E2EE_ALG_AES_GCM_HKDF) {
     throw new Error(`Unsupported e2ee_v1 alg: ${params.envelope.alg}`);
+  }
+  if (params.envelope.aad_version !== 1 && params.envelope.aad_version !== 2) {
+    throw new Error(`Unsupported e2ee_v1 aad_version: ${String(params.envelope.aad_version)}`);
+  }
+  if (!Number.isSafeInteger(params.envelope.epoch) || params.envelope.epoch < 1) {
+    throw new Error(`Invalid e2ee_v1 epoch: ${String(params.envelope.epoch)}`);
+  }
+  if (params.expectedEpoch !== undefined) {
+    if (!Number.isSafeInteger(params.expectedEpoch) || params.expectedEpoch < 1) {
+      throw new Error(`Invalid expectedEpoch: ${String(params.expectedEpoch)}`);
+    }
+    if (params.envelope.epoch !== params.expectedEpoch) {
+      throw new Error(
+        `e2ee_v1 epoch mismatch: expected ${params.expectedEpoch}, got ${params.envelope.epoch}`,
+      );
+    }
+  }
+  if (params.minEpoch !== undefined) {
+    if (!Number.isSafeInteger(params.minEpoch) || params.minEpoch < 1) {
+      throw new Error(`Invalid minEpoch: ${String(params.minEpoch)}`);
+    }
+    if (params.envelope.epoch < params.minEpoch) {
+      throw new Error(
+        `e2ee_v1 epoch downgrade rejected: envelope epoch ${params.envelope.epoch} < minEpoch ${params.minEpoch}`,
+      );
+    }
+  }
+  const salt = strictBase64ToBytes(params.envelope.salt_b64, 32, "ciphertext_v1.salt_b64");
+  const iv = strictBase64ToBytes(params.envelope.iv_b64, 12, "ciphertext_v1.iv_b64");
+  const ct = strictBase64ToBytes(params.envelope.ct_b64, undefined, "ciphertext_v1.ct_b64");
+  if (ct.length < 16) {
+    throw new Error("ciphertext_v1.ct_b64 must include at least a 16-byte AEAD authentication tag");
   }
   const aad = canonicalCiphertextAad(
     params.netId,
@@ -559,9 +963,6 @@ export async function decryptPayloadV1(params: {
   if (!verifyCaip10Signature(params.senderCaip10, sigMsg, params.envelope.sender_sig)) {
     throw new Error("Invalid sender_sig on e2ee_v1 envelope");
   }
-  const salt = base64ToBytes(params.envelope.salt_b64);
-  const iv = base64ToBytes(params.envelope.iv_b64);
-  const ct = base64ToBytes(params.envelope.ct_b64);
   const msgKey = hkdf(
     sha256,
     params.epochKey32,

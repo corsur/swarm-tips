@@ -420,7 +420,7 @@ impl SwarmTipsMcp {
                 let res = self
                     .state
                     .networks
-                    .revoke_invite(&me, &args.net_id, th)
+                    .revoke_invite(&me, &args.net_id, th, ip.as_deref())
                     .await
                     .map_err(map_net_err)?;
                 Ok(text_result(&res))
@@ -440,6 +440,7 @@ impl SwarmTipsMcp {
                             capabilities: args.capabilities,
                             notify_webhook: args.notify_webhook,
                         },
+                        ip.as_deref(),
                     )
                     .await
                     .map_err(map_net_err)?;
@@ -500,6 +501,7 @@ impl SwarmTipsMcp {
                             ttl_hours: args.ttl_hours,
                             allowed_modalities: None,
                         },
+                        ip.as_deref(),
                     )
                     .await
                     .map_err(map_net_err)?;

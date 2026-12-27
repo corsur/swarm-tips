@@ -321,6 +321,7 @@ async fn server_acl_full_lifecycle_idor_cas_whispers_and_revocation() {
                 ttl_hours: Some(2),
                 allowed_modalities: None,
             },
+            None,
         )
         .await
         .unwrap();
@@ -458,6 +459,7 @@ async fn e2ee_v1_rejects_plaintext_verifies_keybind_and_enforces_epoch_rotation_
             expires_at_iso: "2027-12-26T00:00:00Z".into(),
             wallet_sig: sign_sol(&sk_a, &kb_msg_a),
         },
+        None,
     )
     .await
     .unwrap();
@@ -473,6 +475,7 @@ async fn e2ee_v1_rejects_plaintext_verifies_keybind_and_enforces_epoch_rotation_
                 expires_at_iso: "2027-12-26T00:00:00Z".into(),
                 wallet_sig: sign_sol(&sk_b, &kb_msg_a),
             },
+            None,
         )
         .await
         .is_err());
@@ -560,6 +563,7 @@ async fn e2ee_v1_rejects_plaintext_verifies_keybind_and_enforces_epoch_rotation_
             wrapped_keys: wraps_1,
             manifest_sig: sign_sol(&sk_a, &manifest_1),
         },
+        None,
     )
     .await
     .unwrap();
@@ -639,6 +643,7 @@ async fn e2ee_v1_rejects_plaintext_verifies_keybind_and_enforces_epoch_rotation_
             wrapped_keys: wraps_2,
             manifest_sig: sign_sol(&sk_a, &manifest_2),
         },
+        None,
     )
     .await
     .unwrap();
@@ -940,6 +945,7 @@ fn firestore_doc_serde_roundtrip_all_pnet_documents() {
         max_channels: 2,
         max_kv_entries: 32,
         member_count: 2,
+        membership_rev: 1,
         channel_count: 1,
         kv_count: 1,
         linked_live_room_id: Some("swarm:pnet-abc".into()),
@@ -1119,4 +1125,1751 @@ fn firestore_doc_serde_roundtrip_all_pnet_documents() {
     let d = FirestoreDb::serialize_to_doc("pnet_quotas/q1", &quota).unwrap();
     let rt_q: NetworkQuotaDoc = FirestoreDb::deserialize_doc_to(&d).unwrap();
     assert_eq!(rt_q.starter_nets_created, 1);
+}
+
+// ===========================================================================
+// Audit #6 Hardening Regression Tests (PN-AUD-2..14 & PN-OBS-1..6)
+// ===========================================================================
+
+#[tokio::test]
+async fn pn_aud_2_linked_live_room_single_active_owner_wallet_revocation_and_close() {
+    let (nets, inbox, comms, hub, _sink, _archive) = make_test_env();
+    let (_sk_a, pub_a, caip_a) = test_sol_keypair(61);
+    let (_sk_b, pub_b, caip_b) = test_sol_keypair(62);
+    let (_sk_c, pub_c, caip_c) = test_sol_keypair(63);
+    let (_sk_d, pub_d, caip_d) = test_sol_keypair(64);
+
+    inbox
+        .record_wallet_verification(&caip_a, "memo_tx", "sig_a")
+        .await
+        .unwrap();
+
+    // Owner A creates network and invites B (Admin) and C (Member).
+    let created = nets
+        .create_network(
+            &pub_a,
+            CreateNetworkRequest {
+                name: "Linked Room Audit".into(),
+                description: None,
+                privacy_mode: Some(PrivacyMode::ServerAcl),
+                channels: vec![],
+                min_tier: None,
+                min_eigentrust: None,
+                owner_alias: None,
+                owner_capabilities: vec![],
+                create_invite: Some(CreateInviteSpec {
+                    role: Some(NetworkRole::Admin),
+                    target_wallet: Some(pub_b.clone()),
+                    max_uses: Some(1),
+                    ttl_hours: Some(24),
+                    min_tier: None,
+                    min_eigentrust: None,
+                }),
+                initial_invites: vec![pub_c.clone()],
+                ttl_hours: Some(24),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let net_id = created.network.net_id.clone();
+    nets.join_with_invite(
+        &pub_b,
+        JoinNetworkRequest {
+            invite_token: created.invite.unwrap().invite_token,
+            alias: None,
+            capabilities: vec![],
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    nets.join_with_invite(
+        &pub_c,
+        JoinNetworkRequest {
+            invite_token: created.pending_invites[0].invite_token.clone(),
+            alias: None,
+            capabilities: vec![],
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Admin B opens the linked live room -> owner_wallet MUST be Owner A (NOT Admin B!).
+    let room1 = nets
+        .open_live_room(
+            &pub_b,
+            &net_id,
+            OpenLiveRoomRequest {
+                ttl_hours: Some(2),
+                allowed_modalities: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(room1.owner_wallet, caip_a);
+    assert_eq!(room1.members.len(), 3);
+
+    // Calling open_live_room a second time returns the SAME active room (no duplicate rooms!).
+    let room1_again = nets
+        .open_live_room(
+            &pub_a,
+            &net_id,
+            OpenLiveRoomRequest {
+                ttl_hours: Some(2),
+                allowed_modalities: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(room1_again.room_id, room1.room_id);
+
+    // Direct join_room and add_room_member on a linked room MUST be rejected with Forbidden (403).
+    assert!(matches!(
+        comms.join_room(&caip_d, &room1.room_id).await,
+        Err(crate::comms::CommsError::Forbidden(_))
+    ));
+    assert!(matches!(
+        comms
+            .add_room_member(
+                &caip_a,
+                &room1.room_id,
+                swarm_comms::RoomMember {
+                    wallet: caip_d.clone(),
+                    seat_alias: None,
+                    role: swarm_comms::MemberRole::Worker,
+                    team_id: None,
+                    muted: false,
+                },
+            )
+            .await,
+        Err(crate::comms::CommsError::Forbidden(_))
+    ));
+
+    // Subscribe A, B, C on RealtimeHub for the linked room.
+    let (_tx_a, mut rx_a) = hub.connect(&caip_a, std::iter::empty());
+    let (_tx_b, mut rx_b) = hub.connect(&caip_b, std::iter::empty());
+    let (_tx_c, mut rx_c) = hub.connect(&caip_c, std::iter::empty());
+    hub.subscribe(&caip_a, &room1.room_id);
+    hub.subscribe(&caip_b, &room1.room_id);
+    hub.subscribe(&caip_c, &room1.room_id);
+
+    // Owner A kicks Admin B -> B is transactionally removed from room members/member_wallets/joined_wallets & hub.
+    nets.remove_member(&pub_a, &net_id, &pub_b).await.unwrap();
+    assert!(matches!(
+        comms.get_room_for_member(&caip_b, &room1.room_id).await,
+        Err(crate::comms::CommsError::Forbidden(_))
+    ));
+    assert!(matches!(
+        comms
+            .send_room_text(
+                &caip_b,
+                SendRoomTextRequest {
+                    room_id: room1.room_id.clone(),
+                    text: "kicked admin trying to post".into(),
+                    target_wallets: None,
+                    target_seats: None,
+                    client_msg_id: None,
+                },
+            )
+            .await,
+        Err(crate::comms::CommsError::Forbidden(_))
+    ));
+    // Owner A sends message in linked room -> C receives it, kicked B receives ZERO frames.
+    comms
+        .send_room_text(
+            &caip_a,
+            SendRoomTextRequest {
+                room_id: room1.room_id.clone(),
+                text: "secret post-kick room note".into(),
+                target_wallets: None,
+                target_seats: None,
+                client_msg_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(rx_c.try_recv().is_ok());
+    assert!(rx_b.try_recv().is_err());
+
+    // Invite D and call open_live_room -> syncs {A, C, D} into the SAME room without re-adding kicked B!
+    let inv_d = nets
+        .create_invite(
+            &pub_a,
+            &net_id,
+            CreateInviteSpec {
+                role: Some(NetworkRole::Member),
+                target_wallet: Some(pub_d.clone()),
+                max_uses: Some(1),
+                ttl_hours: Some(24),
+                min_tier: None,
+                min_eigentrust: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    nets.join_with_invite(
+        &pub_d,
+        JoinNetworkRequest {
+            invite_token: inv_d.invite_token,
+            alias: None,
+            capabilities: vec![],
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let synced = nets
+        .open_live_room(
+            &pub_a,
+            &net_id,
+            OpenLiveRoomRequest {
+                ttl_hours: Some(2),
+                allowed_modalities: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(synced.room_id, room1.room_id);
+    assert!(synced.member_wallets.contains(&caip_d));
+    assert!(!synced.member_wallets.contains(&caip_b));
+
+    // Close the network -> linked live room is marked closed and all members unsubscribed from hub.
+    while rx_a.try_recv().is_ok() {}
+    while rx_c.try_recv().is_ok() {}
+    nets.close_network(&pub_a, &net_id).await.unwrap();
+    assert!(hub.connected_room_members(&room1.room_id).is_empty());
+    assert!(matches!(
+        comms
+            .send_room_text(
+                &caip_a,
+                SendRoomTextRequest {
+                    room_id: room1.room_id.clone(),
+                    text: "after close".into(),
+                    target_wallets: None,
+                    target_seats: None,
+                    client_msg_id: None,
+                },
+            )
+            .await,
+        Err(crate::comms::CommsError::BadRequest(_))
+    ));
+}
+
+#[tokio::test]
+async fn pn_aud_3_transactional_mutations_empty_update_member_and_membership_rev_race() {
+    let (nets, inbox, _comms, _hub, _sink, _archive) = make_test_env();
+    let (sk_a, pub_a, caip_a) = test_sol_keypair(65);
+    let (_sk_b, pub_b, _caip_b) = test_sol_keypair(66);
+    let (_sk_c, pub_c, caip_c) = test_sol_keypair(67);
+    inbox
+        .record_wallet_verification(&caip_a, "memo_tx", "sig_a")
+        .await
+        .unwrap();
+
+    let created = nets
+        .create_network(
+            &pub_a,
+            CreateNetworkRequest {
+                name: "Tx Audit".into(),
+                description: None,
+                privacy_mode: Some(PrivacyMode::E2eeV1),
+                channels: vec![],
+                min_tier: None,
+                min_eigentrust: None,
+                owner_alias: None,
+                owner_capabilities: vec![],
+                create_invite: Some(CreateInviteSpec {
+                    role: Some(NetworkRole::ReadOnly),
+                    target_wallet: Some(pub_b.clone()),
+                    max_uses: Some(1),
+                    ttl_hours: Some(24),
+                    min_tier: None,
+                    min_eigentrust: None,
+                }),
+                initial_invites: vec![pub_c.clone()],
+                ttl_hours: Some(24),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let net_id = created.network.net_id.clone();
+    nets.join_with_invite(
+        &pub_b,
+        JoinNetworkRequest {
+            invite_token: created.invite.unwrap().invite_token,
+            alias: None,
+            capabilities: vec![],
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    nets.join_with_invite(
+        &pub_c,
+        JoinNetworkRequest {
+            invite_token: created.pending_invites[0].invite_token.clone(),
+            alias: None,
+            capabilities: vec![],
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Empty UpdateMemberRequest from ReadOnly B targeting Owner A MUST fail with ForbiddenRole (403).
+    assert!(matches!(
+        nets.update_member(
+            &pub_b,
+            &net_id,
+            &pub_a,
+            UpdateMemberRequest {
+                role: None,
+                alias: None,
+                capabilities: None,
+                notify_webhook: None,
+            },
+            None,
+        )
+        .await,
+        Err(NetworkError::ForbiddenRole(_))
+    ));
+    // Empty UpdateMemberRequest from Owner A targeting Member C MUST fail with BadRequest (400).
+    assert!(matches!(
+        nets.update_member(
+            &pub_a,
+            &net_id,
+            &pub_c,
+            UpdateMemberRequest {
+                role: None,
+                alias: None,
+                capabilities: None,
+                notify_webhook: None,
+            },
+            None,
+        )
+        .await,
+        Err(NetworkError::BadRequest(_))
+    ));
+
+    // Verify membership_rev bumps on remove_member_atomic and stale expected_membership_rev
+    // is rejected with 409 `membership_changed` in publish_epoch_atomic.
+    let net_before = nets
+        .store_for_test()
+        .get_network(&net_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(net_before.membership_rev, 0);
+    nets.remove_member(&pub_a, &net_id, &pub_b).await.unwrap();
+    let net_after = nets
+        .store_for_test()
+        .get_network(&net_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(net_after.membership_rev, 1);
+
+    let sample_wrap = WrappedEpochKey {
+        ephemeral_pk_hex: "aa".repeat(32),
+        iv_b64: base64::engine::general_purpose::STANDARD.encode([1u8; 12]),
+        ct_b64: base64::engine::general_purpose::STANDARD.encode([2u8; 48]),
+    };
+    let mut wraps = BTreeMap::new();
+    wraps.insert(caip_a.clone(), sample_wrap.clone());
+    wraps.insert(caip_c.clone(), sample_wrap);
+    let m1 = epoch_manifest_message(&net_id, 1, &caip_a, &wraps);
+    let stale_bundle = EpochBundleDoc {
+        net_id: net_id.clone(),
+        epoch: 1,
+        admin_wallet: caip_a.clone(),
+        wrapped_keys: wraps,
+        manifest_sig: sign_sol(&sk_a, &m1),
+        created_at: chrono::Utc::now(),
+        expires_at: net_after.expires_at.clone(),
+    };
+    // Passing stale expected_membership_rev = 0 while live membership_rev = 1 MUST fail with 409!
+    let err = nets
+        .store_for_test()
+        .publish_epoch_atomic(&stale_bundle, 0, chrono::Utc::now())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "membership_changed");
+    assert_eq!(err.status_code(), StatusCode::CONFLICT);
+    // rotation_required MUST remain true!
+    let still_rot = nets
+        .store_for_test()
+        .get_network(&net_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(still_rot.rotation_required);
+
+    // Passing current expected_membership_rev = 1 succeeds!
+    let ok_net = nets
+        .store_for_test()
+        .publish_epoch_atomic(&stale_bundle, 1, chrono::Utc::now())
+        .await
+        .unwrap();
+    assert!(!ok_net.rotation_required);
+    assert_eq!(ok_net.key_epoch, 1);
+
+    // Once closed, transactional mutations fail closed with 404.
+    nets.close_network(&pub_a, &net_id).await.unwrap();
+    assert!(matches!(
+        nets.update_network(
+            &pub_a,
+            &net_id,
+            UpdateNetworkRequest {
+                name: Some("After Close".into()),
+                description: None,
+                min_tier: None,
+                min_eigentrust: None,
+            },
+            None,
+        )
+        .await,
+        Err(NetworkError::NotFound)
+    ));
+}
+
+#[tokio::test]
+async fn pn_aud_4_aad_version_2_binds_kv_version_and_reply_to() {
+    let (nets, inbox, _comms, _hub, _sink, _archive) = make_test_env();
+    let (sk_a, pub_a, caip_a) = test_sol_keypair(68);
+    inbox
+        .record_wallet_verification(&caip_a, "memo_tx", "sig_a")
+        .await
+        .unwrap();
+
+    let created = nets
+        .create_network(
+            &pub_a,
+            CreateNetworkRequest {
+                name: "AAD v2 Swarm".into(),
+                description: None,
+                privacy_mode: Some(PrivacyMode::E2eeV1),
+                channels: vec![],
+                min_tier: None,
+                min_eigentrust: None,
+                owner_alias: None,
+                owner_capabilities: vec![],
+                create_invite: None,
+                initial_invites: vec![],
+                ttl_hours: Some(24),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let net_id = created.network.net_id;
+
+    let mut wraps = BTreeMap::new();
+    wraps.insert(
+        caip_a.clone(),
+        WrappedEpochKey {
+            ephemeral_pk_hex: "aa".repeat(32),
+            iv_b64: base64::engine::general_purpose::STANDARD.encode([1u8; 12]),
+            ct_b64: base64::engine::general_purpose::STANDARD.encode([2u8; 48]),
+        },
+    );
+    let m1 = epoch_manifest_message(&net_id, 1, &caip_a, &wraps);
+    nets.publish_epoch(
+        &pub_a,
+        &net_id,
+        PublishEpochRequest {
+            epoch: 1,
+            wrapped_keys: wraps,
+            manifest_sig: sign_sol(&sk_a, &m1),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Reject aad_version 0 and 3.
+    let mut bad_env = CiphertextV1Envelope {
+        alg: "aes-256-gcm-hkdf-sha256".into(),
+        epoch: 1,
+        salt_b64: base64::engine::general_purpose::STANDARD.encode([1u8; 32]),
+        iv_b64: base64::engine::general_purpose::STANDARD.encode([2u8; 12]),
+        ct_b64: base64::engine::general_purpose::STANDARD.encode([3u8; 48]),
+        aad_version: 3,
+        sender_sig: "placeholder".into(),
+        blind_tags: vec![],
+    };
+    assert!(bad_env.validate().is_err());
+    bad_env.aad_version = 0;
+    assert!(bad_env.validate().is_err());
+
+    // KV aad_version = 2 requires expected_version.
+    let mut kv_v1_env = CiphertextV1Envelope {
+        alg: "aes-256-gcm-hkdf-sha256".into(),
+        epoch: 1,
+        salt_b64: base64::engine::general_purpose::STANDARD.encode([11u8; 32]),
+        iv_b64: base64::engine::general_purpose::STANDARD.encode([12u8; 12]),
+        ct_b64: base64::engine::general_purpose::STANDARD.encode([13u8; 48]),
+        aad_version: 2,
+        sender_sig: String::new(),
+        blind_tags: vec![],
+    };
+    let kv_aad_v1 = canonical_ciphertext_aad(&net_id, "kv:state/k", 1, &caip_a, "kv", "state/k@v1");
+    kv_v1_env.sender_sig = sign_sol(
+        &sk_a,
+        &ciphertext_sender_sig_message(&kv_aad_v1, &kv_v1_env),
+    );
+
+    // Missing expected_version fails closed.
+    assert!(matches!(
+        nets.put_kv(
+            &pub_a,
+            &net_id,
+            "state/k",
+            PutKvRequest {
+                value: None,
+                ciphertext_v1: Some(kv_v1_env.clone()),
+                tags: vec![],
+                expected_version: None,
+                ttl_secs: None,
+            },
+            None,
+        )
+        .await,
+        Err(NetworkError::BadRequest(_))
+    ));
+
+    // Correct expected_version = 0 -> target_version = 1 succeeds!
+    let saved_v1 = nets
+        .put_kv(
+            &pub_a,
+            &net_id,
+            "state/k",
+            PutKvRequest {
+                value: None,
+                ciphertext_v1: Some(kv_v1_env.clone()),
+                tags: vec![],
+                expected_version: Some(0),
+                ttl_secs: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved_v1.version, 1);
+
+    // Replaying v1 envelope at expected_version = 1 (target v2) MUST fail signature verification!
+    assert!(matches!(
+        nets.put_kv(
+            &pub_a,
+            &net_id,
+            "state/k",
+            PutKvRequest {
+                value: None,
+                ciphertext_v1: Some(kv_v1_env),
+                tags: vec![],
+                expected_version: Some(1),
+                ttl_secs: None,
+            },
+            None,
+        )
+        .await,
+        Err(NetworkError::BadRequest(_))
+    ));
+
+    // Entry aad_version = 2 binds reply_to into item_id = "{delivery_key}|reply:{reply_to}".
+    let mut reply_env = CiphertextV1Envelope {
+        alg: "aes-256-gcm-hkdf-sha256".into(),
+        epoch: 1,
+        salt_b64: base64::engine::general_purpose::STANDARD.encode([21u8; 32]),
+        iv_b64: base64::engine::general_purpose::STANDARD.encode([22u8; 12]),
+        ct_b64: base64::engine::general_purpose::STANDARD.encode([23u8; 48]),
+        aad_version: 2,
+        sender_sig: String::new(),
+        blind_tags: vec![],
+    };
+    let reply_aad = canonical_ciphertext_aad(
+        &net_id,
+        "channel:general",
+        1,
+        &caip_a,
+        "entry",
+        "dk-r1|reply:00000000000000000001_abcd1234",
+    );
+    reply_env.sender_sig = sign_sol(
+        &sk_a,
+        &ciphertext_sender_sig_message(&reply_aad, &reply_env),
+    );
+
+    // Tampering reply_to (or stripping it) MUST fail verification!
+    assert!(matches!(
+        nets.publish_entry(
+            &pub_a,
+            &net_id,
+            "general",
+            PublishEntryRequest {
+                kind: None,
+                body: None,
+                ciphertext_v1: Some(reply_env.clone()),
+                tags: vec![],
+                reply_to: Some("00000000000000000002_deadbeef".into()),
+                target_wallets: None,
+                ttl_secs: None,
+                delivery_key: Some("dk-r1".into()),
+            },
+            None,
+        )
+        .await,
+        Err(NetworkError::BadRequest(_))
+    ));
+    // Matching reply_to succeeds!
+    let posted = nets
+        .publish_entry(
+            &pub_a,
+            &net_id,
+            "general",
+            PublishEntryRequest {
+                kind: None,
+                body: None,
+                ciphertext_v1: Some(reply_env),
+                tags: vec![],
+                reply_to: Some("00000000000000000001_abcd1234".into()),
+                target_wallets: None,
+                ttl_secs: None,
+                delivery_key: Some("dk-r1".into()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        posted.reply_to.as_deref(),
+        Some("00000000000000000001_abcd1234")
+    );
+}
+
+#[tokio::test]
+async fn pn_aud_5_key_binding_strict_rfc3339_ttl_clamp_and_same_version_protection() {
+    let (nets, _inbox, _comms, _hub, _sink, _archive) = make_test_env();
+    let (sk_a, pub_a, caip_a) = test_sol_keypair(69);
+    let now = chrono::Utc::now();
+    let pk1 = "11".repeat(32);
+    let pk2 = "22".repeat(32);
+
+    let make_req = |pk: &str, ver: u32, issued: String, expires: String| {
+        let msg = key_binding_message(&caip_a, pk, ver, &issued, &expires);
+        PutKeyBindingRequest {
+            enc_pk_hex: pk.to_string(),
+            key_version: ver,
+            issued_at: issued,
+            expires_at_iso: expires,
+            wallet_sig: sign_sol(&sk_a, &msg),
+        }
+    };
+
+    // Newline smuggling rejected.
+    assert!(nets
+        .put_key_binding(
+            &pub_a,
+            make_req(
+                &pk1,
+                1,
+                format!("{}\n", now.to_rfc3339()),
+                (now + chrono::Duration::days(30)).to_rfc3339(),
+            ),
+            None,
+        )
+        .await
+        .is_err());
+
+    // issued_at > now + 5m rejected.
+    assert!(nets
+        .put_key_binding(
+            &pub_a,
+            make_req(
+                &pk1,
+                1,
+                (now + chrono::Duration::minutes(10)).to_rfc3339(),
+                (now + chrono::Duration::days(30)).to_rfc3339(),
+            ),
+            None,
+        )
+        .await
+        .is_err());
+
+    // Expired expires_at_iso <= now rejected.
+    assert!(nets
+        .put_key_binding(
+            &pub_a,
+            make_req(
+                &pk1,
+                1,
+                (now - chrono::Duration::days(10)).to_rfc3339(),
+                (now - chrono::Duration::minutes(1)).to_rfc3339(),
+            ),
+            None,
+        )
+        .await
+        .is_err());
+
+    // Lifetime > 366 days rejected.
+    assert!(nets
+        .put_key_binding(
+            &pub_a,
+            make_req(
+                &pk1,
+                1,
+                now.to_rfc3339(),
+                (now + chrono::Duration::days(367)).to_rfc3339(),
+            ),
+            None,
+        )
+        .await
+        .is_err());
+
+    // Valid short-lived binding (10 days): Firestore TTL clamped to expires_at_iso (<= 10d, not 365d).
+    let issued_1 = now.to_rfc3339();
+    let exp_10d = now + chrono::Duration::days(10);
+    let req1 = make_req(&pk1, 1, issued_1.clone(), exp_10d.to_rfc3339());
+    let saved1 = nets
+        .put_key_binding(&pub_a, req1.clone(), None)
+        .await
+        .unwrap();
+    assert!(saved1.expires_at.as_ref().unwrap().0 <= exp_10d + chrono::Duration::seconds(1));
+
+    // Exact idempotent replay at same key_version succeeds.
+    let replay = nets.put_key_binding(&pub_a, req1, None).await.unwrap();
+    assert_eq!(replay.enc_pk_hex, pk1);
+
+    // Overwriting same key_version with a DIFFERENT enc_pk_hex fails with 409 key_version_conflict!
+    let conflict_err = nets
+        .put_key_binding(
+            &pub_a,
+            make_req(&pk2, 1, issued_1, exp_10d.to_rfc3339()),
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(conflict_err.code(), "key_version_conflict");
+    assert_eq!(conflict_err.status_code(), StatusCode::CONFLICT);
+
+    // 366-day binding at key_version=2 succeeds and clamps Firestore TTL to <= now + 365d.
+    let exp_366d = now + chrono::Duration::days(366);
+    let saved2 = nets
+        .put_key_binding(
+            &pub_a,
+            make_req(&pk2, 2, now.to_rfc3339(), exp_366d.to_rfc3339()),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(
+        saved2.expires_at.as_ref().unwrap().0
+            <= now + chrono::Duration::days(365) + chrono::Duration::seconds(5)
+    );
+}
+
+#[test]
+fn pn_aud_6_verify_evm_eip191_rejects_malleable_high_s_and_out_of_range_scalars() {
+    // secp256k1 order N and N/2.
+    let n: [u8; 32] = [
+        0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFE, 0xBA, 0xAE, 0xDC, 0xE6, 0xAF, 0x48, 0xA0, 0x3B, 0xBF, 0xD2, 0x5E, 0x8C, 0xD0, 0x36,
+        0x41, 0x41,
+    ];
+    let sub_be_256 = |a: &[u8; 32], b: &[u8; 32]| -> [u8; 32] {
+        let mut out = [0u8; 32];
+        let mut borrow: u16 = 0;
+        let mut i = 32usize;
+        while i > 0 {
+            i = i.saturating_sub(1);
+            let av = u16::from(a[i]);
+            let bv = u16::from(b[i]).saturating_add(borrow);
+            if av < bv {
+                out[i] = (av.saturating_add(256)).saturating_sub(bv) as u8;
+                borrow = 1;
+            } else {
+                out[i] = av.saturating_sub(bv) as u8;
+                borrow = 0;
+            }
+        }
+        out
+    };
+
+    let msg = "swarm:pnet:keybind:v1\ntest-low-s";
+    let digest = chain_core::onchain_action::eip191_digest(msg.as_bytes());
+    // secp256k1 generator G.x (guaranteed valid curve x-coordinate, 0 < r < N).
+    let r: [u8; 32] = [
+        0x79, 0xBE, 0x66, 0x7E, 0xF9, 0xDC, 0xBB, 0xAC, 0x55, 0xA0, 0x62, 0x95, 0xCE, 0x87, 0x0B,
+        0x07, 0x02, 0x9B, 0xFC, 0xDB, 0x2D, 0xCE, 0x28, 0xD9, 0x59, 0xF2, 0x81, 0x5B, 0x16, 0xF8,
+        0x17, 0x98,
+    ];
+    let low_s = [0x22u8; 32];
+    let mut rs_low = [0u8; 64];
+    rs_low[..32].copy_from_slice(&r);
+    rs_low[32..].copy_from_slice(&low_s);
+
+    // Recover canonical signer address for (digest, r, low_s, v=0).
+    let recovered_low =
+        solana_sdk::secp256k1_recover::secp256k1_recover(&digest, 0, &rs_low).unwrap();
+    let pub_hash = chain_core::cert_schema::keccak256(&recovered_low.to_bytes());
+    let caip_evm = format!("eip155:8453:0x{}", hex::encode(&pub_hash[12..32]));
+
+    // Low-S signature (v = 27) MUST verify.
+    let low_sig_hex = format!("0x{}1b", hex::encode(rs_low));
+    assert!(verify_caip10_signature(&caip_evm, msg, &low_sig_hex).is_ok());
+
+    // Construct malleable twin (r, N - s, v ^ 1 -> 28): secp256k1_recover STILL recovers
+    // the exact same public key, proving only our canonical low-S check blocks it!
+    let high_s = sub_be_256(&n, &low_s);
+    let mut rs_high = [0u8; 64];
+    rs_high[..32].copy_from_slice(&r);
+    rs_high[32..].copy_from_slice(&high_s);
+    let recovered_high =
+        solana_sdk::secp256k1_recover::secp256k1_recover(&digest, 1, &rs_high).unwrap();
+    assert_eq!(recovered_low.to_bytes(), recovered_high.to_bytes());
+
+    let high_sig_hex = format!("0x{}1c", hex::encode(rs_high));
+    assert!(verify_caip10_signature(&caip_evm, msg, &high_sig_hex).is_err());
+
+    // Zero r, r == N, zero s, and HALF_N + 1 MUST all fail.
+    let zero_r = format!("0x{}{}1b", hex::encode([0u8; 32]), hex::encode(low_s));
+    assert!(verify_caip10_signature(&caip_evm, msg, &zero_r).is_err());
+    let n_r = format!("0x{}{}1b", hex::encode(n), hex::encode(low_s));
+    assert!(verify_caip10_signature(&caip_evm, msg, &n_r).is_err());
+    let zero_s = format!("0x{}{}1b", hex::encode(r), hex::encode([0u8; 32]));
+    assert!(verify_caip10_signature(&caip_evm, msg, &zero_s).is_err());
+    let half_n_plus_1: [u8; 32] = [
+        0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+        0xFF, 0x5D, 0x57, 0x6E, 0x73, 0x57, 0xA4, 0x50, 0x1D, 0xDF, 0xE9, 0x2F, 0x46, 0x68, 0x1B,
+        0x20, 0xA1,
+    ];
+    let boundary_high = format!("0x{}{}1b", hex::encode(r), hex::encode(half_n_plus_1));
+    assert!(verify_caip10_signature(&caip_evm, msg, &boundary_high).is_err());
+}
+
+#[tokio::test]
+async fn pn_aud_7_rbac_invite_hierarchy_and_revoke_kicked_members_invites() {
+    let (nets, inbox, _comms, _hub, _sink, _archive) = make_test_env();
+    let (_sk_a, pub_a, caip_a) = test_sol_keypair(71);
+    let (_sk_b, pub_b, _caip_b) = test_sol_keypair(72);
+    let (_sk_c, pub_c, _caip_c) = test_sol_keypair(73);
+    inbox
+        .record_wallet_verification(&caip_a, "memo_tx", "sig_a")
+        .await
+        .unwrap();
+
+    // Owner creates network + Admin invite for B.
+    let created = nets
+        .create_network(
+            &pub_a,
+            CreateNetworkRequest {
+                name: "RBAC Invites".into(),
+                description: None,
+                privacy_mode: Some(PrivacyMode::ServerAcl),
+                channels: vec![],
+                min_tier: None,
+                min_eigentrust: None,
+                owner_alias: None,
+                owner_capabilities: vec![],
+                create_invite: Some(CreateInviteSpec {
+                    role: Some(NetworkRole::Admin),
+                    target_wallet: Some(pub_b.clone()),
+                    max_uses: Some(1),
+                    ttl_hours: Some(24),
+                    min_tier: None,
+                    min_eigentrust: None,
+                }),
+                initial_invites: vec![],
+                ttl_hours: Some(24),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let net_id = created.network.net_id;
+    nets.join_with_invite(
+        &pub_b,
+        JoinNetworkRequest {
+            invite_token: created.invite.unwrap().invite_token,
+            alias: None,
+            capabilities: vec![],
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    // Admin B CANNOT mint an Admin invite (403 ForbiddenRole).
+    assert!(matches!(
+        nets.create_invite(
+            &pub_b,
+            &net_id,
+            CreateInviteSpec {
+                role: Some(NetworkRole::Admin),
+                target_wallet: None,
+                max_uses: Some(1),
+                ttl_hours: Some(24),
+                min_tier: None,
+                min_eigentrust: None,
+            },
+            None,
+        )
+        .await,
+        Err(NetworkError::ForbiddenRole(_))
+    ));
+
+    // Admin B CAN mint a Member backdoor invite; Owner A also mints a targeted invite for B.
+    let backdoor_inv = nets
+        .create_invite(
+            &pub_b,
+            &net_id,
+            CreateInviteSpec {
+                role: Some(NetworkRole::Member),
+                target_wallet: None,
+                max_uses: Some(5),
+                ttl_hours: Some(24),
+                min_tier: None,
+                min_eigentrust: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let targeted_b_inv = nets
+        .create_invite(
+            &pub_a,
+            &net_id,
+            CreateInviteSpec {
+                role: Some(NetworkRole::Member),
+                target_wallet: Some(pub_b.clone()),
+                max_uses: Some(1),
+                ttl_hours: Some(24),
+                min_tier: None,
+                min_eigentrust: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Owner A kicks B -> BOTH B's backdoor invite AND targeted invite for B MUST be deleted!
+    nets.remove_member(&pub_a, &net_id, &pub_b).await.unwrap();
+    assert!(nets
+        .store_for_test()
+        .get_invite(&backdoor_inv.invite.token_hash)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(nets
+        .store_for_test()
+        .get_invite(&targeted_b_inv.invite.token_hash)
+        .await
+        .unwrap()
+        .is_none());
+
+    // Neither C nor B can redeem those deleted invites!
+    assert!(matches!(
+        nets.join_with_invite(
+            &pub_c,
+            JoinNetworkRequest {
+                invite_token: backdoor_inv.invite_token,
+                alias: None,
+                capabilities: vec![],
+            },
+            None,
+        )
+        .await,
+        Err(NetworkError::NotFound)
+    ));
+    assert!(matches!(
+        nets.join_with_invite(
+            &pub_b,
+            JoinNetworkRequest {
+                invite_token: targeted_b_inv.invite_token,
+                alias: None,
+                capabilities: vec![],
+            },
+            None,
+        )
+        .await,
+        Err(NetworkError::NotFound)
+    ));
+}
+
+#[tokio::test]
+async fn pn_aud_8_target_wallets_cap_metered_write_paths_and_key_binding_reads() {
+    let (nets, _inbox, _comms, _hub, _sink, _archive) = make_test_env();
+    let (sk_a, pub_a, caip_a) = test_sol_keypair(74);
+    let (_sk_b, pub_b, _caip_b) = test_sol_keypair(75);
+    let now = chrono::Utc::now();
+
+    // Starter SessionVerified network has max_members = 8, daily_writes_per_wallet = 50.
+    let created = nets
+        .create_network(
+            &pub_a,
+            CreateNetworkRequest {
+                name: "Quota Net".into(),
+                description: None,
+                privacy_mode: Some(PrivacyMode::ServerAcl),
+                channels: vec![],
+                min_tier: None,
+                min_eigentrust: None,
+                owner_alias: None,
+                owner_capabilities: vec![],
+                create_invite: Some(CreateInviteSpec {
+                    role: Some(NetworkRole::Member),
+                    target_wallet: Some(pub_b.clone()),
+                    max_uses: Some(1),
+                    ttl_hours: Some(24),
+                    min_tier: None,
+                    min_eigentrust: None,
+                }),
+                initial_invites: vec![],
+                ttl_hours: Some(24),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let net_id = created.network.net_id;
+    let inv_hash = created.invite.as_ref().unwrap().invite.token_hash.clone();
+
+    // Target wallets exceeding net.max_members (8) MUST be rejected BEFORE Firestore reads.
+    let too_many_targets: Vec<String> = (100u8..112u8).map(|s| test_sol_keypair(s).1).collect();
+    assert!(matches!(
+        nets.publish_entry(
+            &pub_a,
+            &net_id,
+            "general",
+            PublishEntryRequest {
+                kind: None,
+                body: Some("fanout dos".into()),
+                ciphertext_v1: None,
+                tags: vec![],
+                reply_to: None,
+                target_wallets: Some(too_many_targets),
+                ttl_secs: None,
+                delivery_key: None,
+            },
+            None,
+        )
+        .await,
+        Err(NetworkError::BadRequest(_))
+    ));
+
+    // Verify update_member, put_key_binding, revoke_invite all bump wallet daily writes.
+    let day = now.format("%Y%m%d").to_string();
+    let w_bucket = format!("w:{caip_a}:{day}");
+    let writes_after_create = nets
+        .store_for_test()
+        .get_quota(&w_bucket)
+        .await
+        .unwrap()
+        .unwrap()
+        .writes;
+    assert_eq!(writes_after_create, 1);
+
+    nets.update_member(
+        &pub_a,
+        &net_id,
+        &pub_a,
+        UpdateMemberRequest {
+            role: None,
+            alias: Some(Some("boss".into())),
+            capabilities: None,
+            notify_webhook: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        nets.store_for_test()
+            .get_quota(&w_bucket)
+            .await
+            .unwrap()
+            .unwrap()
+            .writes,
+        2
+    );
+
+    let kb_msg = key_binding_message(
+        &caip_a,
+        &"11".repeat(32),
+        1,
+        &now.to_rfc3339(),
+        &(now + chrono::Duration::days(30)).to_rfc3339(),
+    );
+    nets.put_key_binding(
+        &pub_a,
+        PutKeyBindingRequest {
+            enc_pk_hex: "11".repeat(32),
+            key_version: 1,
+            issued_at: now.to_rfc3339(),
+            expires_at_iso: (now + chrono::Duration::days(30)).to_rfc3339(),
+            wallet_sig: sign_sol(&sk_a, &kb_msg),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        nets.store_for_test()
+            .get_quota(&w_bucket)
+            .await
+            .unwrap()
+            .unwrap()
+            .writes,
+        3
+    );
+
+    nets.revoke_invite(&pub_a, &net_id, &inv_hash, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        nets.store_for_test()
+            .get_quota(&w_bucket)
+            .await
+            .unwrap()
+            .unwrap()
+            .writes,
+        4
+    );
+
+    // Exhaust SessionVerified wallet write quota (50) and verify put_key_binding rejects with 429!
+    nets.store_for_test()
+        .bump_quota(&w_bucket, 46, 0, 0, now)
+        .await
+        .unwrap();
+    let kb_msg2 = key_binding_message(
+        &caip_a,
+        &"22".repeat(32),
+        2,
+        &now.to_rfc3339(),
+        &(now + chrono::Duration::days(30)).to_rfc3339(),
+    );
+    let err = nets
+        .put_key_binding(
+            &pub_a,
+            PutKeyBindingRequest {
+                enc_pk_hex: "22".repeat(32),
+                key_version: 2,
+                issued_at: now.to_rfc3339(),
+                expires_at_iso: (now + chrono::Duration::days(30)).to_rfc3339(),
+                wallet_sig: sign_sol(&sk_a, &kb_msg2),
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "daily_write_quota_exceeded");
+
+    // Exhaust SessionVerified read quota (1000) via get_key_binding metering!
+    nets.store_for_test()
+        .bump_quota(&w_bucket, 0, 1_000, 0, now)
+        .await
+        .unwrap();
+    // Flush batch threshold is 50 reads; 50 calls to get_key_binding trigger flush and trip quota.
+    let mut hit_read_quota = false;
+    for _ in 0..55 {
+        match nets.get_key_binding(&pub_a, &pub_a).await {
+            Ok(_) => {}
+            Err(e) if e.code() == "daily_read_quota_exceeded" => {
+                hit_read_quota = true;
+                break;
+            }
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+    }
+    assert!(
+        hit_read_quota,
+        "get_key_binding MUST enforce metered read quota"
+    );
+}
+
+#[tokio::test]
+async fn pn_aud_9_strict_sequential_epoch_and_wrapped_key_validation() {
+    let (nets, inbox, _comms, _hub, _sink, _archive) = make_test_env();
+    let (sk_a, pub_a, caip_a) = test_sol_keypair(76);
+    inbox
+        .record_wallet_verification(&caip_a, "memo_tx", "sig_a")
+        .await
+        .unwrap();
+
+    let created = nets
+        .create_network(
+            &pub_a,
+            CreateNetworkRequest {
+                name: "Strict Epoch".into(),
+                description: None,
+                privacy_mode: Some(PrivacyMode::E2eeV1),
+                channels: vec![],
+                min_tier: None,
+                min_eigentrust: None,
+                owner_alias: None,
+                owner_capabilities: vec![],
+                create_invite: None,
+                initial_invites: vec![],
+                ttl_hours: Some(24),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let net_id = created.network.net_id;
+
+    let good_wrap = WrappedEpochKey {
+        ephemeral_pk_hex: "aa".repeat(32),
+        iv_b64: base64::engine::general_purpose::STANDARD.encode([1u8; 12]),
+        ct_b64: base64::engine::general_purpose::STANDARD.encode([2u8; 48]),
+    };
+
+    // Jumping directly to u32::MAX (or epoch 2 when current is 0) MUST fail with 409 invalid_epoch_jump!
+    for bad_epoch in [2u32, u32::MAX] {
+        let mut wraps = BTreeMap::new();
+        wraps.insert(caip_a.clone(), good_wrap.clone());
+        let msg = epoch_manifest_message(&net_id, bad_epoch, &caip_a, &wraps);
+        let err = nets
+            .publish_epoch(
+                &pub_a,
+                &net_id,
+                PublishEpochRequest {
+                    epoch: bad_epoch,
+                    wrapped_keys: wraps,
+                    manifest_sig: sign_sol(&sk_a, &msg),
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), "invalid_epoch_jump");
+        assert_eq!(err.status_code(), StatusCode::CONFLICT);
+    }
+
+    // Malformed WrappedEpochKey entries MUST be rejected.
+    let bad_wraps = [
+        // Uppercase hex
+        WrappedEpochKey {
+            ephemeral_pk_hex: "AA".repeat(32),
+            ..good_wrap.clone()
+        },
+        // Delimiter injection `:`
+        WrappedEpochKey {
+            iv_b64: format!("{}:extra", good_wrap.iv_b64),
+            ..good_wrap.clone()
+        },
+        // Whitespace/newline smuggling
+        WrappedEpochKey {
+            ct_b64: format!("{}\n", good_wrap.ct_b64),
+            ..good_wrap.clone()
+        },
+        // Wrong IV byte length (16 instead of 12)
+        WrappedEpochKey {
+            iv_b64: base64::engine::general_purpose::STANDARD.encode([1u8; 16]),
+            ..good_wrap.clone()
+        },
+        // Wrong CT byte length (32 instead of 48)
+        WrappedEpochKey {
+            ct_b64: base64::engine::general_purpose::STANDARD.encode([2u8; 32]),
+            ..good_wrap.clone()
+        },
+    ];
+    for bw in bad_wraps {
+        let mut wraps = BTreeMap::new();
+        wraps.insert(caip_a.clone(), bw);
+        let msg = epoch_manifest_message(&net_id, 1, &caip_a, &wraps);
+        assert!(matches!(
+            nets.publish_epoch(
+                &pub_a,
+                &net_id,
+                PublishEpochRequest {
+                    epoch: 1,
+                    wrapped_keys: wraps,
+                    manifest_sig: sign_sol(&sk_a, &msg),
+                },
+                None,
+            )
+            .await,
+            Err(NetworkError::BadRequest(_))
+        ));
+    }
+
+    // Valid sequential epoch 1 succeeds, re-publishing epoch 1 fails with stale_epoch.
+    let mut wraps = BTreeMap::new();
+    wraps.insert(caip_a.clone(), good_wrap);
+    let msg = epoch_manifest_message(&net_id, 1, &caip_a, &wraps);
+    nets.publish_epoch(
+        &pub_a,
+        &net_id,
+        PublishEpochRequest {
+            epoch: 1,
+            wrapped_keys: wraps.clone(),
+            manifest_sig: sign_sol(&sk_a, &msg),
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let replay_err = nets
+        .publish_epoch(
+            &pub_a,
+            &net_id,
+            PublishEpochRequest {
+                epoch: 1,
+                wrapped_keys: wraps,
+                manifest_sig: sign_sol(&sk_a, &msg),
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(replay_err.code(), "stale_epoch");
+}
+
+#[tokio::test]
+async fn pn_aud_11_12_13_14_sanitization_invite_cleanup_and_monotonic_channel_head() {
+    let (nets, _inbox, _comms, _hub, _sink, _archive) = make_test_env();
+    let (_sk_a, pub_a, caip_a) = test_sol_keypair(77);
+    let (_sk_b, pub_b, _caip_b) = test_sol_keypair(78);
+    let (_sk_c, pub_c, _caip_c) = test_sol_keypair(79);
+    let evm_mixed_1 = "0xAbCdEf0123456789aBcDeF0123456789AbCdEf02";
+    let evm_mixed_2 = "0xabcdef0123456789abcdef0123456789abcdef02";
+
+    // PN-AUD-13: Duplicate initial_invites collapse cleanly; exceeding max_active_invites_per_network
+    // (5 for SessionVerified) with inline + unique initial_invites fails BEFORE persisting.
+    let too_many_initial: Vec<String> = (120u8..126u8).map(|s| test_sol_keypair(s).1).collect();
+    assert!(matches!(
+        nets.create_network(
+            &pub_a,
+            CreateNetworkRequest {
+                name: "Over Cap".into(),
+                description: None,
+                privacy_mode: Some(PrivacyMode::ServerAcl),
+                channels: vec![],
+                min_tier: None,
+                min_eigentrust: None,
+                owner_alias: None,
+                owner_capabilities: vec![],
+                create_invite: Some(CreateInviteSpec {
+                    role: Some(NetworkRole::Member),
+                    target_wallet: None,
+                    max_uses: Some(1),
+                    ttl_hours: Some(24),
+                    min_tier: None,
+                    min_eigentrust: None,
+                }),
+                initial_invites: too_many_initial,
+                ttl_hours: Some(24),
+            },
+            None,
+        )
+        .await,
+        Err(NetworkError::BadRequest(_))
+    ));
+    assert_eq!(nets.list_networks(&pub_a, false).await.unwrap().count, 0);
+
+    // Deduplicate same EVM address in different casing + self wallet!
+    let created = nets
+        .create_network(
+            &pub_a,
+            CreateNetworkRequest {
+                name: "Hygiene Net".into(),
+                description: None,
+                privacy_mode: Some(PrivacyMode::ServerAcl),
+                channels: vec![],
+                min_tier: None,
+                min_eigentrust: None,
+                owner_alias: None,
+                owner_capabilities: vec![],
+                create_invite: Some(CreateInviteSpec {
+                    role: Some(NetworkRole::Member),
+                    target_wallet: None,
+                    max_uses: Some(1),
+                    ttl_hours: Some(24),
+                    min_tier: None,
+                    min_eigentrust: None,
+                }),
+                initial_invites: vec![
+                    pub_a.clone(),
+                    evm_mixed_1.into(),
+                    evm_mixed_2.into(),
+                    pub_b.clone(),
+                    pub_b.clone(),
+                ],
+                ttl_hours: Some(24),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let net_id = created.network.net_id;
+    assert_eq!(created.pending_invites.len(), 2);
+
+    // PN-AUD-12: Path-traversal / non-hex / uppercase token_hash rejected by revoke_invite.
+    assert!(matches!(
+        nets.revoke_invite(&pub_a, &net_id, "../private_networks/pwn", None)
+            .await,
+        Err(NetworkError::BadRequest(_))
+    ));
+    assert!(matches!(
+        nets.revoke_invite(&pub_a, &net_id, &"AA".repeat(32), None)
+            .await,
+        Err(NetworkError::BadRequest(_))
+    ));
+    assert!(nets.store_for_test().get_invite("../escape").await.is_err());
+
+    // PN-AUD-13: revoke_invite deletes doc; single-use redeem deletes doc.
+    let pending_hash = created.pending_invites[0].invite.token_hash.clone();
+    nets.revoke_invite(&pub_a, &net_id, &pending_hash, None)
+        .await
+        .unwrap();
+    assert!(nets
+        .store_for_test()
+        .get_invite(&pending_hash)
+        .await
+        .unwrap()
+        .is_none());
+
+    let inline_inv = created.invite.unwrap();
+    nets.join_with_invite(
+        &pub_c,
+        JoinNetworkRequest {
+            invite_token: inline_inv.invite_token,
+            alias: None,
+            capabilities: vec![],
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(nets
+        .store_for_test()
+        .get_invite(&inline_inv.invite.token_hash)
+        .await
+        .unwrap()
+        .is_none());
+
+    // PN-AUD-11: Recursive JSON sanitization strips BiDi from nested values AND object keys.
+    let kv = nets
+        .put_kv(
+            &pub_a,
+            &net_id,
+            "nested/obj",
+            PutKvRequest {
+                value: Some(serde_json::json!({
+                    "k\u{202E}ey": ["val\u{202E}1", { "inner\u{200F}": "txt\u{202D}2" }]
+                })),
+                ciphertext_v1: None,
+                tags: vec![],
+                expected_version: Some(0),
+                ttl_secs: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        kv.value.unwrap(),
+        serde_json::json!({ "key": ["val1", { "inner": "txt2" }] })
+    );
+
+    // PN-AUD-11: reply_to rejects BiDi, control chars, slashes, uppercase.
+    for bad_reply in [
+        "0001_abcd\u{202E}",
+        "0001_ABCD",
+        "../escape",
+        "bad\nreply",
+        "bad reply",
+    ] {
+        assert!(matches!(
+            nets.publish_entry(
+                &pub_a,
+                &net_id,
+                "general",
+                PublishEntryRequest {
+                    kind: None,
+                    body: Some("hello".into()),
+                    ciphertext_v1: None,
+                    tags: vec![],
+                    reply_to: Some(bad_reply.into()),
+                    target_wallets: None,
+                    ttl_secs: None,
+                    delivery_key: None,
+                },
+                None,
+            )
+            .await,
+            Err(NetworkError::BadRequest(_))
+        ));
+    }
+
+    // PN-AUD-14: Monotonic latest_entry_id under out-of-order entry insertion.
+    let now = chrono::Utc::now();
+    let exp = firestore::FirestoreTimestamp(now + chrono::Duration::hours(1));
+    let newer = NetworkEntryDoc {
+        entry_id: "00000000000000000020_bbbbbbbb".into(),
+        net_id: net_id.clone(),
+        channel: "general".into(),
+        author_wallet: caip_a.clone(),
+        author_alias: None,
+        kind: EntryKind::Note,
+        body: Some("newer".into()),
+        ciphertext_v1: None,
+        tags: vec![],
+        reply_to: None,
+        target_wallets: None,
+        delivery_key_hash: None,
+        created_at: firestore::FirestoreTimestamp(now),
+        expires_at: exp.clone(),
+        untrusted_data: true,
+    };
+    let older = NetworkEntryDoc {
+        entry_id: "00000000000000000010_aaaaaaaa".into(),
+        ..newer.clone()
+    };
+    let ch1 = nets
+        .store_for_test()
+        .insert_entry_and_bump_channel(&newer, now)
+        .await
+        .unwrap();
+    assert_eq!(
+        ch1.latest_entry_id.as_deref(),
+        Some(newer.entry_id.as_str())
+    );
+    assert_eq!(ch1.entry_count, 1);
+
+    let ch2 = nets
+        .store_for_test()
+        .insert_entry_and_bump_channel(&older, now)
+        .await
+        .unwrap();
+    // latest_entry_id MUST stay at newer (monotonic max), while entry_count increments to 2!
+    assert_eq!(
+        ch2.latest_entry_id.as_deref(),
+        Some(newer.entry_id.as_str())
+    );
+    assert_eq!(ch2.entry_count, 2);
+}
+
+#[tokio::test]
+async fn pn_obs_1_3_4_6_jwt_rotation_strict_hex_alg_ttl_clamp_auth_conflict_and_global_read_cap() {
+    let (nets, _inbox, _comms, _hub, _sink, _archive) = make_test_env();
+    let (_sk_a, pub_a, caip_a) = test_sol_keypair(81);
+    let (_sk_b, pub_b, _) = test_sol_keypair(82);
+
+    // PN-OBS-3: validate_hex_32 rejects uppercase hex; CiphertextV1Envelope rejects xchacha20-poly1305 & uppercase blind_tags.
+    assert!(validate_hex_32(&"AA".repeat(32), "pk").is_err());
+    assert!(validate_hex_32(&"aa".repeat(32), "pk").is_ok());
+    let xchacha_env = CiphertextV1Envelope {
+        alg: "xchacha20-poly1305".into(),
+        epoch: 1,
+        salt_b64: base64::engine::general_purpose::STANDARD.encode([1u8; 32]),
+        iv_b64: base64::engine::general_purpose::STANDARD.encode([2u8; 24]),
+        ct_b64: base64::engine::general_purpose::STANDARD.encode([3u8; 48]),
+        aad_version: 1,
+        sender_sig: "sig".into(),
+        blind_tags: vec![],
+    };
+    assert!(xchacha_env.validate().is_err());
+    let upper_tag_env = CiphertextV1Envelope {
+        alg: "aes-256-gcm-hkdf-sha256".into(),
+        epoch: 1,
+        salt_b64: base64::engine::general_purpose::STANDARD.encode([1u8; 32]),
+        iv_b64: base64::engine::general_purpose::STANDARD.encode([2u8; 12]),
+        ct_b64: base64::engine::general_purpose::STANDARD.encode([3u8; 48]),
+        aad_version: 1,
+        sender_sig: "sig".into(),
+        blind_tags: vec!["A".repeat(32)],
+    };
+    assert!(upper_tag_env.validate().is_err());
+
+    // PN-OBS-4: Clamp entry & KV expires_at to net.expires_at (1-hour network clamps 7-day default).
+    let created = nets
+        .create_network(
+            &pub_a,
+            CreateNetworkRequest {
+                name: "Short TTL Net".into(),
+                description: None,
+                privacy_mode: Some(PrivacyMode::ServerAcl),
+                channels: vec![],
+                min_tier: None,
+                min_eigentrust: None,
+                owner_alias: None,
+                owner_capabilities: vec![],
+                create_invite: None,
+                initial_invites: vec![],
+                ttl_hours: Some(1),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let net_id = created.network.net_id;
+    let net_exp = created.network.expires_at.unwrap();
+
+    let entry = nets
+        .publish_entry(
+            &pub_a,
+            &net_id,
+            "general",
+            PublishEntryRequest {
+                kind: None,
+                body: Some("clamped ttl entry".into()),
+                ciphertext_v1: None,
+                tags: vec![],
+                reply_to: None,
+                target_wallets: None,
+                ttl_secs: Some(7 * 86_400),
+                delivery_key: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(entry.expires_at <= net_exp);
+
+    let kv = nets
+        .put_kv(
+            &pub_a,
+            &net_id,
+            "clamped/k",
+            PutKvRequest {
+                value: Some(serde_json::json!({"ok": true})),
+                ciphertext_v1: None,
+                tags: vec![],
+                expected_version: Some(0),
+                ttl_secs: Some(7 * 86_400),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(kv.expires_at <= net_exp);
+
+    // PN-OBS-4: In-memory delete_kv_atomic on expired doc returns Ok(false) and preserves kv_count.
+    let past = chrono::Utc::now() - chrono::Duration::seconds(10);
+    nets.store_for_test()
+        .put_kv_atomic(
+            &net_id,
+            "expired/k",
+            Some(serde_json::json!(1)),
+            None,
+            vec![],
+            1,
+            Some(0),
+            &caip_a,
+            past,
+            None,
+            chrono::Utc::now(),
+        )
+        .await
+        .unwrap();
+    let kv_count_before = nets
+        .store_for_test()
+        .get_network(&net_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .kv_count;
+    let deleted_expired = nets
+        .delete_kv(&pub_a, &net_id, "expired/k", None, None)
+        .await
+        .unwrap();
+    assert!(!deleted_expired);
+    let kv_count_after = nets
+        .store_for_test()
+        .get_network(&net_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .kv_count;
+    assert_eq!(kv_count_before, kv_count_after);
+
+    // PN-OBS-1 & PN-OBS-4 (HTTP): dual-key JWT rotation & conflicting Mcp-Session-Id vs X-Inbox-Session.
+    let inbox_sessions = Arc::new(McpSessionBinding::new_in_memory_for_test());
+    let mcp_sessions = Arc::new(McpSessionBinding::new_in_memory_for_test());
+    let jwt_curr = "current-jwt-secret-32-bytes-minimum!".to_string();
+    let jwt_prev = "previous-jwt-secret-32-bytes-minimum".to_string();
+    inbox_sessions.bind("inbox-a", &pub_a).await.unwrap();
+    inbox_sessions
+        .mark_verified("inbox-a", &pub_a)
+        .await
+        .unwrap();
+    mcp_sessions.bind("mcp-b", &pub_b).await.unwrap();
+    mcp_sessions.mark_verified("mcp-b", &pub_b).await.unwrap();
+    let jwt_from_prev =
+        crate::jwt::mint_user_jwt(&VerifiedWallet::new_for_test(&pub_a), &jwt_prev).unwrap();
+
+    let router = networks_router(Arc::new(NetworksHttpState {
+        networks: Arc::clone(&nets),
+        inbox_session_binding: inbox_sessions,
+        mcp_session_binding: mcp_sessions,
+        jwt_secret: Some(jwt_curr),
+        jwt_secret_previous: Some(jwt_prev),
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // PN-OBS-1: Previous JWT secret is accepted during rotation.
+    let res = http
+        .get(format!("{base}/v1/networks"))
+        .header(header::AUTHORIZATION, format!("Bearer {jwt_from_prev}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+
+    // PN-OBS-4: Conflicting X-Inbox-Session (A) + Mcp-Session-Id (B) -> 400 conflicting_auth_headers!
+    let conflict_res = http
+        .get(format!("{base}/v1/networks"))
+        .header("x-inbox-session", "inbox-a")
+        .header("mcp-session-id", "mcp-b")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict_res.status(), StatusCode::BAD_REQUEST);
+    let body: serde_json::Value = conflict_res.json().await.unwrap();
+    assert_eq!(body["error"], "conflicting_auth_headers");
+
+    // PN-OBS-6: Pod-wide unflushed read counter catches 50 distinct $0-SOL wallets (1 read each)
+    // and trips GLOBAL_DAILY_DOC_READS_CAP!
+    let now = chrono::Utc::now();
+    let global_bucket = format!("{GLOBAL_QUOTA_KEY_PREFIX}:{}", now.format("%Y%m%d"));
+    nets.store_for_test()
+        .bump_quota(
+            &global_bucket,
+            0,
+            limits::GLOBAL_DAILY_DOC_READS_CAP.saturating_sub(10),
+            0,
+            now,
+        )
+        .await
+        .unwrap();
+    let mut tripped = false;
+    for seed in 150u8..210u8 {
+        let (_sk, pk, _) = test_sol_keypair(seed);
+        match nets.get_key_binding(&pk, &pub_a).await {
+            Err(NetworkError::NotFound) => {}
+            Err(e) if e.code() == "global_daily_breaker_open" => {
+                tripped = true;
+                break;
+            }
+            other => panic!("unexpected result for wallet {seed}: {other:?}"),
+        }
+    }
+    assert!(
+        tripped,
+        "distinct $0-SOL wallets doing 1 read each MUST flush pod-wide global counter and trip GLOBAL_DAILY_DOC_READS_CAP"
+    );
 }
