@@ -125,7 +125,11 @@ impl PrivateNetworkService {
     }
 
     #[cfg(test)]
-    pub fn new_for_test(inbox: Arc<Inbox>, comms: Arc<CommsService>, hub: Arc<RealtimeHub>) -> Self {
+    pub fn new_for_test(
+        inbox: Arc<Inbox>,
+        comms: Arc<CommsService>,
+        hub: Arc<RealtimeHub>,
+    ) -> Self {
         Self::new(None, inbox, comms, hub)
     }
 
@@ -137,7 +141,10 @@ impl PrivateNetworkService {
     // Quotas, Global Circuit Breaker & Batched Read Metering
     // -----------------------------------------------------------------------
 
-    async fn resolve_tier(&self, caip10: &str) -> Result<(SenderTier, limits::TierQuotas), NetworkError> {
+    async fn resolve_tier(
+        &self,
+        caip10: &str,
+    ) -> Result<(SenderTier, limits::TierQuotas), NetworkError> {
         let tier = self.inbox.resolve_sender_tier_cached(caip10, true).await;
         if tier == SenderTier::Unproven {
             return Err(NetworkError::Unauthorized(
@@ -189,7 +196,9 @@ impl PrivateNetworkService {
                 );
                 return Err(NetworkError::QuotaExceeded {
                     code: "global_daily_breaker_open",
-                    message: "private networks global daily write limit reached; resets at 00:00 UTC".into(),
+                    message:
+                        "private networks global daily write limit reached; resets at 00:00 UTC"
+                            .into(),
                     retry_after_secs: Some(300),
                 });
             }
@@ -225,7 +234,10 @@ impl PrivateNetworkService {
 
         let _ = self.store.bump_quota(&wallet_key, 1, 0, 0, now).await?;
         let _ = self.store.bump_quota(&global_key, 1, 0, 0, now).await?;
-        tracing::info!(event = "pnet_write", "private network logical write recorded");
+        tracing::info!(
+            event = "pnet_write",
+            "private network logical write recorded"
+        );
         Ok(())
     }
 
@@ -296,7 +308,9 @@ impl PrivateNetworkService {
                 );
                 return Err(NetworkError::QuotaExceeded {
                     code: "global_daily_breaker_open",
-                    message: "private networks global daily read limit reached; resets at 00:00 UTC".into(),
+                    message:
+                        "private networks global daily read limit reached; resets at 00:00 UTC"
+                            .into(),
                     retry_after_secs: Some(300),
                 });
             }
@@ -419,10 +433,10 @@ impl PrivateNetworkService {
                     .unwrap_or_else(|p| p.into_inner());
                 let now_inst = Instant::now();
                 let k = (net_id.to_string(), m.wallet.clone());
-                if map
-                    .get(&k)
-                    .is_some_and(|prev| now_inst.saturating_duration_since(*prev).as_secs() < limits::WEBHOOK_DEBOUNCE_SECS)
-                {
+                if map.get(&k).is_some_and(|prev| {
+                    now_inst.saturating_duration_since(*prev).as_secs()
+                        < limits::WEBHOOK_DEBOUNCE_SECS
+                }) {
                     true
                 } else {
                     if map.len() >= limits::MAX_CACHE_ENTRIES {
@@ -642,9 +656,7 @@ impl PrivateNetworkService {
         let mut all_invite_docs = Vec::new();
         let mut inline_receipt = None;
         if let Some(spec) = req.create_invite {
-            let (doc, receipt) = self
-                .build_invite_doc(&network, &me, spec, now)
-                .await?;
+            let (doc, receipt) = self.build_invite_doc(&network, &me, spec, now).await?;
             all_invite_docs.push(doc);
             inline_receipt = Some(receipt);
         }
@@ -681,7 +693,13 @@ impl PrivateNetworkService {
         }
 
         self.store
-            .create_network_bundle(&network, &owner_member, &owner_link, &channels, &all_invite_docs)
+            .create_network_bundle(
+                &network,
+                &owner_member,
+                &owner_link,
+                &channels,
+                &all_invite_docs,
+            )
             .await?;
 
         // Notify targeted invitees via metadata-only webhook if registered.
@@ -826,8 +844,16 @@ impl PrivateNetworkService {
         }
 
         let net_cap = limits::tier_quotas(net.owner_tier).daily_writes_per_network;
-        self.consume_write_quota(&me, tier, quotas, Some(net_id), Some(net_cap), ip_cluster, now)
-            .await?;
+        self.consume_write_quota(
+            &me,
+            tier,
+            quotas,
+            Some(net_id),
+            Some(net_cap),
+            ip_cluster,
+            now,
+        )
+        .await?;
         net.updated_at = FirestoreTimestamp(now);
         self.store.save_network(&net).await?;
         Ok(net.to_view(member.role))
@@ -849,7 +875,9 @@ impl PrivateNetworkService {
         }
         net.closed = true;
         net.updated_at = FirestoreTimestamp(now);
-        net.expires_at = Some(FirestoreTimestamp(now + Duration::days(CLOSED_TOMBSTONE_TTL_DAYS)));
+        net.expires_at = Some(FirestoreTimestamp(
+            now + Duration::days(CLOSED_TOMBSTONE_TTL_DAYS),
+        ));
         self.store.save_network(&net).await?;
         let _ = self.store.delete_wallet_link(&me, net_id).await;
         self.hub.send_to_active_members_and_prune(
@@ -882,7 +910,10 @@ impl PrivateNetworkService {
             Some(tw) if !tw.trim().is_empty() => {
                 let target = canonical_verified_caller(tw)?;
                 // Bound inbound targeted pending invites (anti-spam HIGH-22).
-                let existing = self.store.list_invites_for_target_wallet(&target, 25).await?;
+                let existing = self
+                    .store
+                    .list_invites_for_target_wallet(&target, 25)
+                    .await?;
                 let active_pending = existing
                     .iter()
                     .filter(|i| !i.revoked && i.expires_at.0 > now && i.uses < i.max_uses)
@@ -890,16 +921,22 @@ impl PrivateNetworkService {
                 if active_pending >= limits::MAX_PENDING_INBOUND_INVITES_PER_WALLET {
                     return Err(NetworkError::QuotaExceeded {
                         code: "target_pending_invites_full",
-                        message: "target wallet has reached its maximum pending inbound invites".into(),
+                        message: "target wallet has reached its maximum pending inbound invites"
+                            .into(),
                         retry_after_secs: None,
                     });
                 }
                 if existing.iter().any(|i| {
-                    i.net_id == net.net_id && !i.revoked && i.expires_at.0 > now && i.uses < i.max_uses
+                    i.net_id == net.net_id
+                        && !i.revoked
+                        && i.expires_at.0 > now
+                        && i.uses < i.max_uses
                 }) {
                     return Err(NetworkError::Conflict {
                         code: "invite_already_pending",
-                        message: "target wallet already has an active pending invite to this network".into(),
+                        message:
+                            "target wallet already has an active pending invite to this network"
+                                .into(),
                         details: None,
                     });
                 }
@@ -911,7 +948,9 @@ impl PrivateNetworkService {
         let max_uses = if target_wallet.is_some() {
             1
         } else {
-            spec.max_uses.unwrap_or(1).clamp(1, limits::MAX_INVITE_MAX_USES)
+            spec.max_uses
+                .unwrap_or(1)
+                .clamp(1, limits::MAX_INVITE_MAX_USES)
         };
         let ttl_hours = spec
             .ttl_hours
@@ -1094,7 +1133,9 @@ impl PrivateNetworkService {
         }
 
         let raw_token = req.invite_token.trim();
-        if !raw_token.starts_with(INVITE_TOKEN_PREFIX) || raw_token.len() < 32 || raw_token.len() > 128
+        if !raw_token.starts_with(INVITE_TOKEN_PREFIX)
+            || raw_token.len() < 32
+            || raw_token.len() > 128
         {
             return Err(NetworkError::NotFound);
         }
@@ -1400,7 +1441,12 @@ impl PrivateNetworkService {
         }
 
         // Delivery-key idempotency check before consuming write quota.
-        let dkey_hash = match req.delivery_key.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let dkey_hash = match req
+            .delivery_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(dk) => {
                 if dk.len() > limits::MAX_DELIVERY_KEY_BYTES {
                     return Err(NetworkError::bad_request("delivery_key exceeds 128 bytes"));
@@ -1531,8 +1577,10 @@ impl PrivateNetworkService {
 
         let max_entry_ttl_secs =
             (owner_quotas.max_ttl_days.min(limits::ENTRY_MAX_TTL_DAYS) as u64) * 86_400;
-        let default_ttl_secs =
-            (owner_quotas.max_ttl_days.min(limits::ENTRY_DEFAULT_TTL_DAYS) as u64) * 86_400;
+        let default_ttl_secs = (owner_quotas
+            .max_ttl_days
+            .min(limits::ENTRY_DEFAULT_TTL_DAYS) as u64)
+            * 86_400;
         let ttl_secs = req
             .ttl_secs
             .unwrap_or(default_ttl_secs)
@@ -1566,10 +1614,7 @@ impl PrivateNetworkService {
 
         // Refresh channel head cache immediately.
         {
-            let mut heads = self
-                .channel_heads
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let mut heads = self.channel_heads.lock().unwrap_or_else(|p| p.into_inner());
             if heads.len() >= limits::MAX_CACHE_ENTRIES {
                 heads.clear();
             }
@@ -1637,10 +1682,7 @@ impl PrivateNetworkService {
 
         // O(1) empty-poll fast path using 5s bounded RAM channel head cache + channel meta doc.
         let cached_head = {
-            let heads = self
-                .channel_heads
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let heads = self.channel_heads.lock().unwrap_or_else(|p| p.into_inner());
             heads
                 .get(&(net_id.to_string(), channel_slug.clone()))
                 .filter(|c| c.cached_at.elapsed().as_secs() < limits::CHANNEL_HEAD_CACHE_TTL_SECS)
@@ -1652,10 +1694,7 @@ impl PrivateNetworkService {
                 let Some(ch) = self.store.get_channel(net_id, &channel_slug).await? else {
                     return Err(NetworkError::NotFound);
                 };
-                let mut heads = self
-                    .channel_heads
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
+                let mut heads = self.channel_heads.lock().unwrap_or_else(|p| p.into_inner());
                 if heads.len() >= limits::MAX_CACHE_ENTRIES {
                     heads.clear();
                 }
@@ -1691,7 +1730,12 @@ impl PrivateNetworkService {
 
         let raw = self
             .store
-            .list_entries(net_id, &channel_slug, after.filter(|s| !s.is_empty()), page_limit)
+            .list_entries(
+                net_id,
+                &channel_slug,
+                after.filter(|s| !s.is_empty()),
+                page_limit,
+            )
             .await?;
         doc_reads = doc_reads.saturating_add(raw.len() as u64);
         self.meter_doc_reads(&me, quotas, doc_reads, now).await?;
@@ -2211,7 +2255,8 @@ impl PrivateNetworkService {
             );
         }
 
-        let manifest_msg = crypto::epoch_manifest_message(net_id, req.epoch, &me, &normalized_wraps);
+        let manifest_msg =
+            crypto::epoch_manifest_message(net_id, req.epoch, &me, &normalized_wraps);
         crypto::verify_caip10_signature(&me, &manifest_msg, &req.manifest_sig)?;
 
         let bundle = EpochBundleDoc {

@@ -141,7 +141,8 @@ async fn require_verified_caller(
                 "X-Inbox-Session is unknown or wallet not verified".into(),
             ));
         };
-        session_wallet = Some(inbox::mailbox_address(w.as_str()).map_err(NetworkError::bad_request)?);
+        session_wallet =
+            Some(inbox::mailbox_address(w.as_str()).map_err(NetworkError::bad_request)?);
     } else if let Some(sid) = headers
         .get("mcp-session-id")
         .and_then(|v| v.to_str().ok())
@@ -153,7 +154,8 @@ async fn require_verified_caller(
                 "Mcp-Session-Id is unknown or wallet not verified".into(),
             ));
         };
-        session_wallet = Some(inbox::mailbox_address(w.as_str()).map_err(NetworkError::bad_request)?);
+        session_wallet =
+            Some(inbox::mailbox_address(w.as_str()).map_err(NetworkError::bad_request)?);
     }
 
     match (bearer_wallet, session_wallet) {
@@ -588,7 +590,11 @@ pub async fn revoke_invite_handler(
         Ok(w) => w,
         Err(e) => return network_err_response(e),
     };
-    match state.networks.revoke_invite(&me, &net_id, &token_hash).await {
+    match state
+        .networks
+        .revoke_invite(&me, &net_id, &token_hash)
+        .await
+    {
         Ok(res) => json_ok(StatusCode::OK, res),
         Err(e) => network_err_response(e),
     }
@@ -948,7 +954,13 @@ pub async fn delete_kv_handler(
         .delete_kv(&me, &net_id, &q.key, q.expected_version, ip.as_deref())
         .await
     {
-        Ok(deleted) => json_ok(StatusCode::OK, DeleteKvResponse { deleted, key: q.key }),
+        Ok(deleted) => json_ok(
+            StatusCode::OK,
+            DeleteKvResponse {
+                deleted,
+                key: q.key,
+            },
+        ),
         Err(e) => network_err_response(e),
     }
 }

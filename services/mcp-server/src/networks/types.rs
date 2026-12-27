@@ -347,9 +347,9 @@ impl CiphertextV1Envelope {
         }
         use base64::Engine as _;
         let b64 = base64::engine::general_purpose::STANDARD;
-        let salt = b64
-            .decode(self.salt_b64.trim())
-            .map_err(|_| NetworkError::bad_request("ciphertext_v1.salt_b64 must be valid base64"))?;
+        let salt = b64.decode(self.salt_b64.trim()).map_err(|_| {
+            NetworkError::bad_request("ciphertext_v1.salt_b64 must be valid base64")
+        })?;
         if salt.len() != 32 {
             return Err(NetworkError::bad_request(
                 "ciphertext_v1.salt_b64 must decode to exactly 32 bytes",
@@ -1192,7 +1192,9 @@ pub fn validate_net_id(raw: &str) -> Result<(), NetworkError> {
     let trimmed = raw.trim();
     if trimmed.len() != 37
         || !trimmed.starts_with("pnet_")
-        || !trimmed[5..].bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        || !trimmed[5..]
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
     {
         return Err(NetworkError::NotFound);
     }
@@ -1248,9 +1250,9 @@ pub fn validate_kv_key(raw: &str) -> Result<String, NetworkError> {
         || s.ends_with('/')
         || s.contains("//")
         || s.contains("..")
-        || !s.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-')
-        })
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'-'))
     {
         return Err(NetworkError::bad_request(format!(
             "kv key must be 1..={} ASCII chars matching [a-zA-Z0-9._:/-] without leading/trailing/double slashes or `..`",
@@ -1299,9 +1301,11 @@ pub fn validate_string_tags(
             .to_ascii_lowercase();
         if s.is_empty()
             || s.len() > max_len
-            || !s
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.' | b':'))
+            || !s.bytes().all(|b| {
+                b.is_ascii_lowercase()
+                    || b.is_ascii_digit()
+                    || matches!(b, b'_' | b'-' | b'.' | b':')
+            })
         {
             return Err(NetworkError::bad_request(format!(
                 "{field} items must be 1..={max_len} chars matching [a-z0-9_.:-]"

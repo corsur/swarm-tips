@@ -2419,13 +2419,16 @@ async fn handle_comms_ws(
                                     continue;
                                 }
                                 let auth_res = match state.networks.as_ref() {
-                                    Some(nets) => nets.authorize_ws_subscribe(&wallet, net_id).await,
+                                    Some(nets) => {
+                                        nets.authorize_ws_subscribe(&wallet, net_id).await
+                                    }
                                     None => Err(crate::networks::NetworkError::NotFound),
                                 };
                                 match auth_res {
                                     Ok(latest_seq) => {
                                         state.comms.hub().subscribe_conn(&wallet, &tx, &room_id);
-                                        subscribed_rooms.insert(room_id.clone(), (latest_seq, None));
+                                        subscribed_rooms
+                                            .insert(room_id.clone(), (latest_seq, None));
                                         send_ws_json(
                                             &ctrl_tx,
                                             &HubFrame::Subscribed {

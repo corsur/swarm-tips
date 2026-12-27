@@ -380,10 +380,7 @@ impl NetworkStore {
             .select()
             .from(PNET_LINKS_SUBCOLLECTION)
             .parent(&parent)
-            .order_by([(
-                "joined_at",
-                FirestoreQueryDirection::Descending,
-            )])
+            .order_by([("joined_at", FirestoreQueryDirection::Descending)])
             .limit(limit)
             .obj()
             .query()
@@ -392,11 +389,7 @@ impl NetworkStore {
             .map_err(Into::into)
     }
 
-    pub async fn delete_wallet_link(
-        &self,
-        caip10: &str,
-        net_id: &str,
-    ) -> Result<(), NetworkError> {
+    pub async fn delete_wallet_link(&self, caip10: &str, net_id: &str) -> Result<(), NetworkError> {
         let Some(ref db) = self.db else {
             let mut m = self.mem.lock().unwrap_or_else(|p| p.into_inner());
             m.wallet_links
@@ -556,7 +549,9 @@ impl NetworkStore {
             if net.closed || is_expired(net.expires_at.as_ref(), now) {
                 return Err(NetworkError::NotFound);
             }
-            if let Some(existing) = m.members.get(&(net.net_id.clone(), caller_caip10.to_string()))
+            if let Some(existing) = m
+                .members
+                .get(&(net.net_id.clone(), caller_caip10.to_string()))
             {
                 return Ok((net, existing.clone()));
             }
@@ -1266,16 +1261,15 @@ impl NetworkStore {
     ) -> Result<Vec<NetworkKvDoc>, NetworkError> {
         let Some(ref db) = self.db else {
             let m = self.mem.lock().unwrap_or_else(|p| p.into_inner());
-            let mut out: Vec<_> = m
-                .kv
-                .iter()
-                .filter(|((nid, _), _)| nid == net_id)
-                .map(|(_, v)| v.clone())
-                .filter(|d| match prefix {
-                    Some(p) => d.key.starts_with(p),
-                    None => true,
-                })
-                .collect();
+            let mut out: Vec<_> =
+                m.kv.iter()
+                    .filter(|((nid, _), _)| nid == net_id)
+                    .map(|(_, v)| v.clone())
+                    .filter(|d| match prefix {
+                        Some(p) => d.key.starts_with(p),
+                        None => true,
+                    })
+                    .collect();
             if prefix.is_some() {
                 out.sort_by(|a, b| a.key.cmp(&b.key));
             } else {
@@ -1324,14 +1318,17 @@ impl NetworkStore {
     }
 
     /// 1-read Firestore Aggregation `COUNT()` reconciliation for expired KV TTL drift.
-    pub async fn count_live_kv(&self, net_id: &str, now: DateTime<Utc>) -> Result<u64, NetworkError> {
+    pub async fn count_live_kv(
+        &self,
+        net_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<u64, NetworkError> {
         let Some(ref db) = self.db else {
             let m = self.mem.lock().unwrap_or_else(|p| p.into_inner());
-            let c = m
-                .kv
-                .iter()
-                .filter(|((nid, _), v)| nid == net_id && v.expires_at.0 > now)
-                .count();
+            let c =
+                m.kv.iter()
+                    .filter(|((nid, _), v)| nid == net_id && v.expires_at.0 > now)
+                    .count();
             return Ok(c as u64);
         };
         let parent = Self::net_parent(db, net_id)?;
@@ -1346,10 +1343,7 @@ impl NetworkStore {
             .query()
             .await
             .context("count live pnet_kv")?;
-        Ok(rows
-            .first()
-            .map(|r| r.total.max(0) as u64)
-            .unwrap_or(0))
+        Ok(rows.first().map(|r| r.total.max(0) as u64).unwrap_or(0))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1376,11 +1370,10 @@ impl NetworkStore {
             if let Some(reconciled) = reconciled_live_kv {
                 net.kv_count = reconciled;
             }
-            let existing = m
-                .kv
-                .get(&(net_id.to_string(), doc_id.clone()))
-                .filter(|d| d.expires_at.0 > now)
-                .cloned();
+            let existing =
+                m.kv.get(&(net_id.to_string(), doc_id.clone()))
+                    .filter(|d| d.expires_at.0 > now)
+                    .cloned();
             let current_ver = existing.as_ref().map(|d| d.version).unwrap_or(0);
             if let Some(exp) = expected_version {
                 if exp != current_ver {
@@ -1554,11 +1547,10 @@ impl NetworkStore {
         let doc_id = kv_doc_id(key);
         let Some(ref db) = self.db else {
             let mut m = self.mem.lock().unwrap_or_else(|p| p.into_inner());
-            let existing = m
-                .kv
-                .get(&(net_id.to_string(), doc_id.clone()))
-                .filter(|d| d.expires_at.0 > now)
-                .cloned();
+            let existing =
+                m.kv.get(&(net_id.to_string(), doc_id.clone()))
+                    .filter(|d| d.expires_at.0 > now)
+                    .cloned();
             if let Some(exp) = expected_version {
                 let current_ver = existing.as_ref().map(|d| d.version).unwrap_or(0);
                 if exp != current_ver {
@@ -1828,7 +1820,10 @@ impl NetworkStore {
     // Quotas (per-wallet, per-network, per-IP24, global daily circuit breaker)
     // -----------------------------------------------------------------------
 
-    pub async fn get_quota(&self, bucket_id: &str) -> Result<Option<NetworkQuotaDoc>, NetworkError> {
+    pub async fn get_quota(
+        &self,
+        bucket_id: &str,
+    ) -> Result<Option<NetworkQuotaDoc>, NetworkError> {
         let Some(ref db) = self.db else {
             let m = self.mem.lock().unwrap_or_else(|p| p.into_inner());
             return Ok(m.quotas.get(bucket_id).cloned());
@@ -1865,9 +1860,8 @@ impl NetworkStore {
                 });
             entry.writes = entry.writes.saturating_add(add_writes);
             entry.doc_reads = entry.doc_reads.saturating_add(add_doc_reads);
-            entry.starter_nets_created = entry
-                .starter_nets_created
-                .saturating_add(add_starter_nets);
+            entry.starter_nets_created =
+                entry.starter_nets_created.saturating_add(add_starter_nets);
             entry.expires_at = expires_at;
             return Ok(entry.clone());
         };

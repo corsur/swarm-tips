@@ -407,7 +407,9 @@ impl SwarmTipsMcp {
                     .token_hash
                     .as_deref()
                     .filter(|s| !s.is_empty())
-                    .ok_or_else(|| invalid_input("token_hash is required for action=revoke_invite"))?;
+                    .ok_or_else(|| {
+                        invalid_input("token_hash is required for action=revoke_invite")
+                    })?;
                 let res = self
                     .state
                     .networks
@@ -460,10 +462,9 @@ impl SwarmTipsMcp {
                 Ok(text_result(&res))
             }
             "create_channel" => {
-                let slug = args
-                    .channel_slug
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| invalid_input("channel_slug is required for action=create_channel"))?;
+                let slug = args.channel_slug.filter(|s| !s.is_empty()).ok_or_else(|| {
+                    invalid_input("channel_slug is required for action=create_channel")
+                })?;
                 let res = self
                     .state
                     .networks

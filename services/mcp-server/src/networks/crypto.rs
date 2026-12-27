@@ -196,12 +196,9 @@ fn verify_evm_eip191(
     };
 
     let digest = chain_core::onchain_action::eip191_digest(message);
-    let recovered = solana_sdk::secp256k1_recover::secp256k1_recover(
-        &digest,
-        recovery_id,
-        &sig_bytes[..64],
-    )
-    .map_err(|_| NetworkError::bad_request("EVM secp256k1 signature recovery failed"))?;
+    let recovered =
+        solana_sdk::secp256k1_recover::secp256k1_recover(&digest, recovery_id, &sig_bytes[..64])
+            .map_err(|_| NetworkError::bad_request("EVM secp256k1 signature recovery failed"))?;
     let pub_hash = chain_core::cert_schema::keccak256(&recovered.to_bytes());
     if pub_hash[12..32] != expected_bytes[..] {
         return Err(NetworkError::bad_request(

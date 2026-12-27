@@ -45,7 +45,10 @@ const X_FORWARDED_FOR_HEADER: &str = "x-forwarded-for";
 
 const RATE_LIMIT_CORS: [(&str, &str); 4] = [
     ("Access-Control-Allow-Origin", "*"),
-    ("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS"),
+    (
+        "Access-Control-Allow-Methods",
+        "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+    ),
     (
         "Access-Control-Allow-Headers",
         "content-type, authorization, x-inbox-session, x-api-key",
@@ -418,7 +421,8 @@ pub async fn enforce_http_rate_limit(
             );
             return too_many_requests_response(retry_after_secs);
         }
-        if let Some(wkey) = verified_wallet_rate_key(req.headers(), limiters.jwt_secret.as_deref()) {
+        if let Some(wkey) = verified_wallet_rate_key(req.headers(), limiters.jwt_secret.as_deref())
+        {
             if let Err(retry_after_secs) = limiters.networks_invite_redeem_wallet.check(&wkey) {
                 tracing::warn!(
                     event = "http_rate_limited",

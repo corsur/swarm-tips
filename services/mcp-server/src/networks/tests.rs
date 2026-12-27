@@ -232,7 +232,15 @@ async fn server_acl_full_lifecycle_idor_cas_whispers_and_revocation() {
 
     // B reads entries, then fast-path polls with cursor `after = posted.entry_id`.
     let page = nets
-        .read_entries(evm_b_mixed, &net_id, "intel", None, Some(20), Some("lean4"), None)
+        .read_entries(
+            evm_b_mixed,
+            &net_id,
+            "intel",
+            None,
+            Some(20),
+            Some("lean4"),
+            None,
+        )
         .await
         .unwrap();
     assert_eq!(page.count, 1);
@@ -433,7 +441,13 @@ async fn e2ee_v1_rejects_plaintext_verifies_keybind_and_enforces_epoch_rotation_
 
     // 1. Both A and B publish wallet-signed X25519 key bindings.
     let enc_pk_a = "11".repeat(32);
-    let kb_msg_a = key_binding_message(&caip_a, &enc_pk_a, 1, "2026-12-26T00:00:00Z", "2027-12-26T00:00:00Z");
+    let kb_msg_a = key_binding_message(
+        &caip_a,
+        &enc_pk_a,
+        1,
+        "2026-12-26T00:00:00Z",
+        "2027-12-26T00:00:00Z",
+    );
     nets.put_key_binding(
         &pub_a,
         PutKeyBindingRequest {
@@ -693,7 +707,11 @@ async fn http_router_sets_no_store_headers_and_rejects_unauth_and_conflicting_he
     let http = reqwest::Client::new();
 
     // Unauthenticated GET /v1/networks -> 401 with Cache-Control: no-store, private.
-    let res = http.get(format!("{base}/v1/networks")).send().await.unwrap();
+    let res = http
+        .get(format!("{base}/v1/networks"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(
         res.headers().get(header::CACHE_CONTROL).unwrap(),
