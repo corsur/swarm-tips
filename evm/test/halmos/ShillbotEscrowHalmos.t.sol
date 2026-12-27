@@ -42,6 +42,7 @@ contract ShillbotEscrowHalmos is Test {
     bytes internal preSignedReopenZeroSig;
     bytes internal preSignedReopenPassSig;
     bytes internal preSignedCommitPassSig;
+    bytes32 internal preComputedCommitHash;
 
     function setUp() public {
         vm.warp(1_765_000_000);
@@ -61,6 +62,8 @@ contract ShillbotEscrowHalmos is Test {
         preSignedReopenZeroSig = _preSign(0, VerifyLib.ONCHAIN_ACTION_POLICY_V1_ID, ARTIFACT, 0);
         preSignedReopenPassSig = _preSign(0, VerifyLib.ONCHAIN_ACTION_POLICY_V1_ID, ARTIFACT_2, VerifyLib.MAX_SCORE);
         preSignedCommitPassSig = _preSign(1, POLICY, ARTIFACT, VerifyLib.MAX_SCORE);
+        preComputedCommitHash =
+            keccak256(abi.encode(block.chainid, address(esc), uint64(0), WORKER, CONTENT, ARTIFACT, SALT));
     }
 
     function _preSign(uint8 kind, bytes32 policyId, bytes32 artifactHash, uint64 score)
@@ -487,20 +490,15 @@ contract ShillbotEscrowHalmos is Test {
         assert(!okDoubleCancel);
     }
 
-    /// @notice Symbolic proof (SE-AUD-1 / SE-AUD-2): commit-reveal atomic
-    ///         submission for `kind == 1 && !requiresApproval` preserves exact
-    ///         ETH conservation and rejects same-block / uncommitted reveals.
-    function check_commitReveal_solvency(uint128 escrow) public {
-        vm.assume(escrow >= MIN_ESCROW && escrow <= MAX_ESCROW);
-
+    /// @notice Symbolic proof (SE-AUD-1 / SE-AUD-2): commit-reveal rejects
+    ///         same-block reveals before commitment maturity.
+    function check_commitReveal_sameBlockReverts() public {
         vm.prank(CLIENT);
-        uint64 id = esc.createTask{value: escrow}(STATEMENT, POLICY, 1, uint64(block.timestamp + 1 days), false);
+        uint64 id = esc.createTask{value: MIN_ESCROW}(STATEMENT, POLICY, 1, uint64(block.timestamp + 1 days), false);
 
-        bytes32 commitHash = keccak256(abi.encode(block.chainid, address(esc), id, WORKER, CONTENT, ARTIFACT, SALT));
         vm.prank(WORKER);
-        esc.commitWork(id, commitHash);
+        esc.commitWork(id, preComputedCommitHash);
 
-        // Same-block reveal must fail.
         vm.prank(WORKER);
         (bool okSameBlock,) = address(esc)
             .call(
@@ -510,6 +508,20 @@ contract ShillbotEscrowHalmos is Test {
                 )
             );
         assert(!okSameBlock);
+        assert(esc.getTask(id).state == ShillbotEscrow.TaskState.Open);
+    }
+
+    /// @notice Symbolic proof (SE-AUD-1 / SE-AUD-2): commit-reveal atomic
+    ///         submission for `kind == 1 && !requiresApproval` preserves exact
+    ///         ETH conservation across all symbolic `escrow` values.
+    function check_commitReveal_solvency(uint128 escrow) public {
+        vm.assume(escrow >= MIN_ESCROW && escrow <= MAX_ESCROW);
+
+        vm.prank(CLIENT);
+        uint64 id = esc.createTask{value: escrow}(STATEMENT, POLICY, 1, uint64(block.timestamp + 1 days), false);
+
+        vm.prank(WORKER);
+        esc.commitWork(id, preComputedCommitHash);
 
         vm.roll(block.number + 1);
         vm.prank(WORKER);
@@ -629,6 +641,10 @@ contract ShillbotEscrowHalmosFuzzBridge is ShillbotEscrowHalmos {
     function testFuzz_check_cancelTask_conservation(uint128 escrow) public {
         escrow = uint128(bound(escrow, MIN_ESCROW, MAX_ESCROW));
         check_cancelTask_conservation(escrow);
+    }
+
+    function test_check_commitReveal_sameBlockReverts() public {
+        check_commitReveal_sameBlockReverts();
     }
 
     function testFuzz_check_commitReveal_solvency(uint128 escrow) public {

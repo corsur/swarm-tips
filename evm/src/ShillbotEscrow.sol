@@ -429,7 +429,7 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
             revert NotParticipant();
         }
         if (commitHash == bytes32(0)) revert BadCommitment();
-        if (block.number == 0 || block.number > type(uint64).max) revert BadConfig();
+        if (block.number < 1 || block.number > type(uint64).max) revert BadConfig();
 
         uint64 bn = uint64(block.number);
         WorkCommit storage c = workCommits[taskId][msg.sender];
@@ -620,7 +620,9 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
             return;
         }
 
-        (uint128 payment, uint128 fee) = _computePayment(score, t.qualityThreshold, t.escrowWei, t.protocolFeeBps);
+        uint128 escrow = t.escrowWei;
+        address client = t.client;
+        (uint128 payment, uint128 fee) = _computePayment(score, t.qualityThreshold, escrow, t.protocolFeeBps);
 
         // Effects
         t.paymentWei = payment;
@@ -633,7 +635,7 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
             // with zero challenge-window lockup.
             t.challengeDeadline = 0;
             t.state = TaskState.Finalized;
-            _credit(t.client, t.escrowWei);
+            _credit(client, escrow);
             emit TaskVerified(taskId, score, 0, 0, digest);
             emit TaskFinalized(taskId, t.worker, 0, 0);
             return;
@@ -832,7 +834,7 @@ contract ShillbotEscrow is Ownable2Step, PullPayment, Pausable, AttesterGated, C
         assert(threshold < VerifyLib.MAX_SCORE);
         if (score < threshold) return (0, 0);
         uint256 range = uint256(VerifyLib.MAX_SCORE) - threshold;
-        uint256 gross = (uint256(escrow) * (score - threshold)) / range;
+        uint256 gross = score == VerifyLib.MAX_SCORE ? uint256(escrow) : (uint256(escrow) * (score - threshold)) / range;
         uint256 feeAmt = (gross * feeBps) / BPS_DENOM;
         uint256 pay = gross - feeAmt;
         // Postcondition: conservation over the escrow.
