@@ -6,8 +6,8 @@
     {
       "id": "shillbot-solana",
       "name": "Shillbot Solana Escrow & Lean 4 Verification",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet"
@@ -23,22 +23,22 @@
       "excluded_paths": [
         "crates/lean-check/src/spec_wall.rs"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-26",
-      "audit_commit": "c1eb1d828a09e92a959cbe39b4590ee624fe56a9",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "shillbot-program.yml",
         "proof-registry-ci.yml",
         "rust-aeneas-extract.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Live Solana Mainnet escrow, VOW v1/v2 OnChainAction, and Lean 4 Policies v1-v8 (`crates/lean-check/src/spec_wall.rs` tracked separately in `lean-check-spec-wall`). Blind re-audited 2026-12-26."
+      "notes": "Live Solana Mainnet escrow, VOW v1/v2 OnChainAction, and Lean 4 Policies v1-v8 (`crates/lean-check/src/spec_wall.rs` tracked separately in `lean-check-spec-wall`). Demoted to pre_audit pending blind re-audit after PR #115 `crates/shillbot-chain` hardening changes."
     },
     {
       "id": "coordination-game-solana",
       "name": "Coordination Game & Cross-Chain Float (Solana)",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet"
@@ -48,15 +48,15 @@
         "crates/xchain-core",
         "crates/game-chain"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-26",
-      "audit_commit": "c1eb1d828a09e92a959cbe39b4590ee624fe56a9",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "coordination-game.yml",
         "rust-aeneas-extract.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Live Solana Mainnet Coordination Game, unified 8-window cross-chain schedule (WinAll downgrade & late-mirror rebuttal guarantees), XPoolDailyWindow PDA, and XPoolShortfall/XMatchShortfall parity. Blind re-audited 2026-12-26."
+      "notes": "Live Solana Mainnet Coordination Game, unified 8-window cross-chain schedule (WinAll downgrade & late-mirror rebuttal guarantees), XPoolDailyWindow PDA, and XPoolShortfall/XMatchShortfall parity. Demoted to pre_audit pending blind re-audit after PR #115 `crates/game-chain` hardening changes."
     },
     {
       "id": "coordination-game-evm",
@@ -296,8 +296,8 @@
     {
       "id": "sdk-client-vow",
       "name": "Client SDK VOW v1/v2 On-Chain Verification Subpath",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet"
@@ -305,14 +305,14 @@
       "paths": [
         "sdk/client/src/vow"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-26",
-      "audit_commit": "c1eb1d828a09e92a959cbe39b4590ee624fe56a9",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "client-publish.yml",
         "xtask-guards.yml"
       ],
-      "notes": "VOW v1/v2 on-chain verification subpath (`sdk/client/src/vow`). Blind audited and hardened (VOW-1..3) and promoted to in_scope 2026-12-26."
+      "notes": "VOW v1/v2 on-chain verification subpath (`sdk/client/src/vow`). Demoted to pre_audit pending blind re-audit after PR #115 VOW verifier hardening changes."
     },
     {
       "id": "mcp-code-mode-gateway",
@@ -386,8 +386,8 @@
     {
       "id": "shillbot-escrow-evm",
       "name": "ShillbotEscrow.sol (Base Sepolia & Verity-Verified Escrow)",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "eip155:84532"
@@ -395,14 +395,14 @@
       "paths": [
         "evm/src/ShillbotEscrow.sol"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-26",
-      "audit_commit": "85014b9c8d31322b850f125dced0bcfa0c0558f2",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "evm-ci.yml",
         "solidity-verity-extract.yml"
       ],
-      "notes": "Testnet-only (Base Sepolia; None on Mainnets). Blind audited, hardened (SE-AUD-1..4: commit-reveal open competition, claim timeout, client cancel, zero-payout immediate finalize, owner arms-length, Halmos/Slither/Verity verified), and promoted to in_scope at 85014b9c."
+      "notes": "Testnet-only (Base Sepolia; None on Mainnets). Demoted to pre_audit pending blind re-audit after PR #115 `cancelTask` hardening changes."
     },
     {
       "id": "extension-programs-solana",
@@ -450,8 +450,8 @@
     {
       "id": "vow-verifier-py",
       "name": "Python VOW v1/v2 Reference Verifier",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet"
@@ -459,14 +459,14 @@
       "paths": [
         "sdk/vow-verifier-py"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-26",
-      "audit_commit": "85014b9c8d31322b850f125dced0bcfa0c0558f2",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "client-publish.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Standalone Python VOW v1/v2 reference verifier. Blind audited, hardened to full TS parity (VOW-PY-1..5: TaskReopened reverse binding, bundled create_task splice check, CPI submit_work, Sealevel write-lock filter & 20-page budget, Keccak-256 pad10*1 fix), and promoted to in_scope at 85014b9c."
+      "notes": "Standalone Python VOW v1/v2 reference verifier. Demoted to pre_audit pending blind re-audit after PR #115 extension VOW verifier hardening changes."
     },
     {
       "id": "aeneas-cert",

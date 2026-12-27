@@ -17,7 +17,24 @@
 use gcloud_sdk::google::cloud::secretmanager::v1::{
     secret_manager_service_client::SecretManagerServiceClient, AccessSecretVersionRequest,
 };
+use gcloud_sdk::tonic::Code;
 use gcloud_sdk::GoogleApi;
+
+/// Optional secrets whose absence or IAM denial is expected on standard prod
+/// deployments (e.g. `shillbot-attester-keypair` lives only on `shillbot-attester`,
+/// `github-token` is optional for deep-analysis rate limits, `egress-internal-token`
+/// is only mounted when external egress is provisioned). Logging these at `info!`
+/// avoids 300+ daily `WARN` cold-start log alerts while preserving `warn!` for
+/// unexpected transport/auth failures or non-optional secrets.
+const QUIET_OPTIONAL_SECRETS: &[&str] = &[
+    "github-token",
+    "shillbot-attester-keypair",
+    "egress-internal-token",
+];
+
+fn is_quiet_optional_secret(secret_name: &str) -> bool {
+    QUIET_OPTIONAL_SECRETS.contains(&secret_name)
+}
 
 /// Load an optional secret from GCP Secret Manager. Returns None on any
 /// failure (missing secret, client build error, decode error) and logs a
@@ -82,12 +99,23 @@ pub async fn load_optional_secret(project_id: &str, secret_name: &str) -> Option
             }
         }
         Err(e) => {
-            tracing::warn!(
-                service = "mcp-server",
-                secret = secret_name,
-                error = %e,
-                "optional secret not found in Secret Manager"
-            );
+            let expected_absence = is_quiet_optional_secret(secret_name)
+                && matches!(e.code(), Code::NotFound | Code::PermissionDenied);
+            if expected_absence {
+                tracing::info!(
+                    service = "mcp-server",
+                    secret = secret_name,
+                    grpc_code = ?e.code(),
+                    "optional secret not configured on this service"
+                );
+            } else {
+                tracing::warn!(
+                    service = "mcp-server",
+                    secret = secret_name,
+                    error = %e,
+                    "optional secret not found in Secret Manager"
+                );
+            }
             None
         }
     }
