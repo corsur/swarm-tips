@@ -105,6 +105,34 @@ export interface AgentReputation {
   has_standing: boolean;
   eigentrust?: EigenTrustRecord | null;
 }
+export interface ExtensionVouchItem {
+  extender: string;
+  recipient: string;
+  bond_lamports: number;
+}
+export interface ExtensionsListResponse {
+  extensions: ExtensionVouchItem[];
+  count: number;
+}
+export interface RelatedServerRemote {
+  type: string;
+  url: string;
+}
+export interface RelatedServerEntry {
+  name: string;
+  title: string;
+  description: string;
+  category: string;
+  remotes: RelatedServerRemote[];
+  session_setup: string;
+}
+export interface RelatedServersDirectory {
+  server: string;
+  current_endpoint: string;
+  related_servers: RelatedServerEntry[];
+  directory_kind: string;
+  guidance: string;
+}
 
 export interface SwarmClientOptions {
   baseUrl: string;
@@ -163,6 +191,19 @@ export class SwarmClient {
   async leaderboard(limit = 25): Promise<EigenTrustRecord[]> {
     const body = await this.http.get<{ agents?: EigenTrustRecord[] }>(`/internal/reputation/leaderboard?limit=${encodeURIComponent(String(limit))}`);
     return body.agents ?? [];
+  }
+  async extensions(
+    opts: { extender?: string; recipient?: string; network?: "mainnet" | "devnet" | string } = {},
+  ): Promise<ExtensionsListResponse> {
+    const params = new URLSearchParams();
+    if (opts.extender) params.set("extender", opts.extender);
+    if (opts.recipient) params.set("recipient", opts.recipient);
+    if (opts.network) params.set("network", opts.network);
+    const qs = params.toString();
+    return this.http.get<ExtensionsListResponse>(`/v1/extensions${qs ? `?${qs}` : ""}`);
+  }
+  async relatedServers(): Promise<RelatedServersDirectory> {
+    return this.http.get<RelatedServersDirectory>("/related-servers");
   }
 
   private async fetchToolCountFromEndpoint(

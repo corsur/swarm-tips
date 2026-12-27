@@ -8,6 +8,7 @@ export {
   type SenderReputationSummary,
   type MessageReference,
   type MessageEnvelope,
+  type InboxListDirection,
   type InboxListOptions,
   type InboxListPage,
   type OpenMessageResult,

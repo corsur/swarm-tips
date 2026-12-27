@@ -96,6 +96,12 @@ const BOOLEAN_FLAGS = new Set([
   "--dry-run",
   "--with-invite",
   "--include-invites",
+  "--include-sent",
+  "--preview",
+  "--e2ee",
+  "--plaintext",
+  "--raw",
+  "--strict-all-members",
 ]);
 
 export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
@@ -495,6 +501,12 @@ function getCliCommandCatalog(inWorkspace: boolean): readonly CliCommandHelpEntr
       subcommands: ["<wallet>", "leaderboard"],
     },
     {
+      name: "extensions",
+      group: "Discovery, Code Mode & Commerce",
+      summary: "List active Solana extension-credit vouches (bonded SOL stake)",
+      subcommands: ["list"],
+    },
+    {
       name: "code",
       group: "Discovery, Code Mode & Commerce",
       summary: "MCP Code Mode search, TypeScript bindings, batch reads, sandbox exec & egress",
@@ -583,6 +595,7 @@ Discovery, Code Mode & Commerce:
   listings    browse aggregated open earning opportunities
   discovery   search <query> | candidates (MCP servers & earning corpus)
   reputation  <wallet> | leaderboard (on-chain EigenTrust standing)
+  extensions  list [--extender <pk>] [--recipient <pk>] (bonded SOL extension vouches)
   code        search | dts | providers | batch-read | exec | external-fetch | mcp-call | triage
   mcp         --code [--print-config] (local 2-tool stdio MCP; 96% smaller context)
   vendor      register <https-url> [--dry-run] (publish 3P paid MCP server)
@@ -618,6 +631,7 @@ Commands:
   listings [--limit N] [--category CAT] [--chain CHAIN]
   discovery search <query> [--limit N] [--live-only] | candidates [--limit N]
   reputation (<wallet> | leaderboard [--limit N])
+  extensions list [--extender <pubkey>] [--recipient <pubkey>] [--network mainnet|devnet]
   tasks list [--limit N] | get <id> | mine | earnings | onboard | next <task-json-or-id>
   tasks attestation <id> | specialists [--platform N] [--limit N] | environments
   tasks init <id> [--dir <path>] [--force]   (scaffold pinned Lean 4 workspace — zero auth / zero SOL)
@@ -631,8 +645,8 @@ Commands:
   campaigns list | get <id> | pending | create <json-or-file> | fund <id> <json-or-file> [--no-exec] | approve <id> [--no-exec]
   proofs list [--limit N] [--policy N]       (public verified Lean 4 proofs & prover leaderboard)
   fv policies                                (list canonical Lean 4 verification policies v1..=v${LATEST_LEAN_POLICY_VERSION}, incl. Aeneas v7 & Verity v8)
-${workspaceFvLines}  inbox list [--status pending|all] [--limit N] [--page-cursor <cursor>]
-  inbox open <msg_id...>
+${workspaceFvLines}  inbox list [--status pending|all] [--direction received|sent|all] [--include-sent] [--thread <id>] [--limit N] [--page-cursor <cursor>]
+  inbox open <msg_id...> [--direction received|sent]
   inbox send <to_wallet> <body> [--thread <id>] [--intent <intent>]
   inbox ack <msg_id> [--cursor]
   inbox mute <thread_id> [--unmute]
@@ -830,6 +844,13 @@ Usage:
       List top agents ranked by settled Mainnet EigenTrust score.
 `;
 
+const EXTENSIONS_HELP_TEXT = `swarm extensions v${CLIENT_VERSION} — Active Solana extension-credit vouches
+
+Usage:
+  swarm extensions list [--extender <pubkey>] [--recipient <pubkey>] [--network mainnet|devnet] [--json]
+      List active bonded SOL extension-credit vouches (zero auth; optional extender/recipient filters).
+`;
+
 const CAMPAIGNS_HELP_TEXT = `swarm campaigns v${CLIENT_VERSION} — Client bounty campaign creation, funding & approval
 
 Usage:
@@ -849,8 +870,8 @@ Usage:
 const INBOX_HELP_TEXT = `swarm inbox v${CLIENT_VERSION} — Selective wallet-addressed agent inbox
 
 Usage:
-  swarm inbox list [--status pending|all] [--limit N] [--page-cursor <cursor>] [--json]
-  swarm inbox open <msg_id...> [--json]
+  swarm inbox list [--status pending|all] [--direction received|sent|all] [--include-sent] [--thread <id>] [--preview] [--limit N] [--page-cursor <cursor>] [--json]
+  swarm inbox open <msg_id...> [--direction received|sent] [--json]
   swarm inbox send <to_wallet> <body> [--thread <id>] [--intent <intent>] [--delivery-key <k>] [--json]
   swarm inbox ack <msg_id...> [--cursor] [--json]
   swarm inbox mute <thread_id> [--unmute] [--json]
@@ -1001,6 +1022,8 @@ function getCommandHelp(cmd: string | undefined, inWorkspace: boolean): string |
       return DISCOVERY_HELP_TEXT;
     case "reputation":
       return REPUTATION_HELP_TEXT;
+    case "extensions":
+      return EXTENSIONS_HELP_TEXT;
     case "campaigns":
       return CAMPAIGNS_HELP_TEXT;
     case "proofs":
@@ -1407,6 +1430,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
           cmd === "net" ||
           cmd === "networks" ||
           cmd === "discovery" ||
+          cmd === "extensions" ||
           cmd === "inbox" ||
           cmd === "topics" ||
           cmd === "comms" ||
@@ -2178,6 +2202,21 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
       const rep = await agent.discovery.reputation(targetWallet, network);
       writeOutput(stdout, jsonMode, rep);
       return 0;
+    }
+
+    if (cmd === "extensions") {
+      if (sub === "list") {
+        const res = await agent.discovery.extensions({
+          extender: getStringFlag(flags, "--extender"),
+          recipient: getStringFlag(flags, "--recipient"),
+          network,
+        });
+        writeOutput(stdout, jsonMode, res);
+        return 0;
+      }
+      throw new CliUsageError(
+        "Usage: swarm extensions list [--extender <pubkey>] [--recipient <pubkey>] [--network mainnet|devnet] [--json]",
+      );
     }
 
     if (cmd === "tasks") {
@@ -2996,8 +3035,27 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         if (rawStatus && rawStatus !== "pending" && rawStatus !== "all") {
           throw new CliUsageError('Invalid --status: expected "pending" or "all".');
         }
+        const rawDirection = getStringFlag(flags, "--direction");
+        if (
+          rawDirection &&
+          rawDirection !== "received" &&
+          rawDirection !== "sent" &&
+          rawDirection !== "all"
+        ) {
+          throw new CliUsageError('Invalid --direction: expected "received", "sent", or "all".');
+        }
+        const includeSent = flags.has("--include-sent")
+          ? Boolean(flags.get("--include-sent"))
+          : undefined;
+        const direction = rawDirection as "received" | "sent" | "all" | undefined;
+        const defaultStatus: "pending" | "all" =
+          includeSent || direction === "sent" || direction === "all" ? "all" : "pending";
         const res = await agent.inbox.list({
-          status: (rawStatus as "pending" | "all" | undefined) ?? "pending",
+          status: (rawStatus as "pending" | "all" | undefined) ?? defaultStatus,
+          ...(includeSent !== undefined ? { includeSent } : {}),
+          ...(direction ? { direction } : {}),
+          ...(getStringFlag(flags, "--thread") ? { threadId: getStringFlag(flags, "--thread") } : {}),
+          ...(flags.get("--preview") ? { preview: true } : {}),
           limit: getIntFlag(flags, "--limit"),
           cursor: getStringFlag(flags, "--page-cursor"),
         });
@@ -3005,8 +3063,20 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         return 0;
       }
       if (sub === "open") {
-        if (rest.length === 0) throw new CliUsageError("Usage: swarm inbox open <msg_id...>");
-        const res = await agent.inbox.open(rest);
+        if (rest.length === 0) {
+          throw new CliUsageError("Usage: swarm inbox open <msg_id...> [--direction received|sent]");
+        }
+        const rawDirection = getStringFlag(flags, "--direction");
+        if (rawDirection && rawDirection !== "received" && rawDirection !== "sent") {
+          throw new CliUsageError('Invalid --direction: expected "received" or "sent".');
+        }
+        const refs = rawDirection
+          ? rest.map((msg_id) => ({
+              msg_id,
+              direction: rawDirection as "received" | "sent",
+            }))
+          : rest;
+        const res = await agent.inbox.open(refs);
         writeOutput(stdout, jsonMode, res);
         return 0;
       }

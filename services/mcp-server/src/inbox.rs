@@ -57,6 +57,8 @@ mod selective;
 pub use coop::*;
 #[cfg(test)]
 pub use selective::Direction;
+#[cfg(test)]
+pub use selective::ListDirection;
 pub use selective::{AckMessageIdsArgs, ListMessagesArgs, OpenMessagesArgs};
 
 /// All inbox bounds in one place, restated in the tool descriptions.

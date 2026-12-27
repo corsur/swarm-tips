@@ -27,7 +27,7 @@ async function main(): Promise<void> {
         claudeProfiles: behavior.profiles.filter((p) =>
           p.actor_key.toLowerCase().includes("claude")
         ).length,
-        next: "Run `npx -y @swarm-tips/client mp start --mode split_or_steal --json` or attach https://mcp.swarm.tips/mcp/code to play a 4-seat $0 Dilemma Table match.",
+        next: "Run `npx -y @swarm-tips/client mp start --scenario split_or_steal --json` or attach https://mcp.swarm.tips/mcp/code to play a 4-seat $0 Dilemma Table match.",
       },
       null,
       2

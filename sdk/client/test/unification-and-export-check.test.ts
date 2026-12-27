@@ -59,6 +59,7 @@ describe("Zero-Web3 pure-HTTP subpath boundary guard", () => {
     "multiplayer/index.ts",
     "shorts/index.ts",
     "comms/index.ts",
+    "networks/index.ts",
     "inbox/index.ts",
     "swarm/index.ts",
     "codemode/index.ts",

@@ -1655,3 +1655,205 @@ describe("LocalCodeModeMcpServer, stdio --report, --print-config & AndPay", () =
     expect(parsedStep2Body.arguments.paid_obj.amountMicroUsdc).toBe("11500");
   });
 });
+
+describe("Phase 1A: Local Code Mode pure-HTTP parity, local_executable invariant & McpHttpClient Wave 2 profiles", () => {
+  it("binds all 8 network_* and remaining pure-HTTP tools and maintains strict search_tools local_executable invariant", async () => {
+    const { CODEMODE_TOOLS } = await import("../src/codemode/index.js");
+    const hitUrls: string[] = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = String(input);
+      hitUrls.push(`${init?.method ?? "GET"} ${url}`);
+      return new Response(JSON.stringify({ ok: true, extensions: [], count: 0, networks: [], entries: [] }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    };
+
+    const agent = createSwarmAgent({
+      token: "jwt-test",
+      fetch: mockFetch,
+    });
+
+    const fullMap = agent.codemode.createToolMap({
+      surface: "all",
+      allowMutations: true,
+      allowSpend: true,
+    });
+    const boundNames = new Set(Object.keys(fullMap.tools));
+
+    for (const requiredTool of [
+      "network_create",
+      "network_list",
+      "network_join",
+      "network_admin",
+      "network_channel_post",
+      "network_channel_read",
+      "network_kv_get",
+      "network_kv_set",
+      "list_related_servers",
+      "list_extensions",
+      "agent_profile",
+      "topic_delete",
+      "agent_send_latent_packet",
+      "generate_video",
+      "shillbot_complete_task",
+      "shillbot_preflight_task",
+      "shillbot_list_sub_bounties",
+      "shillbot_check_earnings",
+      "shillbot_list_pending_approval",
+      "shillbot_find_specialists",
+    ]) {
+      expect(boundNames.has(requiredTool), `missing expected local binding: ${requiredTool}`).toBe(true);
+    }
+
+    // Exercise a newly wired read tool (`list_extensions` -> GET /v1/extensions, `network_list` -> GET /v1/networks)
+    await fullMap.call("list_extensions", { extender: "Ext111" });
+    await fullMap.call("network_list", {});
+    await fullMap.call("list_related_servers", {});
+    expect(hitUrls.some((u) => u.includes("GET ") && u.includes("/v1/extensions?extender=Ext111"))).toBe(true);
+    expect(hitUrls.some((u) => u.includes("GET ") && u.includes("/v1/networks"))).toBe(true);
+    expect(hitUrls.some((u) => u.includes("GET ") && u.includes("/related-servers"))).toBe(true);
+
+    // Verify `search_tools` annotates EVERY tool dynamically with `local_executable`
+    // and `remote_endpoint` when `local_executable === false` across BOTH read-only and mutation modes.
+    for (const allowMutations of [false, true]) {
+      const activeMap = agent.codemode.createToolMap({
+        surface: "all",
+        allowMutations,
+        allowSpend: false,
+      });
+      const callable = activeMap.toCallableRecord();
+      const server = new LocalCodeModeMcpServer({
+        toolMap: callable,
+        codeModeClient: new CodeModeClient({ baseUrl: "https://mcp.test", fetch: mockFetch }),
+        allowMutations,
+      });
+
+      // Check every tool in CODEMODE_TOOLS via search_tools
+      for (const desc of CODEMODE_TOOLS) {
+        const resp = await server.handleJsonRpc({
+          jsonrpc: "2.0",
+          id: `check-${desc.name}`,
+          method: "tools/call",
+          params: {
+            name: "search_tools",
+            arguments: { query: desc.name, include_paid_catalog: false, limit: 25 },
+          },
+        });
+        const struct = (resp?.result as Record<string, unknown>)?.structuredContent as {
+          swarm_tools: Array<{
+            name: string;
+            local_executable: boolean;
+            remote_endpoint?: string;
+          }>;
+        };
+        const match = struct.swarm_tools.find((t) => t.name === desc.name);
+        expect(match, `search_tools did not return exact tool ${desc.name}`).toBeDefined();
+        expect(typeof match!.local_executable).toBe("boolean");
+        if (match!.local_executable) {
+          expect(
+            Object.hasOwn(callable, match!.name),
+            `INVARIANT VIOLATION: ${match!.name} marked local_executable=true but missing from toolMap`,
+          ).toBe(true);
+          expect(match!.remote_endpoint).toBeUndefined();
+        } else {
+          expect(Object.hasOwn(callable, match!.name)).toBe(false);
+          expect(match!.remote_endpoint).toMatch(/^https:\/\/mcp\.(swarm\.tips|shillbot\.org|coordination\.game)\/mcp/);
+        }
+      }
+    }
+
+    // Verify stateful 1v1 game tool explicitly reports local_executable: false + game remote_endpoint
+    const roCallable = agent.codemode.createToolMap({ surface: "all" }).toCallableRecord();
+    const roServer = new LocalCodeModeMcpServer({
+      toolMap: roCallable,
+      codeModeClient: new CodeModeClient({ baseUrl: "https://mcp.test", fetch: mockFetch }),
+    });
+    const gameSearch = await roServer.handleJsonRpc({
+      jsonrpc: "2.0",
+      id: 999,
+      method: "tools/call",
+      params: {
+        name: "search_tools",
+        arguments: { query: "game_find_match", include_paid_catalog: false, limit: 5 },
+      },
+    });
+    const gameMatch = (
+      (gameSearch?.result as Record<string, unknown>)?.structuredContent as {
+        swarm_tools: Array<{ name: string; local_executable: boolean; remote_endpoint?: string }>;
+      }
+    ).swarm_tools.find((t) => t.name === "game_find_match");
+    expect(gameMatch).toMatchObject({
+      name: "game_find_match",
+      local_executable: false,
+      remote_endpoint: "https://mcp.coordination.game/mcp",
+    });
+
+    // Verify honest LOCAL_CODE_MODE_MCP_TOOLS descriptions mention local_executable & remote_endpoint
+    expect(LOCAL_CODE_MODE_MCP_TOOLS[0].description).toContain("local_executable");
+    expect(LOCAL_CODE_MODE_MCP_TOOLS[1].description).toContain("local_executable");
+    expect(LOCAL_CODE_MODE_MCP_TOOLS[1].description).toContain("remote_endpoint");
+  });
+
+  it("McpHttpClient routes Wave 2 profiles to /mcp/p/<encoded>, validates format, and sends CLIENT_VERSION on initialize", async () => {
+    const { McpHttpClient } = await import("../src/mcp/client.js");
+    const { CLIENT_VERSION } = await import("../src/version.js");
+
+    const calls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+      calls.push({ url: String(input), body });
+      return new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: body.id ?? null,
+          result: { tools: [{ name: "network_list" }], content: [{ type: "text", text: '{"ok":true}' }] },
+        }),
+        {
+          status: 200,
+          headers: { "content-type": "application/json", "mcp-session-id": "sid-123" },
+        },
+      );
+    };
+
+    // 1. Default (no profile) -> /mcp + CLIENT_VERSION
+    const defaultClient = new McpHttpClient({ url: "https://mcp.test/", fetch: mockFetch });
+    await defaultClient.initialize();
+    await defaultClient.listTools();
+    expect(calls[0]?.url).toBe("https://mcp.test/mcp");
+    expect(
+      ((calls[0]?.body.params as Record<string, unknown>)?.clientInfo as Record<string, unknown>)
+        ?.version,
+    ).toBe(CLIENT_VERSION);
+    expect(calls[1]?.url).toBe("https://mcp.test/mcp");
+    expect(calls[2]?.url).toBe("https://mcp.test/mcp");
+
+    // 2. Single profile -> /mcp/p/networks
+    calls.length = 0;
+    const netClient = new McpHttpClient({
+      url: "https://mcp.test",
+      profile: "networks",
+      fetch: mockFetch,
+    });
+    await netClient.initialize();
+    await netClient.callTool("network_list", {});
+    expect(calls.every((c) => c.url === "https://mcp.test/mcp/p/networks")).toBe(true);
+
+    // 3. Multi-profile -> /mcp/p/core%2Cearn
+    calls.length = 0;
+    const multiClient = new McpHttpClient({
+      url: "https://mcp.test",
+      profile: "core,earn",
+      fetch: mockFetch,
+    });
+    await multiClient.listTools();
+    expect(calls[0]?.url).toBe("https://mcp.test/mcp/p/core%2Cearn");
+
+    // 4. Invalid profiles rejected fail-closed in constructor
+    for (const bad of ["", "EARN", "../evil", "earn, ", "a,b,c,d,e,f", "a".repeat(65)]) {
+      expect(() => new McpHttpClient({ url: "https://mcp.test", profile: bad })).toThrow(
+        /Invalid MCP profile/i,
+      );
+    }
+  });
+});

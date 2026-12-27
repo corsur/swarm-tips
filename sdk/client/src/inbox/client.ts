@@ -87,6 +87,8 @@ export interface MessageEnvelope {
   sender_reputation?: SenderReputationSummary | null;
 }
 
+export type InboxListDirection = "received" | "sent" | "all";
+
 export interface InboxListOptions {
   cursor?: string;
   limit?: number;
@@ -94,6 +96,7 @@ export interface InboxListOptions {
   minTrust?: number;
   status?: "pending" | "all";
   includeSent?: boolean;
+  direction?: InboxListDirection;
   preview?: boolean;
 }
 
@@ -412,11 +415,41 @@ export class InboxClient {
 
   /** Metadata first; listing never acknowledges. Old bulk status is independent. */
   async listMessages(opts: InboxListOptions = {}): Promise<InboxListPage> {
-    if (opts.includeSent && opts.status !== "all") throw new InboxApiError(0, "includeSent requires status=all");
+    if (
+      opts.direction !== undefined &&
+      opts.direction !== "received" &&
+      opts.direction !== "sent" &&
+      opts.direction !== "all"
+    ) {
+      throw new InboxApiError(0, 'direction must be "received", "sent", or "all"');
+    }
+    if (opts.direction === "sent" || opts.direction === "all") {
+      if (opts.includeSent === false) {
+        throw new InboxApiError(0, `direction=${opts.direction} conflicts with includeSent=false`);
+      }
+      if (opts.status !== "all") {
+        throw new InboxApiError(0, `direction=${opts.direction} requires status=all`);
+      }
+    } else if (opts.direction === "received") {
+      if (opts.includeSent === true) {
+        throw new InboxApiError(0, "direction=received conflicts with includeSent=true");
+      }
+    } else if (opts.includeSent && opts.status !== "all") {
+      throw new InboxApiError(0, "includeSent requires status=all");
+    }
     if (opts.limit !== undefined && (!Number.isInteger(opts.limit) || opts.limit < 1 || opts.limit > MAX_PAGE_LIMIT)) throw new InboxApiError(0, `limit must be in 1..${MAX_PAGE_LIMIT}`);
     if (opts.minTrust !== undefined && (!Number.isFinite(opts.minTrust) || opts.minTrust < 0 || opts.minTrust > 1)) throw new InboxApiError(0, "minTrust must be in [0,1]");
     const query = new URLSearchParams();
-    for (const [key, value] of Object.entries({cursor:opts.cursor, limit:opts.limit, thread_id:opts.threadId, min_trust:opts.minTrust, status:opts.status, include_sent:opts.includeSent, preview:opts.preview})) {
+    for (const [key, value] of Object.entries({
+      cursor: opts.cursor,
+      limit: opts.limit,
+      thread_id: opts.threadId,
+      min_trust: opts.minTrust,
+      status: opts.status,
+      include_sent: opts.includeSent,
+      direction: opts.direction,
+      preview: opts.preview,
+    })) {
       if (value !== undefined) query.set(key, String(value));
     }
     const suffix = query.toString();

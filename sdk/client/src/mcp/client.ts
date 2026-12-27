@@ -7,12 +7,20 @@ import {
   type FetchLike,
 } from "../http.js";
 import type { TokenProvider } from "../auth/token-manager.js";
+import { CLIENT_VERSION } from "../version.js";
 
 const MAX_MCP_RESPONSE_BYTES = DEFAULT_MAX_HTTP_RESPONSE_BYTES; // 16 MiB
+const MAX_MCP_PROFILE_BYTES = 64;
+const MCP_PROFILE_PATTERN = /^[a-z]+(,[a-z]+){0,4}$/;
 
 export interface McpHttpClientOptions {
   /** Base MCP URL (e.g. `https://mcp.swarm.tips` or `https://mcp.shillbot.org`). */
   url?: string;
+  /**
+   * Optional Wave 2 stateless MCP profile selector (e.g. `"earn"`, `"networks"`,
+   * `"core,earn"`, `"all"`). Routes requests to `${url}/mcp/p/${encodeURIComponent(profile)}`.
+   */
+  profile?: string;
   /** Canonical Bearer JWT provider (e.g. `() => tokenManager.getToken()`). */
   getToken?: TokenProvider;
   /** Optional custom fetch implementation (for tests or Cloud Run IAM transports). */
@@ -74,6 +82,7 @@ function parseJsonOrSse(raw: string): JsonRpcResponse {
  */
 export class McpHttpClient {
   private readonly baseUrl: string;
+  private readonly endpointUrl: string;
   private readonly getToken?: TokenProvider;
   private readonly fetchImpl?: FetchLike;
   private readonly extraHeaders: Record<string, string>;
@@ -82,6 +91,25 @@ export class McpHttpClient {
 
   constructor(opts: McpHttpClientOptions = {}) {
     this.baseUrl = (opts.url ?? PLATFORM_CONSTANTS.hosts.mcp_swarm).replace(/\/+$/, "");
+    if (opts.profile !== undefined) {
+      const profile = opts.profile;
+      if (
+        typeof profile !== "string" ||
+        profile.length === 0 ||
+        profile.length > MAX_MCP_PROFILE_BYTES ||
+        !MCP_PROFILE_PATTERN.test(profile)
+      ) {
+        throw new SwarmClientError({
+          code: "INVALID_ARGUMENT",
+          operation: "mcp.constructor",
+          message:
+            `Invalid MCP profile "${String(profile)}": must be 1..5 comma-separated lowercase ASCII [a-z] tokens (<= ${MAX_MCP_PROFILE_BYTES} bytes), e.g. "earn", "networks", "core,earn", or "all".`,
+        });
+      }
+      this.endpointUrl = `${this.baseUrl}/mcp/p/${encodeURIComponent(profile)}`;
+    } else {
+      this.endpointUrl = `${this.baseUrl}/mcp`;
+    }
     this.getToken = opts.getToken;
     this.fetchImpl = opts.fetch;
     this.extraHeaders = opts.headers ?? {};
@@ -109,7 +137,7 @@ export class McpHttpClient {
     }
 
     const res = await safeFetch(
-      `${this.baseUrl}/mcp`,
+      this.endpointUrl,
       {
         method: "POST",
         headers,
@@ -162,7 +190,7 @@ export class McpHttpClient {
   }
 
   async initialize(
-    clientInfo = { name: "@swarm-tips/client", version: "1.0.0" },
+    clientInfo = { name: "@swarm-tips/client", version: CLIENT_VERSION },
   ): Promise<string | null> {
     await this.request("initialize", {
       protocolVersion: "2025-03-26",
@@ -183,7 +211,7 @@ export class McpHttpClient {
       if (token) headers["authorization"] = `Bearer ${token}`;
     }
     const res = await safeFetch(
-      `${this.baseUrl}/mcp`,
+      this.endpointUrl,
       {
         method: "POST",
         headers,
