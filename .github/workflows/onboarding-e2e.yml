@@ -10,7 +10,9 @@ name: Gasless Onboarding E2E (devnet)
 # Uses the PREMIUM devnet RPC from GCP Secret Manager: on the public endpoint,
 # 429s corrupt the balance reads the final ledger check relies on. The root
 # keypair is the standard CI deploy key (SOLANA_DEPLOY_KEYPAIR == the
-# web-position root). Manual-dispatch + on-path (not every push) since it spends.
+# web-position root). Weekly scheduled canary (Sundays 11:00 UTC, avoiding
+# overlap with the daily 10:00 UTC canary) + manual-dispatch + on-path (not
+# every push) since it spends.
 
 on:
   push:
@@ -22,6 +24,8 @@ on:
       - "scripts/e2e/zero-funds-onboarding-devnet.ts"
       - "scripts/e2e/sponsored-claim-devnet.ts"
       - ".github/workflows/onboarding-e2e.yml"
+  schedule:
+    - cron: '0 11 * * 0' # weekly Sundays 11:00 UTC (avoids overlap with daily 10:00 UTC canary)
   workflow_dispatch:
 
 concurrency:

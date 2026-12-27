@@ -1,0 +1,161 @@
+name: Publish vow-verifier (PyPI OIDC)
+
+# Publishes `sdk/vow-verifier-py` (`vow-verifier`) to PyPI using OIDC Trusted
+# Publishing (zero long-lived PyPI API tokens).
+#
+# Triggers:
+#   - Tag push `vow-verifier-py-v*` (verifies tag version matches pyproject.toml,
+#     tests, builds sdist + wheel, validates metadata, and publishes to PyPI)
+#   - Manual `workflow_dispatch` (defaults to `dry_run: true` for safe build &
+#     validation runs without publishing)
+
+on:
+  push:
+    tags:
+      - 'vow-verifier-py-v*'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Build, test, and validate metadata only without publishing to PyPI'
+        required: true
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: vow-verifier-py-publish-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-test:
+    name: Test, Build & Validate Metadata
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: true
+
+      - name: Verify release tag matches pyproject.toml version
+        if: startsWith(github.ref, 'refs/tags/vow-verifier-py-v')
+        env:
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          uv run --directory sdk/vow-verifier-py python -c '
+          import os, tomllib
+          with open("pyproject.toml", "rb") as fh:
+              version = tomllib.load(fh)["project"]["version"]
+          expected_tag = f"vow-verifier-py-v{version}"
+          actual_tag = os.environ["GITHUB_REF_NAME"]
+          if actual_tag != expected_tag:
+              raise SystemExit(
+                  f"Tag mismatch: got {actual_tag!r}, expected {expected_tag!r} from pyproject.toml"
+              )
+          print(f"Verified tag {actual_tag} matches pyproject.toml version {version}")
+          '
+
+      - name: Run Python VOW verifier test suite
+        run: uv run --directory sdk/vow-verifier-py --extra dev pytest -v
+
+      - name: Build sdist and wheel
+        run: |
+          set -euo pipefail
+          rm -rf sdk/vow-verifier-py/dist
+          uv build sdk/vow-verifier-py
+
+      - name: Validate built distribution metadata and wheel import
+        run: |
+          set -euo pipefail
+          uv run --directory sdk/vow-verifier-py python - <<'PY'
+          import email.parser, hashlib, pathlib, tarfile, tomllib, zipfile
+
+          with open("pyproject.toml", "rb") as fh:
+              proj = tomllib.load(fh)["project"]
+          expected_name = proj["name"]
+          expected_version = proj["version"]
+
+          dist = pathlib.Path("dist")
+          wheels = sorted(dist.glob("*.whl"))
+          sdists = sorted(dist.glob("*.tar.gz"))
+          assert len(wheels) == 1, f"expected 1 wheel, found {wheels}"
+          assert len(sdists) == 1, f"expected 1 sdist, found {sdists}"
+
+          with zipfile.ZipFile(wheels[0]) as zf:
+              meta_names = [n for n in zf.namelist() if n.endswith(".dist-info/METADATA")]
+              assert len(meta_names) == 1, f"expected 1 METADATA file in wheel, found {meta_names}"
+              meta = email.parser.Parser().parsestr(zf.read(meta_names[0]).decode("utf-8"))
+              wheel_name = meta["Name"]
+              wheel_version = meta["Version"]
+              assert wheel_name == expected_name, f"wheel Name={wheel_name!r} != {expected_name!r}"
+              assert wheel_version == expected_version, f"wheel Version={wheel_version!r} != {expected_version!r}"
+              assert meta["Summary"], "wheel Summary must not be empty"
+              assert meta.get_payload().strip(), "wheel long description (README) must not be empty"
+
+          with tarfile.open(sdists[0], "r:gz") as tf:
+              pkg_infos = [
+                  m
+                  for m in tf.getmembers()
+                  if m.name.count("/") == 1 and m.name.endswith("/PKG-INFO")
+              ]
+              assert len(pkg_infos) == 1, f"expected 1 top-level PKG-INFO in sdist, found {[m.name for m in pkg_infos]}"
+              pkg = email.parser.Parser().parsestr(tf.extractfile(pkg_infos[0]).read().decode("utf-8"))
+              sdist_name = pkg["Name"]
+              sdist_version = pkg["Version"]
+              assert sdist_name == expected_name, f"sdist Name={sdist_name!r} != {expected_name!r}"
+              assert sdist_version == expected_version, f"sdist Version={sdist_version!r} != {expected_version!r}"
+              assert pkg["Summary"], "sdist Summary must not be empty"
+
+          for artifact in (*sdists, *wheels):
+              digest = hashlib.sha256(artifact.read_bytes()).hexdigest()
+              print(f"OK {artifact.name} sha256={digest}")
+          PY
+          WHEEL_PATH="$(ls sdk/vow-verifier-py/dist/*.whl)"
+          uv run --no-project --isolated --with "$WHEEL_PATH" python - <<'PY'
+          import vow_verifier
+          assert hasattr(vow_verifier, "verify_vow")
+          print("Wheel smoke import OK:", vow_verifier.__file__)
+          PY
+
+      - name: Upload dist artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: vow-verifier-py-dist
+          path: sdk/vow-verifier-py/dist/
+          if-no-files-found: error
+
+  publish-pypi:
+    name: Publish to PyPI (OIDC Trusted Publishing)
+    needs: build-and-test
+    if: >-
+      inputs.dry_run != true &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/vow-verifier-py-v'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment:
+      name: pypi
+      url: https://pypi.org/p/vow-verifier
+    permissions:
+      id-token: write # OIDC Trusted Publishing token for PyPI
+    steps:
+      - name: Download built distributions
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vow-verifier-py-dist
+          path: dist/
+
+      - name: Publish distributions to PyPI via OIDC
+        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+        with:
+          packages-dir: dist/
+          attestations: true
+          verify-metadata: true
