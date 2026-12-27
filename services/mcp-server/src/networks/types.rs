@@ -87,6 +87,7 @@ pub mod limits {
 
     /// Bounded RAM caches & webhook fan-out safety.
     pub const READ_METER_FLUSH_BATCH: u64 = 50;
+    pub const GLOBAL_READ_QUOTA_SYNC_SECS: u64 = 15;
     pub const MAX_WEBHOOK_FANOUT_PER_WRITE: usize = 16;
     pub const WEBHOOK_DEBOUNCE_SECS: u64 = 15;
     pub const CHANNEL_HEAD_CACHE_TTL_SECS: u64 = 5;
@@ -467,6 +468,10 @@ pub struct PrivateNetworkDoc {
     pub member_count: u64,
     #[serde(default)]
     pub membership_rev: u64,
+    #[serde(default)]
+    pub notify_webhook_count: u64,
+    #[serde(default)]
+    pub active_invite_count: u64,
     pub channel_count: u64,
     pub kv_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -27,6 +27,44 @@ pub const USER_TOKEN_REFRESH_LEEWAY_SECS: u64 = 60;
 
 const SVC_KEY_DOMAIN: &[u8] = b"swarm:jwt:svc:v1";
 
+/// RFC 7235 case-insensitive `Bearer <token>` extraction.
+/// Returns `Ok(None)` if no `Authorization` header is present, `Ok(Some(token))`
+/// when a non-empty Bearer token is present, and `Err(...)` (fail-closed) when
+/// an `Authorization` header IS present but non-UTF-8, empty, non-Bearer, or
+/// missing a token.
+pub(crate) fn extract_bearer_token(
+    headers: &http::HeaderMap,
+) -> Result<Option<&str>, &'static str> {
+    let mut all = headers.get_all(http::header::AUTHORIZATION).iter();
+    let Some(header_val) = all.next() else {
+        return Ok(None);
+    };
+    if all.next().is_some() {
+        return Err("multiple Authorization headers are not allowed");
+    }
+    let raw = header_val
+        .to_str()
+        .map_err(|_| "invalid Authorization header")?
+        .trim();
+    if raw.is_empty() {
+        return Err("empty Authorization header");
+    }
+    let Some((scheme, rest)) = raw.split_once(char::is_whitespace) else {
+        return Err("Authorization header must use Bearer <jwt>");
+    };
+    if !scheme.eq_ignore_ascii_case("bearer") {
+        return Err("Authorization header must use Bearer <jwt>");
+    }
+    let token = rest.trim();
+    if token.is_empty() {
+        return Err("Bearer token must not be empty");
+    }
+    if token.chars().any(char::is_whitespace) {
+        return Err("Bearer token must not contain whitespace");
+    }
+    Ok(Some(token))
+}
+
 /// Normalize a wallet identifier via [`chain_core::CanonicalWallet`]: lowercases
 /// `0x`-prefixed EVM addresses and `eip155:` CAIP-10 account segments while
 /// preserving exact case for Solana base58 pubkeys.

@@ -688,6 +688,16 @@ impl RealtimeHub {
             .unwrap_or_default()
     }
 
+    /// Returns `true` if at least one wallet currently has an active subscription
+    /// to `room_or_key` on this pod (O(1) read lock).
+    pub fn has_subscribers(&self, room_or_key: &str) -> bool {
+        let inner = self.inner.read().unwrap_or_else(|p| p.into_inner());
+        inner
+            .room_wallets
+            .get(room_or_key)
+            .is_some_and(|set| !set.is_empty())
+    }
+
     /// Deliver a frame locally without invoking `self.backplane.on_publish`
     /// (used by [`HubBackplane::deliver_remote`] to prevent cross-pod echo loops).
     pub fn deliver_local(
@@ -1323,5 +1333,16 @@ mod tests {
             assert_eq!(inner.room_principal_notifies.len(), MAX_PRINCIPAL_NOTIFIES);
         }
         drop((held_room, held_principal, live_conns));
+    }
+
+    #[test]
+    fn has_subscribers_tracks_live_room_subscriptions() {
+        let hub = RealtimeHub::new();
+        assert!(!hub.has_subscribers("pnet:net_1"));
+        let (tx, _rx) = hub.connect("alice", vec!["pnet:net_1".to_string()]);
+        assert!(hub.has_subscribers("pnet:net_1"));
+        assert!(!hub.has_subscribers("pnet:net_2"));
+        hub.disconnect_if_same("alice", &tx);
+        assert!(!hub.has_subscribers("pnet:net_1"));
     }
 }

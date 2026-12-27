@@ -615,10 +615,10 @@ export class HttpClient {
       this.onUnauthorized &&
       this.getToken
     ) {
-      await response.body?.cancel?.().catch(() => undefined);
       await this.onUnauthorized();
       const freshToken = await this.getToken();
       if (freshToken && freshToken !== token) {
+        await response.body?.cancel?.().catch(() => undefined);
         return this.requestRaw(path, { ...init, _retried: true });
       }
     }

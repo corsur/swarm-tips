@@ -200,7 +200,36 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
   const { agent, signer, sub, rest, flags, env, writeOutput } = ctx;
 
   if (!sub || sub === "help" || Boolean(flags.get("--help")) || Boolean(flags.get("-h"))) {
-    ctx.stderr.write(NET_HELP_TEXT);
+    if (ctx.jsonMode) {
+      writeOutput({
+        ok: true,
+        command: "swarm net",
+        usage: "swarm net <subcommand> [options]",
+        subcommands: [
+          "create",
+          "list",
+          "get",
+          "close",
+          "invite",
+          "invites",
+          "revoke-invite",
+          "join",
+          "members",
+          "kick",
+          "leave",
+          "channels",
+          "post",
+          "read",
+          "kv",
+          "keys",
+          "rotate-epoch",
+          "live-room",
+        ],
+        help: NET_HELP_TEXT,
+      });
+    } else {
+      ctx.stderr.write(NET_HELP_TEXT);
+    }
     return 0;
   }
 
@@ -672,14 +701,21 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
       memberWallets = detail.members.map((m) => m.wallet);
     }
     const adminCaip10 = canonicalNetworkCaip10(signer.address);
-    const { bundle } = await agent.networks.client.rotateAndPublishEpoch({
+    const { bundle, skippedMembers } = await agent.networks.client.rotateAndPublishEpoch({
       netId,
       adminCaip10,
       nextEpoch,
       memberWallets,
+      strictAllMembers: Boolean(flags.get("--strict-all-members")),
       signMessage: (msg) => signWalletMessageString(signer, msg),
     });
-    writeOutput({ rotated: true, epoch: bundle.epoch, wrapped_count: Object.keys(bundle.wrapped_keys).length, bundle });
+    writeOutput({
+      rotated: true,
+      epoch: bundle.epoch,
+      wrapped_count: Object.keys(bundle.wrapped_keys).length,
+      skipped_members: skippedMembers,
+      bundle,
+    });
     return 0;
   }
 

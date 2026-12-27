@@ -16,6 +16,7 @@ import {
   generateEpochKey,
   generateX25519Keypair,
   hashInviteToken,
+  isValidX25519PublicKeyHex,
   keyBindingMessage,
   sanitizeUntrustedJsonValue,
   sanitizeUntrustedText,
@@ -568,5 +569,82 @@ describe("private-networks e2ee_v1 crypto & cross-language vectors", () => {
       deep = { child: deep };
     }
     expect(() => sanitizeUntrustedJsonValue(deep)).toThrow(/maximum nesting depth/i);
+  });
+
+  it("PN-3: rejects all Curve25519 low-order points, >= p encodings & high-bit variants, and binds aad_version=2 domain", async () => {
+    const alice = makeSolanaIdentity(71);
+    const epochKey = generateEpochKey();
+    const netId = "pnet_777788889999aaaabbbbccccddddeeee";
+    const lowOrderAndNonCanonical = [
+      "0000000000000000000000000000000000000000000000000000000000000000",
+      "0100000000000000000000000000000000000000000000000000000000000000",
+      "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+      "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+      "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "0000000000000000000000000000000000000000000000000000000000000080",
+      "0100000000000000000000000000000000000000000000000000000000000080",
+      "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+    ];
+    for (const badPk of lowOrderAndNonCanonical) {
+      expect(isValidX25519PublicKeyHex(badPk)).toBe(false);
+      const issued = "2026-12-27T11:55:00Z";
+      const expires = "2027-12-27T11:55:00Z";
+      const msg = keyBindingMessage(alice.caip10, badPk, 1, issued, expires);
+      expect(
+        verifyKeyBinding(
+          {
+            wallet: alice.caip10,
+            enc_pk_hex: badPk,
+            key_version: 1,
+            issued_at: issued,
+            expires_at_iso: expires,
+            wallet_sig: alice.sign(msg),
+          },
+          { nowMs: FIXED_NOW_MS },
+        ),
+      ).toBe(false);
+      await expect(
+        wrapEpochKeyForMember({
+          epochKey32: epochKey,
+          memberEncPkHex: badPk,
+          netId,
+          epoch: 1,
+          memberCaip10: alice.caip10,
+        }),
+      ).rejects.toThrow(/X25519/i);
+    }
+
+    // Domain separation between aadVersion 1 and 2
+    const aad1 = canonicalCiphertextAad(netId, "channel:general", 1, alice.caip10, "entry", "reply:", 1);
+    const aad2 = canonicalCiphertextAad(netId, "channel:general", 1, alice.caip10, "entry", "reply:", 2);
+    expect(Buffer.from(aad1).equals(Buffer.from(aad2))).toBe(false);
+
+    // Tampering envelope.aad_version from 2 to 1 breaks verification!
+    const envV2 = await encryptPayloadV1({
+      epochKey32: epochKey,
+      netId,
+      scope: "channel:general",
+      epoch: 1,
+      senderCaip10: alice.caip10,
+      itemKind: "entry",
+      itemId: "reply:",
+      plaintextUtf8: "domain bound",
+      signMessage: alice.sign,
+      aadVersion: 2,
+    });
+    await expect(
+      decryptPayloadV1({
+        epochKey32: epochKey,
+        netId,
+        scope: "channel:general",
+        senderCaip10: alice.caip10,
+        itemKind: "entry",
+        itemId: "reply:",
+        envelope: { ...envV2, aad_version: 1 },
+      }),
+    ).rejects.toThrow(/sender_sig/i);
   });
 });

@@ -44,8 +44,10 @@ const BACKOFF_FAILURE_THRESHOLD: u32 = 3;
 /// How long to park a source after it crosses [`BACKOFF_FAILURE_THRESHOLD`].
 /// Long enough to meaningfully slow request volume against a 1027-blocked
 /// upstream (moltlaunch behind Cloudflare); short enough to recover within a
-/// day if the block lifts.
+/// day if the block lifts. Subsequent consecutive failures double up to
+/// [`MAX_BACKOFF_WINDOW_SECS`] (24h) to prevent repeated outage log/request noise.
 const BACKOFF_WINDOW_SECS: i64 = 60 * 60 * 6; // 6 hours
+const MAX_BACKOFF_WINDOW_SECS: i64 = 60 * 60 * 24; // 24 hours
 
 /// Per-source rate-limit bookkeeping. Lives in memory on each pod, so a pod
 /// restart resets it — that's acceptable because the outer 5-minute listing
@@ -221,11 +223,13 @@ fn apply_backoff_update(bk: &mut SourceBackoff, result: &FetchResult, now: DateT
     bk.consecutive_failures
         .insert(result.source.clone(), new_count);
     if new_count >= BACKOFF_FAILURE_THRESHOLD {
-        // checked_add_signed handles the unlikely case of timestamp overflow
-        // (saturates to None); falling back to `now` is fine — it just means
-        // the source is eligible again immediately and we re-park next cycle.
+        // Exponential backoff past threshold: 6h on failure #3, 12h on #4, 24h cap on #5+.
+        let shift = new_count.saturating_sub(BACKOFF_FAILURE_THRESHOLD).min(3);
+        let window_secs = BACKOFF_WINDOW_SECS
+            .saturating_mul(1i64 << shift)
+            .min(MAX_BACKOFF_WINDOW_SECS);
         let until = now
-            .checked_add_signed(chrono::Duration::seconds(BACKOFF_WINDOW_SECS))
+            .checked_add_signed(chrono::Duration::seconds(window_secs))
             .unwrap_or(now);
         bk.skip_until.insert(result.source.clone(), until);
     }
@@ -350,7 +354,19 @@ async fn scrape_and_persist_listings(
         .map(|r| r.source.as_str())
         .collect();
 
-    sweep_disappeared(db, &existing, &active_doc_ids, &successful_sources, now).await;
+    let stale_cutoff = now
+        .checked_sub_signed(chrono::Duration::seconds(STALENESS_THRESHOLD_SECS))
+        .unwrap_or(now);
+
+    sweep_disappeared(
+        db,
+        &existing,
+        &active_doc_ids,
+        &successful_sources,
+        stale_cutoff,
+        now,
+    )
+    .await;
     keep_failed_source_listings(
         &existing,
         &active_doc_ids,
@@ -359,15 +375,15 @@ async fn scrape_and_persist_listings(
     );
 
     for result in &fetch_results {
+        if result.health.error.as_deref() == Some("skipped_backoff") {
+            continue;
+        }
         record_source_health(db, &result.source, &result.health).await;
     }
 
-    let stale_cutoff = now
-        .checked_sub_signed(chrono::Duration::seconds(STALENESS_THRESHOLD_SECS))
-        .unwrap_or(now);
     let mut dropped_by_source: HashMap<String, usize> = HashMap::new();
     result_listings.retain(|doc| {
-        if doc.last_seen_at < stale_cutoff {
+        if doc.last_seen_at < stale_cutoff || !is_active_listing_source(&doc.source) {
             let entry = dropped_by_source.entry(doc.source.clone()).or_insert(0);
             *entry = entry.saturating_add(1);
             false
@@ -379,11 +395,19 @@ async fn scrape_and_persist_listings(
         let dropped_total: usize = dropped_by_source
             .values()
             .fold(0usize, |a, b| a.saturating_add(*b));
-        tracing::warn!(
-            dropped_total,
-            by_source = ?dropped_by_source,
-            "dropped stale listings (sources unreachable beyond staleness threshold)"
-        );
+        if dropped_by_source.contains_key("shillbot") {
+            tracing::warn!(
+                dropped_total,
+                by_source = ?dropped_by_source,
+                "dropped stale listings (first-party shillbot affected)"
+            );
+        } else {
+            tracing::info!(
+                dropped_total,
+                by_source = ?dropped_by_source,
+                "dropped stale or retired third-party listings"
+            );
+        }
     }
 
     result_listings.sort_by(|a, b| b.posted_at.cmp(&a.posted_at));
@@ -488,6 +512,10 @@ pub(crate) async fn write_cache_for_test(state: &Arc<ListingsState>, agent_jobs:
 /// which downloaded up to 64 MiB of non-bounty protocols only to discard 100% of rows).
 const ACTIVE_LISTING_SOURCES: &[&str] = &["shillbot", "botbounty", "bountycaster", "0xwork"];
 
+fn is_active_listing_source(source: &str) -> bool {
+    ACTIVE_LISTING_SOURCES.contains(&source)
+}
+
 /// Fetch all active upstream bounty sources concurrently, skipping ones in backoff.
 async fn fetch_all_sources(state: &Arc<ListingsState>) -> Vec<sources::FetchResult> {
     let client = &state.http_client;
@@ -535,7 +563,11 @@ async fn update_backoff(state: &Arc<ListingsState>, fetch_results: &[sources::Fe
         apply_backoff_update(&mut bk, result, now);
         let is_parked = bk.skip_until.contains_key(&result.source);
         if !was_parked && is_parked {
-            tracing::warn!(source = %result.source, "source parked in backoff");
+            if result.source == "shillbot" {
+                tracing::warn!(source = %result.source, "source parked in backoff");
+            } else {
+                tracing::info!(source = %result.source, "third-party source parked in backoff");
+            }
         }
     }
 }
@@ -649,15 +681,21 @@ async fn build_listing_doc(
     }
 }
 
-/// Mark listings as `disappeared` only when the source responded 2xx this
-/// cycle. Failed/skipped sources keep their last-known state — otherwise a
-/// single Cloudflare 429 wipes all that source's listings from the
-/// frontend.
+/// Mark listings as `disappeared` when:
+/// - the source responded 2xx this cycle and the listing is gone, OR
+/// - the source has been retired (not in `ACTIVE_LISTING_SOURCES`, e.g. `moltlaunch`), OR
+/// - the listing's `last_seen_at` has aged past `stale_cutoff` (>24h unreachable).
+///
+/// Sweeping retired and expired third-party docs once in Firestore stops dead
+/// sources from remaining `status == "open"` and emitting stale-drop noise on
+/// every 5-minute cycle, while transient <24h outages on active sources remain
+/// protected by `keep_failed_source_listings`.
 async fn sweep_disappeared(
     db: &FirestoreDb,
     existing: &HashMap<String, ListingDoc>,
     active_doc_ids: &HashSet<String>,
     successful_sources: &HashSet<&str>,
+    stale_cutoff: DateTime<Utc>,
     now: DateTime<Utc>,
 ) {
     for (doc_id, existing_doc) in existing {
@@ -667,7 +705,10 @@ async fn sweep_disappeared(
         if active_doc_ids.contains(doc_id) {
             continue;
         }
-        if !successful_sources.contains(existing_doc.source.as_str()) {
+        let source_succeeded = successful_sources.contains(existing_doc.source.as_str());
+        let source_retired = !is_active_listing_source(&existing_doc.source);
+        let expired_stale = existing_doc.last_seen_at < stale_cutoff;
+        if !source_succeeded && !source_retired && !expired_stale {
             continue;
         }
         let mut disappeared = existing_doc.clone();
@@ -1059,6 +1100,44 @@ mod backoff_tests {
         apply_backoff_update(&mut bk, &mk_result("b", 200, None), now);
         assert!(bk.skip_until.contains_key("a"));
         assert!(!bk.skip_until.contains_key("b"));
+    }
+
+    #[test]
+    fn repeated_failures_escalate_backoff_up_to_24h_cap_and_retired_source_is_inactive() {
+        let mut bk = SourceBackoff::default();
+        let now = Utc::now();
+        for _ in 0..3 {
+            apply_backoff_update(&mut bk, &mk_result("0xwork", 502, None), now);
+        }
+        assert_eq!(
+            bk.skip_until["0xwork"]
+                .signed_duration_since(now)
+                .num_seconds(),
+            BACKOFF_WINDOW_SECS
+        );
+        apply_backoff_update(&mut bk, &mk_result("0xwork", 502, None), now);
+        assert_eq!(
+            bk.skip_until["0xwork"]
+                .signed_duration_since(now)
+                .num_seconds(),
+            BACKOFF_WINDOW_SECS * 2
+        );
+        apply_backoff_update(&mut bk, &mk_result("0xwork", 502, None), now);
+        assert_eq!(
+            bk.skip_until["0xwork"]
+                .signed_duration_since(now)
+                .num_seconds(),
+            MAX_BACKOFF_WINDOW_SECS
+        );
+        apply_backoff_update(&mut bk, &mk_result("0xwork", 502, None), now);
+        assert_eq!(
+            bk.skip_until["0xwork"]
+                .signed_duration_since(now)
+                .num_seconds(),
+            MAX_BACKOFF_WINDOW_SECS
+        );
+        assert!(!is_active_listing_source("moltlaunch"));
+        assert!(is_active_listing_source("shillbot"));
     }
 }
 

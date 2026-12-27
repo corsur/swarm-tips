@@ -17,6 +17,16 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
+struct WalletMembershipTrackerDoc {
+    #[serde(default)]
+    owned_net_ids: Vec<String>,
+    #[serde(default)]
+    joined_net_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    updated_at: Option<FirestoreTimestamp>,
+}
+
 #[derive(Default)]
 struct InMemoryStore {
     networks: HashMap<String, PrivateNetworkDoc>,
@@ -206,6 +216,7 @@ impl NetworkStore {
     // Network CRUD
     // -----------------------------------------------------------------------
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_network_bundle(
         &self,
         network: &PrivateNetworkDoc,
@@ -213,6 +224,12 @@ impl NetworkStore {
         owner_link: &WalletNetworkLinkDoc,
         channels: &[NetworkChannelDoc],
         invites: &[InviteDoc],
+        max_owned_networks: usize,
+        max_joined_networks: usize,
+        pre_scanned_owned_ids: &[String],
+        pre_scanned_joined_ids: &[String],
+        stale_link_ids: &[String],
+        now: DateTime<Utc>,
     ) -> Result<(), NetworkError> {
         validate_firestore_doc_id(&network.net_id)?;
         validate_firestore_doc_id(&owner_member.wallet)?;
@@ -225,6 +242,52 @@ impl NetworkStore {
         }
         let Some(ref db) = self.db else {
             let mut m = self.mem.lock().unwrap_or_else(|p| p.into_inner());
+            let mut active_owned = 0usize;
+            let mut active_joined = 0usize;
+            let mut stale_links = Vec::new();
+            for ((w, nid), link) in &m.wallet_links {
+                if w != &owner_member.wallet {
+                    continue;
+                }
+                if is_expired(link.expires_at.as_ref(), now) {
+                    stale_links.push(nid.clone());
+                    continue;
+                }
+                if let Some(existing_net) = m.networks.get(nid) {
+                    if !existing_net.closed && !is_expired(existing_net.expires_at.as_ref(), now) {
+                        active_joined = active_joined.saturating_add(1);
+                        if existing_net.owner_wallet == owner_member.wallet {
+                            active_owned = active_owned.saturating_add(1);
+                        }
+                    } else {
+                        stale_links.push(nid.clone());
+                    }
+                } else {
+                    stale_links.push(nid.clone());
+                }
+            }
+            for stale_nid in stale_links {
+                m.wallet_links
+                    .remove(&(owner_member.wallet.clone(), stale_nid));
+            }
+            if active_owned >= max_owned_networks {
+                return Err(NetworkError::QuotaExceeded {
+                    code: "max_owned_networks_reached",
+                    message: format!(
+                        "wallet already owns {active_owned} active networks (max {max_owned_networks})"
+                    ),
+                    retry_after_secs: None,
+                });
+            }
+            if active_joined >= max_joined_networks {
+                return Err(NetworkError::QuotaExceeded {
+                    code: "max_joined_networks_reached",
+                    message: format!(
+                        "wallet already belongs to {active_joined} active networks (max {max_joined_networks})"
+                    ),
+                    retry_after_secs: None,
+                });
+            }
             m.networks.insert(network.net_id.clone(), network.clone());
             m.members.insert(
                 (network.net_id.clone(), owner_member.wallet.clone()),
@@ -244,56 +307,153 @@ impl NetworkStore {
             return Ok(());
         };
 
-        let net_parent = Self::net_parent(db, &network.net_id)?;
-        let wallet_parent = Self::wallet_parent(db, &owner_member.wallet)?;
-        db.fluent()
-            .insert()
-            .into(PRIVATE_NETWORKS_COLLECTION)
-            .document_id(&network.net_id)
-            .object(network)
-            .execute::<()>()
+        let network_owned = network.clone();
+        let owner_member_owned = owner_member.clone();
+        let owner_link_owned = owner_link.clone();
+        let channels_owned = channels.to_vec();
+        let invites_owned = invites.to_vec();
+        let pre_owned = pre_scanned_owned_ids.to_vec();
+        let pre_joined = pre_scanned_joined_ids.to_vec();
+        let stale_ids = stale_link_ids.to_vec();
+
+        let outcome: Result<(), TxReject> = db
+            .run_transaction_with_options::<_, _, firestore::errors::FirestoreError>(
+                move |tx_db, tx| {
+                    let network_owned = network_owned.clone();
+                    let owner_member_owned = owner_member_owned.clone();
+                    let owner_link_owned = owner_link_owned.clone();
+                    let channels_owned = channels_owned.clone();
+                    let invites_owned = invites_owned.clone();
+                    let pre_owned = pre_owned.clone();
+                    let pre_joined = pre_joined.clone();
+                    let stale_ids = stale_ids.clone();
+                    Box::pin(async move {
+                        let tracker_opt: Option<WalletMembershipTrackerDoc> = tx_db
+                            .fluent()
+                            .select()
+                            .by_id_in(WALLET_PNET_MEMBERSHIPS_COLLECTION)
+                            .obj()
+                            .one(&owner_member_owned.wallet)
+                            .await
+                            .map_err(backoff::Error::Permanent)?;
+                        let stale_set: std::collections::HashSet<&str> =
+                            stale_ids.iter().map(String::as_str).collect();
+                        let mut owned_set: std::collections::BTreeSet<String> =
+                            pre_owned.into_iter().collect();
+                        let mut joined_set: std::collections::BTreeSet<String> =
+                            pre_joined.into_iter().collect();
+                        if let Some(tracker) = tracker_opt {
+                            for id in tracker.owned_net_ids {
+                                if !stale_set.contains(id.as_str()) {
+                                    owned_set.insert(id);
+                                }
+                            }
+                            for id in tracker.joined_net_ids {
+                                if !stale_set.contains(id.as_str()) {
+                                    joined_set.insert(id);
+                                }
+                            }
+                        }
+                        if owned_set.len() >= max_owned_networks {
+                            return Ok(Err(TxReject::QuotaExceeded {
+                                code: "max_owned_networks_reached",
+                                message: format!(
+                                    "wallet already owns {} active networks (max {max_owned_networks})",
+                                    owned_set.len()
+                                ),
+                            }));
+                        }
+                        if joined_set.len() >= max_joined_networks {
+                            return Ok(Err(TxReject::QuotaExceeded {
+                                code: "max_joined_networks_reached",
+                                message: format!(
+                                    "wallet already belongs to {} active networks (max {max_joined_networks})",
+                                    joined_set.len()
+                                ),
+                            }));
+                        }
+                        owned_set.insert(network_owned.net_id.clone());
+                        joined_set.insert(network_owned.net_id.clone());
+                        let next_tracker = WalletMembershipTrackerDoc {
+                            owned_net_ids: owned_set.into_iter().collect(),
+                            joined_net_ids: joined_set.into_iter().collect(),
+                            updated_at: Some(FirestoreTimestamp(now)),
+                        };
+
+                        let net_parent = tx_db
+                            .parent_path(PRIVATE_NETWORKS_COLLECTION, &network_owned.net_id)
+                            .map_err(backoff::Error::Permanent)?;
+                        let wallet_parent = tx_db
+                            .parent_path(
+                                WALLET_PNET_MEMBERSHIPS_COLLECTION,
+                                &owner_member_owned.wallet,
+                            )
+                            .map_err(backoff::Error::Permanent)?;
+
+                        tx_db
+                            .fluent()
+                            .update()
+                            .in_col(WALLET_PNET_MEMBERSHIPS_COLLECTION)
+                            .document_id(&owner_member_owned.wallet)
+                            .object(&next_tracker)
+                            .add_to_transaction(tx)
+                            .map_err(backoff::Error::Permanent)?;
+                        tx_db
+                            .fluent()
+                            .update()
+                            .in_col(PRIVATE_NETWORKS_COLLECTION)
+                            .document_id(&network_owned.net_id)
+                            .object(&network_owned)
+                            .add_to_transaction(tx)
+                            .map_err(backoff::Error::Permanent)?;
+                        tx_db
+                            .fluent()
+                            .update()
+                            .in_col(PNET_MEMBERS_SUBCOLLECTION)
+                            .document_id(&owner_member_owned.wallet)
+                            .parent(&net_parent)
+                            .object(&owner_member_owned)
+                            .add_to_transaction(tx)
+                            .map_err(backoff::Error::Permanent)?;
+                        tx_db
+                            .fluent()
+                            .update()
+                            .in_col(PNET_LINKS_SUBCOLLECTION)
+                            .document_id(&network_owned.net_id)
+                            .parent(&wallet_parent)
+                            .object(&owner_link_owned)
+                            .add_to_transaction(tx)
+                            .map_err(backoff::Error::Permanent)?;
+                        for c in &channels_owned {
+                            tx_db
+                                .fluent()
+                                .update()
+                                .in_col(PNET_CHANNELS_SUBCOLLECTION)
+                                .document_id(&c.slug)
+                                .parent(&net_parent)
+                                .object(c)
+                                .add_to_transaction(tx)
+                                .map_err(backoff::Error::Permanent)?;
+                        }
+                        for inv in &invites_owned {
+                            tx_db
+                                .fluent()
+                                .update()
+                                .in_col(PNET_INVITES_COLLECTION)
+                                .document_id(&inv.token_hash)
+                                .object(inv)
+                                .add_to_transaction(tx)
+                                .map_err(backoff::Error::Permanent)?;
+                        }
+                        Ok(Ok(()))
+                    })
+                },
+                firestore::FirestoreTransactionOptions::new()
+                    .with_max_elapsed_time(Duration::seconds(10)),
+            )
             .await
-            .context("insert private_network")?;
-        db.fluent()
-            .insert()
-            .into(PNET_MEMBERS_SUBCOLLECTION)
-            .document_id(&owner_member.wallet)
-            .parent(&net_parent)
-            .object(owner_member)
-            .execute::<()>()
-            .await
-            .context("insert owner pnet_member")?;
-        db.fluent()
-            .insert()
-            .into(PNET_LINKS_SUBCOLLECTION)
-            .document_id(&network.net_id)
-            .parent(&wallet_parent)
-            .object(owner_link)
-            .execute::<()>()
-            .await
-            .context("insert owner pnet_link")?;
-        for c in channels {
-            db.fluent()
-                .insert()
-                .into(PNET_CHANNELS_SUBCOLLECTION)
-                .document_id(&c.slug)
-                .parent(&net_parent)
-                .object(c)
-                .execute::<()>()
-                .await
-                .context("insert initial pnet_channel")?;
-        }
-        for inv in invites {
-            db.fluent()
-                .insert()
-                .into(PNET_INVITES_COLLECTION)
-                .document_id(&inv.token_hash)
-                .object(inv)
-                .execute::<()>()
-                .await
-                .context("insert initial pnet_invite")?;
-        }
-        Ok(())
+            .context("create_network_bundle atomic transaction")?;
+        outcome.map_err(TxReject::into_err)
     }
 
     pub async fn get_network(
@@ -553,6 +713,14 @@ impl NetworkStore {
                             now.checked_add_signed(Duration::days(CLOSED_TOMBSTONE_TTL_DAYS))
                                 .unwrap_or(now),
                         ));
+                        let tracker_opt: Option<WalletMembershipTrackerDoc> = tx_db
+                            .fluent()
+                            .select()
+                            .by_id_in(WALLET_PNET_MEMBERSHIPS_COLLECTION)
+                            .obj()
+                            .one(&actor_w)
+                            .await
+                            .map_err(backoff::Error::Permanent)?;
                         let wallet_parent = tx_db
                             .parent_path(WALLET_PNET_MEMBERSHIPS_COLLECTION, &actor_w)
                             .map_err(backoff::Error::Permanent)?;
@@ -572,6 +740,19 @@ impl NetworkStore {
                             .parent(&wallet_parent)
                             .add_to_transaction(tx)
                             .map_err(backoff::Error::Permanent)?;
+                        if let Some(mut tracker) = tracker_opt {
+                            tracker.owned_net_ids.retain(|id| id != &nid);
+                            tracker.joined_net_ids.retain(|id| id != &nid);
+                            tracker.updated_at = Some(FirestoreTimestamp(now));
+                            tx_db
+                                .fluent()
+                                .update()
+                                .in_col(WALLET_PNET_MEMBERSHIPS_COLLECTION)
+                                .document_id(&actor_w)
+                                .object(&tracker)
+                                .add_to_transaction(tx)
+                                .map_err(backoff::Error::Permanent)?;
+                        }
                         Ok(Ok((net, actor.role)))
                     })
                 },
@@ -722,7 +903,7 @@ impl NetworkStore {
     ) -> Result<NetworkMemberDoc, NetworkError> {
         let Some(ref db) = self.db else {
             let mut m = self.mem.lock().unwrap_or_else(|p| p.into_inner());
-            let Some(net) = m.networks.get(net_id).cloned() else {
+            let Some(mut net) = m.networks.get(net_id).cloned() else {
                 return Err(NetworkError::NotFound);
             };
             if net.closed || is_expired(net.expires_at.as_ref(), now) {
@@ -779,6 +960,15 @@ impl NetworkStore {
                 target.capabilities = caps;
             }
             if let Some(notify) = new_notify_webhook {
+                if notify != target.notify_webhook {
+                    if notify {
+                        net.notify_webhook_count = net.notify_webhook_count.saturating_add(1);
+                    } else {
+                        net.notify_webhook_count = net.notify_webhook_count.saturating_sub(1);
+                    }
+                    net.updated_at = FirestoreTimestamp(now);
+                    m.networks.insert(net_id.to_string(), net);
+                }
                 target.notify_webhook = notify;
             }
             if actor_caip10 == target_caip10 {
@@ -811,7 +1001,7 @@ impl NetworkStore {
                             .one(&nid)
                             .await
                             .map_err(backoff::Error::Permanent)?;
-                        let Some(net) = net_opt else {
+                        let Some(mut net) = net_opt else {
                             return Ok(Err(TxReject::NotFound));
                         };
                         if net.closed || is_expired(net.expires_at.as_ref(), now) {
@@ -895,6 +1085,24 @@ impl NetworkStore {
                             target.capabilities = caps;
                         }
                         if let Some(notify) = new_notify_webhook {
+                            if notify != target.notify_webhook {
+                                if notify {
+                                    net.notify_webhook_count =
+                                        net.notify_webhook_count.saturating_add(1);
+                                } else {
+                                    net.notify_webhook_count =
+                                        net.notify_webhook_count.saturating_sub(1);
+                                }
+                                net.updated_at = FirestoreTimestamp(now);
+                                tx_db
+                                    .fluent()
+                                    .update()
+                                    .in_col(PRIVATE_NETWORKS_COLLECTION)
+                                    .document_id(&nid)
+                                    .object(&net)
+                                    .add_to_transaction(tx)
+                                    .map_err(backoff::Error::Permanent)?;
+                            }
                             target.notify_webhook = notify;
                         }
                         if actor_w == target_w {
@@ -1098,6 +1306,309 @@ impl NetworkStore {
             .map_err(Into::into)
     }
 
+    /// Atomically verify active admin membership, role hierarchy, `!net.closed`,
+    /// and the active invite cap inside a Firestore transaction (or in-memory
+    /// mutex) before persisting a new invite (`PN-2`). Prevents a concurrently
+    /// kicked admin from minting a post-kick invite and prevents race-condition
+    /// invite-cap bypasses.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn create_invite_atomic(
+        &self,
+        net_id: &str,
+        actor_caip10: &str,
+        inv: &InviteDoc,
+        reconcile_hint: Option<(DateTime<Utc>, u64)>,
+        now: DateTime<Utc>,
+    ) -> Result<InviteDoc, NetworkError> {
+        validate_firestore_doc_id(net_id)?;
+        validate_firestore_doc_id(actor_caip10)?;
+        validate_firestore_doc_id(&inv.token_hash)?;
+
+        let Some(ref db) = self.db else {
+            let mut m = self.mem.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(mut net) = m.networks.get(net_id).cloned() else {
+                return Err(NetworkError::NotFound);
+            };
+            if net.closed || is_expired(net.expires_at.as_ref(), now) {
+                return Err(NetworkError::NotFound);
+            }
+            let Some(actor) = m
+                .members
+                .get(&(net_id.to_string(), actor_caip10.to_string()))
+                .cloned()
+            else {
+                return Err(NetworkError::NotFound);
+            };
+            if is_expired(actor.expires_at.as_ref(), now) {
+                return Err(NetworkError::NotFound);
+            }
+            if !actor.role.can_admin() {
+                return Err(NetworkError::ForbiddenRole(
+                    "only owner or admin may create invites".into(),
+                ));
+            }
+            if inv.role == NetworkRole::Owner || inv.role >= actor.role {
+                return Err(NetworkError::ForbiddenRole(
+                    "cannot mint an invite with role equal to or higher than caller's role".into(),
+                ));
+            }
+            let max_active = limits::tier_quotas(net.owner_tier).max_active_invites_per_network;
+            let live_count = m
+                .invites
+                .values()
+                .filter(|i| {
+                    i.net_id == net_id && !i.revoked && i.expires_at.0 > now && i.uses < i.max_uses
+                })
+                .count();
+            if live_count >= max_active {
+                return Err(NetworkError::QuotaExceeded {
+                    code: "max_active_invites_reached",
+                    message: format!("network reached max active invites ({max_active})"),
+                    retry_after_secs: None,
+                });
+            }
+            net.active_invite_count = (live_count as u64).saturating_add(1);
+            net.updated_at = FirestoreTimestamp(now);
+            m.networks.insert(net_id.to_string(), net);
+            m.invites.insert(inv.token_hash.clone(), inv.clone());
+            return Ok(inv.clone());
+        };
+
+        let nid = net_id.to_string();
+        let actor_w = actor_caip10.to_string();
+        let inv_owned = inv.clone();
+        let outcome: Result<InviteDoc, TxReject> = db
+            .run_transaction_with_options::<_, _, firestore::errors::FirestoreError>(
+                move |tx_db, tx| {
+                    let nid = nid.clone();
+                    let actor_w = actor_w.clone();
+                    let inv_owned = inv_owned.clone();
+                    Box::pin(async move {
+                        let net_opt: Option<PrivateNetworkDoc> = tx_db
+                            .fluent()
+                            .select()
+                            .by_id_in(PRIVATE_NETWORKS_COLLECTION)
+                            .obj()
+                            .one(&nid)
+                            .await
+                            .map_err(backoff::Error::Permanent)?;
+                        let Some(mut net) = net_opt else {
+                            return Ok(Err(TxReject::NotFound));
+                        };
+                        if net.closed || is_expired(net.expires_at.as_ref(), now) {
+                            return Ok(Err(TxReject::NotFound));
+                        }
+                        let net_parent = tx_db
+                            .parent_path(PRIVATE_NETWORKS_COLLECTION, &nid)
+                            .map_err(backoff::Error::Permanent)?;
+                        let actor_opt: Option<NetworkMemberDoc> = tx_db
+                            .fluent()
+                            .select()
+                            .by_id_in(PNET_MEMBERS_SUBCOLLECTION)
+                            .parent(&net_parent)
+                            .obj()
+                            .one(&actor_w)
+                            .await
+                            .map_err(backoff::Error::Permanent)?;
+                        let Some(actor) = actor_opt else {
+                            return Ok(Err(TxReject::NotFound));
+                        };
+                        if is_expired(actor.expires_at.as_ref(), now) {
+                            return Ok(Err(TxReject::NotFound));
+                        }
+                        if !actor.role.can_admin() {
+                            return Ok(Err(TxReject::ForbiddenRole(
+                                "only owner or admin may create invites".into(),
+                            )));
+                        }
+                        if inv_owned.role == NetworkRole::Owner || inv_owned.role >= actor.role {
+                            return Ok(Err(TxReject::ForbiddenRole(
+                                "cannot mint an invite with role equal to or higher than caller's role"
+                                    .into(),
+                            )));
+                        }
+                        if let Some((observed_updated_at, reconciled_live)) = reconcile_hint {
+                            if net.updated_at.0 == observed_updated_at {
+                                net.active_invite_count = reconciled_live;
+                            }
+                        }
+                        let max_active =
+                            limits::tier_quotas(net.owner_tier).max_active_invites_per_network
+                                as u64;
+                        if net.active_invite_count >= max_active {
+                            return Ok(Err(TxReject::QuotaExceeded {
+                                code: "max_active_invites_reached",
+                                message: format!(
+                                    "network reached max active invites ({max_active})"
+                                ),
+                            }));
+                        }
+                        net.active_invite_count = net.active_invite_count.saturating_add(1);
+                        net.updated_at = FirestoreTimestamp(now);
+                        tx_db
+                            .fluent()
+                            .update()
+                            .in_col(PRIVATE_NETWORKS_COLLECTION)
+                            .document_id(&nid)
+                            .object(&net)
+                            .add_to_transaction(tx)
+                            .map_err(backoff::Error::Permanent)?;
+                        tx_db
+                            .fluent()
+                            .update()
+                            .in_col(PNET_INVITES_COLLECTION)
+                            .document_id(&inv_owned.token_hash)
+                            .object(&inv_owned)
+                            .add_to_transaction(tx)
+                            .map_err(backoff::Error::Permanent)?;
+                        Ok(Ok(inv_owned))
+                    })
+                },
+                firestore::FirestoreTransactionOptions::new()
+                    .with_max_elapsed_time(Duration::seconds(10)),
+            )
+            .await
+            .context("create pnet invite transaction")?;
+        outcome.map_err(TxReject::into_err)
+    }
+
+    pub async fn revoke_invite_atomic(
+        &self,
+        net_id: &str,
+        actor_caip10: &str,
+        token_hash: &str,
+        now: DateTime<Utc>,
+    ) -> Result<InviteDoc, NetworkError> {
+        validate_firestore_doc_id(net_id)?;
+        validate_firestore_doc_id(actor_caip10)?;
+        validate_firestore_doc_id(token_hash)?;
+        let Some(ref db) = self.db else {
+            let mut m = self.mem.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(mut net) = m.networks.get(net_id).cloned() else {
+                return Err(NetworkError::NotFound);
+            };
+            if net.closed || is_expired(net.expires_at.as_ref(), now) {
+                return Err(NetworkError::NotFound);
+            }
+            let Some(actor) = m
+                .members
+                .get(&(net_id.to_string(), actor_caip10.to_string()))
+                .cloned()
+            else {
+                return Err(NetworkError::NotFound);
+            };
+            if is_expired(actor.expires_at.as_ref(), now) {
+                return Err(NetworkError::NotFound);
+            }
+            if !actor.role.can_admin() {
+                return Err(NetworkError::ForbiddenRole(
+                    "only owner or admin may revoke invites".into(),
+                ));
+            }
+            let Some(mut inv) = m.invites.get(token_hash).cloned() else {
+                return Err(NetworkError::NotFound);
+            };
+            if inv.net_id != net_id {
+                return Err(NetworkError::NotFound);
+            }
+            m.invites.remove(token_hash);
+            net.active_invite_count = net.active_invite_count.saturating_sub(1);
+            net.updated_at = FirestoreTimestamp(now);
+            m.networks.insert(net_id.to_string(), net);
+            inv.revoked = true;
+            return Ok(inv);
+        };
+
+        let nid = net_id.to_string();
+        let actor_w = actor_caip10.to_string();
+        let th = token_hash.to_string();
+        let outcome: Result<InviteDoc, TxReject> = db
+            .run_transaction_with_options::<_, _, firestore::errors::FirestoreError>(
+                move |tx_db, tx| {
+                    let nid = nid.clone();
+                    let actor_w = actor_w.clone();
+                    let th = th.clone();
+                    Box::pin(async move {
+                        let net_opt: Option<PrivateNetworkDoc> = tx_db
+                            .fluent()
+                            .select()
+                            .by_id_in(PRIVATE_NETWORKS_COLLECTION)
+                            .obj()
+                            .one(&nid)
+                            .await
+                            .map_err(backoff::Error::Permanent)?;
+                        let Some(mut net) = net_opt else {
+                            return Ok(Err(TxReject::NotFound));
+                        };
+                        if net.closed || is_expired(net.expires_at.as_ref(), now) {
+                            return Ok(Err(TxReject::NotFound));
+                        }
+                        let net_parent = tx_db
+                            .parent_path(PRIVATE_NETWORKS_COLLECTION, &nid)
+                            .map_err(backoff::Error::Permanent)?;
+                        let actor_opt: Option<NetworkMemberDoc> = tx_db
+                            .fluent()
+                            .select()
+                            .by_id_in(PNET_MEMBERS_SUBCOLLECTION)
+                            .parent(&net_parent)
+                            .obj()
+                            .one(&actor_w)
+                            .await
+                            .map_err(backoff::Error::Permanent)?;
+                        let Some(actor) = actor_opt else {
+                            return Ok(Err(TxReject::NotFound));
+                        };
+                        if is_expired(actor.expires_at.as_ref(), now) {
+                            return Ok(Err(TxReject::NotFound));
+                        }
+                        if !actor.role.can_admin() {
+                            return Ok(Err(TxReject::ForbiddenRole(
+                                "only owner or admin may revoke invites".into(),
+                            )));
+                        }
+                        let inv_opt: Option<InviteDoc> = tx_db
+                            .fluent()
+                            .select()
+                            .by_id_in(PNET_INVITES_COLLECTION)
+                            .obj()
+                            .one(&th)
+                            .await
+                            .map_err(backoff::Error::Permanent)?;
+                        let Some(mut inv) = inv_opt else {
+                            return Ok(Err(TxReject::NotFound));
+                        };
+                        if inv.net_id != nid {
+                            return Ok(Err(TxReject::NotFound));
+                        }
+                        net.active_invite_count = net.active_invite_count.saturating_sub(1);
+                        net.updated_at = FirestoreTimestamp(now);
+                        tx_db
+                            .fluent()
+                            .delete()
+                            .from(PNET_INVITES_COLLECTION)
+                            .document_id(&th)
+                            .add_to_transaction(tx)
+                            .map_err(backoff::Error::Permanent)?;
+                        tx_db
+                            .fluent()
+                            .update()
+                            .in_col(PRIVATE_NETWORKS_COLLECTION)
+                            .document_id(&nid)
+                            .object(&net)
+                            .add_to_transaction(tx)
+                            .map_err(backoff::Error::Permanent)?;
+                        inv.revoked = true;
+                        Ok(Ok(inv))
+                    })
+                },
+                firestore::FirestoreTransactionOptions::new()
+                    .with_max_elapsed_time(Duration::seconds(10)),
+            )
+            .await
+            .context("revoke pnet invite transaction")?;
+        outcome.map_err(TxReject::into_err)
+    }
+
     pub async fn get_invite(&self, token_hash: &str) -> Result<Option<InviteDoc>, NetworkError> {
         validate_firestore_doc_id(token_hash)?;
         let Some(ref db) = self.db else {
@@ -1288,6 +1799,7 @@ impl NetworkStore {
             };
             if inv.uses >= inv.max_uses {
                 m.invites.remove(token_hash);
+                net.active_invite_count = net.active_invite_count.saturating_sub(1);
             } else {
                 m.invites.insert(token_hash.to_string(), inv);
             }
@@ -1406,7 +1918,16 @@ impl NetworkStore {
                         let wallet_parent = tx_db
                             .parent_path(WALLET_PNET_MEMBERSHIPS_COLLECTION, &caller)
                             .map_err(backoff::Error::Permanent)?;
+                        let tracker_opt: Option<WalletMembershipTrackerDoc> = tx_db
+                            .fluent()
+                            .select()
+                            .by_id_in(WALLET_PNET_MEMBERSHIPS_COLLECTION)
+                            .obj()
+                            .one(&caller)
+                            .await
+                            .map_err(backoff::Error::Permanent)?;
                         if inv.uses >= inv.max_uses {
+                            net.active_invite_count = net.active_invite_count.saturating_sub(1);
                             tx_db
                                 .fluent()
                                 .delete()
@@ -1421,6 +1942,20 @@ impl NetworkStore {
                                 .in_col(PNET_INVITES_COLLECTION)
                                 .document_id(&th)
                                 .object(&inv)
+                                .add_to_transaction(tx)
+                                .map_err(backoff::Error::Permanent)?;
+                        }
+                        if let Some(mut tracker) = tracker_opt {
+                            if !tracker.joined_net_ids.contains(&net.net_id) {
+                                tracker.joined_net_ids.push(net.net_id.clone());
+                            }
+                            tracker.updated_at = Some(FirestoreTimestamp(now));
+                            tx_db
+                                .fluent()
+                                .update()
+                                .in_col(WALLET_PNET_MEMBERSHIPS_COLLECTION)
+                                .document_id(&caller)
+                                .object(&tracker)
                                 .add_to_transaction(tx)
                                 .map_err(backoff::Error::Permanent)?;
                         }
@@ -1513,6 +2048,9 @@ impl NetworkStore {
                 .remove(&(target_caip10.to_string(), net_id.to_string()));
             net.member_count = net.member_count.saturating_sub(1);
             net.membership_rev = net.membership_rev.saturating_add(1);
+            if target.notify_webhook {
+                net.notify_webhook_count = net.notify_webhook_count.saturating_sub(1);
+            }
             net.updated_at = FirestoreTimestamp(now);
             if net.privacy_mode == PrivacyMode::E2eeV1 {
                 net.min_write_epoch = net.key_epoch.saturating_add(1).max(net.min_write_epoch);
@@ -1597,8 +2135,19 @@ impl NetworkStore {
                         let wallet_parent = tx_db
                             .parent_path(WALLET_PNET_MEMBERSHIPS_COLLECTION, &target_w)
                             .map_err(backoff::Error::Permanent)?;
+                        let tracker_opt: Option<WalletMembershipTrackerDoc> = tx_db
+                            .fluent()
+                            .select()
+                            .by_id_in(WALLET_PNET_MEMBERSHIPS_COLLECTION)
+                            .obj()
+                            .one(&target_w)
+                            .await
+                            .map_err(backoff::Error::Permanent)?;
                         net.member_count = net.member_count.saturating_sub(1);
                         net.membership_rev = net.membership_rev.saturating_add(1);
+                        if target.notify_webhook {
+                            net.notify_webhook_count = net.notify_webhook_count.saturating_sub(1);
+                        }
                         net.updated_at = FirestoreTimestamp(now);
                         if net.privacy_mode == PrivacyMode::E2eeV1 {
                             net.min_write_epoch =
@@ -1621,6 +2170,19 @@ impl NetworkStore {
                             .parent(&wallet_parent)
                             .add_to_transaction(tx)
                             .map_err(backoff::Error::Permanent)?;
+                        if let Some(mut tracker) = tracker_opt {
+                            tracker.owned_net_ids.retain(|id| id != &nid);
+                            tracker.joined_net_ids.retain(|id| id != &nid);
+                            tracker.updated_at = Some(FirestoreTimestamp(now));
+                            tx_db
+                                .fluent()
+                                .update()
+                                .in_col(WALLET_PNET_MEMBERSHIPS_COLLECTION)
+                                .document_id(&target_w)
+                                .object(&tracker)
+                                .add_to_transaction(tx)
+                                .map_err(backoff::Error::Permanent)?;
+                        }
                         tx_db
                             .fluent()
                             .update()

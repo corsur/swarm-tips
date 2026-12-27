@@ -78,7 +78,7 @@ jobs:
           cargo clippy --locked -p aeneas-cert --all-targets -- -D warnings
           cargo run --locked -p xtask -- check-constants
           cargo run --locked -p xtask -- bump-client --check
-          cargo run --locked -p xtask -- sync-bounty-scope --check
+          cargo run --locked -p xtask -- sync-bounty-scope --check --fail-on-stale
       - name: Verify @swarm-tips/client generated artifacts are in sync
         run: |
           pnpm install --frozen-lockfile --ignore-scripts

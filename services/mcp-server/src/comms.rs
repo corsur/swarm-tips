@@ -182,6 +182,9 @@ pub enum CommsError {
 impl CommsError {
     pub fn reason(&self) -> &'static str {
         match self {
+            Self::BadRequest(msg) if msg.starts_with("conflicting_auth_headers:") => {
+                "conflicting_auth_headers"
+            }
             Self::BadRequest(_) => "bad_request",
             Self::Unauthorized(_) => "unauthorized",
             Self::Forbidden(msg) if msg.starts_with("reserved_cohort_prefix:") => {

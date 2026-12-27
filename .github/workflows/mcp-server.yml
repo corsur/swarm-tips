@@ -61,6 +61,11 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: "mcp-sandbox"
       - name: Verify zero wasmtime in mcp-server normal deps
         run: |
           if cargo tree --locked -p mcp-server --edges normal | grep -q 'wasmtime'; then
@@ -78,10 +83,33 @@ jobs:
           cargo test --locked -p mcp-external-egress
           cargo clippy --locked -p safe-http-fetch -p mcp-external-egress --all-targets -- -D warnings
 
+  test-and-lint:
+    name: Format, Clippy & Unit Tests (Native Rust Cache)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          shared-key: "mcp-server-test"
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run clippy on mcp-server & shillbot-chain
+        run: cargo clippy --locked --no-deps -p mcp-server -p shillbot-chain --all-targets -- -D warnings
+      - name: Run unit test suites
+        run: cargo test --locked -p mcp-server -p shillbot-chain
+
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 35
-    needs: [sandbox-and-isolation]
+    timeout-minutes: 25
+    needs: [sandbox-and-isolation, test-and-lint]
     permissions:
       contents: read
       id-token: write
@@ -106,7 +134,7 @@ jobs:
 
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
 
-      - name: Build and test
+      - name: Build container image (cargo-chef cached)
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           file: services/mcp-server/Dockerfile
@@ -115,7 +143,7 @@ jobs:
             us-central1-docker.pkg.dev/coordination-game-prod/backend/mcp-server:${{ github.sha }}
             us-central1-docker.pkg.dev/coordination-game-prod/backend/mcp-server:latest
           cache-from: type=gha,scope=mcp-server
-          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,scope=mcp-server,mode=min' || '' }}
+          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,scope=mcp-server,mode=max' || '' }}
           provenance: false
           sbom: false
 

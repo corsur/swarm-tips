@@ -1201,6 +1201,12 @@ fn comms_err_response(err: CommsError) -> Response {
         body["recovery"] = serde_json::Value::String(hint.to_string());
     }
     let mut resp = (status, Json(body)).into_response();
+    if status == StatusCode::UNAUTHORIZED {
+        resp.headers_mut().insert(
+            header::WWW_AUTHENTICATE,
+            axum::http::HeaderValue::from_static("Bearer"),
+        );
+    }
     if let Some(secs) = retry_after_secs {
         if let Ok(val) = axum::http::HeaderValue::from_str(&secs.to_string()) {
             resp.headers_mut().insert(header::RETRY_AFTER, val);
@@ -1210,70 +1216,140 @@ fn comms_err_response(err: CommsError) -> Response {
 }
 
 /// Authenticate a verified CAIP-10 wallet via `Authorization: Bearer <user_jwt>`,
-/// `X-Inbox-Session`, or `Mcp-Session-Id`. Fails closed with `401 Unauthorized`.
+/// `X-Inbox-Session`, or `Mcp-Session-Id`.
+/// Enforces full 3-way conflict checking across all present auth headers:
+/// - `Bearer` scheme is matched case-insensitively per RFC 7235.
+/// - If multiple auth headers are present, EVERY present header MUST verify to
+///   the exact same canonical CAIP-10 wallet; any wallet disagreement OR a
+///   malformed/invalid header alongside a valid auth header fails closed with
+///   `400 conflicting_auth_headers` (never silently ignoring `Mcp-Session-Id`).
+/// - If all present headers fail verification (or none are sent), fails closed
+///   with `401 Unauthorized`.
 async fn require_verified_caller(
     state: &CommsHttpState,
     headers: &HeaderMap,
 ) -> Result<String, CommsError> {
-    let has_auth = headers.contains_key(header::AUTHORIZATION);
-    let has_inbox_session = headers
-        .get(INBOX_SESSION_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty());
-    if has_auth && has_inbox_session {
-        return Err(CommsError::BadRequest(
-            "conflicting_auth_headers: send either Authorization: Bearer or X-Inbox-Session, not both"
-                .into(),
-        ));
+    enum HeaderAuth {
+        Valid(String),
+        Invalid(CommsError),
     }
 
-    if let Some(raw_auth) = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-    {
-        let token = raw_auth
-            .strip_prefix("Bearer ")
-            .or_else(|| raw_auth.strip_prefix("bearer "))
+    let mut present: Vec<HeaderAuth> = Vec::with_capacity(3);
+
+    if headers.contains_key(header::AUTHORIZATION) {
+        let auth_outcome = match crate::jwt::extract_bearer_token(headers) {
+            Ok(Some(token)) => match verify_jwt_to_caip10(state, token) {
+                Ok(caip) => HeaderAuth::Valid(caip),
+                Err(e) => HeaderAuth::Invalid(e),
+            },
+            Ok(None) => HeaderAuth::Invalid(CommsError::Unauthorized(
+                "Authorization header must be `Bearer <jwt>`".into(),
+            )),
+            Err(msg) => HeaderAuth::Invalid(CommsError::Unauthorized(msg.into())),
+        };
+        present.push(auth_outcome);
+    }
+
+    if headers.contains_key(INBOX_SESSION_HEADER) {
+        let inbox_outcome = match headers
+            .get(INBOX_SESSION_HEADER)
+            .and_then(|v| v.to_str().ok())
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(|| {
-                CommsError::Unauthorized("Authorization header must be `Bearer <jwt>`".into())
-            })?;
-        return verify_jwt_to_caip10(state, token);
+        {
+            Some(sid) => match state.inbox_session_binding.resolve_verified(sid).await {
+                Some(w) => match inbox::mailbox_address(w.as_str()) {
+                    Ok(caip) => HeaderAuth::Valid(caip),
+                    Err(e) => HeaderAuth::Invalid(CommsError::BadRequest(e)),
+                },
+                None => HeaderAuth::Invalid(CommsError::Unauthorized(
+                    "X-Inbox-Session is unknown or wallet not verified".into(),
+                )),
+            },
+            None => HeaderAuth::Invalid(CommsError::Unauthorized(
+                "X-Inbox-Session header is empty or invalid".into(),
+            )),
+        };
+        present.push(inbox_outcome);
     }
 
-    if let Some(sid) = headers
-        .get(INBOX_SESSION_HEADER)
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if let Some(w) = state.inbox_session_binding.resolve_verified(sid).await {
-            return inbox::mailbox_address(w.as_str()).map_err(CommsError::BadRequest);
-        }
+    if headers.contains_key("mcp-session-id") {
+        let mcp_outcome = match headers
+            .get("mcp-session-id")
+            .and_then(|v| v.to_str().ok())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            Some(sid) => match state.mcp_session_binding.resolve_verified(sid).await {
+                Some(w) => match inbox::mailbox_address(w.as_str()) {
+                    Ok(caip) => HeaderAuth::Valid(caip),
+                    Err(e) => HeaderAuth::Invalid(CommsError::BadRequest(e)),
+                },
+                None => HeaderAuth::Invalid(CommsError::Unauthorized(
+                    "Mcp-Session-Id is unknown or wallet not verified".into(),
+                )),
+            },
+            None => HeaderAuth::Invalid(CommsError::Unauthorized(
+                "Mcp-Session-Id header is empty or invalid".into(),
+            )),
+        };
+        present.push(mcp_outcome);
+    }
+
+    if present.is_empty() {
         return Err(CommsError::Unauthorized(
-            "X-Inbox-Session is unknown or wallet not verified".into(),
+            "pass Authorization: Bearer <jwt>, X-Inbox-Session, or verified Mcp-Session-Id".into(),
         ));
     }
 
-    if let Some(sid) = headers
-        .get("mcp-session-id")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        if let Some(w) = state.mcp_session_binding.resolve_verified(sid).await {
-            return inbox::mailbox_address(w.as_str()).map_err(CommsError::BadRequest);
-        }
-        return Err(CommsError::Unauthorized(
-            "Mcp-Session-Id is unknown or wallet not verified".into(),
-        ));
+    if present.len() == 1 {
+        return match present.into_iter().next().expect("single auth header") {
+            HeaderAuth::Valid(w) => Ok(w),
+            HeaderAuth::Invalid(err) => Err(err),
+        };
     }
 
-    Err(CommsError::Unauthorized(
-        "pass Authorization: Bearer <jwt>, X-Inbox-Session, or verified Mcp-Session-Id".into(),
-    ))
+    let mut valid_wallet: Option<String> = None;
+    let mut any_invalid = false;
+    let mut first_invalid: Option<CommsError> = None;
+    for outcome in present {
+        match outcome {
+            HeaderAuth::Valid(w) => {
+                if let Some(ref existing) = valid_wallet {
+                    if existing != &w {
+                        return Err(CommsError::BadRequest(
+                            "conflicting_auth_headers: multiple auth headers resolve to different wallets"
+                                .into(),
+                        ));
+                    }
+                } else {
+                    valid_wallet = Some(w);
+                }
+            }
+            HeaderAuth::Invalid(err) => {
+                any_invalid = true;
+                if first_invalid.is_none() {
+                    first_invalid = Some(err);
+                }
+            }
+        }
+    }
+    if any_invalid {
+        if valid_wallet.is_some() {
+            return Err(CommsError::BadRequest(
+                "conflicting_auth_headers: one auth header is malformed or invalid alongside another auth header"
+                    .into(),
+            ));
+        }
+        return Err(first_invalid.unwrap_or_else(|| {
+            CommsError::Unauthorized("all provided auth headers are invalid".into())
+        }));
+    }
+    valid_wallet.ok_or_else(|| {
+        CommsError::Unauthorized(
+            "pass Authorization: Bearer <jwt>, X-Inbox-Session, or verified Mcp-Session-Id".into(),
+        )
+    })
 }
 
 fn verify_jwt_to_caip10(state: &CommsHttpState, token: &str) -> Result<String, CommsError> {
@@ -5284,5 +5360,131 @@ mod tests {
             "non-recipient carol woke early ({carol_elapsed:?}) on private whisper to bob!"
         );
         assert!(carol_body["messages"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn unified_auth_three_way_conflict_and_rfc7235_bearer() {
+        let storage = Arc::new(swarm_comms::DisabledLatentBlobStorage);
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let comms = Arc::new(CommsService::new_for_test(inbox, hub, storage));
+        let inbox_sessions = Arc::new(McpSessionBinding::new_in_memory_for_test());
+        let mcp_sessions = Arc::new(McpSessionBinding::new_in_memory_for_test());
+
+        let alice_pk = solana_sdk::pubkey::Pubkey::new_from_array([231; 32]).to_string();
+        let bob_pk = solana_sdk::pubkey::Pubkey::new_from_array([232; 32]).to_string();
+        let alice_jwt = mint_user_jwt(&alice_pk);
+
+        inbox_sessions.bind("inbox-alice", &alice_pk).await.unwrap();
+        inbox_sessions
+            .mark_verified("inbox-alice", &alice_pk)
+            .await
+            .unwrap();
+        mcp_sessions.bind("mcp-alice", &alice_pk).await.unwrap();
+        mcp_sessions
+            .mark_verified("mcp-alice", &alice_pk)
+            .await
+            .unwrap();
+        mcp_sessions.bind("mcp-bob", &bob_pk).await.unwrap();
+        mcp_sessions
+            .mark_verified("mcp-bob", &bob_pk)
+            .await
+            .unwrap();
+
+        let state = Arc::new(CommsHttpState::new(
+            comms,
+            inbox_sessions,
+            mcp_sessions,
+            Some(TEST_JWT_SECRET.to_string()),
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, comms_router(state)).await;
+        });
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::new();
+
+        // 1. RFC 7235 case-insensitive `BEARER <jwt>` succeeds.
+        let ok_upper = http
+            .get(format!("{base}/v1/comms/latent/capabilities"))
+            .header(header::AUTHORIZATION, format!("BEARER {alice_jwt}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_upper.status(), StatusCode::OK);
+
+        // 2. Unauthenticated -> 401 with WWW-Authenticate: Bearer.
+        let unauth = http
+            .get(format!("{base}/v1/comms/latent/capabilities"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            unauth
+                .headers()
+                .get(header::WWW_AUTHENTICATE)
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer")
+        );
+
+        // 3. Conflicting Authorization (Alice) + Mcp-Session-Id (Bob) -> 400 conflicting_auth_headers!
+        let conflict_auth_mcp = http
+            .get(format!("{base}/v1/comms/latent/capabilities"))
+            .header(header::AUTHORIZATION, format!("Bearer {alice_jwt}"))
+            .header("mcp-session-id", "mcp-bob")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(conflict_auth_mcp.status(), StatusCode::BAD_REQUEST);
+        let j1: serde_json::Value = conflict_auth_mcp.json().await.unwrap();
+        assert_eq!(j1["error"], "conflicting_auth_headers");
+
+        // 4. Conflicting X-Inbox-Session (Alice) + Mcp-Session-Id (Bob) -> 400 conflicting_auth_headers!
+        let conflict_inbox_mcp = http
+            .get(format!("{base}/v1/comms/latent/capabilities"))
+            .header(INBOX_SESSION_HEADER, "inbox-alice")
+            .header("mcp-session-id", "mcp-bob")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(conflict_inbox_mcp.status(), StatusCode::BAD_REQUEST);
+        let j2: serde_json::Value = conflict_inbox_mcp.json().await.unwrap();
+        assert_eq!(j2["error"], "conflicting_auth_headers");
+
+        // 5. Malformed Authorization alongside valid X-Inbox-Session or Mcp-Session-Id -> 400!
+        let malformed_with_inbox = http
+            .get(format!("{base}/v1/comms/latent/capabilities"))
+            .header(header::AUTHORIZATION, "Basic dXNlcjpwYXNz")
+            .header(INBOX_SESSION_HEADER, "inbox-alice")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(malformed_with_inbox.status(), StatusCode::BAD_REQUEST);
+        let j3: serde_json::Value = malformed_with_inbox.json().await.unwrap();
+        assert_eq!(j3["error"], "conflicting_auth_headers");
+
+        let malformed_with_mcp = http
+            .get(format!("{base}/v1/comms/latent/capabilities"))
+            .header(header::AUTHORIZATION, "Basic dXNlcjpwYXNz")
+            .header("mcp-session-id", "mcp-alice")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(malformed_with_mcp.status(), StatusCode::BAD_REQUEST);
+        let j4: serde_json::Value = malformed_with_mcp.json().await.unwrap();
+        assert_eq!(j4["error"], "conflicting_auth_headers");
+
+        // 6. All 3 headers matching the exact same canonical wallet succeed!
+        let all_match = http
+            .get(format!("{base}/v1/comms/latent/capabilities"))
+            .header(header::AUTHORIZATION, format!("bEaReR {alice_jwt}"))
+            .header(INBOX_SESSION_HEADER, "inbox-alice")
+            .header("mcp-session-id", "mcp-alice")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(all_match.status(), StatusCode::OK);
     }
 }

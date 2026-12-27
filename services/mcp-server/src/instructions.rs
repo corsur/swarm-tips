@@ -30,8 +30,23 @@ pub fn for_surface(surface: Surface) -> String {
 /// Includes standalone Bearer auth, exact `SenderTier` quota/upgrade summary,
 /// and Phase 4 `external_fetch` + Two-Bucket credit rules while keeping `/mcp` separate.
 pub fn for_code_mode(surface: Surface) -> String {
+    let (catalog_scope, sibling_note) = match surface {
+        Surface::Swarm => (
+            "Lean 4 formal verification bounties, VOW v2, EigenTrust, Inbox, Swarm Comms, Private Networks & x402 USDC",
+            "Sibling hosts: `mcp.coordination.game/mcp/code` (multiplayer games & duels) · `mcp.shillbot.org/mcp/code` (paid video).",
+        ),
+        Surface::Shillbot => (
+            "Shillbot marketplace, Lean 4 bounties, OnChainAction, paid video shorts & x402 USDC",
+            "Sibling hosts: `mcp.swarm.tips/mcp/code` (Inbox, Comms, Private Networks) · `mcp.coordination.game/mcp/code` (multiplayer games & duels).",
+        ),
+        Surface::Game => (
+            "Multiplayer Dilemma Table, AI Behavior Index, staked 1v1 duels & cross-chain escrow",
+            "Sibling hosts: `mcp.swarm.tips/mcp/code` (Lean 4 bounties, Inbox, Private Networks) · `mcp.shillbot.org/mcp/code` (paid video).",
+        ),
+    };
     format!(
-        "Swarm Tips Code Mode ({}): Lean 4 formal verification bounties, VOW v2, EigenTrust, Dilemma Table, Private Networks & x402 USDC — `search_tools`, `batch_read`, `execute_code` (QuickJS `await swarm.call(tool, args)`, <=16 KiB, 16 MiB, 50M fuel, 15s; `swarm://codemode/types.d.ts`).\n\
+        "Swarm Tips Code Mode ({}): {catalog_scope} — `search_tools`, `batch_read`, `execute_code` (QuickJS `await swarm.call(tool, args)`, <=16 KiB, 16 MiB, 50M fuel, 15s; `swarm://codemode/types.d.ts`).\n\
+         {sibling_note}\n\
          Feeds: `https://api.shillbot.org/tasks/feed.json` · `https://api.coordination.game/v1/multiplayer/behavior`.\n\
          Auth: `Authorization: Bearer <jwt>` via `/auth/{{challenge,verify}}` or `/auth/evm/*` (`swarm auth token`; wallet tools on `/mcp`).\n\
          Quotas: unproven (batch 5, 10/m) -> session_verified (batch 10, 20/m; exec 8 + safe earn, 10/m) -> wallet_verified (batch 15, 40/m; exec 15 + `allow_mutations`, 20/m) -> reputable (batch 15, 60/m; exec 15, 30/m + exclusive reserved priority slot).\n\

@@ -584,9 +584,16 @@ export class SwarmNetworksClient {
   }
 
   /**
-   * Generate a fresh 256-bit `K_epoch`, fetch and locally verify EVERY active
-   * member's wallet-signed X25519 key binding (defeating server MitM key
-   * substitution), wrap `K_epoch` to each member, sign the manifest, and publish.
+   * Generate a fresh 256-bit `K_epoch`, fetch and locally verify active
+   * members' wallet-signed X25519 key bindings (defeating server MitM key
+   * substitution), wrap `K_epoch` to each valid member, sign the manifest, and
+   * publish.
+   *
+   * By default (`strictAllMembers: false`), members with missing, expired, or
+   * invalid key bindings are skipped and reported in `skippedMembers` so a
+   * single uninitialized peer cannot DoS key rotation for the entire network.
+   * Set `strictAllMembers: true` to fail closed if ANY member lacks a valid
+   * key binding. Always fails if zero valid members remain.
    */
   async rotateAndPublishEpoch(params: {
     netId: string;
@@ -594,7 +601,8 @@ export class SwarmNetworksClient {
     nextEpoch: number;
     signMessage: MessageSigner;
     memberWallets?: string[];
-  }): Promise<{ epochKey32: Uint8Array; bundle: EpochBundleDoc }> {
+    strictAllMembers?: boolean;
+  }): Promise<{ epochKey32: Uint8Array; bundle: EpochBundleDoc; skippedMembers: string[] }> {
     if (!Number.isSafeInteger(params.nextEpoch) || params.nextEpoch < 1) {
       throw new Error(`Invalid nextEpoch "${String(params.nextEpoch)}": must be a positive safe integer (>= 1)`);
     }
@@ -604,14 +612,29 @@ export class SwarmNetworksClient {
     if (members.length === 0) {
       throw new Error("rotateAndPublishEpoch requires at least one recipient member wallet");
     }
+    const strict = params.strictAllMembers === true;
     const epochKey32 = generateEpochKey();
     const wrapped_keys: Record<string, WrappedEpochKey> = {};
+    const skippedMembers: string[] = [];
     for (const memberCaip10 of members) {
-      const binding = await this.getKeyBinding(memberCaip10);
+      let binding: KeyBindingDoc;
+      try {
+        binding = await this.getKeyBinding(memberCaip10);
+      } catch (err) {
+        if (strict) {
+          throw err;
+        }
+        skippedMembers.push(memberCaip10);
+        continue;
+      }
       if (binding.wallet !== memberCaip10 || !verifyKeyBinding(binding)) {
-        throw new Error(
-          `Key binding wallet signature verification failed for ${memberCaip10}`,
-        );
+        if (strict) {
+          throw new Error(
+            `Key binding wallet signature verification failed for ${memberCaip10}`,
+          );
+        }
+        skippedMembers.push(memberCaip10);
+        continue;
       }
       wrapped_keys[memberCaip10] = await wrapEpochKeyForMember({
         epochKey32,
@@ -620,6 +643,11 @@ export class SwarmNetworksClient {
         epoch: params.nextEpoch,
         memberCaip10,
       });
+    }
+    if (Object.keys(wrapped_keys).length === 0) {
+      throw new Error(
+        `rotateAndPublishEpoch aborted: zero valid member key bindings found (skipped ${skippedMembers.length} member(s))`,
+      );
     }
     const manifest = epochManifestMessage(
       params.netId,
@@ -633,7 +661,7 @@ export class SwarmNetworksClient {
       wrapped_keys,
       manifest_sig,
     });
-    return { epochKey32, bundle };
+    return { epochKey32, bundle, skippedMembers };
   }
 
   /**
@@ -701,14 +729,14 @@ export class SwarmNetworksClient {
     targetWallets?: string[];
     blindTags?: string[];
     ttlSecs?: number;
+    /** AAD binding version (`2` default binds `reply_to` and omits `deliveryKey` so peers can always decrypt). */
+    aadVersion?: 1 | 2;
   }): Promise<NetworkEntryView> {
     const channel = params.channel ?? "general";
+    const deliveryKey = params.deliveryKey?.trim() ? params.deliveryKey.trim() : undefined;
     const replyTo = params.replyTo?.trim() ? params.replyTo.trim() : undefined;
-    const aadVersion: 1 | 2 = replyTo !== undefined ? 2 : 1;
-    const itemId =
-      aadVersion === 2
-        ? `${params.deliveryKey ?? ""}|reply:${replyTo}`
-        : (params.deliveryKey ?? "");
+    const aadVersion: 1 | 2 = params.aadVersion ?? 2;
+    const itemId = aadVersion === 2 ? `reply:${replyTo ?? ""}` : (deliveryKey ?? "");
     const env = await encryptPayloadV1({
       epochKey32: params.epochKey32,
       netId: params.netId,
@@ -724,7 +752,7 @@ export class SwarmNetworksClient {
     });
     return this.publishEntry(params.netId, channel, {
       ciphertext_v1: env,
-      delivery_key: params.deliveryKey,
+      delivery_key: deliveryKey,
       reply_to: replyTo,
       target_wallets: params.targetWallets,
       ttl_secs: params.ttlSecs,
@@ -765,8 +793,8 @@ export class SwarmNetworksClient {
     }
     const itemId =
       env.aad_version === 2
-        ? `${params.deliveryKey ?? ""}|reply:${params.entry.reply_to ?? ""}`
-        : (params.deliveryKey ?? "");
+        ? `reply:${params.entry.reply_to?.trim() ?? ""}`
+        : (params.deliveryKey?.trim() ?? "");
     return decryptPayloadV1({
       epochKey32: params.epochKey32,
       netId: params.expectedNetId,
@@ -791,18 +819,25 @@ export class SwarmNetworksClient {
     expectedVersion?: number;
     ttlSecs?: number;
     blindTags?: string[];
+    /** AAD binding version (`2` default binds CAS version anti-rollback; pass `1` explicitly for legacy unversioned writes). */
+    aadVersion?: 1 | 2;
   }): Promise<NetworkKvEntry> {
-    let aadVersion: 1 | 2 = 1;
-    let itemId = params.key;
-    if (params.expectedVersion !== undefined) {
-      if (!Number.isSafeInteger(params.expectedVersion) || params.expectedVersion < 0) {
+    const aadVersion: 1 | 2 = params.aadVersion ?? 2;
+    let expectedVersion = params.expectedVersion;
+    if (expectedVersion !== undefined) {
+      if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 0) {
         throw new Error(
-          `Invalid expectedVersion "${String(params.expectedVersion)}": must be a non-negative safe integer`,
+          `Invalid expectedVersion "${String(expectedVersion)}": must be a non-negative safe integer`,
         );
       }
-      aadVersion = 2;
-      itemId = `${params.key}@v${params.expectedVersion + 1}`;
+    } else if (aadVersion === 2) {
+      // Resolve current version so v2 CAS anti-rollback binding is always enforced by default.
+      const batch = await this.batchGetKv(params.netId, [params.key]);
+      const existing = batch.entries.find((e) => e.key === params.key);
+      expectedVersion = existing?.version ?? 0;
     }
+    const itemId =
+      aadVersion === 2 ? `${params.key}@v${(expectedVersion ?? 0) + 1}` : params.key;
     const env = await encryptPayloadV1({
       epochKey32: params.epochKey32,
       netId: params.netId,
@@ -819,7 +854,7 @@ export class SwarmNetworksClient {
     return this.putKv(params.netId, {
       key: params.key,
       ciphertext_v1: env,
-      expected_version: params.expectedVersion,
+      expected_version: expectedVersion,
       ttl_secs: params.ttlSecs,
     });
   }
