@@ -1230,7 +1230,8 @@ pub fn mailbox_and_aliases_empty(
 }
 
 /// Sender verification tiers (decision.md §3.2.3 / plan D3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum SenderTier {
     /// Session never proved wallet ownership — inbox tools reject entirely.
     Unproven,
@@ -3110,6 +3111,14 @@ impl Inbox {
                 None
             }
         }
+    }
+
+    /// Read-only EigenTrust score lookup used for Private Agent Network admission gates.
+    pub(crate) async fn lookup_eigentrust_score(&self, caip10: &str) -> f64 {
+        self.lookup_agent_reputation(caip10)
+            .await
+            .map(|r| r.eigentrust_score)
+            .unwrap_or(0.0)
     }
 
     /// True when `caip10` holds an on-chain ownership/activity proof: either a

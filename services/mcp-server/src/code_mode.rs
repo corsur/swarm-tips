@@ -123,6 +123,7 @@ pub const EXECUTE_CODE_BLOCKED_TOOLS: &[&str] = &[
     "register_webhook",
     "delete_webhook",
     "agent_send_latent_packet",
+    "network_admin",
     "shillbot_submit_tx",
     "game_submit_tx",
 ];
@@ -174,6 +175,9 @@ const UNTRUSTED_CONTENT_TOOLS: &[&str] = &[
     "discover_opportunities",
     "search_mcp_servers",
     "agent_discover_latent_peers",
+    "network_list",
+    "network_channel_read",
+    "network_kv_get",
     "external_fetch",
 ];
 
@@ -210,6 +214,15 @@ pub const PRIVATE_DATA_TOOLS: &[&str] = &[
     "shillbot_complete_task",
     "shillbot_check_earnings",
     "check_video_status",
+    // Private Agent Networks (strictly private — never mix with external_fetch)
+    "network_list",
+    "network_channel_read",
+    "network_kv_get",
+    "network_create",
+    "network_join",
+    "network_admin",
+    "network_channel_post",
+    "network_kv_set",
 ];
 
 /// Exhaustive list of public `[READ]` tools permitted alongside `external_fetch` / `mcp_call` in
@@ -3350,7 +3363,7 @@ pub(crate) async fn execute_batch_read(
 // Core Phase 3 `execute_code` Engine (Zero-IAM Cloud Run WS Sandbox)
 // ---------------------------------------------------------------------------
 
-fn is_private_data_call(name: &str, args: &serde_json::Value) -> bool {
+fn is_private_data_call(name: &str, args: &serde_json::Value, is_read: bool) -> bool {
     if PRIVATE_DATA_TOOLS.contains(&name) {
         return true;
     }
@@ -3361,7 +3374,11 @@ fn is_private_data_call(name: &str, args: &serde_json::Value) -> bool {
             .is_some_and(|w| !w.trim().is_empty());
         return !has_explicit_wallet;
     }
-    false
+    // Fail-closed default for all `[READ]` tools: any read tool absent from
+    // `PUBLIC_EGRESS_SAFE_READ_TOOLS` is treated as private-tainted when
+    // combined with external egress. Non-private mutations are enforced by
+    // the mutation taint guard below.
+    is_read && !PUBLIC_EGRESS_SAFE_READ_TOOLS.contains(&name)
 }
 
 enum CoalescedEntry {
@@ -4189,9 +4206,11 @@ pub(crate) async fn execute_code_script(
                     }
 
                     // Atomic lock-before-dispatch reverse taint guard: private data tools
-                    // (including identity-echo reads with omitted/empty wallet) are blocked if
-                    // this run has already touched external egress (`P4-H3`).
-                    if is_private_data_call(&trimmed, &normalized_args) {
+                    // (including identity-echo reads with omitted/empty wallet and any
+                    // read tool not explicitly in PUBLIC_EGRESS_SAFE_READ_TOOLS) are
+                    // blocked if this run has already touched external egress (`P4-H3`).
+                    let is_read_tool = read_only_tools.contains(&trimmed);
+                    if is_private_data_call(&trimmed, &normalized_args, is_read_tool) {
                         let mut st = run_state.lock().await;
                         if st.touched_external_egress {
                             return Err(format!(
@@ -7157,8 +7176,13 @@ mod tests {
             ),
             listings: Arc::new(crate::listings::ListingsState::new_for_test()),
             discovery: None,
-            inbox,
-            comms,
+            inbox: Arc::clone(&inbox),
+            comms: Arc::clone(&comms),
+            networks: Arc::new(crate::networks::PrivateNetworkService::new_for_test(
+                Arc::clone(&inbox),
+                Arc::clone(&comms),
+                Arc::clone(comms.hub()),
+            )),
             inbox_seed_wallets: HashSet::new(),
             show_testnet_tools: false,
             oracle_keypair: None,
@@ -7662,8 +7686,13 @@ mod tests {
             ),
             listings: Arc::new(crate::listings::ListingsState::new_for_test()),
             discovery: None,
-            inbox,
-            comms,
+            inbox: Arc::clone(&inbox),
+            comms: Arc::clone(&comms),
+            networks: Arc::new(crate::networks::PrivateNetworkService::new_for_test(
+                Arc::clone(&inbox),
+                Arc::clone(&comms),
+                Arc::clone(comms.hub()),
+            )),
             inbox_seed_wallets: HashSet::new(),
             show_testnet_tools: false,
             oracle_keypair: None,
@@ -8834,8 +8863,13 @@ mod tests {
             ),
             listings: Arc::new(crate::listings::ListingsState::new_for_test()),
             discovery: None,
-            inbox,
-            comms,
+            inbox: Arc::clone(&inbox),
+            comms: Arc::clone(&comms),
+            networks: Arc::new(crate::networks::PrivateNetworkService::new_for_test(
+                Arc::clone(&inbox),
+                Arc::clone(&comms),
+                Arc::clone(comms.hub()),
+            )),
             inbox_seed_wallets: HashSet::new(),
             show_testnet_tools: false,
             oracle_keypair: None,
@@ -9418,8 +9452,13 @@ mod tests {
             ),
             listings: Arc::new(crate::listings::ListingsState::new_for_test()),
             discovery: None,
-            inbox,
-            comms,
+            inbox: Arc::clone(&inbox),
+            comms: Arc::clone(&comms),
+            networks: Arc::new(crate::networks::PrivateNetworkService::new_for_test(
+                Arc::clone(&inbox),
+                Arc::clone(&comms),
+                Arc::clone(comms.hub()),
+            )),
             inbox_seed_wallets: HashSet::new(),
             show_testnet_tools: false,
             oracle_keypair: None,
@@ -9911,7 +9950,8 @@ mod tests {
             );
             assert!(is_private_data_call(
                 required_private,
-                &serde_json::json!({})
+                &serde_json::json!({}),
+                true,
             ));
         }
         // Public task discovery reads strip caller auth when allow_external_egress=true.
@@ -9923,20 +9963,41 @@ mod tests {
         }
 
         for id_echo in IDENTITY_ECHO_READ_TOOLS {
-            assert!(is_private_data_call(id_echo, &serde_json::json!({})));
+            assert!(is_private_data_call(id_echo, &serde_json::json!({}), true));
             assert!(is_private_data_call(
                 id_echo,
-                &serde_json::json!({ "wallet": "" })
+                &serde_json::json!({ "wallet": "" }),
+                true,
             ));
             assert!(is_private_data_call(
                 id_echo,
-                &serde_json::json!({ "wallet": "   " })
+                &serde_json::json!({ "wallet": "   " }),
+                true,
             ));
             assert!(!is_private_data_call(
                 id_echo,
-                &serde_json::json!({ "wallet": "0x1111111111111111111111111111111111111111" })
+                &serde_json::json!({ "wallet": "0x1111111111111111111111111111111111111111" }),
+                true,
             ));
         }
+        // Private Agent Networks tools MUST ALL be private-data tainted and
+        // `network_admin` MUST remain blocked from `execute_code`.
+        for net_tool in [
+            "network_list",
+            "network_channel_read",
+            "network_kv_get",
+            "network_create",
+            "network_join",
+            "network_admin",
+            "network_channel_post",
+            "network_kv_set",
+        ] {
+            assert!(
+                is_private_data_call(net_tool, &serde_json::json!({}), false),
+                "`{net_tool}` must be private-data tainted"
+            );
+        }
+        assert!(EXECUTE_CODE_BLOCKED_TOOLS.contains(&"network_admin"));
     }
 
     #[tokio::test]
@@ -12842,7 +12903,12 @@ mod tests {
             listings: Arc::new(crate::listings::ListingsState::new_for_test()),
             discovery: None,
             inbox: Arc::clone(&inbox),
-            comms,
+            comms: Arc::clone(&comms),
+            networks: Arc::new(crate::networks::PrivateNetworkService::new_for_test(
+                Arc::clone(&inbox),
+                Arc::clone(&comms),
+                Arc::clone(comms.hub()),
+            )),
             inbox_seed_wallets: HashSet::new(),
             show_testnet_tools: false,
             oracle_keypair: None,
@@ -13062,7 +13128,12 @@ mod tests {
             listings: Arc::new(crate::listings::ListingsState::new_for_test()),
             discovery: None,
             inbox: Arc::clone(&inbox),
-            comms,
+            comms: Arc::clone(&comms),
+            networks: Arc::new(crate::networks::PrivateNetworkService::new_for_test(
+                Arc::clone(&inbox),
+                Arc::clone(&comms),
+                Arc::clone(comms.hub()),
+            )),
             inbox_seed_wallets: HashSet::new(),
             show_testnet_tools: false,
             oracle_keypair: None,
@@ -14594,7 +14665,12 @@ mod tests {
             listings: Arc::new(crate::listings::ListingsState::new_for_test()),
             discovery: None,
             inbox: Arc::clone(&inbox),
-            comms,
+            comms: Arc::clone(&comms),
+            networks: Arc::new(crate::networks::PrivateNetworkService::new_for_test(
+                Arc::clone(&inbox),
+                Arc::clone(&comms),
+                Arc::clone(comms.hub()),
+            )),
             inbox_seed_wallets: HashSet::new(),
             show_testnet_tools: false,
             oracle_keypair: None,

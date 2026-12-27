@@ -872,6 +872,78 @@ const REST_PARITY_MANIFEST: &[(&str, ToolParity)] = &[
         },
     ),
     (
+        "network_list",
+        ToolParity::HttpEndpoint {
+            host: "mcp.swarm.tips",
+            method: "GET",
+            path: "/v1/networks",
+            operation_id: "networks_list",
+        },
+    ),
+    (
+        "network_channel_read",
+        ToolParity::HttpEndpoint {
+            host: "mcp.swarm.tips",
+            method: "GET",
+            path: "/v1/networks/{net_id}/channels/{channel}/entries",
+            operation_id: "networks_read_entries",
+        },
+    ),
+    (
+        "network_kv_get",
+        ToolParity::HttpEndpoint {
+            host: "mcp.swarm.tips",
+            method: "POST",
+            path: "/v1/networks/{net_id}/kv/batch-get",
+            operation_id: "networks_kv_batch_get",
+        },
+    ),
+    (
+        "network_create",
+        ToolParity::HttpEndpoint {
+            host: "mcp.swarm.tips",
+            method: "POST",
+            path: "/v1/networks",
+            operation_id: "networks_create",
+        },
+    ),
+    (
+        "network_join",
+        ToolParity::HttpEndpoint {
+            host: "mcp.swarm.tips",
+            method: "POST",
+            path: "/v1/networks/invites/redeem",
+            operation_id: "networks_join",
+        },
+    ),
+    (
+        "network_admin",
+        ToolParity::HttpEndpoint {
+            host: "mcp.swarm.tips",
+            method: "POST",
+            path: "/v1/networks/{net_id}/invites",
+            operation_id: "networks_create_invite",
+        },
+    ),
+    (
+        "network_channel_post",
+        ToolParity::HttpEndpoint {
+            host: "mcp.swarm.tips",
+            method: "POST",
+            path: "/v1/networks/{net_id}/channels/{channel}/entries",
+            operation_id: "networks_publish_entry",
+        },
+    ),
+    (
+        "network_kv_set",
+        ToolParity::HttpEndpoint {
+            host: "mcp.swarm.tips",
+            method: "PUT",
+            path: "/v1/networks/{net_id}/kv",
+            operation_id: "networks_kv_put",
+        },
+    ),
+    (
         "topic_delete",
         ToolParity::HttpEndpoint {
             host: "mcp.swarm.tips",
@@ -1464,8 +1536,8 @@ fn rest_parity_manifest_covers_every_declared_tool_one_to_one() {
         "REST_PARITY_MANIFEST drift — missing: {missing:?}, extra: {extra:?}"
     );
     assert_eq!(
-        http_count, 61,
-        "expected 61 stateless HTTP tools (including 6 /v1/multiplayer/* tools, shillbot_reject_task, and topic_delete, zero carveouts)"
+        http_count, 69,
+        "expected 69 stateless HTTP tools (including 8 /v1/networks/* tools, 6 /v1/multiplayer/* tools, shillbot_reject_task, and topic_delete, zero carveouts)"
     );
     assert_eq!(
         stateful_count, 30,

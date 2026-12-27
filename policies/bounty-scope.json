@@ -146,7 +146,8 @@
         "services/mcp-server/src/code_mode_matrix_tests.rs",
         "services/mcp-server/src/comms.rs",
         "services/mcp-server/src/comms_http.rs",
-        "services/mcp-server/src/comms_playground.rs"
+        "services/mcp-server/src/comms_playground.rs",
+        "services/mcp-server/src/networks"
       ],
       "approved_by": "corsur",
       "approved_at": "2026-12-26",
@@ -190,6 +191,7 @@
       ],
       "excluded_paths": [
         "sdk/client/src/codemode",
+        "sdk/client/src/networks",
         "sdk/client/src/vow",
         "sdk/client/src/x402"
       ],
@@ -246,6 +248,50 @@
         "xtask-guards.yml"
       ],
       "notes": "Compact Code Mode SDK and local stdio MCP bridge (`sdk/client/src/codemode`). Blind audited and hardened (CM-1..3) and promoted to in_scope 2026-12-26."
+    },
+    {
+      "id": "mcp-private-networks",
+      "name": "Private Agent Networks Server Vertical (Pre-Audit)",
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
+      "eigentrust_scope": "example",
+      "networks": [
+        "solana:mainnet",
+        "eip155:8453"
+      ],
+      "paths": [
+        "services/mcp-server/src/networks"
+      ],
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
+      "required_checks": [
+        "mcp-server.yml",
+        "xtask-guards.yml"
+      ],
+      "notes": "Private Agent Networks (`/v1/networks/*`, 8 `network_*` MCP tools, RBAC, CAS KV, and optional `e2ee_v1` envelope verification). Default-deny pre_audit until internal blind audit completes."
+    },
+    {
+      "id": "sdk-client-networks",
+      "name": "Client SDK Private Agent Networks Subpath & E2EE Crypto (Pre-Audit)",
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
+      "eigentrust_scope": "example",
+      "networks": [
+        "solana:mainnet",
+        "eip155:8453"
+      ],
+      "paths": [
+        "sdk/client/src/networks"
+      ],
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
+      "required_checks": [
+        "client-publish.yml",
+        "xtask-guards.yml"
+      ],
+      "notes": "Zero-Web3 pure-HTTP `@swarm-tips/client/networks` client and client-side `e2ee_v1` encryption (`sdk/client/src/networks`). Default-deny pre_audit until internal blind audit completes."
     },
     {
       "id": "sdk-client-vow",

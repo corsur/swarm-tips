@@ -196,8 +196,13 @@ impl MatrixHarness {
             ),
             listings: Arc::new(crate::listings::ListingsState::new_for_test()),
             discovery: None,
-            inbox,
-            comms,
+            inbox: Arc::clone(&inbox),
+            comms: Arc::clone(&comms),
+            networks: Arc::new(crate::networks::PrivateNetworkService::new_for_test(
+                Arc::clone(&inbox),
+                Arc::clone(&comms),
+                Arc::clone(comms.hub()),
+            )),
             inbox_seed_wallets: HashSet::new(),
             show_testnet_tools: false,
             oracle_keypair: None,
@@ -827,8 +832,8 @@ async fn surface_search_dts_and_mcp_code_isolation_matrix_across_all_3_hosts() {
         filter_callable_tools_for_surface(SwarmTipsMcp::declared_tools(), Surface::Swarm, false);
     assert_eq!(
         callable_swarm.len(),
-        53,
-        "Swarm callable tool count (including DEFAULT_LIST_HIDDEN_TOOLS) must stay 53"
+        61,
+        "Swarm callable tool count (including DEFAULT_LIST_HIDDEN_TOOLS) must stay 61 (47 visible + 6 legacy hidden + 8 private networks)"
     );
     let std_names: BTreeSet<&str> = std_swarm.iter().map(|t| t.name.as_ref()).collect();
     assert!(!std_names.contains("search_tools"));

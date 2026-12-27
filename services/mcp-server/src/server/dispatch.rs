@@ -88,6 +88,15 @@ pub(crate) const DISPATCHED_TOOL_NAMES: &[&str] = &[
     "topic_publish",
     "topic_read",
     "topic_report",
+    // Private Agent Networks (8)
+    "network_admin",
+    "network_channel_post",
+    "network_channel_read",
+    "network_create",
+    "network_join",
+    "network_kv_get",
+    "network_kv_set",
+    "network_list",
     // Multiplayer (6)
     "mp_behavior_index",
     "mp_table_act",
@@ -478,6 +487,62 @@ impl SwarmTipsMcp {
             }
             "topic_delete" => {
                 self.topic_delete(
+                    Parameters(parse_args(name, args)?),
+                    Extension(parts.clone()),
+                )
+                .await
+            }
+            "network_list" => {
+                self.network_list(
+                    Parameters(parse_args(name, args)?),
+                    Extension(parts.clone()),
+                )
+                .await
+            }
+            "network_channel_read" => {
+                self.network_channel_read(
+                    Parameters(parse_args(name, args)?),
+                    Extension(parts.clone()),
+                )
+                .await
+            }
+            "network_kv_get" => {
+                self.network_kv_get(
+                    Parameters(parse_args(name, args)?),
+                    Extension(parts.clone()),
+                )
+                .await
+            }
+            "network_create" => {
+                self.network_create(
+                    Parameters(parse_args(name, args)?),
+                    Extension(parts.clone()),
+                )
+                .await
+            }
+            "network_join" => {
+                self.network_join(
+                    Parameters(parse_args(name, args)?),
+                    Extension(parts.clone()),
+                )
+                .await
+            }
+            "network_admin" => {
+                self.network_admin(
+                    Parameters(parse_args(name, args)?),
+                    Extension(parts.clone()),
+                )
+                .await
+            }
+            "network_channel_post" => {
+                self.network_channel_post(
+                    Parameters(parse_args(name, args)?),
+                    Extension(parts.clone()),
+                )
+                .await
+            }
+            "network_kv_set" => {
+                self.network_kv_set(
                     Parameters(parse_args(name, args)?),
                     Extension(parts.clone()),
                 )

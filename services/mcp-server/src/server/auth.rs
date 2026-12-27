@@ -604,7 +604,7 @@ impl SwarmTipsMcp {
     }
 
     /// Require a session that has PROVEN wallet ownership, returning the CAIP-10 mailbox address.
-    pub(super) async fn require_verified_wallet(
+    pub(crate) async fn require_verified_wallet(
         &self,
         parts: Option<&http::request::Parts>,
     ) -> Result<String, McpError> {

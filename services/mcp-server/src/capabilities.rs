@@ -122,7 +122,10 @@ pub fn capability(name: &str) -> Option<Capability> {
         (Category::Discovery, Economics::Free)
     } else if IDENTITY_TOOLS.contains(&name) {
         (Category::Identity, Economics::Free)
-    } else if name.starts_with("agent_") || name.starts_with("topic_") || name.ends_with("webhook")
+    } else if name.starts_with("agent_")
+        || name.starts_with("topic_")
+        || name.starts_with("network_")
+        || name.ends_with("webhook")
     {
         (Category::Messaging, Economics::Free)
     } else if name == "generate_video" || name == "check_video_status" {
@@ -198,6 +201,14 @@ pub const DEFAULT_LIST_HIDDEN_TOOLS: &[&str] = &[
     "agent_set_latent_capabilities",
     "agent_send_latent_packet",
     "topic_delete",
+    "network_list",
+    "network_channel_read",
+    "network_kv_get",
+    "network_create",
+    "network_join",
+    "network_admin",
+    "network_channel_post",
+    "network_kv_set",
 ];
 
 /// Whether `name` belongs to `surface`'s callable capability catalog (used by

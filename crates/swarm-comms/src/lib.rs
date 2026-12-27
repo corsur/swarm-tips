@@ -37,8 +37,8 @@ pub use blob::{
     DisabledLatentBlobStorage, GcsLatentBlobStorage, LatentBlobStorage,
 };
 pub use hub::{
-    HubBackplane, HubDeliveryStats, HubFrame, HubReceiver, HubSender, LocalBackplane, RealtimeHub,
-    MAX_CONNECTIONS_PER_PRINCIPAL, PEER_CHANNEL_CAPACITY,
+    HubBackplane, HubDeliveryStats, HubFrame, HubReceiver, HubSender, LocalBackplane,
+    NetworkEventFrame, RealtimeHub, MAX_CONNECTIONS_PER_PRINCIPAL, PEER_CHANNEL_CAPACITY,
 };
 pub use registry::{
     builtin_codec_registry, AlignedModelEntry, CodecRegistryEntry, PLATOS_KEY_V1_TRANSLATOR_SHA256,
@@ -51,7 +51,7 @@ pub use safetensors::{
 };
 pub use types::{
     canonical_dm_room_id, intersect_shared_codecs, is_public_routable_peer_direct_uri,
-    is_valid_guest_principal, validate_client_msg_id, validate_codec_id, validate_dtype,
+    is_valid_guest_principal, sanitize_untrusted_text, validate_client_msg_id, validate_codec_id, validate_dtype,
     validate_exact_refs, validate_peer_direct_uri, validate_peer_direct_uri_with_options,
     validate_room_id, validate_seat_alias, validate_sha256_hex, validate_shape,
     validate_source_family, CommsModality, CommsPayload, CommsValidationError, LatentAcceptPolicy,

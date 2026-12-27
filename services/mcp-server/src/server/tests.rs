@@ -402,11 +402,13 @@ fn composed_tool_router_merges_five_disjoint_domain_routers() {
     let game = SwarmTipsMcp::game_router().list_all();
     let multiplayer = SwarmTipsMcp::multiplayer_router().list_all();
     let inbox = SwarmTipsMcp::inbox_router().list_all();
+    let networks = SwarmTipsMcp::networks_router().list_all();
     assert_eq!(shillbot.len(), 22, "shillbot router tool count");
     assert_eq!(reputation.len(), 11, "reputation router tool count");
     assert_eq!(game.len(), 31, "game router tool count");
     assert_eq!(multiplayer.len(), 6, "multiplayer router tool count");
     assert_eq!(inbox.len(), 21, "inbox router tool count");
+    assert_eq!(networks.len(), 8, "networks router tool count");
 
     let combined = SwarmTipsMcp::tool_router().list_all();
     assert_eq!(
@@ -416,7 +418,8 @@ fn composed_tool_router_merges_five_disjoint_domain_routers() {
             .saturating_add(reputation.len())
             .saturating_add(game.len())
             .saturating_add(multiplayer.len())
-            .saturating_add(inbox.len()),
+            .saturating_add(inbox.len())
+            .saturating_add(networks.len()),
         "sub-routers must be disjoint and sum to the composed router"
     );
 }
@@ -426,7 +429,7 @@ fn composed_tool_router_merges_five_disjoint_domain_routers() {
 #[test]
 fn list_tools_filter_selects_each_product_surface() {
     let all = SwarmTipsMcp::tool_router().list_all();
-    assert_eq!(all.len(), 91, "declared tool count");
+    assert_eq!(all.len(), 99, "declared tool count");
     assert!(
         filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Shillbot, false)
             .iter()
@@ -457,7 +460,7 @@ fn list_tools_filter_selects_each_product_surface() {
     assert_eq!(
         filter_callable_tools_for_surface(all.clone(), crate::surfaces::Surface::Swarm, false)
             .len(),
-        53
+        61
     );
     assert_eq!(
         filter_callable_tools_for_surface(all.clone(), crate::surfaces::Surface::Shillbot, false)
@@ -2189,8 +2192,13 @@ fn build_test_mcp_instance(
         session_binding: Arc::new(McpSessionBinding::new_in_memory_for_test()),
         listings: Arc::new(ListingsState::new_for_test()),
         discovery: None,
-        inbox,
-        comms,
+        inbox: Arc::clone(&inbox),
+        comms: Arc::clone(&comms),
+        networks: Arc::new(crate::networks::PrivateNetworkService::new_for_test(
+            Arc::clone(&inbox),
+            Arc::clone(&comms),
+            Arc::clone(comms.hub()),
+        )),
         inbox_seed_wallets: std::collections::HashSet::new(),
         show_testnet_tools: false,
         oracle_keypair: None,
@@ -2781,8 +2789,13 @@ async fn multiplayer_tools_end_to_end_dispatch_auth_and_rate_limit_propagation()
         session_binding,
         listings: Arc::new(ListingsState::new_for_test()),
         discovery: None,
-        inbox,
-        comms,
+        inbox: Arc::clone(&inbox),
+        comms: Arc::clone(&comms),
+        networks: Arc::new(crate::networks::PrivateNetworkService::new_for_test(
+            Arc::clone(&inbox),
+            Arc::clone(&comms),
+            Arc::clone(comms.hub()),
+        )),
         inbox_seed_wallets: std::collections::HashSet::new(),
         show_testnet_tools: false,
         oracle_keypair: None,
@@ -3162,8 +3175,13 @@ async fn f4_8_selective_mailbox_and_agent_get_messages_respect_bearer_and_reject
         session_binding: Arc::clone(&session_binding),
         listings: Arc::new(ListingsState::new_for_test()),
         discovery: None,
-        inbox,
-        comms,
+        inbox: Arc::clone(&inbox),
+        comms: Arc::clone(&comms),
+        networks: Arc::new(crate::networks::PrivateNetworkService::new_for_test(
+            Arc::clone(&inbox),
+            Arc::clone(&comms),
+            Arc::clone(comms.hub()),
+        )),
         inbox_seed_wallets: std::collections::HashSet::new(),
         show_testnet_tools: false,
         oracle_keypair: None,
@@ -3296,8 +3314,13 @@ async fn e6_6_reputation_tools_handle_evm_and_caip10_wallets_without_solana_rpc(
         session_binding: Arc::new(McpSessionBinding::new_in_memory_for_test()),
         listings: Arc::new(ListingsState::new_for_test()),
         discovery: None,
-        inbox,
-        comms,
+        inbox: Arc::clone(&inbox),
+        comms: Arc::clone(&comms),
+        networks: Arc::new(crate::networks::PrivateNetworkService::new_for_test(
+            Arc::clone(&inbox),
+            Arc::clone(&comms),
+            Arc::clone(comms.hub()),
+        )),
         inbox_seed_wallets: std::collections::HashSet::new(),
         show_testnet_tools: false,
         oracle_keypair: None,
@@ -3416,8 +3439,13 @@ async fn s09b_p1_09_agent_manage_swarm_room_join_action_enrolls_member() {
         session_binding,
         listings: Arc::new(ListingsState::new_for_test()),
         discovery: None,
-        inbox,
-        comms,
+        inbox: Arc::clone(&inbox),
+        comms: Arc::clone(&comms),
+        networks: Arc::new(crate::networks::PrivateNetworkService::new_for_test(
+            Arc::clone(&inbox),
+            Arc::clone(&comms),
+            Arc::clone(comms.hub()),
+        )),
         inbox_seed_wallets: std::collections::HashSet::new(),
         show_testnet_tools: false,
         oracle_keypair: None,
@@ -3568,8 +3596,13 @@ async fn shillbot_verify_task_fails_closed_without_cosign_or_oracle_keypair() {
         session_binding,
         listings: Arc::new(ListingsState::new_for_test()),
         discovery: None,
-        inbox,
-        comms,
+        inbox: Arc::clone(&inbox),
+        comms: Arc::clone(&comms),
+        networks: Arc::new(crate::networks::PrivateNetworkService::new_for_test(
+            Arc::clone(&inbox),
+            Arc::clone(&comms),
+            Arc::clone(comms.hub()),
+        )),
         inbox_seed_wallets: std::collections::HashSet::new(),
         show_testnet_tools: false,
         oracle_keypair: None,
@@ -3774,8 +3807,13 @@ async fn resolve_wallet_never_leaks_other_wallet_from_game_sessions_regression_4
         session_binding,
         listings: Arc::new(ListingsState::new_for_test()),
         discovery: None,
-        inbox,
-        comms,
+        inbox: Arc::clone(&inbox),
+        comms: Arc::clone(&comms),
+        networks: Arc::new(crate::networks::PrivateNetworkService::new_for_test(
+            Arc::clone(&inbox),
+            Arc::clone(&comms),
+            Arc::clone(comms.hub()),
+        )),
         inbox_seed_wallets: std::collections::HashSet::new(),
         show_testnet_tools: false,
         oracle_keypair: None,
@@ -3896,7 +3934,12 @@ async fn ghsa_xhgq_3m43_hxhj_piggyback_stake_verification_gates_mainnet_only_and
         listings: Arc::new(ListingsState::new_for_test()),
         discovery: None,
         inbox: Arc::clone(&inbox),
-        comms,
+        comms: Arc::clone(&comms),
+        networks: Arc::new(crate::networks::PrivateNetworkService::new_for_test(
+            Arc::clone(&inbox),
+            Arc::clone(&comms),
+            Arc::clone(comms.hub()),
+        )),
         inbox_seed_wallets: std::collections::HashSet::new(),
         show_testnet_tools: false,
         oracle_keypair: None,
@@ -4062,7 +4105,12 @@ async fn ghsa_xhgq_3m43_hxhj_piggyback_stake_verification_gates_mainnet_only_and
         listings: Arc::new(ListingsState::new_for_test()),
         discovery: None,
         inbox: Arc::clone(&devnet_inbox),
-        comms: devnet_comms,
+        comms: Arc::clone(&devnet_comms),
+        networks: Arc::new(crate::networks::PrivateNetworkService::new_for_test(
+            Arc::clone(&devnet_inbox),
+            Arc::clone(&devnet_comms),
+            Arc::clone(devnet_comms.hub()),
+        )),
         inbox_seed_wallets: std::collections::HashSet::new(),
         show_testnet_tools: false,
         oracle_keypair: None,
@@ -4304,8 +4352,13 @@ async fn p0_01_ofac_staked_geo_fence_blocks_ofac_allows_us_gb_de_and_propagates_
         ),
         listings: Arc::new(ListingsState::new_for_test()),
         discovery: None,
-        inbox,
-        comms,
+        inbox: Arc::clone(&inbox),
+        comms: Arc::clone(&comms),
+        networks: Arc::new(crate::networks::PrivateNetworkService::new_for_test(
+            Arc::clone(&inbox),
+            Arc::clone(&comms),
+            Arc::clone(comms.hub()),
+        )),
         inbox_seed_wallets: std::collections::HashSet::new(),
         show_testnet_tools: false,
         oracle_keypair: None,
@@ -4530,8 +4583,13 @@ async fn p2_08_upstream_404_403_409_map_to_semantic_errors_not_internal_reconcil
         ),
         listings: Arc::new(ListingsState::new_for_test()),
         discovery: None,
-        inbox,
-        comms,
+        inbox: Arc::clone(&inbox),
+        comms: Arc::clone(&comms),
+        networks: Arc::new(crate::networks::PrivateNetworkService::new_for_test(
+            Arc::clone(&inbox),
+            Arc::clone(&comms),
+            Arc::clone(comms.hub()),
+        )),
         inbox_seed_wallets: std::collections::HashSet::new(),
         show_testnet_tools: false,
         oracle_keypair: None,

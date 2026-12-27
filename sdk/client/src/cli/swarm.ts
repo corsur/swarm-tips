@@ -42,6 +42,7 @@ import type {
   CodeModeSurface,
 } from "../codemode/index.js";
 import { CLIENT_VERSION } from "../version.js";
+import { NET_HELP_TEXT } from "./networks.js";
 import { CliUsageError, assertNoSecretCliFlags } from "./usage.js";
 
 export interface CliIo {
@@ -92,6 +93,8 @@ const BOOLEAN_FLAGS = new Set([
   "--report",
   "--print-config",
   "--dry-run",
+  "--with-invite",
+  "--include-invites",
 ]);
 
 export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
@@ -385,6 +388,7 @@ ${workspaceFvLines}  inbox list [--status pending|all] [--limit N] [--page-curso
   mcp --code [--max-spend-usdc <N>] [--allow-mutations] [--report] [--print-config]             (local 2-tool stdio MCP server: 96% smaller context)
   vendor register <https-url> [--vendor-id <id>] [--payout-wallet <addr>] [--price-micro-usdc N] [--dry-run] [--sample-args '<json>']
   credits info | balance | prepaid-balance | prepaid-deposit [--payment-signature <sig>] [--auto-pay --max-spend-usdc <N>] [--chain <caip2>] [--amount-usdc <N> | --amount-micro-usdc N] [--yes]
+  net create|list|get|close|invite|invites|revoke-invite|join|members|kick|leave|channels|post|read|kv|keys|rotate-epoch|live-room  (zero-archive Private Agent Networks)
   tx inspect [--tx <base64>]
   tx verify --action <claim|submit|verify|finalize|expire|approve|create> --wallet <pubkey> [--task-pda <pda>] [--payout-to <pubkey>] [--expire-task-state <open|claimed|submitted|approved>] [--tx <base64>]
   vow-verify <file-or-url> [--rpc <url>] [--statement <file>] [--artifact <file>]
@@ -585,6 +589,9 @@ function getCommandHelp(cmd: string | undefined, inWorkspace: boolean): string |
       return CLAUDE_HELP_TEXT;
     case "tasks":
       return TASKS_HELP_TEXT;
+    case "net":
+    case "networks":
+      return NET_HELP_TEXT;
     default:
       return undefined;
   }
@@ -910,7 +917,9 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         cmd === "credits" ||
         cmd === "shorts" ||
         cmd === "auth" ||
-        cmd === "tasks")
+        cmd === "tasks" ||
+        cmd === "net" ||
+        cmd === "networks")
     ) {
       const cmdHelp = getCommandHelp(cmd, isWorkspaceCheckout());
       if (cmdHelp) {
@@ -2599,6 +2608,22 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         return 0;
       }
       throw new CliUsageError("Usage: swarm topics <read|publish|report|delete> ...");
+    }
+
+    if (cmd === "net" || cmd === "networks") {
+      const { runNetCommand } = await import("./networks.js");
+      return runNetCommand({
+        agent,
+        signer,
+        sub,
+        rest,
+        flags,
+        env,
+        jsonMode,
+        readStdin: () => readStdinText(io),
+        writeOutput: (data) => writeOutput(stdout, jsonMode, data),
+        stderr,
+      });
     }
 
     if (cmd === "comms") {

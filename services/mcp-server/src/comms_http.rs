@@ -384,6 +384,7 @@ impl WsCommandRateLimiter {
 
 pub struct CommsHttpState {
     pub comms: Arc<CommsService>,
+    pub networks: Option<Arc<crate::networks::PrivateNetworkService>>,
     pub inbox_session_binding: Arc<McpSessionBinding>,
     pub mcp_session_binding: Arc<McpSessionBinding>,
     pub jwt_secret: Option<String>,
@@ -478,6 +479,7 @@ impl CommsHttpState {
         let room_msg_window = Duration::from_secs(COMMS_ROOM_MESSAGES_RATE_WINDOW_SECS);
         Self {
             comms,
+            networks: None,
             inbox_session_binding,
             mcp_session_binding,
             jwt_secret,
@@ -514,6 +516,11 @@ impl CommsHttpState {
             ws_ping_interval: Duration::from_secs(WS_SERVER_PING_INTERVAL_SECS),
             ws_idle_timeout: Duration::from_secs(WS_IDLE_TIMEOUT_SECS),
         }
+    }
+
+    pub fn with_networks(mut self, networks: Arc<crate::networks::PrivateNetworkService>) -> Self {
+        self.networks = Some(networks);
+        self
     }
 
     /// Acquire both per-wallet (`<= 2`) and global (`<= 16`) non-blocking HTTP long-poll
@@ -1441,10 +1448,24 @@ async fn download_latent_blob_handler(
         .header(header::CONTENT_TYPE, "application/octet-stream")
         .header(header::CONTENT_LENGTH, opened.content_length.to_string())
         .header(header::X_CONTENT_TYPE_OPTIONS, "nosniff")
+        .header(header::CACHE_CONTROL, "no-store, private")
+        .header(header::PRAGMA, "no-cache")
         .header("x-latent-sha256", opened.tensor_sha256)
         .header("x-latent-packet-id", opened.packet_id)
         .body(Body::from_stream(stream))
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn with_private_no_store(mut resp: Response) -> Response {
+    resp.headers_mut().insert(
+        header::CACHE_CONTROL,
+        axum::http::HeaderValue::from_static("no-store, private"),
+    );
+    resp.headers_mut().insert(
+        header::PRAGMA,
+        axum::http::HeaderValue::from_static("no-cache"),
+    );
+    resp
 }
 
 async fn create_room_handler(
@@ -1457,7 +1478,7 @@ async fn create_room_handler(
         Err(e) => return comms_err_response(e),
     };
     match state.comms.create_swarm_room(&me, req).await {
-        Ok(room) => (StatusCode::CREATED, Json(room)).into_response(),
+        Ok(room) => with_private_no_store((StatusCode::CREATED, Json(room)).into_response()),
         Err(e) => comms_err_response(e),
     }
 }
@@ -1471,14 +1492,16 @@ async fn list_rooms_handler(
         Err(e) => return comms_err_response(e),
     };
     match state.comms.list_active_rooms_for_wallet(&me).await {
-        Ok(rooms) => (
-            StatusCode::OK,
-            Json(serde_json::json!({
-                "rooms": rooms,
-                "count": rooms.len(),
-            })),
-        )
-            .into_response(),
+        Ok(rooms) => with_private_no_store(
+            (
+                StatusCode::OK,
+                Json(serde_json::json!({
+                    "rooms": rooms,
+                    "count": rooms.len(),
+                })),
+            )
+                .into_response(),
+        ),
         Err(e) => comms_err_response(e),
     }
 }
@@ -1493,7 +1516,7 @@ async fn get_room_handler(
         Err(e) => return comms_err_response(e),
     };
     match state.comms.get_room_for_member(&me, &room_id).await {
-        Ok(room) => (StatusCode::OK, Json(room)).into_response(),
+        Ok(room) => with_private_no_store((StatusCode::OK, Json(room)).into_response()),
         Err(e) => comms_err_response(e),
     }
 }
@@ -1789,15 +1812,17 @@ async fn list_room_messages_handler(
         }
     }
 
-    (
-        StatusCode::OK,
-        Json(serde_json::json!({
-            "room_id": room_id,
-            "messages": messages,
-            "next_cursor": next_cursor,
-        })),
+    with_private_no_store(
+        (
+            StatusCode::OK,
+            Json(serde_json::json!({
+                "room_id": room_id,
+                "messages": messages,
+                "next_cursor": next_cursor,
+            })),
+        )
+            .into_response(),
     )
-        .into_response()
 }
 
 // ---------------------------------------------------------------------------
@@ -2370,6 +2395,61 @@ async fn handle_comms_ws(
                                         retry_after_secs: Some(retry_after_secs),
                                     },
                                 );
+                                continue;
+                            }
+                            // Private Agent Networks (`pnet:<net_id>`): NEVER short-circuit via
+                            // cached `subscribed_rooms` — always authorize live against Firestore
+                            // so kicked members fail closed immediately across pods.
+                            if let Some(net_id) = room_id.strip_prefix("pnet:") {
+                                if !subscribed_rooms.contains_key(&room_id)
+                                    && subscribed_rooms.len() >= max_subscribed_rooms
+                                {
+                                    send_ws_json(
+                                        &ctrl_tx,
+                                        &WsStructuredErrorFrame {
+                                            frame_type: "error",
+                                            error: "ws_room_limit_exceeded",
+                                            message: format!(
+                                                "WebSocket connection already subscribed to {max_subscribed_rooms} rooms (max {max_subscribed_rooms}); unsubscribe from a room first"
+                                            ),
+                                            retryable: false,
+                                            retry_after_secs: None,
+                                        },
+                                    );
+                                    continue;
+                                }
+                                let auth_res = match state.networks.as_ref() {
+                                    Some(nets) => nets.authorize_ws_subscribe(&wallet, net_id).await,
+                                    None => Err(crate::networks::NetworkError::NotFound),
+                                };
+                                match auth_res {
+                                    Ok(latest_seq) => {
+                                        state.comms.hub().subscribe_conn(&wallet, &tx, &room_id);
+                                        subscribed_rooms.insert(room_id.clone(), (latest_seq, None));
+                                        send_ws_json(
+                                            &ctrl_tx,
+                                            &HubFrame::Subscribed {
+                                                room_id,
+                                                latest_seq,
+                                                latest_cursor: None,
+                                            },
+                                        );
+                                    }
+                                    Err(e) => {
+                                        subscribed_rooms.remove(&room_id);
+                                        state.comms.hub().unsubscribe_conn(&wallet, &tx, &room_id);
+                                        send_ws_json(
+                                            &ctrl_tx,
+                                            &WsStructuredErrorFrame {
+                                                frame_type: "error",
+                                                error: e.code(),
+                                                message: e.to_string(),
+                                                retryable: false,
+                                                retry_after_secs: None,
+                                            },
+                                        );
+                                    }
+                                }
                                 continue;
                             }
                             // COMMS-2: Short-circuit idempotent re-subscribe with zero Firestore reads.

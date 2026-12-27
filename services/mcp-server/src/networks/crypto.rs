@@ -1,0 +1,212 @@
+//! Cryptographic signature verification for `e2ee_v1` Private Agent Networks.
+//!
+//! Server verifies:
+//! - Wallet-signed X25519 key bindings (`swarm:pnet:keybind:v1`) against the
+//!   caller's canonical CAIP-10 address (Solana Ed25519 or EVM EIP-191).
+//! - Admin-signed epoch key manifests (`swarm:pnet:epoch:v1`) against the
+//!   publishing owner/admin's canonical CAIP-10 address.
+//! - Sender-signed `ciphertext_v1` envelopes (`swarm:pnet:sig:v1`) over the
+//!   canonical length-prefixed AAD + salt + iv + ciphertext bytes.
+//!
+//! Clients (`@swarm-tips/client/networks`) re-verify the EXACT same statements
+//! locally so a compromised server can NEVER substitute an X25519 pubkey, inject
+//! a rogue key epoch, or forge sender attribution.
+
+use crate::inbox::caip10_address;
+use crate::networks::types::{CiphertextV1Envelope, WrappedEpochKey};
+use crate::networks::NetworkError;
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+
+/// Canonical UTF-8 key-binding statement signed by the agent's wallet key.
+pub fn key_binding_message(
+    caip10: &str,
+    enc_pk_hex: &str,
+    key_version: u32,
+    issued_at: &str,
+    expires_at_iso: &str,
+) -> String {
+    format!(
+        "swarm:pnet:keybind:v1\n{}\n{}\n{}\n{}\n{}",
+        caip10.trim(),
+        enc_pk_hex.trim().to_ascii_lowercase(),
+        key_version,
+        issued_at.trim(),
+        expires_at_iso.trim()
+    )
+}
+
+/// Deterministic SHA-256 hex digest over sorted `(member_caip10 -> WrappedEpochKey)`
+/// entries so Rust and TypeScript compute byte-identical epoch manifest hashes.
+pub fn wrapped_keys_manifest_sha256(wrapped_keys: &BTreeMap<String, WrappedEpochKey>) -> String {
+    let mut h = Sha256::new();
+    for (wallet, wk) in wrapped_keys {
+        h.update(wallet.as_bytes());
+        h.update(b":");
+        h.update(wk.ephemeral_pk_hex.trim().to_ascii_lowercase().as_bytes());
+        h.update(b":");
+        h.update(wk.iv_b64.trim().as_bytes());
+        h.update(b":");
+        h.update(wk.ct_b64.trim().as_bytes());
+        h.update(b"\n");
+    }
+    hex::encode(h.finalize())
+}
+
+/// Canonical UTF-8 epoch manifest statement signed by the rotating owner/admin.
+pub fn epoch_manifest_message(
+    net_id: &str,
+    epoch: u32,
+    admin_caip10: &str,
+    wrapped_keys: &BTreeMap<String, WrappedEpochKey>,
+) -> String {
+    let digest = wrapped_keys_manifest_sha256(wrapped_keys);
+    format!(
+        "swarm:pnet:epoch:v1\n{}\n{}\n{}\n{}",
+        net_id.trim(),
+        epoch,
+        admin_caip10.trim(),
+        digest
+    )
+}
+
+fn push_lp(buf: &mut Vec<u8>, s: &[u8]) {
+    buf.extend_from_slice(&(s.len() as u32).to_be_bytes());
+    buf.extend_from_slice(s);
+}
+
+/// Canonical length-prefixed AAD bytes binding a ciphertext to its exact
+/// network, scope (`channel:<slug>` or `kv:<key>`), epoch, sender, and item ID.
+pub fn canonical_ciphertext_aad(
+    net_id: &str,
+    scope: &str,
+    epoch: u32,
+    sender_caip10: &str,
+    item_kind: &str,
+    item_id: &str,
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(128);
+    push_lp(&mut out, b"swarm:pnet:msg:v1");
+    push_lp(&mut out, net_id.as_bytes());
+    push_lp(&mut out, scope.as_bytes());
+    out.extend_from_slice(&epoch.to_be_bytes());
+    push_lp(&mut out, sender_caip10.as_bytes());
+    push_lp(&mut out, item_kind.as_bytes());
+    push_lp(&mut out, item_id.as_bytes());
+    out
+}
+
+/// Canonical UTF-8 sender-attribution payload signed by the sender's wallet key
+/// over `SHA-256("swarm:pnet:sig:v1|" || AAD || alg || salt_b64 || iv_b64 || ct_b64)`.
+pub fn ciphertext_sender_sig_message(aad: &[u8], env: &CiphertextV1Envelope) -> String {
+    let mut h = Sha256::new();
+    h.update(b"swarm:pnet:sig:v1|");
+    h.update(aad);
+    h.update(b"|");
+    h.update(env.alg.as_bytes());
+    h.update(b"|");
+    h.update(env.salt_b64.trim().as_bytes());
+    h.update(b"|");
+    h.update(env.iv_b64.trim().as_bytes());
+    h.update(b"|");
+    h.update(env.ct_b64.trim().as_bytes());
+    format!("swarm:pnet:sig:v1:{}", hex::encode(h.finalize()))
+}
+
+/// Verify a wallet signature over UTF-8 `message` against canonical `caip10`:
+/// - `solana:*:<base58>` → strict Ed25519 (`ed25519_dalek::verify_strict`), base58 signature
+/// - `eip155:*:0x<40-hex>` → EIP-191 `personal_sign` (`secp256k1_recover`), `0x` + 130-hex signature
+pub fn verify_caip10_signature(
+    caip10: &str,
+    message: &str,
+    signature_str: &str,
+) -> Result<(), NetworkError> {
+    let addr = caip10_address(caip10);
+    if caip10.starts_with("solana:") {
+        verify_solana_ed25519(addr, message.as_bytes(), signature_str.trim())
+    } else if caip10.starts_with("eip155:") {
+        verify_evm_eip191(addr, message.as_bytes(), signature_str.trim())
+    } else {
+        Err(NetworkError::bad_request(
+            "unsupported CAIP-10 namespace for signature verification",
+        ))
+    }
+}
+
+fn verify_solana_ed25519(
+    pubkey_b58: &str,
+    message: &[u8],
+    sig_b58: &str,
+) -> Result<(), NetworkError> {
+    let pk_bytes = bs58::decode(pubkey_b58)
+        .into_vec()
+        .map_err(|_| NetworkError::bad_request("invalid Solana public key"))?;
+    let pk_arr: [u8; 32] = pk_bytes
+        .try_into()
+        .map_err(|_| NetworkError::bad_request("Solana public key must be 32 bytes"))?;
+    let vk = ed25519_dalek::VerifyingKey::from_bytes(&pk_arr)
+        .map_err(|_| NetworkError::bad_request("malformed Ed25519 public key"))?;
+
+    let sig_bytes = bs58::decode(sig_b58)
+        .into_vec()
+        .map_err(|_| NetworkError::bad_request("Solana signature must be valid base58"))?;
+    let sig_arr: [u8; 64] = sig_bytes
+        .try_into()
+        .map_err(|_| NetworkError::bad_request("Ed25519 signature must be 64 bytes"))?;
+    let sig = ed25519_dalek::Signature::from_bytes(&sig_arr);
+    vk.verify_strict(message, &sig)
+        .map_err(|_| NetworkError::bad_request("invalid Ed25519 wallet signature"))
+}
+
+fn verify_evm_eip191(
+    expected_addr_hex: &str,
+    message: &[u8],
+    sig_hex: &str,
+) -> Result<(), NetworkError> {
+    let expected_clean = expected_addr_hex
+        .strip_prefix("0x")
+        .or_else(|| expected_addr_hex.strip_prefix("0X"))
+        .ok_or_else(|| NetworkError::bad_request("invalid EVM CAIP-10 address"))?;
+    let expected_bytes = hex::decode(expected_clean)
+        .map_err(|_| NetworkError::bad_request("invalid EVM hex address"))?;
+    if expected_bytes.len() != 20 {
+        return Err(NetworkError::bad_request("EVM address must be 20 bytes"));
+    }
+
+    let sig_clean = sig_hex
+        .strip_prefix("0x")
+        .or_else(|| sig_hex.strip_prefix("0X"))
+        .unwrap_or(sig_hex);
+    let sig_bytes = hex::decode(sig_clean)
+        .map_err(|_| NetworkError::bad_request("EVM signature must be valid hex"))?;
+    if sig_bytes.len() != 65 {
+        return Err(NetworkError::bad_request(
+            "EVM EIP-191 signature must be 65 bytes (r || s || v)",
+        ));
+    }
+    let v = sig_bytes[64];
+    let recovery_id = match v {
+        0 | 1 => v,
+        27 | 28 => v - 27,
+        _ => {
+            return Err(NetworkError::bad_request(
+                "EVM signature recovery byte v must be 0, 1, 27, or 28",
+            ))
+        }
+    };
+
+    let digest = chain_core::onchain_action::eip191_digest(message);
+    let recovered = solana_sdk::secp256k1_recover::secp256k1_recover(
+        &digest,
+        recovery_id,
+        &sig_bytes[..64],
+    )
+    .map_err(|_| NetworkError::bad_request("EVM secp256k1 signature recovery failed"))?;
+    let pub_hash = chain_core::cert_schema::keccak256(&recovered.to_bytes());
+    if pub_hash[12..32] != expected_bytes[..] {
+        return Err(NetworkError::bad_request(
+            "EVM wallet signature does not match caller CAIP-10 address",
+        ));
+    }
+    Ok(())
+}

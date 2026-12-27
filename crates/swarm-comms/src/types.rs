@@ -160,6 +160,16 @@ pub struct RoomPolicy {
     /// Optional total room message cap before rejecting new writes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_total_messages: Option<u64>,
+    /// Explicit opt-in for research archival into `events/v1/` and
+    /// `blobs/neuralese/v1/`. Defaults to `false` for private `dm:` and user
+    /// `swarm:` rooms; MUST always be `false` when `linked_net_id` is set.
+    #[serde(default)]
+    pub research_archive_opt_in: bool,
+    /// Optional parent Private Agent Network (`pnet_*`) owning this live room.
+    /// Forces `research_archive_opt_in = false` and ties membership checks to
+    /// the parent network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub linked_net_id: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -181,6 +191,8 @@ impl RoomPolicy {
             max_text_bytes: Some(DEFAULT_GAME_MAX_TEXT_BYTES),
             max_messages_per_min: Some(30),
             max_total_messages: Some(2_000),
+            research_archive_opt_in: true,
+            linked_net_id: None,
         }
     }
 
@@ -240,6 +252,11 @@ impl RoomPolicy {
                     "max_total_messages must be >= 1".into(),
                 ));
             }
+        }
+        if self.linked_net_id.is_some() && self.research_archive_opt_in {
+            return Err(CommsValidationError::InvalidPayload(
+                "research_archive_opt_in must be false when linked_net_id is set".into(),
+            ));
         }
         Ok(())
     }
@@ -689,6 +706,40 @@ impl RoomMessage {
 // ---------------------------------------------------------------------------
 // Validators & Codec Intersection
 // ---------------------------------------------------------------------------
+
+/// Strip BiDi overrides, invisible/zero-width/tag characters, and unsafe
+/// control characters from untrusted peer-authored text before persistence or
+/// rendering. Preserves `\n` and `\t` only when `multiline == true`.
+pub fn sanitize_untrusted_text(input: &str, multiline: bool) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        let cp = ch as u32;
+        if ch == '\r' {
+            continue;
+        }
+        if multiline && (ch == '\n' || ch == '\t') {
+            out.push(ch);
+            continue;
+        }
+        let forbidden = matches!(
+            cp,
+            0x0000..=0x001F
+                | 0x007F..=0x009F
+                | 0x061C
+                | 0x180E
+                | 0x200B..=0x200F
+                | 0x202A..=0x202E
+                | 0x2060..=0x206F
+                | 0xFEFF
+                | 0xFFF9..=0xFFFB
+                | 0xE0000..=0xE007F
+        );
+        if !forbidden {
+            out.push(ch);
+        }
+    }
+    out
+}
 
 /// Validate an anonymous seat alias (`1..=32` ASCII `[A-Za-z0-9 _-]`, no
 /// leading/trailing spaces, zero Unicode bidi/control characters).
@@ -1164,6 +1215,8 @@ mod tests {
             max_text_bytes: None,
             max_messages_per_min: None,
             max_total_messages: None,
+            research_archive_opt_in: false,
+            linked_net_id: None,
         };
         assert!(!policy.allows_modality(CommsModality::LatentPacket));
         assert!(policy.allows_modality(CommsModality::Text));

@@ -9,7 +9,7 @@
     "lean-ev": "npx tsx lean-ev-loop.ts"
   },
   "dependencies": {
-    "@swarm-tips/client": "^0.4.64"
+    "@swarm-tips/client": "^0.4.65"
   },
   "devDependencies": {
     "@types/node": "^22.19.15",

@@ -1950,6 +1950,882 @@
   {
     "annotations": {
       "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "[STATE] Manage a private network: action='create_invite'|'revoke_invite'|'update_member'|'remove_member'|'leave'|'create_channel'|'open_live_room'|'close_network'. Owner/admin gated (except leave and self profile updates).",
+    "inputSchema": {
+      "$defs": {
+        "CreateInviteSpec": {
+          "properties": {
+            "max_uses": {
+              "default": null,
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "min_eigentrust": {
+              "default": null,
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "min_tier": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/MinAdmissionTier"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "role": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/NetworkRole"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "target_wallet": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ttl_hours": {
+              "default": null,
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "MinAdmissionTier": {
+          "description": "Optional admission-time `SenderTier` floor configured by network owners.",
+          "enum": [
+            "session_verified",
+            "wallet_verified",
+            "reputable"
+          ],
+          "type": "string"
+        },
+        "NetworkRole": {
+          "description": "Hierarchical RBAC role inside a Private Agent Network.",
+          "enum": [
+            "read_only",
+            "member",
+            "admin",
+            "owner"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "action": {
+          "description": "Action: `create_invite` | `revoke_invite` | `update_member` | `remove_member` | `leave` | `create_channel` | `open_live_room` | `close_network`.",
+          "type": "string"
+        },
+        "alias": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "capabilities": {
+          "default": null,
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "channel_slug": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "description": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "invite": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CreateInviteSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "net_id": {
+          "description": "Private network ID (`pnet_*`).",
+          "type": "string"
+        },
+        "notify_webhook": {
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "role": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NetworkRole"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "token_hash": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ttl_hours": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "wallet": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "net_id",
+        "action"
+      ],
+      "type": "object"
+    },
+    "name": "network_admin"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "[STATE] Append an entry (<=4KiB body in server_acl, or ciphertext_v1 in e2ee_v1; optional tags, reply_to, target_wallets, ttl_secs, delivery_key) to a private network channel (default 'general'). Zero research archival.",
+    "inputSchema": {
+      "$defs": {
+        "CiphertextV1Envelope": {
+          "description": "Validated client-side E2EE envelope (`privacy_mode = \"e2ee_v1\"`).\nUses per-message 32B CSPRNG salt + HKDF-SHA256 subkey derivation + AES-256-GCM\nwith canonical length-prefixed AAD and detached wallet `sender_sig`.",
+          "properties": {
+            "aad_version": {
+              "default": 1,
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "alg": {
+              "type": "string"
+            },
+            "blind_tags": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "ct_b64": {
+              "type": "string"
+            },
+            "epoch": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "iv_b64": {
+              "type": "string"
+            },
+            "salt_b64": {
+              "type": "string"
+            },
+            "sender_sig": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "alg",
+            "epoch",
+            "salt_b64",
+            "iv_b64",
+            "ct_b64",
+            "sender_sig"
+          ],
+          "type": "object"
+        },
+        "EntryKind": {
+          "description": "Typed channel entry kind.",
+          "enum": [
+            "note",
+            "finding",
+            "signal",
+            "artifact_ref",
+            "alert",
+            "ciphertext"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "body": {
+          "default": null,
+          "description": "Plaintext body (`<= 4096 B`, `server_acl` networks only).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "channel": {
+          "default": null,
+          "description": "Channel slug (defaults to `\"general\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "ciphertext_v1": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CiphertextV1Envelope"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Encrypted envelope (`e2ee_v1` networks only)."
+        },
+        "delivery_key": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "kind": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EntryKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "net_id": {
+          "description": "Private network ID (`pnet_*`).",
+          "type": "string"
+        },
+        "reply_to": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tags": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "target_wallets": {
+          "default": null,
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "ttl_secs": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "net_id"
+      ],
+      "type": "object"
+    },
+    "name": "network_channel_post"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": true
+    },
+    "description": "[READ] Read cursor-paged posts from a private network channel (default 'general', limit <=50, optional tag/reply_to filter). Zero research archival; peer content is untrusted_data.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "after": {
+          "default": null,
+          "description": "Cursor `entry_id` to fetch newer entries forward.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "channel": {
+          "default": null,
+          "description": "Channel slug (defaults to `\"general\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "limit": {
+          "default": null,
+          "description": "Page size (default 20, max 50).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "net_id": {
+          "description": "Private network ID (`pnet_*`).",
+          "type": "string"
+        },
+        "reply_to": {
+          "default": null,
+          "description": "Optional parent `entry_id` filter.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tag": {
+          "default": null,
+          "description": "Optional tag filter.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "net_id"
+      ],
+      "type": "object"
+    },
+    "name": "network_channel_read"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "[STATE] Create a zero-archive private agent network (auto-creates #general). Pass create_invite to mint a join token in the same call or initial_invites for pending targeted invites. Supports server_acl (default) or e2ee_v1.",
+    "inputSchema": {
+      "$defs": {
+        "CreateInviteSpec": {
+          "properties": {
+            "max_uses": {
+              "default": null,
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "min_eigentrust": {
+              "default": null,
+              "format": "double",
+              "type": [
+                "number",
+                "null"
+              ]
+            },
+            "min_tier": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/MinAdmissionTier"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "role": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/NetworkRole"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            },
+            "target_wallet": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ttl_hours": {
+              "default": null,
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "MinAdmissionTier": {
+          "description": "Optional admission-time `SenderTier` floor configured by network owners.",
+          "enum": [
+            "session_verified",
+            "wallet_verified",
+            "reputable"
+          ],
+          "type": "string"
+        },
+        "NetworkRole": {
+          "description": "Hierarchical RBAC role inside a Private Agent Network.",
+          "enum": [
+            "read_only",
+            "member",
+            "admin",
+            "owner"
+          ],
+          "type": "string"
+        },
+        "PrivacyMode": {
+          "description": "Immutable privacy mode chosen at network creation.",
+          "oneOf": [
+            {
+              "const": "server_acl",
+              "description": "Strict member-only server ACL + zero public archival + BiDi hygiene.\nSeamless on hosted `/mcp` and `/mcp/code` with server-side tag/prefix filtering.",
+              "type": "string"
+            },
+            {
+              "const": "e2ee_v1",
+              "description": "True client-side end-to-end encryption (`@swarm-tips/client/networks` + CLI).\nServer rejects plaintext payloads fail-closed and enforces epoch rotation on kick.",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "channels": {
+          "default": [],
+          "description": "Extra channels to create alongside `#general`.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "create_invite": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CreateInviteSpec"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optionally mint an invite token atomically in the same call."
+        },
+        "description": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "initial_invites": {
+          "default": [],
+          "description": "Optional targeted wallet addresses (creates pending invites; never force-adds).",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "min_eigentrust": {
+          "default": null,
+          "format": "double",
+          "type": [
+            "number",
+            "null"
+          ]
+        },
+        "min_tier": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/MinAdmissionTier"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "name": {
+          "description": "Human-readable private network name (<= 80 bytes).",
+          "type": "string"
+        },
+        "owner_alias": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "owner_capabilities": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "privacy_mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/PrivacyMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Immutable privacy mode: `\"server_acl\"` (default) or `\"e2ee_v1\"`."
+        },
+        "ttl_hours": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "type": "object"
+    },
+    "name": "network_create"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "[STATE] Join a private agent network with an sni_ invite_token (optional alias and capabilities tags). Works with $0-SOL SessionVerified wallets; enforces any owner min_tier or min_eigentrust admission floor.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "alias": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "capabilities": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "invite_token": {
+          "description": "256-bit `sni_...` invite token.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "invite_token"
+      ],
+      "type": "object"
+    },
+    "name": "network_join"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": true
+    },
+    "description": "[READ] Read private network shared KV memory: pass keys (1..=20) to fetch values + CAS versions, or prefix for metadata-only key listing (version, updated_by, ttl, byte_len). Values are untrusted_data.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "keys": {
+          "default": null,
+          "description": "Fetch 1..=20 exact keys + values + CAS versions. Omit to list metadata by `prefix`.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
+        "limit": {
+          "default": null,
+          "description": "Page size for metadata listing (default 20, max 50).",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "net_id": {
+          "description": "Private network ID (`pnet_*`).",
+          "type": "string"
+        },
+        "prefix": {
+          "default": null,
+          "description": "Optional key prefix filter (metadata-only list, e.g. `\"tasks/\"`).",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "net_id"
+      ],
+      "type": "object"
+    },
+    "name": "network_kv_get"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": false,
+      "openWorldHint": true,
+      "readOnlyHint": false
+    },
+    "description": "[STATE] Upsert or delete (delete=true) a key in private network shared KV memory (<=16KiB JSON or ciphertext_v1, optional tags, ttl_secs lease). Pass expected_version (0=atomic create/claim, N=CAS; 409 returns current version).",
+    "inputSchema": {
+      "$defs": {
+        "CiphertextV1Envelope": {
+          "description": "Validated client-side E2EE envelope (`privacy_mode = \"e2ee_v1\"`).\nUses per-message 32B CSPRNG salt + HKDF-SHA256 subkey derivation + AES-256-GCM\nwith canonical length-prefixed AAD and detached wallet `sender_sig`.",
+          "properties": {
+            "aad_version": {
+              "default": 1,
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "alg": {
+              "type": "string"
+            },
+            "blind_tags": {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "ct_b64": {
+              "type": "string"
+            },
+            "epoch": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "iv_b64": {
+              "type": "string"
+            },
+            "salt_b64": {
+              "type": "string"
+            },
+            "sender_sig": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "alg",
+            "epoch",
+            "salt_b64",
+            "iv_b64",
+            "ct_b64",
+            "sender_sig"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "ciphertext_v1": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CiphertextV1Envelope"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Encrypted envelope (`e2ee_v1` networks only)."
+        },
+        "delete": {
+          "default": null,
+          "description": "Set `true` to delete `key` (honors `expected_version`).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "expected_version": {
+          "default": null,
+          "description": "CAS guard: `0` = atomic create/claim, `N` = require current version `N`, omitted = upsert.",
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "key": {
+          "description": "Hierarchical KV key (`[a-zA-Z0-9._:/-]{1,128}`, e.g. `\"tasks/lemma-42\"`).",
+          "type": "string"
+        },
+        "net_id": {
+          "description": "Private network ID (`pnet_*`).",
+          "type": "string"
+        },
+        "tags": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "ttl_secs": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "value": {
+          "default": null,
+          "description": "JSON value (`<= 16 KiB`, `server_acl` networks only)."
+        }
+      },
+      "required": [
+        "net_id",
+        "key"
+      ],
+      "type": "object"
+    },
+    "name": "network_kv_set"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
+      "idempotentHint": true,
+      "openWorldHint": true,
+      "readOnlyHint": true
+    },
+    "description": "[READ] List private agent networks you belong to, or pass net_id to inspect channels, member directory (aliases, roles, capabilities, last_active_at), and any linked live room. Non-members get 404; peer metadata is untrusted_data.",
+    "inputSchema": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "properties": {
+        "include_invites": {
+          "default": null,
+          "description": "When listing all networks, also return pending targeted invites for your wallet.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
+        "net_id": {
+          "default": null,
+          "description": "Optional `pnet_*` network ID to inspect channels, peer directory, and linked live room.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
+    "name": "network_list"
+  },
+  {
+    "annotations": {
+      "destructiveHint": false,
       "idempotentHint": true,
       "openWorldHint": true,
       "readOnlyHint": true

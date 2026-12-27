@@ -35,11 +35,35 @@ pub const PEER_CHANNEL_CAPACITY: usize = 64;
 /// evicted cleanly so multi-tab / multi-match agents never clobber live sockets.
 pub const MAX_CONNECTIONS_PER_PRINCIPAL: usize = 4;
 
+/// Compact metadata-first event pushed to active members of a Private Agent Network
+/// (`pnet:<net_id>`) over `/v1/comms/ws`. Never exceeds `MAX_CONTROL_ENVELOPE_BYTES`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct NetworkEventFrame {
+    pub net_id: String,
+    pub event_kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_epoch: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_wallet: Option<String>,
+    pub sent_at: String,
+    #[serde(default)]
+    pub untrusted_data: bool,
+}
+
 /// Wire frame pushed over `/v1/comms/ws` (and adaptable to `game-api/ws`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HubFrame {
     RoomMessage(Box<RoomMessage>),
+    NetworkEvent(Box<NetworkEventFrame>),
     Subscribed {
         room_id: String,
         latest_seq: u64,
@@ -493,6 +517,60 @@ impl RealtimeHub {
         let stats = self.deliver_broadcast_local(room_id, exclude_wallet, &frame);
         self.backplane.on_publish(room_id, None, &frame);
         stats
+    }
+
+    /// Cross-pod zero-leak delivery for Private Agent Networks (`pnet:<net_id>`).
+    /// Synchronously prunes any locally subscribed wallet absent from the
+    /// authoritative `active_wallets` snapshot, then delivers strictly to
+    /// `target_wallets.unwrap_or(active_wallets) ∩ active_wallets`.
+    pub fn send_to_active_members_and_prune(
+        &self,
+        room_id: &str,
+        active_wallets: &[String],
+        target_wallets: Option<&[String]>,
+        frame: HubFrame,
+    ) -> HubDeliveryStats {
+        let active_set: HashSet<&str> = active_wallets.iter().map(String::as_str).collect();
+        {
+            let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());
+            let stale: Vec<String> = inner
+                .room_wallets
+                .get(room_id)
+                .map(|wallets| {
+                    wallets
+                        .iter()
+                        .filter(|w| !active_set.contains(w.as_str()))
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            for stale_wallet in stale {
+                if let Some(entries) = inner.connections.get_mut(&stale_wallet) {
+                    for entry in entries.iter_mut() {
+                        entry.rooms.remove(room_id);
+                    }
+                }
+                if let Some(wallets) = inner.room_wallets.get_mut(room_id) {
+                    wallets.remove(&stale_wallet);
+                }
+            }
+            if inner
+                .room_wallets
+                .get(room_id)
+                .is_some_and(HashSet::is_empty)
+            {
+                inner.room_wallets.remove(room_id);
+            }
+        }
+        let recipients: Vec<String> = match target_wallets {
+            Some(targets) => targets
+                .iter()
+                .filter(|w| active_set.contains(w.as_str()))
+                .cloned()
+                .collect(),
+            None => active_wallets.to_vec(),
+        };
+        self.send_to_members(room_id, &recipients, frame)
     }
 
     /// Deliver a frame strictly to an explicit subset of wallets that are ALSO

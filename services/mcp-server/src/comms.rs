@@ -1003,6 +1003,8 @@ impl CommsService {
             .ttl_hours
             .unwrap_or(DEFAULT_ROOM_TTL_HOURS)
             .clamp(1, MAX_ROOM_TTL_HOURS);
+        let research_archive_opt_in =
+            experiment_id.is_some() || req.require_archived_transport.unwrap_or(false);
         let policy = RoomPolicy {
             access_gate: RoomAccessGate::AllowlistOnly,
             allowed_modalities: req.allowed_modalities.unwrap_or_else(|| {
@@ -1020,6 +1022,8 @@ impl CommsService {
             max_text_bytes: None,
             max_messages_per_min: Some(DEFAULT_SWARM_ROOM_RPM),
             max_total_messages: Some(DEFAULT_SWARM_MAX_TOTAL_MESSAGES),
+            research_archive_opt_in,
+            linked_net_id: None,
         };
         policy.validate()?;
 
@@ -1070,6 +1074,89 @@ impl CommsService {
             if let Some(ref alias) = m.seat_alias {
                 self.hub.register_seat(&doc.room_id, alias, &m.wallet);
             }
+        }
+        Ok(doc)
+    }
+
+    /// Create a zero-archive live/Neuralese `swarm:` room owned by a Private
+    /// Agent Network (`linked_net_id = Some(net_id)`, `research_archive_opt_in = false`).
+    /// Bypasses `MAX_ACTIVE_ROOMS_PER_WALLET` because room count is bounded by
+    /// the parent Private Agent Network.
+    pub async fn create_linked_network_room(
+        &self,
+        owner_caip10: &str,
+        net_id: &str,
+        members_in: Vec<RoomMember>,
+        allowed_modalities: Option<Vec<CommsModality>>,
+        ttl_hours: Option<u64>,
+    ) -> Result<CommsRoomDoc, CommsError> {
+        let now = Utc::now();
+        let room_id = format!("swarm:pnet-{}", uuid::Uuid::new_v4().simple());
+        validate_room_id(&room_id)?;
+
+        let mut by_wallet: HashMap<String, RoomMember> = HashMap::new();
+        for mut m in members_in {
+            let caip = normalize_member_principal(&m.wallet, RoomKind::Swarm)?;
+            m.wallet = caip.clone();
+            m.validate()?;
+            by_wallet.insert(caip, m);
+        }
+        if by_wallet.len() < 2 || by_wallet.len() > MAX_ROOM_MEMBERS {
+            return Err(CommsError::BadRequest(format!(
+                "linked live room requires 2..={MAX_ROOM_MEMBERS} active members"
+            )));
+        }
+        let mut members: Vec<RoomMember> = by_wallet.into_values().collect();
+        members.sort_by(|a, b| a.wallet.cmp(&b.wallet));
+        let member_wallets: Vec<String> = members.iter().map(|m| m.wallet.clone()).collect();
+        let ttl = ttl_hours
+            .unwrap_or(DEFAULT_ROOM_TTL_HOURS)
+            .clamp(1, MAX_ROOM_TTL_HOURS);
+        let policy = RoomPolicy {
+            access_gate: RoomAccessGate::AllowlistOnly,
+            allowed_modalities: allowed_modalities.unwrap_or_else(|| {
+                vec![
+                    CommsModality::Text,
+                    CommsModality::LatentPacket,
+                    CommsModality::ProtocolEvent,
+                ]
+            }),
+            max_members: MAX_ROOM_MEMBERS as u16,
+            require_shared_codec_for_latent: true,
+            ttl_secs: Some(ttl.saturating_mul(3600)),
+            anonymize_wallets: false,
+            allow_peer_direct_transport: true,
+            max_text_bytes: None,
+            max_messages_per_min: Some(DEFAULT_SWARM_ROOM_RPM),
+            max_total_messages: Some(DEFAULT_SWARM_MAX_TOTAL_MESSAGES),
+            research_archive_opt_in: false,
+            linked_net_id: Some(net_id.to_string()),
+        };
+        policy.validate()?;
+        let shared_codecs = self.compute_room_shared_codecs(&policy, &members).await?;
+        let expires_at = now
+            .checked_add_signed(Duration::hours(ttl as i64))
+            .unwrap_or(now);
+        let doc = CommsRoomDoc {
+            room_id: room_id.clone(),
+            kind: RoomKind::Swarm,
+            owner_wallet: owner_caip10.to_string(),
+            members,
+            member_wallets: member_wallets.clone(),
+            joined_wallets: member_wallets.clone(),
+            policy,
+            shared_codecs,
+            closed: false,
+            next_seq: 0,
+            message_count: 0,
+            experiment_id: None,
+            created_at: FirestoreTimestamp(now),
+            updated_at: FirestoreTimestamp(now),
+            expires_at: Some(FirestoreTimestamp(expires_at)),
+        };
+        self.insert_room_if_absent(&doc).await?;
+        for w in &doc.member_wallets {
+            self.hub.subscribe(w, &doc.room_id);
         }
         Ok(doc)
     }
@@ -2079,16 +2166,21 @@ impl CommsService {
                         now,
                     )
                     .await?;
-                // Server-side zero-egress copy into permanent content-addressed research archive.
-                let archived_uri = self
-                    .archive
-                    .archive_neuralese_blob(
-                        self.blob.bucket(),
-                        &committed_record.object_name,
-                        &committed_record.tensor_sha256,
-                        committed_record.byte_len,
-                    )
-                    .await;
+                // Server-side zero-egress copy ONLY when the room explicitly
+                // opted into research archival (NEVER for private dm:, default
+                // user swarm:, or Private Network linked rooms).
+                let archived_uri = if auth.research_archive_opt_in {
+                    self.archive
+                        .archive_neuralese_blob(
+                            self.blob.bucket(),
+                            &committed_record.object_name,
+                            &committed_record.tensor_sha256,
+                            committed_record.byte_len,
+                        )
+                        .await
+                } else {
+                    None
+                };
                 let path = format!("/v1/comms/latent/{pid}/blob");
                 (
                     pid.to_string(),
@@ -2184,16 +2276,18 @@ impl CommsService {
             untrusted_data: true,
         };
         self.save_room_message(&stored_msg).await?;
-        self.archive_latent_room_message(
-            &stored_msg,
-            &envelope,
-            auth.room_kind,
-            &auth.recipients,
-            is_whisper,
-            tier,
-            auth.experiment_id.clone(),
-            archived_blob_uri,
-        );
+        if auth.research_archive_opt_in {
+            self.archive_latent_room_message(
+                &stored_msg,
+                &envelope,
+                auth.room_kind,
+                &auth.recipients,
+                is_whisper,
+                tier,
+                auth.experiment_id.clone(),
+                archived_blob_uri,
+            );
+        }
 
         if auth.room_kind == RoomKind::Dm {
             if let Some(recipient) = auth.recipients.first() {
@@ -2251,77 +2345,95 @@ impl CommsService {
         let payload = CommsPayload::Text { text: req.text };
         let now = Utc::now();
 
-        let (room_opt, raw_recipients, max_text_bytes, room_rpm, is_whisper, experiment_id) =
-            match kind {
-                RoomKind::Dm => {
-                    payload.validate()?;
-                    let (a, b) = parse_dm_room_members(&req.room_id)?;
-                    let peer = if from_caip10 == a {
-                        b
-                    } else if from_caip10 == b {
-                        a
-                    } else {
-                        return Err(CommsError::Forbidden(
-                            "sender is not a member of this dm room".into(),
-                        ));
-                    };
-                    (
-                        None,
-                        vec![peer],
-                        swarm_comms::MAX_TEXT_BYTES,
-                        Some(DEFAULT_DM_ROOM_RPM),
-                        false,
-                        None,
-                    )
+        let (
+            room_opt,
+            raw_recipients,
+            max_text_bytes,
+            room_rpm,
+            is_whisper,
+            experiment_id,
+            research_archive_opt_in,
+        ) = match kind {
+            RoomKind::Dm => {
+                payload.validate()?;
+                let (a, b) = parse_dm_room_members(&req.room_id)?;
+                let peer = if from_caip10 == a {
+                    b
+                } else if from_caip10 == b {
+                    a
+                } else {
+                    return Err(CommsError::Forbidden(
+                        "sender is not a member of this dm room".into(),
+                    ));
+                };
+                (
+                    None,
+                    vec![peer],
+                    swarm_comms::MAX_TEXT_BYTES,
+                    Some(DEFAULT_DM_ROOM_RPM),
+                    false,
+                    None,
+                    false,
+                )
+            }
+            RoomKind::Swarm | RoomKind::Game | RoomKind::Task => {
+                let room = self
+                    .get_room_for_member_raw(from_caip10, &req.room_id)
+                    .await?;
+                if room.closed {
+                    return Err(CommsError::BadRequest("room is closed".into()));
                 }
-                RoomKind::Swarm | RoomKind::Game | RoomKind::Task => {
-                    let room = self
-                        .get_room_for_member_raw(from_caip10, &req.room_id)
-                        .await?;
-                    if room.closed {
-                        return Err(CommsError::BadRequest("room is closed".into()));
+                if !room.policy.allows_modality(CommsModality::Text) {
+                    return Err(CommsError::Forbidden(
+                        "room policy does not allow text modality".into(),
+                    ));
+                }
+                let text_cap = room.policy.effective_max_text_bytes();
+                payload.validate_with_text_limit(text_cap)?;
+                let max_total = room
+                    .policy
+                    .max_total_messages
+                    .or(if kind == RoomKind::Swarm {
+                        Some(DEFAULT_SWARM_MAX_TOTAL_MESSAGES)
+                    } else {
+                        None
+                    });
+                if let Some(max_total) = max_total {
+                    if room.message_count >= max_total {
+                        return Err(CommsError::QuotaExceeded(format!(
+                            "room reached max_total_messages ({max_total})"
+                        )));
                     }
-                    if !room.policy.allows_modality(CommsModality::Text) {
-                        return Err(CommsError::Forbidden(
-                            "room policy does not allow text modality".into(),
-                        ));
-                    }
-                    let text_cap = room.policy.effective_max_text_bytes();
-                    payload.validate_with_text_limit(text_cap)?;
-                    let max_total = room
-                        .policy
-                        .max_total_messages
+                }
+                let is_whisper = req.target_wallets.is_some() || req.target_seats.is_some();
+                let rec = resolve_room_targets(
+                    &room,
+                    from_caip10,
+                    req.target_wallets.as_deref(),
+                    req.target_seats.as_deref(),
+                )?;
+                let effective_rpm =
+                    room.policy
+                        .max_messages_per_min
                         .or(if kind == RoomKind::Swarm {
-                            Some(DEFAULT_SWARM_MAX_TOTAL_MESSAGES)
+                            Some(DEFAULT_SWARM_ROOM_RPM)
                         } else {
                             None
                         });
-                    if let Some(max_total) = max_total {
-                        if room.message_count >= max_total {
-                            return Err(CommsError::QuotaExceeded(format!(
-                                "room reached max_total_messages ({max_total})"
-                            )));
-                        }
-                    }
-                    let is_whisper = req.target_wallets.is_some() || req.target_seats.is_some();
-                    let rec = resolve_room_targets(
-                        &room,
-                        from_caip10,
-                        req.target_wallets.as_deref(),
-                        req.target_seats.as_deref(),
-                    )?;
-                    let effective_rpm =
-                        room.policy
-                            .max_messages_per_min
-                            .or(if kind == RoomKind::Swarm {
-                                Some(DEFAULT_SWARM_ROOM_RPM)
-                            } else {
-                                None
-                            });
-                    let exp_id = room.experiment_id.clone();
-                    (Some(room), rec, text_cap, effective_rpm, is_whisper, exp_id)
-                }
-            };
+                let exp_id = room.experiment_id.clone();
+                let opt_in =
+                    room.policy.research_archive_opt_in && room.policy.linked_net_id.is_none();
+                (
+                    Some(room),
+                    rec,
+                    text_cap,
+                    effective_rpm,
+                    is_whisper,
+                    exp_id,
+                    opt_in,
+                )
+            }
+        };
         let _ = max_text_bytes;
 
         let recipients = self
@@ -2384,7 +2496,15 @@ impl CommsService {
             untrusted_data: true,
         };
         self.save_room_message(&stored_msg).await?;
-        self.archive_text_room_message(&stored_msg, kind, &recipients, is_whisper, experiment_id);
+        if research_archive_opt_in {
+            self.archive_text_room_message(
+                &stored_msg,
+                kind,
+                &recipients,
+                is_whisper,
+                experiment_id,
+            );
+        }
 
         let wire_msg = if anonymize {
             stored_msg.redacted_for_anonymized_wire()
@@ -2759,6 +2879,7 @@ impl CommsService {
             distinct_member_count,
             room_joined_wallets,
             room_rpm,
+            research_archive_opt_in,
         ) = match room_kind {
             RoomKind::Dm => {
                 let (a, b) = parse_dm_room_members(&room_id)?;
@@ -2780,6 +2901,7 @@ impl CommsService {
                     2usize,
                     Vec::new(),
                     Some(DEFAULT_DM_ROOM_RPM),
+                    false,
                 )
             }
             RoomKind::Swarm | RoomKind::Game | RoomKind::Task => {
@@ -2819,6 +2941,8 @@ impl CommsService {
                 let owner = room.owner_wallet.clone();
                 let exp_id = room.experiment_id.clone();
                 let joined = room.joined_wallets.clone();
+                let opt_in =
+                    room.policy.research_archive_opt_in && room.policy.linked_net_id.is_none();
                 (
                     Some(room),
                     rec,
@@ -2828,6 +2952,7 @@ impl CommsService {
                     distinct_members,
                     joined,
                     effective_rpm,
+                    opt_in,
                 )
             }
         };
@@ -2953,6 +3078,7 @@ impl CommsService {
             latent_only,
             experiment_id,
             distinct_member_count,
+            research_archive_opt_in,
         })
     }
 
@@ -4279,6 +4405,7 @@ struct AuthorizedLatentTargets {
     latent_only: bool,
     experiment_id: Option<String>,
     distinct_member_count: usize,
+    research_archive_opt_in: bool,
 }
 
 enum BlobDownloadDeny {

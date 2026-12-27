@@ -87,6 +87,7 @@ try {
     "@swarm-tips/client/multiplayer",
     "@swarm-tips/client/shorts",
     "@swarm-tips/client/comms",
+    "@swarm-tips/client/networks",
     "@swarm-tips/client/inbox",
     "@swarm-tips/client/swarm",
     "@swarm-tips/client/codemode",
