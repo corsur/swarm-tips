@@ -583,7 +583,7 @@ pub(crate) async fn list_external_providers(mcp: &SwarmTipsMcp) -> CodeExternalP
     get,
     path = "/v1/code/external-providers",
     operation_id = "code_external_providers",
-    tag = "Code Mode",
+    tag = "code-mode",
     responses(
         (status = 200, description = "Live 30s-cached self-routing catalog of 1P REST APIs and 3P paid MCP tools", body = CodeExternalProvidersResponse),
     )
@@ -1869,7 +1869,7 @@ pub(crate) fn attach_refund_proof(
     post,
     path = "/v1/code/mcp-call",
     operation_id = "code_mcp_call",
-    tag = "Code Mode",
+    tag = "code-mode",
     security(("bearer_jwt" = [])),
     request_body = CodeMcpCallRequest,
     responses(

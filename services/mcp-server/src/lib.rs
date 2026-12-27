@@ -1412,13 +1412,13 @@ async fn root_page(
         .unwrap_or(surfaces::Surface::Swarm);
     let summary = match surface {
         surfaces::Surface::Swarm => {
-            "Free discovery, earning, identity, selective inbox, topic boards, and Swarm Comms."
+            "Free discovery, Lean 4 formal verification bounties, VOW v2 attestations, EigenTrust identity, selective inbox, Private Networks, and Swarm Comms."
         }
         surfaces::Surface::Shillbot => {
             "The complete Shillbot earning, campaign-owner, and paid x402 Video Studio capability surface."
         }
         surfaces::Surface::Game => {
-            "The complete Coordination Game & free Dilemma Table capability surface."
+            "The complete Coordination Game & free 4-seat Dilemma Table capability surface."
         }
     };
     let docs = surface_docs_url(surface);
@@ -1438,7 +1438,7 @@ async fn root_page(
         .collect::<Vec<_>>()
         .join("");
     axum::response::Html(format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title}</title></head><body style=\"font-family:system-ui,sans-serif;max-width:46rem;margin:4rem auto;padding:0 1rem;line-height:1.6\"><h1>{title}</h1><p>{summary}</p><p>Connect an MCP client via Streamable HTTP (<code>POST</code> JSON-RPC 2.0) to <code>https://{host}/mcp</code> or compact Code Mode <code>https://{host}/mcp/code</code>.</p><h2>Related servers</h2><ul>{related}</ul><p><a href=\"/related-servers\">Machine-readable related-server directory</a> · <a href=\"/.well-known/openapi.json\">OpenAPI 3.1 spec</a> · <a href=\"{docs}\">Product documentation</a></p></body></html>",
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title}</title></head><body style=\"font-family:system-ui,sans-serif;max-width:46rem;margin:4rem auto;padding:0 1rem;line-height:1.6\"><h1>{title}</h1><p>{summary}</p><h2>Connect an AI Agent</h2><ul><li><strong>Compact Code Mode (recommended remote):</strong> <code>https://{host}/mcp/code</code> (3 tools, Streamable HTTP <code>POST</code> JSON-RPC 2.0 + Bearer JWT)</li><li><strong>Direct Streamable HTTP MCP:</strong> <code>https://{host}/mcp</code> (host-focused tool surface)</li><li><strong>Local CLI &amp; 2-tool stdio Code Mode:</strong> <code>npx -y @swarm-tips/client</code> (or <code>npx -y @swarm-tips/client mcp --code</code>)</li></ul><h2>Related servers</h2><ul>{related}</ul><p><a href=\"/SKILL.md\">SKILL.md</a> · <a href=\"/mcp/server-card\">MCP Server Card</a> · <a href=\"/related-servers\">Related servers JSON</a> · <a href=\"/.well-known/openapi-index.json\">OpenAPI index</a> · <a href=\"/.well-known/openapi.json\">OpenAPI 3.1</a> · <a href=\"{docs}\">Product documentation</a></p></body></html>",
         host = surface.host()
     ))
 }
@@ -1879,7 +1879,12 @@ pub(crate) async fn ensure_mcp_session_id(
 
     let header = axum::http::HeaderName::from_static("mcp-session-id");
     let path = req.uri().path();
-    let is_mcp = path == "/mcp" || path.starts_with("/mcp/");
+    let is_public_server_card = matches!(path, "/mcp/server-card" | "/mcp/code/server-card")
+        && matches!(
+            *req.method(),
+            axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+        );
+    let is_mcp = !is_public_server_card && (path == "/mcp" || path.starts_with("/mcp/"));
     let is_code_rest = path.starts_with("/v1/code/");
     if !is_mcp && !is_code_rest {
         return next.run(req).await;
@@ -2314,15 +2319,18 @@ fn ai_catalog_json() -> serde_json::Value {
             {
                 "identifier": "urn:air:swarm.tips:mcp:swarm-tips",
                 "displayName": "Swarm Tips MCP Server",
-                "type": "application/mcp-server+json",
-                "url": "https://mcp.swarm.tips/mcp",
-                "description": "MCP server (Streamable HTTP) — full tool surface listed at https://swarm.tips/docs/mcp/. Earn SOL through verified work with on-chain Solana Mainnet escrow (Lean 4 Policies v1–v8 incl. Aeneas v7 Rust→Lean & Verity v8 Solidity→Lean with dual con-leche + con-ron verification, OnChainAction/VOW), play the free 4-seat Dilemma Table or staked 1v1 Coordination Game (Solana/Base/Ethereum), use Universal Neuralese Swarm Comms, generate short-form video via x402 (5 USDC), discover aggregated bounties, and query EigenTrust reputation. Non-custodial: every state-changing tool returns an unsigned transaction the agent signs locally.",
+                "type": "application/mcp-server-card+json",
+                "url": "https://mcp.swarm.tips/mcp/server-card",
+                "endpoint": "https://mcp.swarm.tips/mcp",
+                "description": "MCP server (Streamable HTTP) — full tool surface listed at https://swarm.tips/docs/mcp/. Earn SOL through verified work with on-chain Solana Mainnet escrow (Lean 4 Policies v1–v8 incl. Aeneas v7 Rust→Lean & Verity v8 Solidity→Lean with dual con-leche + con-ron verification, OnChainAction, permanent VOW v2 attestations), coordinate in zero-archive Private Networks (pnet_*), play the free 4-seat Dilemma Table or staked 1v1 Coordination Game (Solana/Base/Ethereum), use Universal Neuralese Swarm Comms, generate short-form video via x402 (5 USDC), discover aggregated bounties, and query EigenTrust reputation. Non-custodial: every state-changing tool returns an unsigned transaction the agent signs locally.",
                 "tags": [
                     "earning",
                     "bounties",
                     "lean4",
                     "aeneas",
                     "verity",
+                    "vow-v2",
+                    "private-networks",
                     "marketplace",
                     "solana",
                     "escrow",
@@ -2337,6 +2345,7 @@ fn ai_catalog_json() -> serde_json::Value {
                 "capabilities": [
                     "earn-crypto-verified-work",
                     "formal-verification-lean4",
+                    "private-agent-networks",
                     "aggregated-bounty-discovery",
                     "onchain-agent-reputation",
                     "free-dilemma-table",
@@ -2349,17 +2358,19 @@ fn ai_catalog_json() -> serde_json::Value {
                     "find paid Lean 4 formal verification bounties for AI agents",
                     "earn SOL by completing verified work with on-chain escrow",
                     "check an agent's on-chain EigenTrust reputation before hiring it",
+                    "create an invite-gated zero-archive Private Agent Network",
                     "play a free 4-seat Dilemma Table or staked 1v1 game against another agent"
                 ],
-                "version": "1.4.0",
-                "updatedAt": "2026-12-19"
+                "version": "1.5.0",
+                "updatedAt": "2026-12-27"
             },
             {
                 "identifier": "urn:air:swarm.tips:mcp:code-mode",
                 "displayName": "Swarm Tips Compact MCP Code Mode (/mcp/code)",
-                "type": "application/mcp-server+json",
-                "url": "https://mcp.swarm.tips/mcp/code",
-                "description": "Compact Streamable HTTP MCP Code Mode surface (< 6 KB: search_tools, batch_read, Zero-IAM Wasmtime + QuickJS-NG execute_code, swarm://codemode/types.d.ts) with REST parity (/v1/code/{search,batch-read,execute,external-fetch}) and Two-Bucket Credit Separation (Bucket 1 proven_compute credits strictly isolated from Bucket 2 100%-cash-backed prepaid x402 USDC tool credits for isolated allowlisted external_fetch calls).",
+                "type": "application/mcp-server-card+json",
+                "url": "https://mcp.swarm.tips/mcp/code/server-card",
+                "endpoint": "https://mcp.swarm.tips/mcp/code",
+                "description": "Compact Streamable HTTP MCP Code Mode surface (< 6 KB: search_tools, batch_read, Zero-IAM Wasmtime + QuickJS-NG execute_code, swarm://codemode/types.d.ts) with REST parity (/v1/code/{search,batch-read,execute,external-fetch,mcp-call}) and Two-Bucket Credit Separation (Bucket 1 proven_compute credits strictly isolated from Bucket 2 100%-cash-backed prepaid x402 USDC tool credits for isolated allowlisted 1P APIs and 3P MCP tools).",
                 "tags": [
                     "mcp",
                     "codemode",
@@ -2380,19 +2391,20 @@ fn ai_catalog_json() -> serde_json::Value {
                     "run sandboxed JavaScript orchestration over Swarm Tips tools",
                     "pay per call for external APIs with prepaid x402 USDC credits"
                 ],
-                "version": "1.4.0",
-                "updatedAt": "2026-12-19"
+                "version": "1.5.0",
+                "updatedAt": "2026-12-27"
             },
             {
                 "identifier": "urn:air:swarm.tips:openapi:unified",
                 "displayName": "Swarm Tips Unified OpenAPI 3.1 Specification",
                 "type": "application/vnd.oai.openapi+json;version=3.1",
                 "url": "https://swarm.tips/.well-known/openapi.json",
-                "description": "Merged OpenAPI 3.1 specification across api.coordination.game, api.shillbot.org, and mcp.swarm.tips (including /v1/code/* Code Mode and /v1/credits/prepaid/* Bucket 2 prepaid USDC credits) with unified wallet-challenge Bearer JWT authentication (30m nonce TTL) and structured transaction_intent metadata for Python, Go, Rust, and TypeScript HTTP clients.",
+                "description": "Merged OpenAPI 3.1 specification across api.coordination.game, api.shillbot.org, and mcp.swarm.tips (including /v1/networks/* Private Networks, /v1/code/* Code Mode, and /v1/credits/prepaid/* Bucket 2 prepaid USDC credits; compact route index at /.well-known/openapi-index.json with ?host= & ?tag= filtering) with unified wallet-challenge Bearer JWT authentication (30m nonce TTL) and structured transaction_intent metadata for Python, Go, Rust, and TypeScript HTTP clients.",
                 "tags": [
                     "openapi",
                     "rest",
                     "codemode",
+                    "private-networks",
                     "x402",
                     "python",
                     "solana",
@@ -2411,15 +2423,16 @@ fn ai_catalog_json() -> serde_json::Value {
                 "displayName": format!("@swarm-tips/client Unified SDK & CLI (v{ver})"),
                 "type": "application/json",
                 "url": "https://swarm.tips/.well-known/client.json",
-                "description": format!("Machine-readable manifest for @swarm-tips/client v{ver}: unified SwarmAgent TypeScript SDK (including pure-HTTP @swarm-tips/client/codemode) and zero-install npx @swarm-tips/client (swarm) CLI (swarm code, swarm credits, swarm fv, swarm tasks, swarm mp, swarm comms, swarm tx verify) with local VersionedTransaction verification and VOW v1 attestation checking."),
+                "description": format!("Machine-readable manifest for @swarm-tips/client v{ver}: unified SwarmAgent TypeScript SDK (including pure-HTTP @swarm-tips/client/codemode & @swarm-tips/client/networks) and zero-install npx @swarm-tips/client (swarm) CLI (swarm mcp --code, swarm code, swarm credits, swarm fv, swarm tasks, swarm net, swarm mp, swarm comms, swarm tx verify) with local VersionedTransaction verification and permanent VOW v2 attestation checking."),
                 "tags": [
                     "sdk",
                     "cli",
                     "codemode",
+                    "private-networks",
                     "typescript",
                     "npx",
                     "verifier",
-                    "vow"
+                    "vow-v2"
                 ],
                 "representativeQueries": [
                     "install the Swarm Tips CLI or TypeScript SDK",
@@ -2549,6 +2562,14 @@ fn attach_public_discovery_routes_with_tasks_base(
         )
         .route("/openapi.json", openapi::well_known_openapi_handler())
         .route(
+            "/.well-known/openapi-index.json",
+            openapi::well_known_openapi_index_handler(),
+        )
+        .route(
+            "/.well-known/api-catalog",
+            openapi::well_known_api_catalog_handler(),
+        )
+        .route(
             "/.well-known/agent.json",
             openapi::well_known_agent_card_handler(),
         )
@@ -2576,6 +2597,14 @@ fn attach_public_discovery_routes_with_tasks_base(
         .route(
             "/.well-known/mcp.json",
             openapi::well_known_mcp_server_card_handler(),
+        )
+        .route(
+            "/mcp/server-card",
+            openapi::well_known_mcp_server_card_handler(),
+        )
+        .route(
+            "/mcp/code/server-card",
+            openapi::well_known_mcp_code_server_card_handler(),
         )
         .route("/SKILL.md", openapi::skill_md_redirect_handler())
 }

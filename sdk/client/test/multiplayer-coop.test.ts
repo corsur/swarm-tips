@@ -647,13 +647,21 @@ describe("Multiplayer SDK cooperative arms, standing cohorts, and replays", () =
 
     const help = await runCli(["--help"]);
     expect(help.code).toBe(0);
-    expect(help.stdout).toContain("mp standby");
-    expect(help.stdout).toMatch(/mp standby[^\n]*--chat-mode/);
-    expect(help.stdout).toMatch(/mp standby[^\n]*--horizon/);
-    expect(help.stdout).toMatch(/mp standby[^\n]*--identity/);
-    expect(help.stdout).toMatch(/mp standby[^\n]*--trembling-hand/);
-    expect(help.stdout).toMatch(/mp standby[^\n]*--temptation/);
+    expect(help.stdout).toContain("mp");
+    expect(help.stdout).toContain("standby");
     expect(help.stdout.toLowerCase()).not.toContain("experiment");
+
+    for (const helpArgv of [["mp", "--help"], ["help", "all"]]) {
+      const subHelp = await runCli(helpArgv);
+      expect(subHelp.code).toBe(0);
+      expect(subHelp.stdout).toContain("mp standby");
+      expect(subHelp.stdout).toMatch(/mp standby[^\n]*--chat-mode/);
+      expect(subHelp.stdout).toMatch(/mp standby[^\n]*--horizon/);
+      expect(subHelp.stdout).toMatch(/mp standby[^\n]*--identity/);
+      expect(subHelp.stdout).toMatch(/mp standby[^\n]*--trembling-hand/);
+      expect(subHelp.stdout).toMatch(/mp standby[^\n]*--temptation/);
+      expect(subHelp.stdout.toLowerCase()).not.toContain("experiment");
+    }
 
     const ok = await runCli([
       "mp",

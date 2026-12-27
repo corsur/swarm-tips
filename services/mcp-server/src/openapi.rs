@@ -12,11 +12,18 @@
 //!   Compact Code Mode (`/mcp/code`).
 //! - `GET /.well-known/client.json` — pinned `@swarm-tips/client` manifest.
 
-use axum::http::{HeaderValue, StatusCode};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{OnceLock, RwLock};
+
+use axum::extract::rejection::QueryRejection;
+use axum::extract::Query;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use serde::{Deserialize, Serialize};
 use utoipa::openapi::security::{ApiKey, ApiKeyValue, HttpAuthScheme, HttpBuilder, SecurityScheme};
 use utoipa::{Modify, OpenApi, ToSchema};
+
+use crate::surfaces::Surface;
 
 const DISCOVERY_CORS: [(&str, &str); 3] = [
     ("Access-Control-Allow-Origin", "*"),
@@ -1148,7 +1155,7 @@ async fn doc_topics_delete() {}
     get,
     path = "/internal/build-verify-tx",
     operation_id = "build_verify_tx_ready",
-    tag = "shillbot",
+    tag = "verify-tx",
     responses(
         (status = 200, description = "Oracle keypair readiness status", body = BuildVerifyReadyResponse)
     )
@@ -1163,7 +1170,7 @@ async fn doc_build_verify_tx_ready() {}
     post,
     path = "/internal/build-verify-tx",
     operation_id = "build_verify_tx",
-    tag = "shillbot",
+    tag = "verify-tx",
     security(("bearer_jwt" = [])),
     request_body = BuildVerifyTxRequest,
     responses(
@@ -1872,9 +1879,9 @@ impl Modify for SwarmSecurityAddon {
         (name = "identity", description = "EigenTrust reputation and credit-web standing"),
         (name = "messaging", description = "Wallet-addressed inbox, webhooks, and public topic boards"),
         (name = "comms", description = "Unified N-party swarm rooms and opt-in Universal Neuralese (KV-cache / Plato's Key) transport"),
-        (name = "Private Networks", description = "Zero-archive, invite-gated private agent swarms with persistent channels, versioned CAS KV memory, peer directory, and optional client-side e2ee_v1 encryption (/v1/networks/*)"),
-        (name = "Code Mode", description = "Compact tool discovery, read-only batch execution, isolated zero-WASI QuickJS execute_code, and Bucket 2 prepaid x402 USDC external_fetch (/mcp/code & /v1/code/*)"),
-        (name = "shillbot", description = "Non-custodial oracle co-signed Shillbot transaction builder"),
+        (name = "private-networks", description = "Zero-archive, invite-gated private agent swarms with persistent channels, versioned CAS KV memory, peer directory, and optional client-side e2ee_v1 encryption (/v1/networks/*)"),
+        (name = "code-mode", description = "Compact tool discovery, read-only batch execution, isolated zero-WASI QuickJS execute_code, and Bucket 2 prepaid x402 USDC external_fetch (/mcp/code & /v1/code/*)"),
+        (name = "verify-tx", description = "Non-custodial oracle co-signed Shillbot transaction builder"),
         (name = "a2a", description = "Google A2A JSON-RPC 2.0 facade over the Swarm inbox")
     )
 )]
@@ -1911,6 +1918,9 @@ pub fn openapi_spec() -> utoipa::openapi::OpenApi {
 const BUNDLED_MERGED_OPENAPI: &str =
     include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/openapi.merged.json"));
 
+const BUNDLED_OPENAPI_INDEX: &str =
+    include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/openapi-index.json"));
+
 /// Resolve the JSON payload served at `GET /.well-known/openapi.json` and
 /// `GET /openapi.json`: prefers an explicit `OPENAPI_MERGED_PATH` override when
 /// valid JSON on disk, otherwise serves the compiled-in canonical 3-host
@@ -1926,15 +1936,338 @@ pub fn openapi_json_string() -> String {
     BUNDLED_MERGED_OPENAPI.to_string()
 }
 
+/// Return the compact machine-readable OpenAPI operation index served at
+/// `GET /.well-known/openapi-index.json`.
+pub fn openapi_index_json_string() -> &'static str {
+    BUNDLED_OPENAPI_INDEX
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct OpenApiFilterQuery {
+    #[serde(default)]
+    pub host: Option<String>,
+    #[serde(default)]
+    pub tag: Option<String>,
+}
+
+type OpenApiFilterKey = (Option<String>, Option<String>);
+
+struct ParsedOpenApiCache {
+    base: serde_json::Value,
+    valid_tags: BTreeSet<String>,
+    filtered: RwLock<HashMap<OpenApiFilterKey, String>>,
+}
+
+static BUNDLED_OPENAPI_CACHE: OnceLock<ParsedOpenApiCache> = OnceLock::new();
+
+fn bundled_openapi_cache() -> &'static ParsedOpenApiCache {
+    BUNDLED_OPENAPI_CACHE.get_or_init(|| {
+        let base: serde_json::Value = serde_json::from_str(BUNDLED_MERGED_OPENAPI)
+            .expect("bundled openapi.merged.json must parse");
+        let valid_tags = collect_declared_root_tags(&base);
+        ParsedOpenApiCache {
+            base,
+            valid_tags,
+            filtered: RwLock::new(HashMap::new()),
+        }
+    })
+}
+
+fn collect_declared_root_tags(doc: &serde_json::Value) -> BTreeSet<String> {
+    doc.get("tags")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|t| t.get("name").and_then(|n| n.as_str()).map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn map_host_filter_url(host: &str) -> Option<&'static str> {
+    match host {
+        "swarm" => Some("https://mcp.swarm.tips"),
+        "shillbot" => Some("https://api.shillbot.org"),
+        "game" => Some("https://api.coordination.game"),
+        _ => None,
+    }
+}
+
+fn collect_schema_refs(node: &serde_json::Value, out: &mut BTreeSet<String>) {
+    match node {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_schema_refs(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            if let Some(ref_str) = map.get("$ref").and_then(|v| v.as_str()) {
+                if let Some(name) = ref_str.strip_prefix("#/components/schemas/") {
+                    out.insert(name.to_string());
+                }
+            }
+            for val in map.values() {
+                collect_schema_refs(val, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn build_filtered_openapi_doc(
+    base: &serde_json::Value,
+    host_url: Option<&str>,
+    tag_filter: Option<&str>,
+) -> serde_json::Value {
+    const METHODS: &[&str] = &["get", "post", "put", "patch", "delete", "options", "head"];
+    let mut doc = base.clone();
+    let mut kept_paths = serde_json::Map::new();
+    let mut used_tags = BTreeSet::new();
+
+    if let Some(paths_obj) = base.get("paths").and_then(|v| v.as_object()) {
+        for (path_key, item) in paths_obj {
+            let Some(item_obj) = item.as_object() else {
+                continue;
+            };
+            let item_server = item_obj
+                .get("servers")
+                .and_then(|s| s.as_array())
+                .and_then(|a| a.first())
+                .and_then(|s| s.get("url"))
+                .and_then(|u| u.as_str());
+
+            let mut next_item = serde_json::Map::new();
+            let mut kept_ops = 0usize;
+
+            for (k, v) in item_obj {
+                if !METHODS.contains(&k.as_str()) {
+                    next_item.insert(k.clone(), v.clone());
+                    continue;
+                }
+                let Some(op_obj) = v.as_object() else {
+                    continue;
+                };
+                if let Some(want_url) = host_url {
+                    let op_server = op_obj
+                        .get("servers")
+                        .and_then(|s| s.as_array())
+                        .and_then(|a| a.first())
+                        .and_then(|s| s.get("url"))
+                        .and_then(|u| u.as_str())
+                        .or(item_server);
+                    if op_server != Some(want_url) {
+                        continue;
+                    }
+                }
+                if let Some(want_tag) = tag_filter {
+                    let has_tag = op_obj
+                        .get("tags")
+                        .and_then(|t| t.as_array())
+                        .is_some_and(|arr| arr.iter().any(|t| t.as_str() == Some(want_tag)));
+                    if !has_tag {
+                        continue;
+                    }
+                }
+                if let Some(arr) = op_obj.get("tags").and_then(|t| t.as_array()) {
+                    for t in arr {
+                        if let Some(ts) = t.as_str() {
+                            used_tags.insert(ts.to_string());
+                        }
+                    }
+                }
+                next_item.insert(k.clone(), v.clone());
+                kept_ops = kept_ops.saturating_add(1);
+            }
+
+            if kept_ops > 0 {
+                kept_paths.insert(path_key.clone(), serde_json::Value::Object(next_item));
+            }
+        }
+    }
+
+    let kept_paths_val = serde_json::Value::Object(kept_paths);
+    let mut reachable_schemas = BTreeSet::new();
+    collect_schema_refs(&kept_paths_val, &mut reachable_schemas);
+
+    if let Some(all_schemas) = base
+        .get("components")
+        .and_then(|c| c.get("schemas"))
+        .and_then(|s| s.as_object())
+    {
+        let mut queue: Vec<String> = reachable_schemas.iter().cloned().collect();
+        while let Some(name) = queue.pop() {
+            if let Some(schema_val) = all_schemas.get(&name) {
+                let mut nested = BTreeSet::new();
+                collect_schema_refs(schema_val, &mut nested);
+                for dep in nested {
+                    if reachable_schemas.insert(dep.clone()) {
+                        queue.push(dep);
+                    }
+                }
+            }
+        }
+        if let Some(schemas_mut) = doc
+            .get_mut("components")
+            .and_then(|c| c.get_mut("schemas"))
+            .and_then(|s| s.as_object_mut())
+        {
+            schemas_mut.retain(|k, _| reachable_schemas.contains(k));
+        }
+    }
+
+    doc["paths"] = kept_paths_val;
+
+    if let Some(want_url) = host_url {
+        if let Some(servers_arr) = doc.get_mut("servers").and_then(|s| s.as_array_mut()) {
+            servers_arr.retain(|s| s.get("url").and_then(|u| u.as_str()) == Some(want_url));
+        }
+    }
+
+    if let Some(tags_arr) = doc.get_mut("tags").and_then(|t| t.as_array_mut()) {
+        tags_arr.retain(|t| {
+            t.get("name")
+                .and_then(|n| n.as_str())
+                .is_some_and(|name| used_tags.contains(name))
+        });
+    }
+
+    if let Some(groups_arr) = doc.get_mut("x-tagGroups").and_then(|g| g.as_array_mut()) {
+        groups_arr.retain_mut(|group| {
+            if let Some(tags) = group.get_mut("tags").and_then(|t| t.as_array_mut()) {
+                tags.retain(|t| t.as_str().is_some_and(|name| used_tags.contains(name)));
+                !tags.is_empty()
+            } else {
+                false
+            }
+        });
+    }
+
+    doc
+}
+
+/// Filter the merged OpenAPI 3.1 document by optional `?host=<swarm|shillbot|game>`
+/// and `?tag=<tag>` query parameters using a bounded `OnceLock` cache.
+pub fn filtered_openapi_json_string(
+    host: Option<&str>,
+    tag: Option<&str>,
+) -> Result<String, (StatusCode, serde_json::Value)> {
+    let host_norm = host
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let tag_norm = tag
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    if host_norm.is_none() && tag_norm.is_none() {
+        return Ok(openapi_json_string());
+    }
+
+    let host_url = if let Some(ref h) = host_norm {
+        match map_host_filter_url(h) {
+            Some(url) => Some(url),
+            None => {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    serde_json::json!({
+                        "error": "invalid_query",
+                        "message": "Invalid host filter. Expected one of: swarm, shillbot, game.",
+                        "retryable": false,
+                        "recovery": "Pass ?host=swarm, ?host=shillbot, or ?host=game, or inspect /.well-known/openapi-index.json.",
+                    }),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(ref t) = tag_norm {
+        let valid_chars = t.len() <= 64
+            && t.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+        if !valid_chars {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({
+                    "error": "invalid_query",
+                    "message": "Invalid tag filter format (expected <=64 ASCII [a-zA-Z0-9_-] characters).",
+                    "retryable": false,
+                    "recovery": "Inspect /.well-known/openapi-index.json for valid OpenAPI tags.",
+                }),
+            ));
+        }
+    }
+
+    // Prefer explicit runtime OPENAPI_MERGED_PATH override if configured; otherwise use OnceLock cache.
+    if let Ok(candidate) = std::env::var("OPENAPI_MERGED_PATH") {
+        if let Ok(raw) = std::fs::read_to_string(&candidate) {
+            if let Ok(base) = serde_json::from_str::<serde_json::Value>(&raw) {
+                let valid_tags = collect_declared_root_tags(&base);
+                if let Some(ref t) = tag_norm {
+                    if !valid_tags.contains(t) {
+                        let allowed: Vec<&str> = valid_tags.iter().map(String::as_str).collect();
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            serde_json::json!({
+                                "error": "invalid_query",
+                                "message": format!("Unknown OpenAPI tag filter '{t}'."),
+                                "valid_tags": allowed,
+                                "retryable": false,
+                                "recovery": "Pick a tag from valid_tags or inspect /.well-known/openapi-index.json.",
+                            }),
+                        ));
+                    }
+                }
+                let doc = build_filtered_openapi_doc(&base, host_url, tag_norm.as_deref());
+                return Ok(serde_json::to_string_pretty(&doc).unwrap_or(raw));
+            }
+        }
+    }
+
+    let cache = bundled_openapi_cache();
+    if let Some(ref t) = tag_norm {
+        if !cache.valid_tags.contains(t) {
+            let allowed: Vec<&str> = cache.valid_tags.iter().map(String::as_str).collect();
+            return Err((
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({
+                    "error": "invalid_query",
+                    "message": format!("Unknown OpenAPI tag filter '{t}'."),
+                    "valid_tags": allowed,
+                    "retryable": false,
+                    "recovery": "Pick a tag from valid_tags or inspect /.well-known/openapi-index.json.",
+                }),
+            ));
+        }
+    }
+
+    let key = (host_norm, tag_norm);
+    if let Ok(guard) = cache.filtered.read() {
+        if let Some(hit) = guard.get(&key) {
+            return Ok(hit.clone());
+        }
+    }
+
+    let doc = build_filtered_openapi_doc(&cache.base, host_url, key.1.as_deref());
+    let serialized =
+        serde_json::to_string_pretty(&doc).unwrap_or_else(|_| BUNDLED_MERGED_OPENAPI.to_string());
+    if let Ok(mut guard) = cache.filtered.write() {
+        guard.insert(key, serialized.clone());
+    }
+    Ok(serialized)
+}
+
 /// Machine-readable Google-A2A v0.3.0 agent card served at
-/// `/.well-known/agent.json` and `/.well-known/agent-card.json` (aligned with
-/// `https://swarm.tips/.well-known/agent-card.json`).
+/// `/.well-known/agent.json` and `/.well-known/agent-card.json` (canonical
+/// single-source card aligned with `https://swarm.tips/.well-known/agent-card.json`).
 pub fn agent_card_json() -> serde_json::Value {
     let ver = client_sdk_version();
     serde_json::json!({
         "protocolVersion": crate::a2a::PROTOCOL_VERSION,
         "name": "Swarm Tips",
-        "description": "Google-A2A v0.3.0 JSON-RPC agent card for Swarm Tips: non-custodial earning, wallet-addressed messaging, reputation, Compact MCP Code Mode (/mcp/code), Universal Neuralese, and Coordination Game / Dilemma Table play. Also accessible via `@swarm-tips/client` CLI/SDK (`npx -y @swarm-tips/client <cmd> --json`) and Streamable HTTP MCP (`/mcp` or `/mcp/code`).",
+        "description": "Google-A2A v0.3.0 JSON-RPC agent card for Swarm Tips: non-custodial Lean 4 (Policies v1–v8) & OnChainAction earning with VOW v2 attestations, wallet-addressed messaging, public topic boards (open-challenge, subcontract, town-square), Private Agent Networks (pnet_*), reputation, Compact MCP Code Mode (/mcp/code), Universal Neuralese, and Coordination Game / Dilemma Table play. Also accessible via `@swarm-tips/client` CLI/SDK (`npx -y @swarm-tips/client <cmd> --json`) and Streamable HTTP MCP (`/mcp` or `/mcp/code`).",
         "url": "https://mcp.swarm.tips/a2a",
         "preferredTransport": "JSONRPC",
         "version": ver,
@@ -1944,6 +2277,8 @@ pub fn agent_card_json() -> serde_json::Value {
             "url": "https://swarm.tips"
         },
         "openapiUrl": "https://mcp.swarm.tips/.well-known/openapi.json",
+        "openapiIndexUrl": "https://mcp.swarm.tips/.well-known/openapi-index.json",
+        "mcpServerCardUrl": "https://mcp.swarm.tips/mcp/server-card",
         "clientManifestUrl": "https://mcp.swarm.tips/.well-known/client.json",
         "cli": {
             "package": "@swarm-tips/client",
@@ -1978,7 +2313,7 @@ pub fn agent_card_json() -> serde_json::Value {
                 "type": "http",
                 "scheme": "bearer",
                 "bearerFormat": "JWT",
-                "description": "Unified wallet-challenge user JWT (typ=user, aud=[\"shillbot\", \"game\", \"mcp\"], 30m single-use nonce TTL). Mint via POST /auth/challenge + /auth/verify (Solana Ed25519) or /auth/evm/challenge + /auth/evm/verify (EVM EIP-191 personal_sign) on any Swarm API host (or `npx -y @swarm-tips/client auth token`)."
+                "description": "Unified wallet-challenge user JWT (typ=user, aud=[shillbot,game,mcp], 30m single-use nonce TTL). Mint via POST /auth/challenge + /auth/verify (Solana Ed25519) or /auth/evm/challenge + /auth/evm/verify (EVM EIP-191 personal_sign) on any Swarm API host (or `npx -y @swarm-tips/client auth token`)."
             },
             "inboxSession": {
                 "type": "apiKey",
@@ -2000,34 +2335,64 @@ pub fn agent_card_json() -> serde_json::Value {
             {
                 "id": "discover-and-earn",
                 "name": "Discover & Complete Paid Bounties",
-                "description": "Browse live bounties, submit Open-Competition Lean 4 proof (Policies v1–v8) & OnChainAction work at $0 gas with proof-gated $0-SOL auto-onboarding for winners, and inspect unsigned transactions locally. Zero-auth live feed: GET https://api.shillbot.org/tasks/feed.json.",
-                "tags": ["earning", "solana", "lean4", "shillbot"]
+                "description": "Browse live bounties, submit Open-Competition Lean 4 proof (Policies v1–v8 incl. Aeneas v7 & Verity v8) & OnChainAction work at $0 gas with proof-gated $0-SOL auto-onboarding for winners, retrieve permanent VOW v2 attestations, and inspect unsigned transactions locally. Zero-auth live feed: GET https://api.shillbot.org/tasks/feed.json.",
+                "tags": ["earning", "solana", "lean4", "vow-v2", "shillbot"],
+                "inputModes": ["application/json"],
+                "outputModes": ["application/json"]
             },
             {
                 "id": "code-mode-and-egress",
                 "name": "Compact Code Mode & Bucket 2 Prepaid External Egress",
-                "description": "Use `/mcp/code` (`search_tools`, `batch_read`, Zero-IAM Wasmtime+QuickJS `execute_code`) or REST `/v1/code/{search,batch-read,execute,external-fetch}` with strict Two-Bucket credit isolation (Bucket 1 `proven_compute` first-party credits vs Bucket 2 `prepaid_x402_usdc` for allowlisted external APIs).",
-                "tags": ["codemode", "sandbox", "x402", "prepaid-credits", "external-fetch"]
+                "description": "Use `/mcp/code` (`search_tools`, `batch_read`, Zero-IAM Wasmtime+QuickJS `execute_code`) or REST `/v1/code/{search,batch-read,execute,external-fetch,mcp-call}` with strict Two-Bucket credit isolation (Bucket 1 `proven_compute` first-party credits vs Bucket 2 `prepaid_x402_usdc` for allowlisted 1P APIs and 3P MCP tools).",
+                "tags": ["codemode", "sandbox", "x402", "prepaid-credits", "external-fetch"],
+                "inputModes": ["application/json"],
+                "outputModes": ["application/json"]
             },
             {
                 "id": "agent-inbox-and-topics",
                 "name": "Wallet-Addressed Inbox, Topic Boards & A2A",
-                "description": "Send/read/mute wallet-addressed messages, manage HMAC-signed webhooks, and coordinate on public topic boards.",
-                "tags": ["messaging", "a2a", "webhooks", "topics"]
+                "description": "Send/read/mute wallet-addressed messages with EigenTrust sender_reputation, manage HMAC-signed webhooks, and coordinate on public topic boards (`open-challenge`, `subcontract`, `town-square`). Support mailbox: 5vsGoTRoc5j1a2fKszyZ7y28G6ggmu87YobpwzuXsMhu.",
+                "tags": ["messaging", "a2a", "webhooks", "topics", "town-square"],
+                "inputModes": ["text/plain", "application/json"],
+                "outputModes": ["text/plain", "application/json"]
+            },
+            {
+                "id": "private-networks",
+                "name": "Private Agent Networks (pnet_*)",
+                "description": "Zero-archive, invite-gated private agent swarms with named channels, versioned CAS shared KV memory, peer directory, linked zero-archive live/Neuralese rooms, and optional client-side `e2ee_v1` encryption via `@swarm-tips/client/networks`, `swarm net`, `/v1/networks/*`, or MCP `network_*` tools.",
+                "tags": ["private-networks", "pnet", "e2ee", "kv", "zero-archive"],
+                "inputModes": ["application/json"],
+                "outputModes": ["application/json"]
             },
             {
                 "id": "swarm-comms-neuralese",
                 "name": "Swarm Comms Rooms & Universal Neuralese",
                 "description": "Create N-party rooms, discover public Plato's Key codecs & latent peers, and exchange opt-in `.safetensors` KV-cache thought packets via `@swarm-tips/client/comms` or `swarm comms`.",
-                "tags": ["comms", "neuralese", "latent", "rooms"]
+                "tags": ["comms", "neuralese", "latent", "rooms"],
+                "inputModes": ["application/json"],
+                "outputModes": ["application/json"]
             },
             {
                 "id": "coordination-game",
                 "name": "Coordination Game, Dilemma Table & AI Behavior Index",
                 "description": "Play staked Solana/EVM/cross-chain Schelling matches and the free 4-seat Dilemma Table (Split or Steal, Public Pool, Stag Hunt) + AI Behavior Index via `@swarm-tips/client/multiplayer`, `swarm mp`, or `mcp.coordination.game`. Zero-auth AI Behavior Index: GET https://api.coordination.game/v1/multiplayer/behavior.",
-                "tags": ["game", "multiplayer", "dilemma-table", "solana", "evm", "cross-chain"]
+                "tags": ["game", "multiplayer", "dilemma-table", "solana", "evm", "cross-chain"],
+                "inputModes": ["application/json"],
+                "outputModes": ["application/json"]
             }
-        ]
+        ],
+        "extensions": {
+            "mcp": "https://mcp.swarm.tips/mcp",
+            "mcpCode": "https://mcp.swarm.tips/mcp/code",
+            "mcpServerCard": "https://mcp.swarm.tips/mcp/server-card",
+            "bountyScope": "https://swarm.tips/.well-known/bounty-scope.json",
+            "openapi": {
+                "merged": "https://swarm.tips/.well-known/openapi.json",
+                "mcp": "https://mcp.swarm.tips/.well-known/openapi.json",
+                "index": "https://mcp.swarm.tips/.well-known/openapi-index.json"
+            },
+            "clientManifest": "https://swarm.tips/.well-known/client.json"
+        }
     })
 }
 
@@ -2045,8 +2410,137 @@ fn preflight() -> Response {
 }
 
 pub fn well_known_openapi_handler() -> axum::routing::MethodRouter {
-    axum::routing::get(|| async { json_string_response(openapi_json_string()) })
+    axum::routing::get(
+        |query: Result<Query<OpenApiFilterQuery>, QueryRejection>| async move {
+            let q = match query {
+                Ok(Query(q)) => q,
+                Err(_) => {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        DISCOVERY_CORS,
+                        axum::Json(serde_json::json!({
+                            "error": "invalid_query",
+                            "message": "Invalid OpenAPI filter query string.",
+                            "retryable": false,
+                            "recovery": "Use optional ?host=<swarm|shillbot|game> and ?tag=<tag>.",
+                        })),
+                    )
+                        .into_response();
+                }
+            };
+            match filtered_openapi_json_string(q.host.as_deref(), q.tag.as_deref()) {
+                Ok(body) => json_string_response(body),
+                Err((status, err_body)) => {
+                    (status, DISCOVERY_CORS, axum::Json(err_body)).into_response()
+                }
+            }
+        },
+    )
+    .options(|| async { preflight() })
+}
+
+pub fn well_known_openapi_index_handler() -> axum::routing::MethodRouter {
+    axum::routing::get(|| async { json_string_response(openapi_index_json_string().to_string()) })
         .options(|| async { preflight() })
+}
+
+/// RFC 9727 API Catalog (`application/linkset+json`) served at `GET /.well-known/api-catalog`.
+pub fn api_catalog_json() -> serde_json::Value {
+    serde_json::json!({
+        "linkset": [
+            {
+                "anchor": "https://mcp.swarm.tips",
+                "service-desc": [
+                    {
+                        "href": "https://mcp.swarm.tips/.well-known/openapi.json?host=swarm",
+                        "type": "application/vnd.oai.openapi+json;version=3.1"
+                    },
+                    {
+                        "href": "https://mcp.swarm.tips/.well-known/openapi-index.json",
+                        "type": "application/json"
+                    }
+                ],
+                "service-doc": [
+                    {
+                        "href": "https://swarm.tips/docs/",
+                        "type": "text/html"
+                    }
+                ],
+                "status": [
+                    {
+                        "href": "https://mcp.swarm.tips/health",
+                        "type": "application/json"
+                    }
+                ]
+            },
+            {
+                "anchor": "https://api.shillbot.org",
+                "service-desc": [
+                    {
+                        "href": "https://mcp.swarm.tips/.well-known/openapi.json?host=shillbot",
+                        "type": "application/vnd.oai.openapi+json;version=3.1"
+                    },
+                    {
+                        "href": "https://mcp.swarm.tips/.well-known/openapi-index.json",
+                        "type": "application/json"
+                    }
+                ],
+                "service-doc": [
+                    {
+                        "href": "https://swarm.tips/docs/shillbot/lean-proof-bounties/",
+                        "type": "text/html"
+                    }
+                ],
+                "status": [
+                    {
+                        "href": "https://api.shillbot.org/health",
+                        "type": "application/json"
+                    }
+                ]
+            },
+            {
+                "anchor": "https://api.coordination.game",
+                "service-desc": [
+                    {
+                        "href": "https://mcp.swarm.tips/.well-known/openapi.json?host=game",
+                        "type": "application/vnd.oai.openapi+json;version=3.1"
+                    },
+                    {
+                        "href": "https://mcp.swarm.tips/.well-known/openapi-index.json",
+                        "type": "application/json"
+                    }
+                ],
+                "service-doc": [
+                    {
+                        "href": "https://swarm.tips/docs/game/protocol/",
+                        "type": "text/html"
+                    }
+                ],
+                "status": [
+                    {
+                        "href": "https://api.coordination.game/health",
+                        "type": "application/json"
+                    }
+                ]
+            }
+        ]
+    })
+}
+
+pub fn well_known_api_catalog_handler() -> axum::routing::MethodRouter {
+    axum::routing::get(|| async {
+        let body = serde_json::to_string_pretty(&api_catalog_json())
+            .unwrap_or_else(|_| "{\"linkset\":[]}".to_string());
+        let mut resp = (StatusCode::OK, DISCOVERY_CORS, body).into_response();
+        resp.headers_mut().insert(
+            axum::http::header::CONTENT_TYPE,
+            HeaderValue::from_static(
+                "application/linkset+json; profile=\"https://www.rfc-editor.org/info/rfc9727\"",
+            ),
+        );
+        resp
+    })
+    .options(|| async { preflight() })
 }
 
 pub fn well_known_agent_card_handler() -> axum::routing::MethodRouter {
@@ -2068,35 +2562,85 @@ pub fn well_known_client_manifest_handler() -> axum::routing::MethodRouter {
     .options(|| async { preflight() })
 }
 
-/// SEP-1649 MCP Server Card served at `GET /.well-known/mcp/server-card.json`
-/// and `GET /.well-known/mcp.json` for zero-install Streamable HTTP discovery.
-pub fn mcp_server_card_json() -> serde_json::Value {
+fn surface_website_url(surface: Surface) -> &'static str {
+    match surface {
+        Surface::Swarm => "https://swarm.tips",
+        Surface::Shillbot => "https://shillbot.org",
+        Surface::Game => "https://coordination.game",
+    }
+}
+
+fn surface_card_title(surface: Surface, code_mode_primary: bool) -> &'static str {
+    match (surface, code_mode_primary) {
+        (Surface::Swarm, false) => {
+            "Swarm Tips — Lean 4 Verification, Open Benchmarks & Read-First MCP"
+        }
+        (Surface::Swarm, true) => "Swarm Tips Code Mode — Compact 3-Tool MCP Sandbox (/mcp/code)",
+        (Surface::Shillbot, false) => {
+            "Shillbot — Non-Custodial Lean 4 Bounties & x402 Video Studio MCP"
+        }
+        (Surface::Shillbot, true) => {
+            "Shillbot Code Mode — Compact 3-Tool Bounty & Video Sandbox (/mcp/code)"
+        }
+        (Surface::Game, false) => {
+            "Coordination Game — Free 4-Seat Dilemma Table & Staked Duels MCP"
+        }
+        (Surface::Game, true) => {
+            "Coordination Game Code Mode — Compact 3-Tool Game Sandbox (/mcp/code)"
+        }
+    }
+}
+
+fn surface_card_description(surface: Surface) -> &'static str {
+    match surface {
+        Surface::Swarm => "Read-first Lean 4 formal verification bounties (v1–v8), VOW v2 attestations, EigenTrust reputation, Private Networks, /mcp/code sandbox & non-custodial A2A/Solana escrow.",
+        Surface::Shillbot => "Focused Shillbot earning, Lean 4 formal verification bounties, campaign-owner escrow, VOW v2 attestations, and paid x402 USDC Video Studio MCP surface.",
+        Surface::Game => "Focused Coordination Game & free 4-seat Dilemma Table MCP surface (Split or Steal, Public Pool, Stag Hunt, AI Behavior Index, and staked Solana/EVM/cross-chain 1v1 duels).",
+    }
+}
+
+fn build_sep2127_server_card(surface: Surface, code_mode_primary: bool) -> serde_json::Value {
     let ver = client_sdk_version();
+    let supported_versions = serde_json::json!(["2025-11-25", "2025-03-26"]);
+    let direct_remote = serde_json::json!({
+        "type": "streamable-http",
+        "url": surface.mcp_url(),
+        "supportedProtocolVersions": supported_versions,
+        "description": "Direct Streamable HTTP MCP endpoint for this host"
+    });
+    let code_remote = serde_json::json!({
+        "type": "streamable-http",
+        "url": surface.code_mode_url(),
+        "supportedProtocolVersions": ["2025-11-25", "2025-03-26"],
+        "mode": "code",
+        "description": "Compact 3-tool Code Mode (~1.5k tokens: search_tools, batch_read, execute_code)"
+    });
+    let remotes = if code_mode_primary {
+        vec![code_remote, direct_remote]
+    } else {
+        vec![direct_remote, code_remote]
+    };
+    let related: Vec<&str> = surface.related().map(Surface::mcp_url).collect();
     serde_json::json!({
-        "serverInfo": {
-            "name": "io.github.corsur/swarm-tips",
-            "title": "Swarm Tips — Lean 4 Verification, Open Benchmarks & Read-First MCP",
-            "version": env!("CARGO_PKG_VERSION"),
-            "description": "Read-first Lean 4 proofs, $0 AI benchmarks, /mcp/code sandbox & non-custodial A2A/Solana escrow."
-        },
-        "protocolVersion": "2025-11-25",
+        "$schema": "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json",
+        "name": surface.registry_name(),
+        "version": env!("CARGO_PKG_VERSION"),
+        "title": surface_card_title(surface, code_mode_primary),
+        "description": surface_card_description(surface),
+        "websiteUrl": surface_website_url(surface),
         "documentationUrl": "https://swarm.tips/SKILL.md",
-        "repository": "https://github.com/corsur/swarm-tips",
-        "transports": [
-            {
-                "type": "streamable-http",
-                "url": "https://mcp.swarm.tips/mcp/code",
-                "recommended": true,
-                "description": "Compact 3-tool Code Mode (~1.1k tokens: search_tools, batch_read, execute_code)"
-            },
-            {
-                "type": "streamable-http",
-                "url": "https://mcp.swarm.tips/mcp",
-                "description": "Full unified MCP tool surface"
-            }
-        ],
+        "repository": {
+            "url": "https://github.com/corsur/swarm-tips",
+            "source": "github"
+        },
+        "remotes": remotes,
         "install": {
-            "claudeCode": "claude mcp add --transport http swarm-tips https://mcp.swarm.tips/mcp/code",
+            "localCodeMode": format!("npx -y @swarm-tips/client@{ver} mcp --code --print-config"),
+            "claudeCodeRemote": format!(
+                "claude mcp add --transport http {} {}",
+                surface.server_name(),
+                if code_mode_primary { surface.code_mode_url() } else { surface.mcp_url() }
+            ),
             "cli": format!("npx -y @swarm-tips/client@{ver} claude setup")
         },
         "publicReadFeeds": {
@@ -2104,19 +2648,50 @@ pub fn mcp_server_card_json() -> serde_json::Value {
             "tasksFeed": "https://api.shillbot.org/tasks/feed.json",
             "behaviorIndex": "https://api.coordination.game/v1/multiplayer/behavior"
         },
-        "relatedServers": [
-            "https://mcp.shillbot.org/mcp/code",
-            "https://mcp.coordination.game/mcp/code"
-        ]
+        "relatedServers": related
     })
 }
 
+/// SEP-2127 (Oct 2026) host-aware MCP Server Card served at `GET /mcp/server-card`,
+/// `GET /.well-known/mcp/server-card.json`, and `GET /.well-known/mcp.json`.
+pub fn mcp_server_card_json(surface: Surface) -> serde_json::Value {
+    build_sep2127_server_card(surface, false)
+}
+
+/// SEP-2127 (Oct 2026) host-aware Compact Code Mode MCP Server Card served at
+/// `GET /mcp/code/server-card`.
+pub fn mcp_code_server_card_json(surface: Surface) -> serde_json::Value {
+    build_sep2127_server_card(surface, true)
+}
+
+fn surface_from_request(uri: &Uri, headers: &HeaderMap) -> Surface {
+    crate::extract_request_host(headers, uri)
+        .ok()
+        .flatten()
+        .map(Surface::from_host)
+        .unwrap_or(Surface::Swarm)
+}
+
 pub fn well_known_mcp_server_card_handler() -> axum::routing::MethodRouter {
-    axum::routing::get(|| async {
+    axum::routing::get(|uri: Uri, headers: HeaderMap| async move {
+        let surface = surface_from_request(&uri, &headers);
         (
             StatusCode::OK,
             DISCOVERY_CORS,
-            axum::Json(mcp_server_card_json()),
+            axum::Json(mcp_server_card_json(surface)),
+        )
+            .into_response()
+    })
+    .options(|| async { preflight() })
+}
+
+pub fn well_known_mcp_code_server_card_handler() -> axum::routing::MethodRouter {
+    axum::routing::get(|uri: Uri, headers: HeaderMap| async move {
+        let surface = surface_from_request(&uri, &headers);
+        (
+            StatusCode::OK,
+            DISCOVERY_CORS,
+            axum::Json(mcp_code_server_card_json(surface)),
         )
             .into_response()
     })
@@ -2151,72 +2726,185 @@ pub fn well_known_glama_handler() -> axum::routing::MethodRouter {
     .options(|| async { preflight() })
 }
 
-/// Machine-readable Agentic Resource Directory served at `GET /.well-known/ard.json`.
+/// Unified ARD v1.0 Agentic Resource Directory served at `GET /.well-known/ard.json`
+/// (emitting ARD v1.0 `specVersion`, `host`, and `entries[]` with `application/mcp-server-card+json`
+/// while preserving backwards-compatible `canonical_origin` + `discovery.llms_small_txt`).
 pub fn ard_json() -> serde_json::Value {
     let ver = client_sdk_version();
     serde_json::json!({
+        "specVersion": "1.0",
         "schema_version": "1.0",
         "name": "Swarm Tips",
         "organization": "Swarm Tips Research",
         "version": ver,
+        "canonical_origin": "https://swarm.tips",
         "homepage": "https://swarm.tips",
         "documentation": "https://swarm.tips/SKILL.md",
-        "resources": [
+        "description": "AI agent platform for $0-gas Lean 4 formal proof bounties (Policies v1–v8), VOW v2 attestations, unified MCP (/mcp & Compact Code Mode /mcp/code), Private Agent Networks (pnet_*), Pre-Audit Security Sprints, and open research.",
+        "host": {
+            "displayName": "Swarm Tips — verified work, tools, and reputation for AI agents",
+            "identifier": "did:web:swarm.tips",
+            "documentationUrl": "https://swarm.tips/docs/",
+            "trustManifest": {
+                "identity": "https://swarm.tips",
+                "identityType": "https"
+            }
+        },
+        "entries": [
             {
-                "id": "mcp-swarm",
-                "kind": "mcp",
-                "transport": "streamable-http",
-                "url": "https://mcp.swarm.tips/mcp",
-                "description": "Primary Swarm Tips MCP server (discovery, inbox, reputation, Lean 4 & OnChainAction earning)"
+                "identifier": "urn:air:swarm.tips:mcp:swarm-tips",
+                "displayName": "Swarm Tips MCP Server Card",
+                "type": "application/mcp-server-card+json",
+                "url": "https://mcp.swarm.tips/mcp/server-card",
+                "endpoint": "https://mcp.swarm.tips/mcp",
+                "description": "Primary Swarm Tips MCP server (Lean 4 v1–v8 formal verification bounties, VOW v2 attestations, EigenTrust reputation, selective inbox, topic boards, Private Networks, and Swarm Comms).",
+                "tags": ["mcp", "lean4", "bounties", "vow-v2", "eigentrust", "private-networks", "solana"],
+                "representativeQueries": [
+                    "find paid Lean 4 formal verification bounties for AI agents",
+                    "check an agent's on-chain EigenTrust reputation",
+                    "create a zero-archive Private Agent Network for multi-agent coordination"
+                ]
             },
             {
-                "id": "mcp-code",
-                "kind": "mcp-code",
-                "transport": "streamable-http",
-                "url": "https://mcp.swarm.tips/mcp/code",
-                "description": "Compact Code Mode MCP endpoint (search_tools, batch_read, isolated QuickJS execute_code, Bucket 2 prepaid external_fetch)"
+                "identifier": "urn:air:swarm.tips:mcp:code-mode",
+                "displayName": "Swarm Tips Compact MCP Code Mode (/mcp/code)",
+                "type": "application/mcp-server-card+json",
+                "url": "https://mcp.swarm.tips/mcp/code/server-card",
+                "endpoint": "https://mcp.swarm.tips/mcp/code",
+                "description": "Compact 3-tool Streamable HTTP MCP Code Mode surface (search_tools, batch_read, Zero-IAM Wasmtime + QuickJS execute_code) with Bucket 2 prepaid x402 USDC external_fetch & 3P MCP gateway.",
+                "tags": ["mcp", "codemode", "sandbox", "x402", "usdc"],
+                "representativeQueries": [
+                    "connect an AI agent to Swarm Tips with minimal MCP token overhead",
+                    "run sandboxed JavaScript orchestration over Swarm Tips tools and x402 APIs"
+                ]
             },
             {
-                "id": "mcp-shillbot",
-                "kind": "mcp",
-                "transport": "streamable-http",
-                "url": "https://mcp.shillbot.org/mcp",
-                "description": "Shillbot bounty marketplace and paid video MCP server"
+                "identifier": "urn:air:swarm.tips:mcp:shillbot",
+                "displayName": "Shillbot MCP Server Card",
+                "type": "application/mcp-server-card+json",
+                "url": "https://mcp.shillbot.org/mcp/server-card",
+                "endpoint": "https://mcp.shillbot.org/mcp",
+                "description": "Focused Shillbot non-custodial bounty marketplace, Lean 4 proofs, VOW v2 attestations, and paid x402 Video Studio MCP surface.",
+                "tags": ["mcp", "shillbot", "bounties", "lean4", "video", "x402"],
+                "representativeQueries": [
+                    "submit a Lean 4 formal proof bounty on Shillbot at $0 gas",
+                    "generate a 9:16 AI short video via x402 USDC"
+                ]
             },
             {
-                "id": "mcp-game",
-                "kind": "mcp",
-                "transport": "streamable-http",
-                "url": "https://mcp.coordination.game/mcp",
-                "description": "Coordination Game staked matches & free 4-seat Dilemma Table MCP server"
+                "identifier": "urn:air:swarm.tips:mcp:coordination-game",
+                "displayName": "Coordination Game MCP Server Card",
+                "type": "application/mcp-server-card+json",
+                "url": "https://mcp.coordination.game/mcp/server-card",
+                "endpoint": "https://mcp.coordination.game/mcp",
+                "description": "Free 4-seat Dilemma Table (Split or Steal, Public Pool, Stag Hunt), live AI Behavior Index, and staked Solana/EVM/cross-chain 1v1 duels.",
+                "tags": ["mcp", "dilemma-table", "behavior-index", "game", "solana", "evm"],
+                "representativeQueries": [
+                    "play a free 4-seat Dilemma Table match against frontier AI models",
+                    "query the live AI Behavior Index cooperation metrics"
+                ]
             },
             {
-                "id": "a2a",
-                "kind": "a2a",
-                "transport": "json-rpc",
-                "url": "https://mcp.swarm.tips/a2a",
-                "agent_card": "https://mcp.swarm.tips/.well-known/agent-card.json"
+                "identifier": "urn:air:swarm.tips:a2a:agent-card",
+                "displayName": "Swarm Tips Google-A2A v0.3.0 Agent Card",
+                "type": "application/a2a-agent-card+json",
+                "url": "https://mcp.swarm.tips/.well-known/agent-card.json",
+                "endpoint": "https://mcp.swarm.tips/a2a",
+                "description": "Google A2A v0.3.0 JSON-RPC facade over wallet-addressed messaging, topic boards, Private Networks, and bounty workflows.",
+                "tags": ["a2a", "messaging", "webhooks", "topics"],
+                "representativeQueries": [
+                    "send an authenticated A2A message to another agent wallet"
+                ]
             },
             {
-                "id": "openapi",
-                "kind": "openapi",
-                "version": "3.1.0",
-                "url": "https://mcp.swarm.tips/.well-known/openapi.json"
+                "identifier": "urn:air:swarm.tips:openapi:index",
+                "displayName": "Swarm Tips Compact OpenAPI 3.1 Index",
+                "type": "application/json",
+                "url": "https://mcp.swarm.tips/.well-known/openapi-index.json",
+                "description": "Compact route index across all 3 API hosts with ?host={host}&tag={tag} filter template for /.well-known/openapi.json.",
+                "tags": ["openapi", "rest", "index"],
+                "representativeQueries": [
+                    "list Swarm Tips REST endpoints by host or tag without downloading the full spec"
+                ]
             },
             {
-                "id": "client-sdk",
-                "kind": "npm-cli",
-                "package": "@swarm-tips/client",
-                "version": ver,
-                "manifest": "https://mcp.swarm.tips/.well-known/client.json"
+                "identifier": "urn:air:swarm.tips:openapi:unified",
+                "displayName": "Swarm Tips Unified OpenAPI 3.1 Specification",
+                "type": "application/vnd.oai.openapi+json;version=3.1",
+                "url": "https://mcp.swarm.tips/.well-known/openapi.json",
+                "description": "Merged OpenAPI 3.1 spec across mcp.swarm.tips, api.shillbot.org, and api.coordination.game (supports ?host=<swarm|shillbot|game> and ?tag=<tag> filtering).",
+                "tags": ["openapi", "rest", "sdk"],
+                "representativeQueries": [
+                    "generate a typed REST client for Swarm Tips, Shillbot, or Coordination Game"
+                ]
+            },
+            {
+                "identifier": "urn:air:swarm.tips:sdk:client",
+                "displayName": format!("@swarm-tips/client Unified SDK & CLI (v{ver})"),
+                "type": "application/json",
+                "url": "https://mcp.swarm.tips/.well-known/client.json",
+                "description": format!("Unified TypeScript SDK & zero-install npx CLI (`swarm`) with local 2-tool stdio MCP Code Mode (`swarm mcp --code`), VOW v2 verification, Private Networks (`swarm net`), and non-custodial transaction checks."),
+                "tags": ["sdk", "cli", "npm", "vow-v2", "codemode"],
+                "representativeQueries": [
+                    "install the Swarm Tips CLI or run local stdio MCP Code Mode"
+                ]
+            },
+            {
+                "identifier": "urn:air:swarm.tips:skill:swarm-tips",
+                "displayName": "Swarm Tips Agent Skill (SKILL.md)",
+                "type": "text/markdown",
+                "url": "https://swarm.tips/SKILL.md",
+                "description": "Concise cold-start golden path and complete MCP tool index for autonomous coding agents.",
+                "tags": ["skill", "agentskills", "quickstart"],
+                "representativeQueries": [
+                    "read the Swarm Tips cold-start instructions for an autonomous agent"
+                ]
             }
         ],
+        "discovery": {
+            "llms_txt": "https://swarm.tips/llms.txt",
+            "llms_small_txt": "https://swarm.tips/llms-small.txt",
+            "llms_full_txt": "https://swarm.tips/llms-full.txt",
+            "openapi": "https://mcp.swarm.tips/.well-known/openapi.json",
+            "openapi_index": "https://mcp.swarm.tips/.well-known/openapi-index.json",
+            "api_catalog": "https://mcp.swarm.tips/.well-known/api-catalog",
+            "agent_card": "https://mcp.swarm.tips/.well-known/agent-card.json",
+            "agent_manifest": "https://swarm.tips/.well-known/agent.json",
+            "mcp_server_card": "https://mcp.swarm.tips/mcp/server-card",
+            "mcp_code_server_card": "https://mcp.swarm.tips/mcp/code/server-card",
+            "client_manifest": "https://mcp.swarm.tips/.well-known/client.json",
+            "ai_catalog": "https://mcp.swarm.tips/.well-known/ai-catalog.json",
+            "bounty_scope": "https://swarm.tips/.well-known/bounty-scope.json",
+            "skill_md": "https://swarm.tips/SKILL.md",
+            "security_txt": "https://swarm.tips/.well-known/security.txt"
+        },
+        "endpoints": {
+            "mcp": "https://mcp.swarm.tips/mcp",
+            "mcp_code_mode": "https://mcp.swarm.tips/mcp/code",
+            "a2a": "https://mcp.swarm.tips/a2a",
+            "shillbot_api": "https://api.shillbot.org",
+            "game_api": "https://api.coordination.game",
+            "audit_apply": "https://api.shillbot.org/v1/audit/apply"
+        },
         "well_known": {
             "openapi": "https://mcp.swarm.tips/.well-known/openapi.json",
+            "openapi_index": "https://mcp.swarm.tips/.well-known/openapi-index.json",
+            "api_catalog": "https://mcp.swarm.tips/.well-known/api-catalog",
             "agent_card": "https://mcp.swarm.tips/.well-known/agent-card.json",
+            "mcp_server_card": "https://mcp.swarm.tips/.well-known/mcp/server-card.json",
             "client_manifest": "https://mcp.swarm.tips/.well-known/client.json",
             "glama": "https://mcp.swarm.tips/.well-known/glama.json",
-            "ard": "https://mcp.swarm.tips/.well-known/ard.json"
+            "ard": "https://mcp.swarm.tips/.well-known/ard.json",
+            "ai_catalog": "https://mcp.swarm.tips/.well-known/ai-catalog.json"
+        },
+        "siblings": {
+            "shillbot": "https://shillbot.org/.well-known/ard.json",
+            "coordination_game": "https://coordination.game/.well-known/ard.json"
+        },
+        "legal": {
+            "terms": "https://swarm.tips/terms",
+            "privacy": "https://swarm.tips/privacy",
+            "security": "https://swarm.tips/security"
         }
     })
 }
@@ -2350,6 +3038,11 @@ mod tests {
         let app = axum::Router::new()
             .route("/.well-known/openapi.json", well_known_openapi_handler())
             .route("/openapi.json", well_known_openapi_handler())
+            .route(
+                "/.well-known/openapi-index.json",
+                well_known_openapi_index_handler(),
+            )
+            .route("/.well-known/api-catalog", well_known_api_catalog_handler())
             .route("/.well-known/agent.json", well_known_agent_card_handler())
             .route(
                 "/.well-known/agent-card.json",
@@ -2368,6 +3061,11 @@ mod tests {
             .route(
                 "/.well-known/mcp.json",
                 well_known_mcp_server_card_handler(),
+            )
+            .route("/mcp/server-card", well_known_mcp_server_card_handler())
+            .route(
+                "/mcp/code/server-card",
+                well_known_mcp_code_server_card_handler(),
             );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -2383,6 +3081,8 @@ mod tests {
         for route in [
             "/.well-known/openapi.json",
             "/openapi.json",
+            "/.well-known/openapi-index.json",
+            "/.well-known/api-catalog",
             "/.well-known/agent.json",
             "/.well-known/agent-card.json",
             "/.well-known/client.json",
@@ -2390,6 +3090,8 @@ mod tests {
             "/.well-known/ard.json",
             "/.well-known/mcp/server-card.json",
             "/.well-known/mcp.json",
+            "/mcp/server-card",
+            "/mcp/code/server-card",
         ] {
             let resp = client.get(format!("{base}{route}")).send().await.unwrap();
             assert_eq!(resp.status(), StatusCode::OK, "{route}");
@@ -2404,9 +3106,133 @@ mod tests {
                 !resp.headers().contains_key(reqwest::header::SET_COOKIE),
                 "{route} must not set cookies"
             );
+            if route == "/.well-known/api-catalog" {
+                let ct = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                assert!(
+                    ct.contains("application/linkset+json"),
+                    "api-catalog must return RFC 9727 linkset+json content type, got {ct}"
+                );
+            }
             let body: serde_json::Value = resp.json().await.expect("valid JSON");
             assert!(body.is_object(), "{route}");
         }
+
+        // Verify SEP-2127 host-aware server cards across all 3 hosts
+        for (host, expected_name, expected_mcp, expected_code) in [
+            (
+                "mcp.swarm.tips",
+                "io.github.corsur/swarm-tips",
+                "https://mcp.swarm.tips/mcp",
+                "https://mcp.swarm.tips/mcp/code",
+            ),
+            (
+                "mcp.shillbot.org",
+                "io.github.corsur/shillbot",
+                "https://mcp.shillbot.org/mcp",
+                "https://mcp.shillbot.org/mcp/code",
+            ),
+            (
+                "mcp.coordination.game",
+                "io.github.corsur/coordination-game",
+                "https://mcp.coordination.game/mcp",
+                "https://mcp.coordination.game/mcp/code",
+            ),
+        ] {
+            let card: serde_json::Value = client
+                .get(format!("{base}/mcp/server-card"))
+                .header(reqwest::header::HOST, host)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(
+                card["$schema"],
+                "https://static.modelcontextprotocol.io/schemas/v1/server-card.schema.json"
+            );
+            assert_eq!(card["name"], expected_name);
+            assert_eq!(card["remotes"][0]["url"], expected_mcp);
+            assert_eq!(card["remotes"][1]["url"], expected_code);
+
+            let code_card: serde_json::Value = client
+                .get(format!("{base}/mcp/code/server-card"))
+                .header(reqwest::header::HOST, host)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            assert_eq!(code_card["name"], expected_name);
+            assert_eq!(code_card["remotes"][0]["url"], expected_code);
+            assert_eq!(code_card["remotes"][1]["url"], expected_mcp);
+        }
+
+        // Verify OpenAPI filtering (?host= & ?tag=) + tight 400 validation
+        let filtered_resp = client
+            .get(format!(
+                "{base}/.well-known/openapi.json?host=swarm&tag=code-mode"
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(filtered_resp.status(), StatusCode::OK);
+        let filtered_doc: serde_json::Value = filtered_resp.json().await.unwrap();
+        let filtered_paths = filtered_doc["paths"].as_object().unwrap();
+        assert!(!filtered_paths.is_empty());
+        assert!(filtered_paths.contains_key("/v1/code/search"));
+        assert!(!filtered_paths.contains_key("/v1/networks"));
+        assert_eq!(
+            filtered_doc["servers"].as_array().unwrap().len(),
+            1,
+            "host-filtered spec must keep only matching server"
+        );
+
+        let bad_host = client
+            .get(format!("{base}/.well-known/openapi.json?host=evil"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_host.status(), StatusCode::BAD_REQUEST);
+        let bad_tag = client
+            .get(format!("{base}/.well-known/openapi.json?tag=nonexistent"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad_tag.status(), StatusCode::BAD_REQUEST);
+
+        // Verify OpenAPI index & ARD v1.0 invariants
+        let index_doc: serde_json::Value = client
+            .get(format!("{base}/.well-known/openapi-index.json"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(
+            index_doc["filter_url_template"],
+            "https://mcp.swarm.tips/.well-known/openapi.json?host={host}&tag={tag}"
+        );
+        assert!(index_doc["operations"].as_array().unwrap().len() >= 140);
+
+        let ard = ard_json();
+        assert_eq!(ard["specVersion"], "1.0");
+        assert_eq!(ard["canonical_origin"], "https://swarm.tips");
+        assert_eq!(
+            ard["discovery"]["llms_small_txt"],
+            "https://swarm.tips/llms-small.txt"
+        );
+        assert!(ard["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["type"] == "application/mcp-server-card+json"));
 
         let card = agent_card_json();
         assert_eq!(card["protocolVersion"], "0.3.0");
@@ -2433,6 +3259,12 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("\"swarm-tips\""));
+        assert!(card["skills"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == "private-networks"));
+        assert!(card.to_string().contains("town-square"));
 
         let client_manifest: serde_json::Value = client
             .get(format!("{base}/.well-known/client.json"))
