@@ -151,13 +151,13 @@
       ],
       "approved_by": "corsur",
       "approved_at": "2026-12-27",
-      "audit_commit": "8997938c6c730b3c365ec95341b0d9b6ea2af1ce",
+      "audit_commit": "36e92c84b157fc895bb72e99abe14b30b0e59296",
       "required_checks": [
         "mcp-server.yml",
         "eigentrust.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Production mcp.swarm.tips surface, wallet/EVM auth, SSRF guards, inbox quarantine, and EigenTrust graph. Blind-audited, hardened in PR #122 + PR #123 (`F1.1..F1.4` lease-fenced reputation writes/prunes & RFC 7235 case-insensitive Bearer rate limiting, `F6.1` O(N) incremental raw-byte SSE parser), and promoted to in_scope at 8997938c."
+      "notes": "Production mcp.swarm.tips surface, wallet/EVM auth, SSRF guards, inbox quarantine, and EigenTrust graph. Blind-audited, hardened in PR #122 + PR #123 (`F1.1..F1.4` lease-fenced reputation writes/prunes & RFC 7235 case-insensitive Bearer rate limiting, `F6.1` O(N) incremental raw-byte SSE parser), plus auto server.json 0.7.20 bump at 36e92c84; promoted to in_scope at 36e92c84."
     },
     {
       "id": "sdk-client",
