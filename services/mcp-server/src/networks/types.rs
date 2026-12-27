@@ -414,10 +414,13 @@ pub struct WrappedEpochKey {
 
 impl WrappedEpochKey {
     /// Strictly validate canonical encodings and exact AES-GCM lengths so
-    /// delimiter injection (`:`, `\n`, `\r`, whitespace) or malformed key wraps
-    /// can never enter an epoch manifest.
+    /// delimiter injection (`:`, `\n`, `\r`, whitespace), low-order / non-canonical
+    /// X25519 ephemeral keys, or malformed key wraps can never enter an epoch manifest.
     pub fn validate_canonical(&self) -> Result<Self, NetworkError> {
-        let ephemeral_pk_hex = validate_hex_32(&self.ephemeral_pk_hex, "ephemeral_pk_hex")?;
+        let ephemeral_pk_hex = crate::networks::crypto::validate_x25519_public_key_hex(
+            &self.ephemeral_pk_hex,
+            "ephemeral_pk_hex",
+        )?;
         let iv_b64 = validate_canonical_b64_exact(&self.iv_b64, 12, "wrapped_keys.iv_b64")?;
         let ct_b64 = validate_canonical_b64_exact(&self.ct_b64, 48, "wrapped_keys.ct_b64")?;
         Ok(Self {

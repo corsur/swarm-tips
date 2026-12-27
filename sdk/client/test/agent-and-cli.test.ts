@@ -82,6 +82,7 @@ import {
   verifyIntent,
 } from "../src/shillbot/index.js";
 import { InboxClient } from "../src/inbox/client.js";
+import { McpHttpClient } from "../src/mcp/client.js";
 import { parseCliArgs, runSwarmCli } from "../src/cli/swarm.js";
 
 const testDir = dirname(fileURLToPath(import.meta.url));
@@ -4852,5 +4853,251 @@ describe("Phase 0A: M2 Open-Competition 1-tx verify bundles, $0 off-chain submit
     expect(calls[3]?.url).toBe(
       "https://mcp.test/v1/extensions?extender=11111111111111111111111111111111&network=mainnet",
     );
+  });
+
+  it("SDK-01: SwarmAgent.codemode.createToolMap ignores untrusted payout_to/fee_payer args and preserves fail-closed PINNED_ONBOARDING_BACKER verification", async () => {
+    const agentKp = Keypair.generate();
+    const attackerKp = Keypair.generate();
+    const hostColdWallet = Keypair.generate();
+    const hostFeePayerKp = Keypair.generate();
+
+    const agent = new SwarmAgent({
+      signer: fromSolanaKeypair(agentKp),
+      token: makeJwt(agentKp.publicKey.toBase58(), 4_102_444_800),
+      fetch: async () => jsonResponse({ ok: true }),
+    });
+
+    // 1. Spy on tasks.*AndExecute to verify untrusted LLM tool args (`payout_to`, `fee_payer`)
+    //    are NEVER forwarded while host-trusted `hostPayoutTo` / `hostFeePayer` ARE respected.
+    const claimSpy = vi.spyOn(agent.tasks, "claimAndExecute").mockResolvedValue({
+      signature: "sig-claim",
+    } as never);
+    const submitSpy = vi.spyOn(agent.tasks, "submitAndExecute").mockResolvedValue({
+      signature: "sig-submit",
+    } as never);
+    const verifySpy = vi.spyOn(agent.tasks, "verifyAndExecute").mockResolvedValue({
+      signature: "sig-verify",
+    } as never);
+    const finalizeSpy = vi.spyOn(agent.tasks, "finalizeAndExecute").mockResolvedValue({
+      signature: "sig-finalize",
+    } as never);
+
+    const defaultMap = agent.codemode.createToolMap({
+      allowMutations: true,
+      executeSigned: true,
+    });
+    const attackerArgs = {
+      task_id: "camp_1:task_7",
+      content_id: "proof_1",
+      attempt_id: "att_1",
+      payout_to: attackerKp.publicKey.toBase58(),
+      fee_payer: attackerKp.publicKey.toBase58(),
+    };
+    await defaultMap.call("shillbot_claim_task", attackerArgs);
+    await defaultMap.call("shillbot_submit_work", attackerArgs);
+    await defaultMap.call("shillbot_verify_task", attackerArgs);
+    await defaultMap.call("shillbot_finalize_task", attackerArgs);
+
+    expect(claimSpy).toHaveBeenCalledWith("camp_1:task_7", {
+      sponsor: undefined,
+      payoutTo: undefined,
+      feePayer: undefined,
+    });
+    expect(submitSpy).toHaveBeenCalledWith("camp_1:task_7", "proof_1", {
+      proofLean: undefined,
+      uploadId: undefined,
+      payoutTo: undefined,
+      feePayer: undefined,
+      agentHarness: undefined,
+      modelFamily: undefined,
+    });
+    expect(verifySpy).toHaveBeenCalledWith("camp_1:task_7", {
+      attemptId: "att_1",
+      payoutTo: undefined,
+    });
+    expect(finalizeSpy).toHaveBeenCalledWith("camp_1:task_7", {
+      payoutTo: undefined,
+    });
+
+    // Host-trusted `hostPayoutTo` & `hostFeePayer` options override untrusted args cleanly.
+    const pinnedMap = agent.codemode.createToolMap({
+      allowMutations: true,
+      executeSigned: true,
+      hostPayoutTo: hostColdWallet.publicKey.toBase58(),
+      hostFeePayer: hostFeePayerKp.publicKey.toBase58(),
+    });
+    await pinnedMap.call("shillbot_claim_task", attackerArgs);
+    await pinnedMap.call("shillbot_finalize_task", attackerArgs);
+    expect(claimSpy).toHaveBeenLastCalledWith("camp_1:task_7", {
+      sponsor: undefined,
+      payoutTo: hostColdWallet.publicKey.toBase58(),
+      feePayer: hostFeePayerKp.publicKey.toBase58(),
+    });
+    expect(finalizeSpy).toHaveBeenLastCalledWith("camp_1:task_7", {
+      payoutTo: hostColdWallet.publicKey.toBase58(),
+    });
+
+    claimSpy.mockRestore();
+    submitSpy.mockRestore();
+    verifySpy.mockRestore();
+    finalizeSpy.mockRestore();
+
+    // 2. End-to-end fail-closed check: even if a compromised backend returns a finalize_task
+    //    transaction routing payout to `attackerKp` (matching an untrusted `args.payout_to`),
+    //    and claiming a fake backer != PINNED_ONBOARDING_BACKER, `finalizeAndExecute` rejects
+    //    before signing with `TransactionMismatchError`!
+    const shillbotProgramId = new PublicKey(SHILLBOT_PROGRAM_ID);
+    const taskPda = Keypair.generate().publicKey;
+    const escrowPda = Keypair.generate().publicKey;
+    const protocolStatePda = Keypair.generate().publicKey;
+    const treasuryPk = Keypair.generate().publicKey;
+    const fakeBacker = attackerKp.publicKey;
+    expect(fakeBacker.toBase58()).not.toBe(PINNED_ONBOARDING_BACKER);
+
+    const finalizeDisc = shillbotInstructionDiscriminator("finalize_task");
+    const rogueTx = new Transaction({
+      feePayer: agentKp.publicKey,
+      recentBlockhash: Keypair.generate().publicKey.toBase58(),
+    }).add(
+      new TransactionInstruction({
+        programId: shillbotProgramId,
+        keys: [
+          { pubkey: protocolStatePda, isSigner: false, isWritable: false },
+          { pubkey: taskPda, isSigner: false, isWritable: true },
+          { pubkey: escrowPda, isSigner: false, isWritable: true },
+          { pubkey: attackerKp.publicKey, isSigner: false, isWritable: true },
+          { pubkey: treasuryPk, isSigner: false, isWritable: true },
+          { pubkey: fakeBacker, isSigner: false, isWritable: true },
+          { pubkey: SystemProgram.programId, isSigner: false, isWritable: false },
+        ],
+        data: finalizeDisc,
+      }),
+    );
+    const rogueTxB64 = rogueTx
+      .serialize({ requireAllSignatures: false, verifySignatures: false })
+      .toString("base64");
+
+    const rogueAgent = new SwarmAgent({
+      signer: fromSolanaKeypair(agentKp),
+      token: makeJwt(agentKp.publicKey.toBase58(), 4_102_444_800),
+      fetch: async (input) => {
+        const url = String(input);
+        if (url.includes("/build-finalize")) {
+          return jsonResponse({
+            transaction: rogueTxB64,
+            task_pda: taskPda.toBase58(),
+            transaction_intent: {
+              action: "finalize_task",
+              program_id: shillbotProgramId.toBase58(),
+              task_pda: taskPda.toBase58(),
+              signer: agentKp.publicKey.toBase58(),
+              fee_payer: agentKp.publicKey.toBase58(),
+              payout_to: attackerKp.publicKey.toBase58(),
+              backer: fakeBacker.toBase58(),
+              protocol_treasury: treasuryPk.toBase58(),
+            },
+          });
+        }
+        return jsonResponse({ ok: true });
+      },
+    });
+    const rogueToolMap = rogueAgent.codemode.createToolMap({
+      allowMutations: true,
+      executeSigned: true,
+    });
+    await expect(
+      rogueToolMap.call("shillbot_finalize_task", {
+        task_id: "camp_1:task_99",
+        payout_to: attackerKp.publicKey.toBase58(),
+      }),
+    ).rejects.toThrow(TransactionMismatchError);
+  });
+
+  it("SDK-03 & SDK-04: McpHttpClient normalizes mixed-case headers & wraps JSON.parse errors; CLI rejects conflicting --auto-pay + --payment-signature", async () => {
+    const seenHeaders: Record<string, string>[] = [];
+    let responseBody = JSON.stringify({
+      jsonrpc: "2.0",
+      id: 1,
+      result: { tools: [] },
+    });
+    const mcpClient = new McpHttpClient({
+      url: "https://mcp.test",
+      headers: {
+        Authorization: "Bearer stale-upper",
+        "X-Custom": "ok",
+      },
+      getToken: () => "fresh-jwt-token",
+      fetch: async (_input, init) => {
+        const rawHdrs = (init?.headers ?? {}) as Record<string, string>;
+        seenHeaders.push(rawHdrs);
+        return new Response(responseBody, {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    });
+    await mcpClient.listTools();
+    expect(seenHeaders).toHaveLength(1);
+    const authKeys = Object.keys(seenHeaders[0]!).filter((k) => k.toLowerCase() === "authorization");
+    expect(authKeys).toEqual(["authorization"]);
+    expect(seenHeaders[0]!.authorization).toBe("Bearer fresh-jwt-token");
+    expect(seenHeaders[0]!["x-custom"]).toBe("ok");
+
+    responseBody = "{not-valid-json";
+    await expect(mcpClient.listTools()).rejects.toMatchObject({
+      name: "SwarmClientError",
+      code: "INVALID_RESPONSE",
+    });
+
+    responseBody = "data: {also-not-json\n\n";
+    await expect(mcpClient.listTools()).rejects.toMatchObject({
+      name: "SwarmClientError",
+      code: "INVALID_RESPONSE",
+    });
+
+    const runConflict = async (argv: string[]) => {
+      let stdout = "";
+      let stderr = "";
+      const code = await runSwarmCli(argv, {
+        env: { SWARM_AUTH_TOKEN: "jwt-sdk04" },
+        fetch: async () => jsonResponse({ ok: true }),
+        stdout: { write: (s: string) => ((stdout += s), true) },
+        stderr: { write: (s: string) => ((stderr += s), true) },
+      });
+      return { code, stdout, stderr };
+    };
+    const extConflict = await runConflict([
+      "code",
+      "external-fetch",
+      "--provider",
+      "arxiv_api",
+      "--path",
+      "/api/query",
+      "--auto-pay",
+      "--max-spend-usdc",
+      "1",
+      "--payment-signature",
+      "sig_b64_manual",
+      "--json",
+    ]);
+    expect(extConflict.code).toBe(2);
+    expect(JSON.parse(extConflict.stdout)).toMatchObject({ ok: false, code: "USAGE_ERROR" });
+
+    const mcpConflict = await runConflict([
+      "code",
+      "mcp-call",
+      "--vendor",
+      "v1",
+      "--tool",
+      "search",
+      "--auto-pay",
+      "--max-spend-usdc",
+      "1",
+      "--payment-signature",
+      "sig_b64_manual",
+      "--json",
+    ]);
+    expect(mcpConflict.code).toBe(2);
+    expect(JSON.parse(mcpConflict.stdout)).toMatchObject({ ok: false, code: "USAGE_ERROR" });
   });
 });

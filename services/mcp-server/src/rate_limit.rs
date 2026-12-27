@@ -302,15 +302,7 @@ fn is_exempt_probe_or_preflight(method: &Method, path: &str) -> bool {
 
 fn verified_wallet_rate_key(headers: &HeaderMap, jwt_secret: Option<&str>) -> Option<String> {
     let secret = jwt_secret?;
-    let raw_auth = headers
-        .get(axum::http::header::AUTHORIZATION)?
-        .to_str()
-        .ok()?;
-    let token = raw_auth
-        .strip_prefix("Bearer ")
-        .or_else(|| raw_auth.strip_prefix("bearer "))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
+    let token = crate::jwt::extract_bearer_token(headers).ok()??;
     let wallet = crate::jwt::verify_user_jwt(token, secret, "mcp").ok()?;
     Some(format!("wallet:{wallet}"))
 }
@@ -1436,5 +1428,50 @@ mod tests {
                 "rotating wallets on {first_path} -> {second_path} must remain strictly IP-bucketed"
             );
         }
+    }
+
+    #[test]
+    fn f1_2_rate_key_accepts_rfc7235_case_insensitive_bearer_and_rejects_duplicate_headers() {
+        let secret = "f1-2-case-insensitive-secret";
+        let w1 = "4Nd1mBQtrMJVYVfKf2PJy9NZUZdTAsp7D4xWLs4gDB4T";
+        let vw = crate::session_binding::VerifiedWallet::new_for_test(w1);
+        let jwt = crate::jwt::mint_user_jwt(&vw, secret).expect("mint jwt");
+
+        // Case-insensitive `BEARER <valid_jwt>` hits the per-wallet rate limit bucket.
+        let mut h_upper = HeaderMap::new();
+        h_upper.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("BEARER {jwt}")).unwrap(),
+        );
+        assert_eq!(
+            verified_wallet_rate_key(&h_upper, Some(secret)).as_deref(),
+            Some("wallet:4Nd1mBQtrMJVYVfKf2PJy9NZUZdTAsp7D4xWLs4gDB4T")
+        );
+
+        let mut h_mixed = HeaderMap::new();
+        h_mixed.insert(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("BeArEr {jwt}")).unwrap(),
+        );
+        assert_eq!(
+            verified_wallet_rate_key(&h_mixed, Some(secret)).as_deref(),
+            Some("wallet:4Nd1mBQtrMJVYVfKf2PJy9NZUZdTAsp7D4xWLs4gDB4T")
+        );
+
+        // Duplicate Authorization headers must be rejected (never silently picking the first).
+        let mut h_dup = HeaderMap::new();
+        h_dup.append(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {jwt}")).unwrap(),
+        );
+        h_dup.append(
+            axum::http::header::AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {jwt}")).unwrap(),
+        );
+        assert_eq!(
+            verified_wallet_rate_key(&h_dup, Some(secret)),
+            None,
+            "duplicate Authorization headers must fail closed"
+        );
     }
 }

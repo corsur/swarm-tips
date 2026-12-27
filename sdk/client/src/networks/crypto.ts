@@ -358,10 +358,10 @@ function validateWrappedEpochKey(wrapped: WrappedEpochKey): {
   }
   if (
     typeof wrapped.ephemeral_pk_hex !== "string" ||
-    !STRICT_HEX_64_RE.test(wrapped.ephemeral_pk_hex)
+    !isValidX25519PublicKeyHex(wrapped.ephemeral_pk_hex)
   ) {
     throw new Error(
-      "WrappedEpochKey.ephemeral_pk_hex must be exactly 64 lowercase hex characters",
+      "WrappedEpochKey.ephemeral_pk_hex must be a canonical high-order 32-byte lowercase-hex X25519 public key",
     );
   }
   const ephPk = hexToBytes(wrapped.ephemeral_pk_hex);

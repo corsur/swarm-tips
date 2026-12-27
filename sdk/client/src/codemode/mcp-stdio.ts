@@ -49,6 +49,8 @@ export interface LocalCodeModeStdioOptions {
   maxSpendMicroUsdc?: number;
   /** Allow non-read-only Swarm tools (`--allow-mutations`, fail-closed default `false`). */
   allowMutations?: boolean;
+  /** Allow spend / escrow-allocating Swarm tools (fail-closed default `false`). */
+  allowSpend?: boolean;
   /** Optional surface filter (`"all"` default). */
   surface?: CodeModeSurface | "all";
   /** Emit concise 1-line token-savings & spend report to `stderr` (`--report`). */
@@ -64,9 +66,15 @@ interface JsonRpcRequest {
   params?: Record<string, unknown>;
 }
 
-const READ_ONLY_TOOL_NAMES = new Set(
-  CODEMODE_TOOLS.filter((t) => t.readOnly).map((t) => t.name),
-);
+const READ_ONLY_TOOL_NAMES = new Set<string>([
+  ...CODEMODE_TOOLS.filter((t) => t.readOnly).map((t) => t.name),
+  "shillbot_get_credits",
+]);
+
+const SPEND_TOOL_NAMES = new Set<string>([
+  ...CODEMODE_TOOLS.filter((t) => t.economics === "spend").map((t) => t.name),
+  "shillbot_delegate_credits",
+]);
 
 /** Compact 2-tool MCP descriptor list (`~800` tokens total vs `~25.2k` full surface). */
 export const LOCAL_CODE_MODE_MCP_TOOLS = [
@@ -539,6 +547,11 @@ export class LocalCodeModeMcpServer {
                   runSpent = reconcileRunSpent(runSpent, reserved, failedCost);
                   throw err;
                 }
+              }
+              if (SPEND_TOOL_NAMES.has(tool) && !this.opts.allowSpend) {
+                throw new Error(
+                  `Spend tool "${tool}" is blocked by default in local Code Mode. Restart with allowSpend: true to enable spend tools.`,
+                );
               }
               const fn = Object.hasOwn(this.opts.toolMap, tool)
                 ? this.opts.toolMap[tool]

@@ -5,6 +5,7 @@ import {
   CODEMODE_TOOL_COUNTS,
   CODE_MODE_TIER_QUOTAS,
   CodeModeClient,
+  LocalCodeModeMcpServer,
   REPUTABLE_MIN_EIGENTRUST_SCORE,
   SWARM_CODEMODE_DTS,
   SWARM_CODEMODE_DTS_BY_SURFACE,
@@ -1281,5 +1282,130 @@ describe("CLI swarm code subcommands", () => {
     expect(ttyCode).toBe(0);
     expect(remoteHuman).toContain("agent_trust_score [READ]");
     expect(remoteHuman).toContain("agent_trust_score(args): Promise<unknown>");
+  });
+
+  it("CM-01 & CM-02: exhaustive CODEMODE_TOOLS <-> createCodeModeToolMap permission parity and LocalCodeModeMcpServer allowSpend/read-only guards", async () => {
+    const dummyFetch = (async () =>
+      new Response(JSON.stringify({ ok: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      })) as unknown as typeof fetch;
+
+    const agent = new SwarmAgent({
+      token: "jwt-parity-check",
+      fetch: dummyFetch,
+    });
+    const fullMap = agent.codemode.createToolMap({
+      allowMutations: true,
+      allowSpend: true,
+    });
+
+    // 1. CM-01: `shillbot_preflight_task` is strictly classified as `"mutation"` (never `"read"`).
+    expect(fullMap.tools.shillbot_preflight_task?.permission).toBe("mutation");
+    expect(fullMap.tools.shillbot_preflight_task?.readOnly).toBe(false);
+    const readOnlyMap = agent.codemode.createToolMap({ allowMutations: false });
+    await expect(
+      readOnlyMap.call("shillbot_preflight_task", { task_id: "camp_1:task_1" }),
+    ).rejects.toThrow(/allowMutations/i);
+
+    // 2. Exhaustive invariant across EVERY tool present in BOTH `CODEMODE_TOOLS` and `createCodeModeToolMap`.
+    const descriptorByName = new Map(CODEMODE_TOOLS.map((d) => [d.name, d]));
+    let checkedCount = 0;
+    for (const [name, binding] of Object.entries(fullMap.tools)) {
+      const desc = descriptorByName.get(name);
+      if (!desc) continue;
+      checkedCount += 1;
+      expect(
+        binding.permission === "read",
+        `Tool "${name}" readOnly parity mismatch: binding.permission=${binding.permission} vs descriptor.readOnly=${String(desc.readOnly)}`,
+      ).toBe(desc.readOnly);
+      if (desc.economics === "spend") {
+        expect(
+          binding.permission,
+          `Spend tool "${name}" (economics="spend") must have permission="spend"`,
+        ).toBe("spend");
+      }
+    }
+    expect(checkedCount).toBeGreaterThan(30);
+
+    // 3. CM-02: LocalCodeModeMcpServer permits `shillbot_get_credits` in read-only mode
+    //    AND fail-closes spend tools when `allowMutations: true` but `allowSpend` is omitted/false.
+    const called: string[] = [];
+    const customToolMap: Record<string, (args?: Record<string, unknown>) => Promise<unknown>> = {
+      shillbot_get_credits: async () => {
+        called.push("shillbot_get_credits");
+        return { balance: 10 };
+      },
+      shillbot_create_campaign: async () => {
+        called.push("shillbot_create_campaign");
+        return { campaign_id: "camp_1" };
+      },
+      shillbot_delegate_credits: async () => {
+        called.push("shillbot_delegate_credits");
+        return { delegated: true };
+      },
+    };
+    const codeModeClient = new CodeModeClient({
+      baseUrl: "https://mcp.swarm.tips",
+      fetch: dummyFetch,
+    });
+
+    const readOnlyStdio = new LocalCodeModeMcpServer({
+      toolMap: customToolMap,
+      codeModeClient,
+      allowMutations: false,
+    });
+    const creditsResp = await readOnlyStdio.handleJsonRpc({
+      jsonrpc: "2.0",
+      id: 1,
+      method: "tools/call",
+      params: {
+        name: "run_tools",
+        arguments: { steps: [{ id: "c", tool: "shillbot_get_credits", args: {} }] },
+      },
+    });
+    expect((creditsResp?.result as { isError?: boolean })?.isError).toBe(false);
+    expect(called).toEqual(["shillbot_get_credits"]);
+
+    // With allowMutations: true and default allowSpend: false, spend tools MUST fail closed.
+    const mutOnlyStdio = new LocalCodeModeMcpServer({
+      toolMap: customToolMap,
+      codeModeClient,
+      allowMutations: true,
+    });
+    for (const spendTool of ["shillbot_create_campaign", "shillbot_delegate_credits"]) {
+      const blockedResp = await mutOnlyStdio.handleJsonRpc({
+        jsonrpc: "2.0",
+        id: 2,
+        method: "tools/call",
+        params: {
+          name: "run_tools",
+          arguments: { steps: [{ id: "s", tool: spendTool, args: {} }] },
+        },
+      });
+      const resObj = blockedResp?.result as { isError?: boolean; content?: Array<{ text: string }> };
+      expect(resObj?.isError, `${spendTool} must be blocked without allowSpend`).toBe(true);
+      expect(resObj?.content?.[0]?.text).toMatch(/allowSpend/i);
+    }
+    expect(called).toEqual(["shillbot_get_credits"]);
+
+    // With allowMutations: true AND allowSpend: true, spend tool executes cleanly.
+    const spendEnabledStdio = new LocalCodeModeMcpServer({
+      toolMap: customToolMap,
+      codeModeClient,
+      allowMutations: true,
+      allowSpend: true,
+    });
+    const allowedResp = await spendEnabledStdio.handleJsonRpc({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: {
+        name: "run_tools",
+        arguments: { steps: [{ id: "s", tool: "shillbot_create_campaign", args: {} }] },
+      },
+    });
+    expect((allowedResp?.result as { isError?: boolean })?.isError).toBe(false);
+    expect(called).toEqual(["shillbot_get_credits", "shillbot_create_campaign"]);
   });
 });

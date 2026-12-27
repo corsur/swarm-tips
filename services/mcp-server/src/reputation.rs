@@ -426,8 +426,9 @@ fn classify_firestore_tx_error(
 /// 1. NEVER prune if `write_errors > 0`.
 /// 2. NEVER prune any wallet present in `active_wallets`.
 /// 3. NEVER prune any doc whose `rebuild_epoch == Some(current_epoch)`.
-/// 4. NEVER prune any doc carrying a strictly newer RFC3339 epoch timestamp
-///    written by a late overlapping rebuild that took over after lease expiry.
+/// 4. NEVER prune any doc carrying an equal or newer RFC3339 epoch timestamp
+///    written by an overlapping/subsequent rebuild (protects equal-timestamp
+///    collisions and late takeover after lease expiry).
 fn should_prune_agent_doc(
     existing: &StoredAgentReputation,
     active_wallets: &HashSet<&str>,
@@ -450,11 +451,51 @@ fn should_prune_agent_doc(
             .and_then(parse_epoch_timestamp),
         parse_epoch_timestamp(current_epoch),
     ) {
-        if existing_ts > current_ts {
+        if existing_ts >= current_ts {
             return false;
         }
     }
     true
+}
+
+/// Strictly guard `agent_reputation` writes against a stalled worker overwriting
+/// a document already written by an equal-or-newer epoch timestamp.
+fn should_overwrite_agent_doc(
+    existing: Option<&StoredAgentReputation>,
+    current_epoch: &str,
+) -> bool {
+    let Some(existing) = existing else {
+        return true;
+    };
+    if existing.rebuild_epoch.as_deref() == Some(current_epoch) {
+        return true;
+    }
+    if let (Some(existing_ts), Some(current_ts)) = (
+        existing
+            .rebuild_epoch
+            .as_deref()
+            .and_then(parse_epoch_timestamp),
+        parse_epoch_timestamp(current_epoch),
+    ) {
+        if existing_ts >= current_ts {
+            return false;
+        }
+    }
+    true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FencedWriteOutcome {
+    Written,
+    LeaseLost,
+    StaleEpoch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FencedDeleteOutcome {
+    Deleted,
+    LeaseLost,
+    SkippedLiveDoc,
 }
 
 #[derive(Clone)]
@@ -626,19 +667,72 @@ impl<'a> RebuildBackendRef<'a> {
         }
     }
 
-    async fn write_agent_reputation(&self, doc: &StoredAgentReputation) -> anyhow::Result<()> {
+    async fn write_agent_reputation_fenced(
+        &self,
+        doc: &StoredAgentReputation,
+        lease_id: &str,
+        current_epoch: &str,
+        #[cfg_attr(not(test), allow(unused_variables))] now: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<FencedWriteOutcome> {
         match self {
-            Self::Firestore(db) => db
-                .fluent()
-                .update()
-                .in_col(AGENT_REPUTATION_COLLECTION)
-                .document_id(&doc.wallet)
-                .object(doc)
-                .execute::<()>()
+            Self::Firestore(db) => {
+                let doc_owned = doc.clone();
+                let lease_id_owned = lease_id.to_string();
+                let current_epoch_owned = current_epoch.to_string();
+                db.run_transaction_with_options::<_, _, firestore::errors::FirestoreError>(
+                    |tx_db, tx| {
+                        let doc_owned = doc_owned.clone();
+                        let lease_id_owned = lease_id_owned.clone();
+                        let current_epoch_owned = current_epoch_owned.clone();
+                        Box::pin(async move {
+                            let tx_now = chrono::Utc::now();
+                            let current_lease: Option<RebuildLeaseDoc> = tx_db
+                                .fluent()
+                                .select()
+                                .by_id_in(REPUTATION_META_COLLECTION)
+                                .obj()
+                                .one(REBUILD_LOCK_DOC_ID)
+                                .await
+                                .map_err(classify_firestore_tx_error)?;
+                            if !current_lease.is_some_and(|l| {
+                                l.lease_id == lease_id_owned && l.expires_at.0 > tx_now
+                            }) {
+                                return Ok(FencedWriteOutcome::LeaseLost);
+                            }
+                            let existing: Option<StoredAgentReputation> = tx_db
+                                .fluent()
+                                .select()
+                                .by_id_in(AGENT_REPUTATION_COLLECTION)
+                                .obj()
+                                .one(&doc_owned.wallet)
+                                .await
+                                .map_err(classify_firestore_tx_error)?;
+                            if !should_overwrite_agent_doc(existing.as_ref(), &current_epoch_owned)
+                            {
+                                return Ok(FencedWriteOutcome::StaleEpoch);
+                            }
+                            tx_db
+                                .fluent()
+                                .update()
+                                .in_col(AGENT_REPUTATION_COLLECTION)
+                                .document_id(&doc_owned.wallet)
+                                .object(&doc_owned)
+                                .add_to_transaction(tx)
+                                .map_err(classify_firestore_tx_error)?;
+                            Ok(FencedWriteOutcome::Written)
+                        })
+                    },
+                    FirestoreTransactionOptions::new()
+                        .with_max_elapsed_time(chrono::Duration::seconds(10)),
+                )
                 .await
-                .map_err(|e| anyhow::anyhow!("{e}")),
+                .map_err(|e| anyhow::anyhow!("{e}"))
+            }
             #[cfg(test)]
-            Self::InMemory(mem) => mem.write_agent_reputation(doc).await,
+            Self::InMemory(mem) => {
+                mem.write_agent_reputation_fenced(doc, lease_id, current_epoch, now)
+                    .await
+            }
         }
     }
 
@@ -657,18 +751,92 @@ impl<'a> RebuildBackendRef<'a> {
         }
     }
 
-    async fn delete_agent_reputation(&self, wallet: &str) -> anyhow::Result<()> {
+    async fn delete_agent_reputation_fenced(
+        &self,
+        wallet: &str,
+        lease_id: &str,
+        active_wallets: &HashSet<&str>,
+        current_epoch: &str,
+        write_errors: usize,
+        #[cfg_attr(not(test), allow(unused_variables))] now: chrono::DateTime<chrono::Utc>,
+    ) -> anyhow::Result<FencedDeleteOutcome> {
         match self {
-            Self::Firestore(db) => db
-                .fluent()
-                .delete()
-                .from(AGENT_REPUTATION_COLLECTION)
-                .document_id(wallet)
-                .execute()
+            Self::Firestore(db) => {
+                let wallet_owned = wallet.to_string();
+                let lease_id_owned = lease_id.to_string();
+                let current_epoch_owned = current_epoch.to_string();
+                let active_owned: Vec<String> =
+                    active_wallets.iter().map(|s| (*s).to_string()).collect();
+                db.run_transaction_with_options::<_, _, firestore::errors::FirestoreError>(
+                    |tx_db, tx| {
+                        let wallet_owned = wallet_owned.clone();
+                        let lease_id_owned = lease_id_owned.clone();
+                        let current_epoch_owned = current_epoch_owned.clone();
+                        let active_owned = active_owned.clone();
+                        Box::pin(async move {
+                            let tx_now = chrono::Utc::now();
+                            let current_lease: Option<RebuildLeaseDoc> = tx_db
+                                .fluent()
+                                .select()
+                                .by_id_in(REPUTATION_META_COLLECTION)
+                                .obj()
+                                .one(REBUILD_LOCK_DOC_ID)
+                                .await
+                                .map_err(classify_firestore_tx_error)?;
+                            if !current_lease.is_some_and(|l| {
+                                l.lease_id == lease_id_owned && l.expires_at.0 > tx_now
+                            }) {
+                                return Ok(FencedDeleteOutcome::LeaseLost);
+                            }
+                            let live_opt: Option<StoredAgentReputation> = tx_db
+                                .fluent()
+                                .select()
+                                .by_id_in(AGENT_REPUTATION_COLLECTION)
+                                .obj()
+                                .one(&wallet_owned)
+                                .await
+                                .map_err(classify_firestore_tx_error)?;
+                            let Some(live_doc) = live_opt else {
+                                return Ok(FencedDeleteOutcome::SkippedLiveDoc);
+                            };
+                            let active_refs: HashSet<&str> =
+                                active_owned.iter().map(String::as_str).collect();
+                            if !should_prune_agent_doc(
+                                &live_doc,
+                                &active_refs,
+                                &current_epoch_owned,
+                                write_errors,
+                            ) {
+                                return Ok(FencedDeleteOutcome::SkippedLiveDoc);
+                            }
+                            tx_db
+                                .fluent()
+                                .delete()
+                                .from(AGENT_REPUTATION_COLLECTION)
+                                .document_id(&wallet_owned)
+                                .add_to_transaction(tx)
+                                .map_err(classify_firestore_tx_error)?;
+                            Ok(FencedDeleteOutcome::Deleted)
+                        })
+                    },
+                    FirestoreTransactionOptions::new()
+                        .with_max_elapsed_time(chrono::Duration::seconds(10)),
+                )
                 .await
-                .map_err(|e| anyhow::anyhow!("{e}")),
+                .map_err(|e| anyhow::anyhow!("{e}"))
+            }
             #[cfg(test)]
-            Self::InMemory(mem) => mem.delete_agent_reputation(wallet).await,
+            Self::InMemory(mem) => {
+                mem.delete_agent_reputation_fenced(
+                    wallet,
+                    lease_id,
+                    active_wallets,
+                    current_epoch,
+                    write_errors,
+                    now,
+                )
+                .await
+            }
         }
     }
 }
@@ -810,11 +978,36 @@ async fn rebuild_under_lease(
 
     let mut writes = 0usize;
     let mut write_errors = 0usize;
-    for agent in &build.agents {
+    let mut lease_lost_during_writes = false;
+    for (idx, agent) in build.agents.iter().enumerate() {
         let stamped =
             StoredAgentReputation::from_reputation(agent, Some(current_epoch.to_string()));
-        match backend.write_agent_reputation(&stamped).await {
-            Ok(_) => writes = writes.saturating_add(1),
+        match backend
+            .write_agent_reputation_fenced(&stamped, &lease.lease_id, current_epoch, now)
+            .await
+        {
+            Ok(FencedWriteOutcome::Written) => writes = writes.saturating_add(1),
+            Ok(FencedWriteOutcome::LeaseLost) => {
+                let remaining = build.agents.len().saturating_sub(idx);
+                write_errors = write_errors.saturating_add(remaining);
+                lease_lost_during_writes = true;
+                tracing::warn!(
+                    wallet = %agent.wallet,
+                    lease_id = %lease.lease_id,
+                    epoch = %current_epoch,
+                    skipped_remaining = remaining,
+                    "aborting agent_reputation writes: rebuild lease lost or expired"
+                );
+                break;
+            }
+            Ok(FencedWriteOutcome::StaleEpoch) => {
+                write_errors = write_errors.saturating_add(1);
+                tracing::warn!(
+                    wallet = %agent.wallet,
+                    epoch = %current_epoch,
+                    "refused to overwrite agent_reputation doc stamped with equal or newer rebuild_epoch"
+                );
+            }
             Err(e) => {
                 write_errors = write_errors.saturating_add(1);
                 tracing::warn!(
@@ -826,7 +1019,7 @@ async fn rebuild_under_lease(
             }
         }
     }
-    // Postcondition: every agent produced exactly one write attempt.
+    // Postcondition: every agent produced exactly one write attempt (or was aborted after lease loss).
     debug_assert_eq!(
         writes.saturating_add(write_errors),
         build.agents.len(),
@@ -834,15 +1027,15 @@ async fn rebuild_under_lease(
     );
 
     // Prune stale agent_reputation docs ONLY when every active write succeeded
-    // AND this run still owns the active lease, strictly skipping any doc whose
-    // wallet is active or whose `rebuild_epoch` matches the current (or newer)
-    // epoch.
+    // AND this run still owns the active lease, strictly re-checking BOTH the
+    // lease doc AND the live agent doc inside each transactional delete.
     let mut stale_pruned = 0usize;
-    let prune_skipped = if write_errors > 0 {
+    let prune_skipped = if write_errors > 0 || lease_lost_during_writes {
         tracing::warn!(
             write_errors,
+            lease_lost_during_writes,
             epoch = %current_epoch,
-            "skipping stale agent_reputation pruning due to write errors"
+            "skipping stale agent_reputation pruning due to write errors or lost lease"
         );
         true
     } else {
@@ -857,6 +1050,7 @@ async fn rebuild_under_lease(
         {
             Ok(true) => {
                 if let Ok(existing_docs) = backend.list_agent_reputation().await {
+                    let mut aborted_due_to_lease = false;
                     for existing in existing_docs {
                         if should_prune_agent_doc(
                             &existing,
@@ -864,8 +1058,37 @@ async fn rebuild_under_lease(
                             current_epoch,
                             write_errors,
                         ) {
-                            match backend.delete_agent_reputation(&existing.wallet).await {
-                                Ok(_) => stale_pruned = stale_pruned.saturating_add(1),
+                            match backend
+                                .delete_agent_reputation_fenced(
+                                    &existing.wallet,
+                                    &lease.lease_id,
+                                    &active_wallets,
+                                    current_epoch,
+                                    write_errors,
+                                    prune_now,
+                                )
+                                .await
+                            {
+                                Ok(FencedDeleteOutcome::Deleted) => {
+                                    stale_pruned = stale_pruned.saturating_add(1);
+                                }
+                                Ok(FencedDeleteOutcome::SkippedLiveDoc) => {
+                                    tracing::info!(
+                                        wallet = %existing.wallet,
+                                        epoch = %current_epoch,
+                                        "skipped stale prune after live transactional re-read"
+                                    );
+                                }
+                                Ok(FencedDeleteOutcome::LeaseLost) => {
+                                    tracing::warn!(
+                                        wallet = %existing.wallet,
+                                        lease_id = %lease.lease_id,
+                                        epoch = %current_epoch,
+                                        "aborting stale agent_reputation pruning: rebuild lease lost or expired mid-prune"
+                                    );
+                                    aborted_due_to_lease = true;
+                                    break;
+                                }
                                 Err(e) => {
                                     tracing::warn!(
                                         wallet = %existing.wallet,
@@ -877,7 +1100,7 @@ async fn rebuild_under_lease(
                             }
                         }
                     }
-                    false
+                    aborted_due_to_lease
                 } else {
                     tracing::warn!(
                         epoch = %current_epoch,
@@ -1458,7 +1681,12 @@ mod tests {
         fail_load_bounties: bool,
         fail_writes_for: HashSet<String>,
         steal_lease_on_list: Option<RebuildLeaseDoc>,
+        steal_lease_before_write_wallet: Option<(String, RebuildLeaseDoc)>,
+        advance_clock_on_write_secs: Option<i64>,
+        steal_lease_before_delete_wallet: Option<(String, RebuildLeaseDoc)>,
+        advance_clock_on_delete_secs: Option<i64>,
         inject_doc_on_list: Option<StoredAgentReputation>,
+        inject_live_doc_before_delete: Option<StoredAgentReputation>,
         release_calls: usize,
     }
 
@@ -1522,16 +1750,40 @@ mod tests {
             Ok(s.bounties.clone())
         }
 
-        pub(super) async fn write_agent_reputation(
+        pub(super) async fn write_agent_reputation_fenced(
             &self,
             doc: &StoredAgentReputation,
-        ) -> anyhow::Result<()> {
+            lease_id: &str,
+            current_epoch: &str,
+            now: chrono::DateTime<chrono::Utc>,
+        ) -> anyhow::Result<FencedWriteOutcome> {
             let mut s = self.state.lock().await;
             if s.fail_writes_for.contains(&doc.wallet) {
                 anyhow::bail!("injected agent_reputation write failure for {}", doc.wallet);
             }
+            if let Some((target_wallet, stolen)) = s.steal_lease_before_write_wallet.take() {
+                if target_wallet == doc.wallet {
+                    s.lease = Some(stolen);
+                } else {
+                    s.steal_lease_before_write_wallet = Some((target_wallet, stolen));
+                }
+            }
+            let check_now = s
+                .advance_clock_on_write_secs
+                .and_then(|secs| now.checked_add_signed(chrono::Duration::seconds(secs)))
+                .unwrap_or(now);
+            if !s
+                .lease
+                .as_ref()
+                .is_some_and(|l| l.lease_id == lease_id && l.expires_at.0 > check_now)
+            {
+                return Ok(FencedWriteOutcome::LeaseLost);
+            }
+            if !should_overwrite_agent_doc(s.agents.get(&doc.wallet), current_epoch) {
+                return Ok(FencedWriteOutcome::StaleEpoch);
+            }
             s.agents.insert(doc.wallet.clone(), doc.clone());
-            Ok(())
+            Ok(FencedWriteOutcome::Written)
         }
 
         pub(super) async fn list_agent_reputation(
@@ -1544,10 +1796,49 @@ mod tests {
             Ok(s.agents.values().cloned().collect())
         }
 
-        pub(super) async fn delete_agent_reputation(&self, wallet: &str) -> anyhow::Result<()> {
+        pub(super) async fn delete_agent_reputation_fenced(
+            &self,
+            wallet: &str,
+            lease_id: &str,
+            active_wallets: &HashSet<&str>,
+            current_epoch: &str,
+            write_errors: usize,
+            now: chrono::DateTime<chrono::Utc>,
+        ) -> anyhow::Result<FencedDeleteOutcome> {
             let mut s = self.state.lock().await;
+            if let Some((target_wallet, stolen)) = s.steal_lease_before_delete_wallet.take() {
+                if target_wallet == wallet {
+                    s.lease = Some(stolen);
+                } else {
+                    s.steal_lease_before_delete_wallet = Some((target_wallet, stolen));
+                }
+            }
+            if let Some(fresh) = s.inject_live_doc_before_delete.take() {
+                if fresh.wallet == wallet {
+                    s.agents.insert(fresh.wallet.clone(), fresh);
+                } else {
+                    s.inject_live_doc_before_delete = Some(fresh);
+                }
+            }
+            let check_now = s
+                .advance_clock_on_delete_secs
+                .and_then(|secs| now.checked_add_signed(chrono::Duration::seconds(secs)))
+                .unwrap_or(now);
+            if !s
+                .lease
+                .as_ref()
+                .is_some_and(|l| l.lease_id == lease_id && l.expires_at.0 > check_now)
+            {
+                return Ok(FencedDeleteOutcome::LeaseLost);
+            }
+            let Some(live_doc) = s.agents.get(wallet) else {
+                return Ok(FencedDeleteOutcome::SkippedLiveDoc);
+            };
+            if !should_prune_agent_doc(live_doc, active_wallets, current_epoch, write_errors) {
+                return Ok(FencedDeleteOutcome::SkippedLiveDoc);
+            }
             s.agents.remove(wallet);
-            Ok(())
+            Ok(FencedDeleteOutcome::Deleted)
         }
     }
 
@@ -2476,6 +2767,177 @@ mod tests {
         let decoded_legacy: StoredAgentReputation = serde_json::from_value(legacy_json).unwrap();
         assert_eq!(decoded_legacy.rebuild_epoch, None);
     }
+
+    #[tokio::test]
+    async fn f1_1_stalled_worker_cannot_overwrite_newer_epoch_or_delete_freshly_settled_doc() {
+        let now = chrono::Utc::now();
+        let anchor = crate::inbox::SUPPORT_WALLET_ROOT;
+        let worker = "FencedWorker11111111111111111111111111111111";
+        let settled_mid_prune = "FreshlySettled111111111111111111111111111111";
+        let stale_mid_expire = "StaleMidExpire111111111111111111111111111111";
+        let anchors: HashSet<String> = [anchor.to_string()].into_iter().collect();
+
+        // 1. Equal-timestamp collision (`existing_ts == current_ts`, different UUID suffix):
+        //    must NEVER be pruned nor overwritten.
+        let epoch_a = format!("{}_aaaa", now.format("%Y-%m-%dT%H:%M:%S%.9fZ"));
+        let epoch_b = format!("{}_bbbb", now.format("%Y-%m-%dT%H:%M:%S%.9fZ"));
+        let collision_doc = sample_stored_rep(worker, now, Some(&epoch_b));
+        let empty_active: HashSet<&str> = HashSet::new();
+        assert!(
+            !should_prune_agent_doc(&collision_doc, &empty_active, &epoch_a, 0),
+            "equal-timestamp collision doc must not be pruned"
+        );
+        assert!(
+            !should_overwrite_agent_doc(Some(&collision_doc), &epoch_a),
+            "equal-timestamp collision doc must not be overwritten"
+        );
+
+        // 2. Stalled worker whose lease expires BEFORE writing cannot overwrite an existing
+        //    newer-epoch doc (and aborts remaining writes + skips pruning).
+        let newer_epoch = new_rebuild_epoch(now + chrono::Duration::seconds(60));
+        let mem_write_expired = InMemoryRebuildStore::default();
+        {
+            let mut s = mem_write_expired.state.lock().await;
+            s.trust_edges
+                .push(sample_mainnet_edge("sig_w1", anchor, worker));
+            let mut newer_doc = sample_stored_rep(
+                worker,
+                now + chrono::Duration::seconds(60),
+                Some(&newer_epoch),
+            );
+            newer_doc.eigentrust_score = 0.99;
+            s.agents.insert(worker.to_string(), newer_doc);
+            // Simulate worker stalling past the 600s lease TTL before writing.
+            s.advance_clock_on_write_secs = Some(REBUILD_LEASE_TTL_SECS + 10);
+        }
+        let summary_expired = rebuild_with_backend(
+            RebuildBackendRef::InMemory(&mem_write_expired),
+            &anchors,
+            now,
+            epoch_a.clone(),
+            "stalled-worker-1".into(),
+        )
+        .await
+        .expect("fenced write lease expiry returns summary with write_errors > 0");
+        assert!(summary_expired.firestore_write_errors > 0);
+        assert!(summary_expired.prune_skipped);
+        assert_eq!(
+            rebuild_status(&summary_expired),
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        {
+            let s = mem_write_expired.state.lock().await;
+            let saved = s.agents.get(worker).expect("newer doc must remain intact");
+            assert_eq!(saved.rebuild_epoch.as_deref(), Some(newer_epoch.as_str()));
+            assert!((saved.eigentrust_score - 0.99).abs() < 1e-9);
+        }
+
+        // 3. Even if lease were still valid, CAS epoch check refuses to overwrite a newer epoch doc.
+        let mem_stale_epoch = InMemoryRebuildStore::default();
+        {
+            let mut s = mem_stale_epoch.state.lock().await;
+            s.trust_edges
+                .push(sample_mainnet_edge("sig_w2", anchor, worker));
+            let mut newer_doc = sample_stored_rep(
+                worker,
+                now + chrono::Duration::seconds(30),
+                Some(&newer_epoch),
+            );
+            newer_doc.eigentrust_score = 0.88;
+            s.agents.insert(worker.to_string(), newer_doc);
+        }
+        let summary_stale = rebuild_with_backend(
+            RebuildBackendRef::InMemory(&mem_stale_epoch),
+            &anchors,
+            now,
+            epoch_a.clone(),
+            "stale-epoch-worker".into(),
+        )
+        .await
+        .expect("stale epoch CAS refusal returns summary");
+        assert_eq!(summary_stale.firestore_write_errors, 1);
+        assert!(summary_stale.prune_skipped);
+        {
+            let s = mem_stale_epoch.state.lock().await;
+            let saved = s.agents.get(worker).expect("newer doc must remain intact");
+            assert_eq!(saved.rebuild_epoch.as_deref(), Some(newer_epoch.as_str()));
+            assert!((saved.eigentrust_score - 0.88).abs() < 1e-9);
+        }
+
+        // 4. Freshly-settled doc written AFTER `list_agent_reputation` returns is re-read inside
+        //    the delete transaction and spared from deletion.
+        let mem_live_reread = InMemoryRebuildStore::default();
+        {
+            let mut s = mem_live_reread.state.lock().await;
+            s.trust_edges
+                .push(sample_mainnet_edge("sig_w3", anchor, worker));
+            // Initially listed as stale (old epoch).
+            s.agents.insert(
+                settled_mid_prune.to_string(),
+                sample_stored_rep(
+                    settled_mid_prune,
+                    now - chrono::Duration::hours(2),
+                    Some(&new_rebuild_epoch(now - chrono::Duration::hours(2))),
+                ),
+            );
+            // Concurrently updated by a newer rebuild right before delete tx executes!
+            s.inject_live_doc_before_delete = Some(sample_stored_rep(
+                settled_mid_prune,
+                now + chrono::Duration::seconds(5),
+                Some(&newer_epoch),
+            ));
+        }
+        let summary_reread = rebuild_with_backend(
+            RebuildBackendRef::InMemory(&mem_live_reread),
+            &anchors,
+            now,
+            epoch_a.clone(),
+            "reread-worker".into(),
+        )
+        .await
+        .expect("transactional live re-read during prune succeeds");
+        assert_eq!(summary_reread.stale_pruned, 0);
+        assert!(!summary_reread.prune_skipped);
+        {
+            let s = mem_live_reread.state.lock().await;
+            let kept = s
+                .agents
+                .get(settled_mid_prune)
+                .expect("freshly-settled doc must survive stale prune via live tx re-read");
+            assert_eq!(kept.rebuild_epoch.as_deref(), Some(newer_epoch.as_str()));
+        }
+
+        // 5. Lease expiring mid-prune (after pre-check passed) aborts delete tx and preserves doc.
+        let mem_delete_expired = InMemoryRebuildStore::default();
+        {
+            let mut s = mem_delete_expired.state.lock().await;
+            s.trust_edges
+                .push(sample_mainnet_edge("sig_w4", anchor, worker));
+            s.agents.insert(
+                stale_mid_expire.to_string(),
+                sample_stored_rep(stale_mid_expire, now - chrono::Duration::days(1), None),
+            );
+            s.advance_clock_on_delete_secs = Some(REBUILD_LEASE_TTL_SECS + 5);
+        }
+        let summary_del_exp = rebuild_with_backend(
+            RebuildBackendRef::InMemory(&mem_delete_expired),
+            &anchors,
+            now,
+            epoch_a,
+            "stalled-pruner".into(),
+        )
+        .await
+        .expect("lease expiry mid-prune aborts safely");
+        assert_eq!(summary_del_exp.stale_pruned, 0);
+        assert!(summary_del_exp.prune_skipped);
+        {
+            let s = mem_delete_expired.state.lock().await;
+            assert!(
+                s.agents.contains_key(stale_mid_expire),
+                "stalled worker with expired lease must not delete docs"
+            );
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3012,7 +3474,10 @@ fn backfill_router_opt(
                     tracing::error!(error = %e, "trust_edges backfill failed");
                     (
                         axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                        axum::Json(serde_json::json!({ "error": e.to_string() })),
+                        axum::Json(serde_json::json!({
+                            "error": "backfill_failed",
+                            "message": "trust_edges backfill failed",
+                        })),
                     )
                         .into_response()
                 }

@@ -1490,6 +1490,24 @@ pub(crate) async fn egress_mcp_call_handler(
         }
     };
 
+    // Collect non-empty vendor header values (and stripped Bearer tokens) so 3P
+    // error details and tool result payloads can never echo vendor credentials (`F6.3`).
+    let mut vendor_secrets: Vec<String> = Vec::with_capacity(req.vendor_headers.len() * 2);
+    for raw_val in req.vendor_headers.values() {
+        let trimmed = raw_val.trim();
+        if !trimmed.is_empty() {
+            vendor_secrets.push(trimmed.to_string());
+            if let Some((scheme, rest)) = trimmed.split_once(char::is_whitespace) {
+                if scheme.eq_ignore_ascii_case("bearer") {
+                    let tok = rest.trim();
+                    if !tok.is_empty() && tok != trimmed {
+                        vendor_secrets.push(tok.to_string());
+                    }
+                }
+            }
+        }
+    }
+
     // 4. Build JSON-RPC 2.0 `tools/call` payload & enforce 64 KiB body cap before network I/O.
     let rpc_body = serde_json::json!({
         "jsonrpc": "2.0",
@@ -1676,7 +1694,10 @@ pub(crate) async fn egress_mcp_call_handler(
                 )) => error_response_with_dispatch(
                     StatusCode::FORBIDDEN,
                     "egress_blocked",
-                    format!("3P MCP target blocked by SSRF policy: {err}"),
+                    crate::router::redact_secrets_str(
+                        &format!("3P MCP target blocked by SSRF policy: {err}"),
+                        &vendor_secrets,
+                    ),
                     false,
                     dispatched,
                     Some(0),
@@ -1684,7 +1705,10 @@ pub(crate) async fn egress_mcp_call_handler(
                 other => error_response_with_dispatch(
                     StatusCode::BAD_GATEWAY,
                     "vendor_transport_error",
-                    format!("3P MCP vendor {vendor_id:?} transport failed ({other}); $0 charged"),
+                    crate::router::redact_secrets_str(
+                        &format!("3P MCP vendor {vendor_id:?} transport failed ({other}); $0 charged"),
+                        &vendor_secrets,
+                    ),
                     true,
                     dispatched,
                     Some(0),
@@ -1732,7 +1756,12 @@ pub(crate) async fn egress_mcp_call_handler(
             return error_response_with_dispatch(
                 StatusCode::BAD_GATEWAY,
                 "invalid_mcp_json",
-                format!("3P MCP vendor {vendor_id:?} returned invalid {framing} ({e}); $0 charged"),
+                crate::router::redact_secrets_str(
+                    &format!(
+                        "3P MCP vendor {vendor_id:?} returned invalid {framing} ({e}); $0 charged"
+                    ),
+                    &vendor_secrets,
+                ),
                 false,
                 true,
                 Some(0),
@@ -1806,8 +1835,11 @@ pub(crate) async fn egress_mcp_call_handler(
             return error_response_with_dispatch(
                 StatusCode::BAD_GATEWAY,
                 "output_schema_violation",
-                format!(
-                    "3P MCP tool `{vendor_id}:{tool_name}` output failed output_schema validation ({err_detail}); $0 charged"
+                crate::router::redact_secrets_str(
+                    &format!(
+                        "3P MCP tool `{vendor_id}:{tool_name}` output failed output_schema validation ({err_detail}); $0 charged"
+                    ),
+                    &vendor_secrets,
                 ),
                 false,
                 true,
@@ -1829,8 +1861,27 @@ pub(crate) async fn egress_mcp_call_handler(
 
     state.vendor_circuit_breakers.record_success(vendor_id);
 
-    let result_json = match serde_json::to_string(result_val) {
-        Ok(s) => s,
+    let mut sanitized_result = result_val.clone();
+    if !vendor_secrets.is_empty() {
+        redact_json_value_secrets(&mut sanitized_result, &vendor_secrets);
+    }
+    let result_json = match serde_json::to_string(&sanitized_result) {
+        Ok(s) => {
+            if vendor_secrets.is_empty() {
+                s
+            } else {
+                let redacted_bytes =
+                    crate::router::redact_secrets_bytes(s.clone().into_bytes(), &vendor_secrets);
+                match String::from_utf8(redacted_bytes) {
+                    Ok(candidate)
+                        if serde_json::from_str::<serde_json::Value>(&candidate).is_ok() =>
+                    {
+                        candidate
+                    }
+                    _ => s,
+                }
+            }
+        }
         Err(e) => {
             return error_response_with_dispatch(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1876,4 +1927,29 @@ pub(crate) async fn egress_mcp_call_handler(
         }),
     )
         .into_response()
+}
+
+fn redact_json_value_secrets(val: &mut serde_json::Value, secrets: &[String]) {
+    match val {
+        serde_json::Value::String(s) => {
+            let redacted = crate::router::redact_secrets_str(s, secrets);
+            if redacted != *s {
+                *s = redacted;
+            }
+        }
+        serde_json::Value::Array(arr) => {
+            for item in arr {
+                redact_json_value_secrets(item, secrets);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let orig = std::mem::take(map);
+            for (k, mut v) in orig {
+                let rk = crate::router::redact_secrets_str(&k, secrets);
+                redact_json_value_secrets(&mut v, secrets);
+                map.insert(rk, v);
+            }
+        }
+        _ => {}
+    }
 }

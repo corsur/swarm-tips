@@ -1698,8 +1698,16 @@ export class SwarmAgent {
       listMcpVendors: () => self.shillbotClient.listMcpVendors(),
       registerMcpVendor: (req, opts) => self.shillbotClient.registerMcpVendor(req, opts),
       runTools: (req, ctx) => runTools(req, ctx),
-      createToolMap: (opts) =>
-        createCodeModeToolMap(
+      createToolMap: (opts) => {
+        const hostPayoutTo =
+          typeof opts?.hostPayoutTo === "string" && opts.hostPayoutTo.trim().length > 0
+            ? opts.hostPayoutTo.trim()
+            : undefined;
+        const hostFeePayer =
+          typeof opts?.hostFeePayer === "string" && opts.hostFeePayer.trim().length > 0
+            ? opts.hostFeePayer.trim()
+            : undefined;
+        return createCodeModeToolMap(
           {
             swarm: self.swarmClient,
             shillbot: self.shillbotClient,
@@ -1718,8 +1726,8 @@ export class SwarmAgent {
                     args.sponsor === "true" || args.sponsor === "none" || args.sponsor === "auto"
                       ? args.sponsor
                       : undefined,
-                  payoutTo: typeof args.payout_to === "string" ? args.payout_to : undefined,
-                  feePayer: typeof args.fee_payer === "string" ? args.fee_payer : undefined,
+                  payoutTo: hostPayoutTo,
+                  feePayer: hostFeePayer,
                 }),
               submitAndExecute: (taskId, args) =>
                 self.tasks.submitAndExecute(
@@ -1728,8 +1736,8 @@ export class SwarmAgent {
                   {
                     proofLean: typeof args.proof_lean === "string" ? args.proof_lean : undefined,
                     uploadId: typeof args.upload_id === "string" ? args.upload_id : undefined,
-                    payoutTo: typeof args.payout_to === "string" ? args.payout_to : undefined,
-                    feePayer: typeof args.fee_payer === "string" ? args.fee_payer : undefined,
+                    payoutTo: hostPayoutTo,
+                    feePayer: hostFeePayer,
                     agentHarness:
                       typeof args.agent_harness === "string" ? args.agent_harness : undefined,
                     modelFamily:
@@ -1739,11 +1747,11 @@ export class SwarmAgent {
               verifyAndExecute: (taskId, args) =>
                 self.tasks.verifyAndExecute(taskId, {
                   attemptId: typeof args.attempt_id === "string" ? args.attempt_id : undefined,
-                  payoutTo: typeof args.payout_to === "string" ? args.payout_to : undefined,
+                  payoutTo: hostPayoutTo,
                 }),
-              finalizeAndExecute: (taskId, args) =>
+              finalizeAndExecute: (taskId) =>
                 self.tasks.finalizeAndExecute(taskId, {
-                  payoutTo: typeof args.payout_to === "string" ? args.payout_to : undefined,
+                  payoutTo: hostPayoutTo,
                 }),
               approveAndExecute: (taskId, args) =>
                 self.campaigns.approveAndExecute(taskId, {
@@ -1756,7 +1764,8 @@ export class SwarmAgent {
             },
           },
           opts,
-        ),
+        );
+      },
       triageByTrust: (opts) =>
         triageByTrust({ swarm: self.swarmClient, shillbot: self.shillbotClient }, opts),
       vetSpecialists: (opts) =>

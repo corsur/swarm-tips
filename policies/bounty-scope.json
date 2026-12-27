@@ -190,6 +190,7 @@
         "sdk/client/src/testing"
       ],
       "excluded_paths": [
+        "sdk/client/src/cli/networks.ts",
         "sdk/client/src/codemode",
         "sdk/client/src/networks",
         "sdk/client/src/vow",
@@ -282,7 +283,8 @@
         "eip155:8453"
       ],
       "paths": [
-        "sdk/client/src/networks"
+        "sdk/client/src/networks",
+        "sdk/client/src/cli/networks.ts"
       ],
       "approved_by": null,
       "approved_at": null,

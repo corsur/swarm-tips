@@ -647,4 +647,60 @@ describe("private-networks e2ee_v1 crypto & cross-language vectors", () => {
       }),
     ).rejects.toThrow(/sender_sig/i);
   });
+
+  it("NET-04: rejects low-order, >= p, and high-bit ephemeral_pk_hex in both verifyEpochBundle and unwrapEpochKey", async () => {
+    const admin = makeSolanaIdentity(88);
+    const member = makeSolanaIdentity(89);
+    const memberKp = generateX25519Keypair();
+    const netId = "pnet_net04_ephemeral_pk_validation";
+    const validIvB64 = Buffer.alloc(12, 7).toString("base64");
+    const validCtB64 = Buffer.alloc(48, 9).toString("base64");
+
+    const badEphemeralPks = [
+      // low-order u = 0, u = 1, order-8, u = p - 1
+      "0000000000000000000000000000000000000000000000000000000000000000",
+      "0100000000000000000000000000000000000000000000000000000000000000",
+      "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+      "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+      "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      // non-canonical >= p
+      "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+      // high-bit set (bit 255 = 1)
+      "0900000000000000000000000000000000000000000000000000000000000080",
+      "0000000000000000000000000000000000000000000000000000000000000080",
+    ];
+
+    for (const badEphPk of badEphemeralPks) {
+      const wrapped = {
+        ephemeral_pk_hex: badEphPk,
+        iv_b64: validIvB64,
+        ct_b64: validCtB64,
+      };
+      const wrappedKeys = { [member.caip10]: wrapped };
+      const manifestMsg = epochManifestMessage(netId, 1, admin.caip10, wrappedKeys);
+      const bundle = {
+        net_id: netId,
+        epoch: 1,
+        admin_wallet: admin.caip10,
+        wrapped_keys: wrappedKeys,
+        manifest_sig: admin.sign(manifestMsg),
+        created_at: "2026-12-27T12:00:00Z",
+      };
+      expect(
+        verifyEpochBundle(bundle),
+        `verifyEpochBundle must reject bad ephemeral_pk_hex ${badEphPk}`,
+      ).toBe(false);
+      await expect(
+        unwrapEpochKey({
+          wrapped,
+          myX25519PrivateKeyHex: memberKp.privateKeyHex,
+          netId,
+          epoch: 1,
+          myCaip10: member.caip10,
+        }),
+      ).rejects.toThrow(/ephemeral_pk_hex/i);
+    }
+  });
 });

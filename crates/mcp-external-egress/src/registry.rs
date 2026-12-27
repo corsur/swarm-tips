@@ -916,17 +916,33 @@ pub fn compute_request_cost_micro_usdc(
     }
 
     if is_search {
-        let depth_mult: u64 = match obj.get("search_depth") {
-            None | Some(serde_json::Value::Null) => 1,
-            Some(serde_json::Value::String(s)) if s.trim().eq_ignore_ascii_case("basic") => 1,
-            Some(serde_json::Value::String(s)) if s.trim().eq_ignore_ascii_case("advanced") => 2,
+        let auto_parameters: bool = match obj.get("auto_parameters") {
+            None | Some(serde_json::Value::Null) => false,
+            Some(serde_json::Value::Bool(b)) => *b,
+            _ => {
+                return Err("tavily /search `auto_parameters` must be a boolean".to_string());
+            }
+        };
+        let (explicit_basic, depth_mult): (bool, u64) = match obj.get("search_depth") {
+            None | Some(serde_json::Value::Null) => (false, 1),
+            Some(serde_json::Value::String(s)) if s.trim().eq_ignore_ascii_case("basic") => {
+                (true, 1)
+            }
+            Some(serde_json::Value::String(s)) if s.trim().eq_ignore_ascii_case("advanced") => {
+                (false, 2)
+            }
             _ => {
                 return Err(
                     "tavily /search `search_depth` must be \"basic\" or \"advanced\"".to_string(),
                 );
             }
         };
-        return Ok(base_unit_cost_micro_usdc.saturating_mul(depth_mult));
+        let effective_depth_mult = if auto_parameters && !explicit_basic {
+            2
+        } else {
+            depth_mult
+        };
+        return Ok(base_unit_cost_micro_usdc.saturating_mul(effective_depth_mult));
     }
 
     Ok(base_unit_cost_micro_usdc)

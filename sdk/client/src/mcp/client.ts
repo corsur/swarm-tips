@@ -55,7 +55,16 @@ function parseJsonOrSse(raw: string): JsonRpcResponse {
     });
   }
   if (trimmed.startsWith("{")) {
-    return JSON.parse(trimmed) as JsonRpcResponse;
+    try {
+      return JSON.parse(trimmed) as JsonRpcResponse;
+    } catch (err) {
+      throw new SwarmClientError({
+        code: "INVALID_RESPONSE",
+        operation: "mcp.call",
+        message: `Invalid JSON response from MCP server: ${err instanceof Error ? err.message : String(err)}`,
+        cause: err,
+      });
+    }
   }
   let lastData: string | null = null;
   for (const line of trimmed.split(/\r?\n/)) {
@@ -71,7 +80,16 @@ function parseJsonOrSse(raw: string): JsonRpcResponse {
       message: `Unparseable MCP SSE response: ${trimmed.slice(0, 200)}`,
     });
   }
-  return JSON.parse(lastData) as JsonRpcResponse;
+  try {
+    return JSON.parse(lastData) as JsonRpcResponse;
+  } catch (err) {
+    throw new SwarmClientError({
+      code: "INVALID_RESPONSE",
+      operation: "mcp.call",
+      message: `Invalid JSON in MCP SSE data frame: ${err instanceof Error ? err.message : String(err)}`,
+      cause: err,
+    });
+  }
 }
 
 /**
@@ -119,22 +137,33 @@ export class McpHttpClient {
     return this.sessionId;
   }
 
-  private async request(method: string, params: Record<string, unknown>): Promise<JsonRpcResponse> {
-    const id = this.nextId++;
-    const operation = `mcp.${method}`;
-    const headers: Record<string, string> = {
+  private async buildHeaders(): Promise<Record<string, string>> {
+    const hdrs = new Headers({
       "content-type": "application/json",
       accept: "application/json, text/event-stream",
-      ...this.extraHeaders,
-    };
+    });
+    for (const [key, value] of Object.entries(this.extraHeaders)) {
+      hdrs.set(key, value);
+    }
     if (this.sessionId) {
-      headers["mcp-session-id"] = this.sessionId;
+      hdrs.set("mcp-session-id", this.sessionId);
     }
     if (this.getToken) {
       const token =
         typeof this.getToken === "function" ? await this.getToken() : this.getToken;
-      if (token) headers["authorization"] = `Bearer ${token}`;
+      if (token) hdrs.set("authorization", `Bearer ${token}`);
     }
+    const out: Record<string, string> = {};
+    hdrs.forEach((value, key) => {
+      out[key] = value;
+    });
+    return out;
+  }
+
+  private async request(method: string, params: Record<string, unknown>): Promise<JsonRpcResponse> {
+    const id = this.nextId++;
+    const operation = `mcp.${method}`;
+    const headers = await this.buildHeaders();
 
     const res = await safeFetch(
       this.endpointUrl,
@@ -197,19 +226,7 @@ export class McpHttpClient {
       capabilities: {},
       clientInfo,
     });
-    const headers: Record<string, string> = {
-      "content-type": "application/json",
-      accept: "application/json, text/event-stream",
-      ...this.extraHeaders,
-    };
-    if (this.sessionId) {
-      headers["mcp-session-id"] = this.sessionId;
-    }
-    if (this.getToken) {
-      const token =
-        typeof this.getToken === "function" ? await this.getToken() : this.getToken;
-      if (token) headers["authorization"] = `Bearer ${token}`;
-    }
+    const headers = await this.buildHeaders();
     const res = await safeFetch(
       this.endpointUrl,
       {

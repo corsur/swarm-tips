@@ -102,6 +102,7 @@ const BOOLEAN_FLAGS = new Set([
   "--plaintext",
   "--raw",
   "--strict-all-members",
+  "--allow-legacy-aad-v1",
 ]);
 
 export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
@@ -3644,7 +3645,13 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
             );
           }
         }
+        const paymentSigExt = getStringFlag(flags, "--payment-signature")?.trim();
         const autoPayExt = Boolean(flags.get("--auto-pay"));
+        if (autoPayExt && paymentSigExt) {
+          throw new CliUsageError(
+            "Specify either --auto-pay or --payment-signature, not both.",
+          );
+        }
         if (autoPayExt && maxX402SpendMicroUsdc === undefined) {
           throw new CliUsageError(
             "Flag --auto-pay requires explicit --max-spend-usdc <amount> (C9 fail-closed default is 0).",
@@ -3665,10 +3672,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
           ? await agent.codemode.externalFetchAndPay(extReq, {
               maxAmountMicroUsdc: maxX402SpendMicroUsdc,
             })
-          : await agent.codemode.externalFetch(
-              extReq,
-              getStringFlag(flags, "--payment-signature")?.trim(),
-            );
+          : await agent.codemode.externalFetch(extReq, paymentSigExt);
         writeOutput(stdout, jsonMode, res);
         return res.ok ? 0 : 1;
       }
@@ -3700,7 +3704,13 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
             );
           }
         }
+        const paymentSigMcp = getStringFlag(flags, "--payment-signature")?.trim();
         const autoPayMcp = Boolean(flags.get("--auto-pay"));
+        if (autoPayMcp && paymentSigMcp) {
+          throw new CliUsageError(
+            "Specify either --auto-pay or --payment-signature, not both.",
+          );
+        }
         if (autoPayMcp && maxX402SpendMicroUsdc === undefined) {
           throw new CliUsageError(
             "Flag --auto-pay requires explicit --max-spend-usdc <amount> (C9 fail-closed default is 0).",
@@ -3718,10 +3728,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
           ? await agent.codemode.mcpCallAndPay(mcpReq, {
               maxAmountMicroUsdc: maxX402SpendMicroUsdc,
             })
-          : await agent.codemode.mcpCall(
-              mcpReq,
-              getStringFlag(flags, "--payment-signature")?.trim(),
-            );
+          : await agent.codemode.mcpCall(mcpReq, paymentSigMcp);
         writeOutput(stdout, jsonMode, res);
         return res.ok ? 0 : 1;
       }

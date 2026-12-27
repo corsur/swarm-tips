@@ -9,7 +9,7 @@ import {
   type TransactionIntent,
 } from "../shillbot/index.js";
 import { createSolanaJsonRpcClient } from "../solana/primitives.js";
-import { assertNoSecretCliFlags } from "./usage.js";
+import { CliUsageError, assertNoSecretCliFlags } from "./usage.js";
 
 async function input(): Promise<Record<string, unknown>> {
   const path = process.argv[3];
@@ -81,6 +81,7 @@ main().then(
     process.stderr.write(
       `${error instanceof Error ? error.message : String(error)}\n`
     );
-    process.exit(1);
+    const exitCode = error instanceof CliUsageError ? error.exitCode : 1;
+    process.exit(exitCode);
   }
 );
