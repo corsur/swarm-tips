@@ -3846,5 +3846,100 @@ describe("VOW v2 full hybrid two-tier verifier", () => {
       });
       expect((await verifyV2(honestAtt, shillbotProtocol, rpcCpiFinalized)).valid).toBe(true);
     });
+
+    it("[GHSA-vh8h parity] rejects Extension vow/v1 statement-forgery and rejects non-Task account_kind on finalized vow/v2", async () => {
+      // 1. Real devnet Extension PDA bytes (106 bytes): TypeScript verifyVow MUST fail closed
+      //    and never verify unanchored content_hash / --statement or bypass score_max!
+      const EXTENSION_REGISTRY_PROGRAM_ID = "H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j";
+      const realExtBytes = Buffer.from(
+        "jbd+KhftCwWoRiwGfwms/EriH89VTKrVNRnA02kf0yLikuVftJPCQ5azt3iMmNnp+2hGXMiDkChIC/TXJfvXpZ6D8YT57eObAEBLTAAAAAAAyR4fagAAAAD/AAAAAAAAAAAAAAAAAAAAAA==",
+        "base64",
+      );
+      const forgedStatement = new TextEncoder().encode("theorem forged : True := trivial");
+      const forgedStmtHash = sha256(forgedStatement);
+
+      const extAttestation: AasV1Attestation = {
+        version: "vow/v1",
+        network: "devnet",
+        program_id: EXTENSION_REGISTRY_PROGRAM_ID,
+        account: "4gAYnHAChB6PMroRa6Rv7C2MTkf86R2f6qqe6kbWwvSZ",
+        account_kind: "Extension",
+        task_id: "0",
+        client: "CKsZ7ZMLLUzbHUeu2Vm5mjuB8QQi3vfvqvXFdFxT7xmY",
+        agent: "B9H6dLnZNrYa6Gkho8TsKo7nRKgpuK7SSYBbHNC4qiY2",
+        state: "active",
+        platform: 0,
+        composite_score: "5000000",
+        score_max: "5000000",
+        verified_at: new Date(1_780_424_393 * 1000).toISOString().replace(".000Z", "Z"),
+        verification_hash: "0".repeat(64),
+        content_hash: forgedStmtHash,
+        content_id_hash: "0".repeat(64),
+        oracle_feed: null,
+      };
+      const extRpc: VowRpcConnection = {
+        rpcEndpoint: "mock://devnet-ext",
+        async getGenesisHash() {
+          return "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
+        },
+        async getAccountInfo() {
+          return {
+            owner: EXTENSION_REGISTRY_PROGRAM_ID,
+            data: new Uint8Array(realExtBytes),
+          };
+        },
+      };
+
+      const v1ExtVerdict = await verifyVow(extAttestation as unknown as Record<string, unknown>, {
+        network: "devnet",
+        connection: extRpc,
+        statementBytes: forgedStatement,
+      });
+      expect(v1ExtVerdict.valid).toBe(false);
+
+      // Even if score_max is set to 1_000_000 and program_id is pinned to Shillbot, Extension fails closed!
+      const v1ExtScoreVerdict = await verifyVow(
+        {
+          ...extAttestation,
+          program_id: SHILLBOT_PROGRAM_ID,
+          composite_score: "1000000",
+          score_max: "1000000",
+        },
+        {
+          network: "devnet",
+          connection: {
+            ...extRpc,
+            async getAccountInfo() {
+              return { owner: SHILLBOT_PROGRAM_ID, data: new Uint8Array(realExtBytes) };
+            },
+          },
+          statementBytes: forgedStatement,
+        },
+      );
+      expect(v1ExtScoreVerdict.valid).toBe(false);
+      if (!v1ExtScoreVerdict.valid) {
+        expect(v1ExtScoreVerdict.failure_reason).toBe(
+          'schema_invalid:decodeShillbotTask only handles account_kind="Task", got "Extension"',
+        );
+      }
+
+      // 2. Finalized vow/v2 receipt with mutated account_kind: "Extension" MUST fail closed offline!
+      const spoofedV2Kind = makeV2Attestation({
+        account_kind: "Extension",
+        state: "finalized",
+        settlement: {
+          state: "finalized",
+          verify_tx_signature: V2_VERIFY_SIG,
+          finalize_tx_signature: V2_FINALIZE_SIG,
+          payment_amount: "9500000",
+          fee_amount: "500000",
+          finalized_at: V2_FINALIZED_AT_ISO,
+        },
+      });
+      expect(verifyV2Offline(spoofedV2Kind, shillbotProtocol)).toMatchObject({
+        ok: false,
+        reason: "field_mismatch:account_kind",
+      });
+    });
   });
 });

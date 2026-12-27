@@ -41,6 +41,10 @@ EXTENSION_MIN_BODY_LEN = 82
 EXTENSION_ACTIVE_STATE = "active"
 EXTENSION_UNBONDING_STATE = "unbonding"
 
+#: Canonical sentinel values for VOW v1 fields not anchored on-chain by ``Extension``.
+EXTENSION_CANONICAL_TASK_ID = "0"
+EXTENSION_ZERO_HASH = "0" * 64
+
 _EXTENSION_PDA_SEED = b"extension"
 
 _EXTENSION_TYPE_NAMES = {
@@ -124,21 +128,24 @@ def derive_extension_pda(
 def decode_extension_as_vow_account(data: bytes, account_kind: str) -> DecodedAccount:
     """Adapt an on-chain ``Extension`` record to ``DecodedAccount`` for VOW verification."""
     rec = decode_extension(data, account_kind)
-    zero_hash = "0" * 64
     return DecodedAccount(
         task_id=0,
         client=rec.extender,
         agent=rec.recipient,
-        state=1 if rec.unbond_requested_at > 0 else 0,
+        state=1 if rec.unbond_requested_at != 0 else 0,
         composite_score=rec.bond_lamports,
         verified_at=rec.created_at,
-        verification_hash=zero_hash,
-        content_hash=zero_hash,
-        content_id_hash=zero_hash,
+        verification_hash=EXTENSION_ZERO_HASH,
+        content_hash=EXTENSION_ZERO_HASH,
+        content_id_hash=EXTENSION_ZERO_HASH,
         platform=rec.extension_type,
     )
 
 
+# ``score_max`` is ``None`` because on-chain ``Extension`` accounts anchor a variable
+# ``u64`` ``bond_lamports`` rather than a fixed score domain; ``verify_extension_on_chain``
+# anchors ``score_max`` strictly to ``rec.bond_lamports`` (and enforces any explicit
+# ``expected_score_max``).
 EXTENSION_PROTOCOL = ProtocolHandler(
     decode=decode_extension_as_vow_account,
     resolve_state=resolve_extension_state,

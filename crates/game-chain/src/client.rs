@@ -44,27 +44,38 @@ pub fn expected_action_discriminator(action: &str) -> Result<[u8; 8]> {
 }
 
 /// Validate a deserialized signed transaction BEFORE broadcasting it via RPC (`P0-07`):
-/// 1. All required Ed25519 signatures must cryptographically verify (`tx.verify()`).
+/// 1. The transaction header and signature count are structurally valid
+///    (`tx.signatures.len() == num_required_signatures`) and all required Ed25519 signatures
+///    cryptographically verify (`tx.verify()`).
 /// 2. `expected_player` must be one of the transaction's required signers.
 /// 3. Every instruction must target either the Coordination Game program (`coordination::ID`)
 ///    or an allowlisted companion (`SPL Memo` v1/v2 or `ComputeBudget`), rejecting arbitrary
 ///    `SystemProgram` self-transfers or piggybacked drains.
-/// 4. At least one instruction must target `coordination::ID` with an 8-byte Anchor discriminator;
-///    when `expected_action` is provided, that discriminator must match the exact expected action
-///    (and for `deposit_stake`, the payer slot `[2]` must equal `expected_player`).
+/// 4. Strictly ONE instruction must target `coordination::ID` with an 8-byte Anchor
+///    discriminator — rejecting both mixed-action piggybacking (e.g.
+///    `[DepositStake, WithdrawStake]`) and duplicate-action piggybacking (e.g.
+///    `[DepositStake, DepositStake]`), as well as 0 coordination instructions. When
+///    `expected_action` is provided, that single instruction's discriminator must match the
+///    exact expected action (and for `deposit_stake`, the payer slot `[2]` must be a required
+///    signer equal to `expected_player`).
 pub fn validate_signed_tx(
     tx: &Transaction,
     expected_player: &Pubkey,
     expected_action: Option<&str>,
 ) -> Result<()> {
-    tx.verify()
-        .map_err(|e| anyhow::anyhow!("transaction signature verification failed: {e}"))?;
-
     let num_required = usize::from(tx.message.header.num_required_signatures);
+    let num_keys = tx.message.account_keys.len();
     anyhow::ensure!(
-        num_required > 0 && num_required <= tx.message.account_keys.len(),
+        num_required > 0 && num_required <= num_keys,
         "transaction has invalid required signer header"
     );
+    anyhow::ensure!(
+        tx.signatures.len() == num_required,
+        "transaction signature verification failed: signature count {} does not match required signers {num_required}",
+        tx.signatures.len()
+    );
+    tx.verify()
+        .map_err(|e| anyhow::anyhow!("transaction signature verification failed: {e}"))?;
     anyhow::ensure!(
         tx.message.account_keys[..num_required].contains(expected_player),
         "expected player {expected_player} is not a required signer on transaction"
@@ -75,8 +86,7 @@ pub fn validate_signed_tx(
         None => None,
     };
 
-    let mut has_coordination_ix = false;
-    let mut matched_expected_action = false;
+    let mut coordination_ix_count: usize = 0;
 
     for ix in &tx.message.instructions {
         let program_id = tx
@@ -84,26 +94,36 @@ pub fn validate_signed_tx(
             .account_keys
             .get(usize::from(ix.program_id_index))
             .ok_or_else(|| anyhow::anyhow!("instruction program_id_index out of bounds"))?;
+        anyhow::ensure!(
+            ix.accounts.iter().all(|idx| usize::from(*idx) < num_keys),
+            "instruction account index out of bounds"
+        );
 
         if *program_id == coordination::ID {
+            coordination_ix_count = coordination_ix_count.saturating_add(1);
             anyhow::ensure!(
                 ix.data.len() >= 8,
                 "coordination instruction missing 8-byte Anchor discriminator"
             );
-            has_coordination_ix = true;
             if let Some(disc) = expected_disc {
-                if ix.data[..8] == disc {
-                    if expected_action == Some("deposit_stake") {
-                        let payer_key = ix
-                            .accounts
-                            .get(2)
-                            .and_then(|idx| tx.message.account_keys.get(usize::from(*idx)));
-                        anyhow::ensure!(
-                            payer_key == Some(expected_player),
-                            "deposit_stake payer account slot does not match expected player {expected_player}"
-                        );
-                    }
-                    matched_expected_action = true;
+                let action = expected_action.unwrap_or_default();
+                if ix.data[..8] != disc {
+                    anyhow::bail!(
+                        "transaction contains a Coordination Game instruction not matching action '{action}'"
+                    );
+                }
+                if expected_action == Some("deposit_stake") {
+                    let payer_key = ix
+                        .accounts
+                        .get(2)
+                        .copied()
+                        .map(usize::from)
+                        .filter(|&idx| idx < num_required)
+                        .and_then(|idx| tx.message.account_keys.get(idx));
+                    anyhow::ensure!(
+                        payer_key == Some(expected_player),
+                        "deposit_stake payer account slot does not match expected player {expected_player}"
+                    );
                 }
             }
         } else if *program_id != instructions::MEMO_PROGRAM_ID
@@ -118,16 +138,10 @@ pub fn validate_signed_tx(
     }
 
     anyhow::ensure!(
-        has_coordination_ix,
-        "transaction must include at least one Coordination Game ({}) instruction",
+        coordination_ix_count == 1,
+        "transaction must contain strictly one Coordination Game ({}) instruction, found {coordination_ix_count}",
         coordination::ID
     );
-    if let Some(action) = expected_action {
-        anyhow::ensure!(
-            matched_expected_action,
-            "transaction does not contain a Coordination Game instruction matching action '{action}'"
-        );
-    }
 
     Ok(())
 }
@@ -138,17 +152,21 @@ pub fn validate_signed_tx(
 pub fn deposit_stake_tournament_pda(signed_tx_bytes: &[u8]) -> Option<Pubkey> {
     let tx: Transaction = bincode::deserialize(signed_tx_bytes).ok()?;
     let disc = coordination::instruction::DepositStake::DISCRIMINATOR;
+    let mut found = None;
     for ix in &tx.message.instructions {
         let program_id = tx
             .message
             .account_keys
             .get(usize::from(ix.program_id_index))?;
-        if *program_id == coordination::ID && ix.data.len() >= 8 && &ix.data[..8] == disc {
+        if *program_id == coordination::ID {
+            if found.is_some() || ix.data.len() < 8 || &ix.data[..8] != disc {
+                return None;
+            }
             let pda_idx = *ix.accounts.get(1)?;
-            return tx.message.account_keys.get(usize::from(pda_idx)).copied();
+            found = Some(*tx.message.account_keys.get(usize::from(pda_idx))?);
         }
     }
-    None
+    found
 }
 
 /// Default poll interval when waiting for a game state transition.
@@ -1295,6 +1313,227 @@ mod tests {
             Some(expected_pda)
         );
         assert_eq!(deposit_stake_tournament_pda(&transfer_bytes), None);
+    }
+
+    fn build_withdraw_stake_ix(tournament_id: u64, player: &Pubkey) -> Instruction {
+        use anchor_lang::InstructionData;
+        let (escrow_pda, _) = pda::escrow_pda(tournament_id, player);
+        Instruction {
+            program_id: coordination::ID,
+            accounts: vec![
+                AccountMeta::new(escrow_pda, false),
+                AccountMeta::new(*player, true),
+            ],
+            data: coordination::instruction::WithdrawStake {}.data(),
+        }
+    }
+
+    fn sign_ixs(ixs: &[Instruction], player: &Keypair) -> Transaction {
+        let blockhash = Hash::new_unique();
+        let msg = Message::new_with_blockhash(ixs, Some(&player.pubkey()), &blockhash);
+        let mut tx = Transaction::new_unsigned(msg);
+        tx.sign(&[player], blockhash);
+        tx
+    }
+
+    #[test]
+    fn validate_signed_tx_must_reject_piggybacked_withdraw_stake() {
+        let player = Keypair::new();
+        let deposit = instructions::build_deposit_stake(3, &player.pubkey());
+        let withdraw = build_withdraw_stake_ix(3, &player.pubkey());
+        let memo = instructions::build_memo("0123456789abcdef");
+
+        let tx = sign_ixs(&[deposit, withdraw, memo], &player);
+
+        let err_typed = validate_signed_tx(&tx, &player.pubkey(), Some("deposit_stake"))
+            .expect_err(
+                "piggybacked [DepositStake, WithdrawStake] must be rejected for deposit_stake",
+            );
+        assert!(
+            err_typed
+                .to_string()
+                .contains("not matching action 'deposit_stake'"),
+            "unexpected error: {err_typed}"
+        );
+
+        let err_generic = validate_signed_tx(&tx, &player.pubkey(), None)
+            .expect_err("piggybacked [DepositStake, WithdrawStake] must be rejected even when expected_action is None");
+        assert!(
+            err_generic.to_string().contains("strictly one"),
+            "unexpected error: {err_generic}"
+        );
+
+        let raw = bincode::serialize(&tx).unwrap();
+        assert_eq!(
+            deposit_stake_tournament_pda(&raw),
+            None,
+            "multi-instruction coordination tx must not yield a tournament PDA"
+        );
+    }
+
+    #[test]
+    fn validate_signed_tx_rejects_piggybacked_withdraw_stake_first() {
+        let player = Keypair::new();
+        let withdraw = build_withdraw_stake_ix(3, &player.pubkey());
+        let deposit = instructions::build_deposit_stake(3, &player.pubkey());
+        let memo = instructions::build_memo("0123456789abcdef");
+
+        let tx = sign_ixs(&[withdraw, deposit, memo], &player);
+
+        let err_typed = validate_signed_tx(&tx, &player.pubkey(), Some("deposit_stake"))
+            .expect_err("piggybacked [WithdrawStake, DepositStake] must be rejected");
+        assert!(
+            err_typed
+                .to_string()
+                .contains("not matching action 'deposit_stake'"),
+            "unexpected error: {err_typed}"
+        );
+
+        let err_generic = validate_signed_tx(&tx, &player.pubkey(), None)
+            .expect_err("piggybacked [WithdrawStake, DepositStake] must be rejected when expected_action is None");
+        assert!(
+            err_generic.to_string().contains("strictly one"),
+            "unexpected error: {err_generic}"
+        );
+    }
+
+    #[test]
+    fn validate_signed_tx_rejects_duplicate_deposit_stake() {
+        let player = Keypair::new();
+        let deposit_a = instructions::build_deposit_stake(3, &player.pubkey());
+        let deposit_b = instructions::build_deposit_stake(3, &player.pubkey());
+        let memo = instructions::build_memo("0123456789abcdef");
+
+        let tx = sign_ixs(&[deposit_a, deposit_b, memo], &player);
+
+        let err_typed = validate_signed_tx(&tx, &player.pubkey(), Some("deposit_stake"))
+            .expect_err("duplicate [DepositStake, DepositStake] must be rejected");
+        assert!(
+            err_typed.to_string().contains("strictly one"),
+            "unexpected error: {err_typed}"
+        );
+
+        let err_generic = validate_signed_tx(&tx, &player.pubkey(), None).expect_err(
+            "duplicate [DepositStake, DepositStake] must be rejected when expected_action is None",
+        );
+        assert!(
+            err_generic.to_string().contains("strictly one"),
+            "unexpected error: {err_generic}"
+        );
+
+        let raw = bincode::serialize(&tx).unwrap();
+        assert_eq!(deposit_stake_tournament_pda(&raw), None);
+    }
+
+    #[test]
+    fn validate_signed_tx_rejects_piggybacked_other_coordination_ix_and_zero_ix() {
+        use anchor_lang::InstructionData;
+        let player = Keypair::new();
+        let deposit = instructions::build_deposit_stake(3, &player.pubkey());
+        let refund_pending =
+            instructions::build_refund_pending(1, &player.pubkey(), &player.pubkey());
+        let close_game = Instruction {
+            program_id: coordination::ID,
+            accounts: vec![
+                AccountMeta::new(pda::game_pda(1).0, false),
+                AccountMeta::new(player.pubkey(), true),
+            ],
+            data: coordination::instruction::CloseGame {}.data(),
+        };
+
+        // Piggybacked RefundPending (game cancellation/refund)
+        let tx_refund = sign_ixs(&[deposit.clone(), refund_pending], &player);
+        assert!(
+            validate_signed_tx(&tx_refund, &player.pubkey(), Some("deposit_stake")).is_err(),
+            "piggybacked RefundPending must fail for deposit_stake"
+        );
+        assert!(
+            validate_signed_tx(&tx_refund, &player.pubkey(), None).is_err(),
+            "piggybacked RefundPending must fail when expected_action is None"
+        );
+
+        // Piggybacked CloseGame
+        let tx_close = sign_ixs(&[deposit, close_game], &player);
+        assert!(
+            validate_signed_tx(&tx_close, &player.pubkey(), Some("deposit_stake")).is_err(),
+            "piggybacked CloseGame must fail for deposit_stake"
+        );
+        assert!(
+            validate_signed_tx(&tx_close, &player.pubkey(), None).is_err(),
+            "piggybacked CloseGame must fail when expected_action is None"
+        );
+
+        // Zero coordination instructions (only ComputeBudget + Memo)
+        let cu_limit = Instruction {
+            program_id: COMPUTE_BUDGET_PROGRAM_ID,
+            accounts: vec![],
+            data: [vec![2u8], 200_000u32.to_le_bytes().to_vec()].concat(),
+        };
+        let memo = instructions::build_memo("0123456789abcdef");
+        let tx_zero = sign_ixs(&[cu_limit, memo], &player);
+        let err_zero_typed = validate_signed_tx(&tx_zero, &player.pubkey(), Some("deposit_stake"))
+            .expect_err("0 coordination instructions must fail for deposit_stake");
+        assert!(
+            err_zero_typed.to_string().contains("strictly one"),
+            "unexpected error: {err_zero_typed}"
+        );
+        let err_zero_generic = validate_signed_tx(&tx_zero, &player.pubkey(), None)
+            .expect_err("0 coordination instructions must fail when expected_action is None");
+        assert!(
+            err_zero_generic.to_string().contains("strictly one"),
+            "unexpected error: {err_zero_generic}"
+        );
+    }
+
+    #[test]
+    fn validate_signed_tx_accepts_single_deposit_stake_with_compute_budget_and_memo() {
+        let player = Keypair::new();
+        let cu_limit = Instruction {
+            program_id: COMPUTE_BUDGET_PROGRAM_ID,
+            accounts: vec![],
+            data: [vec![2u8], 200_000u32.to_le_bytes().to_vec()].concat(),
+        };
+        let cu_price = Instruction {
+            program_id: COMPUTE_BUDGET_PROGRAM_ID,
+            accounts: vec![],
+            data: [vec![3u8], 10_000u64.to_le_bytes().to_vec()].concat(),
+        };
+        let deposit = instructions::build_deposit_stake(3, &player.pubkey());
+        let memo_v2 = instructions::build_memo("0123456789abcdef");
+
+        let tx_v2 = sign_ixs(
+            &[cu_limit.clone(), cu_price, deposit.clone(), memo_v2],
+            &player,
+        );
+        validate_signed_tx(&tx_v2, &player.pubkey(), Some("deposit_stake"))
+            .expect("single DepositStake + ComputeBudget + SPL Memo v2 must pass deposit_stake");
+        validate_signed_tx(&tx_v2, &player.pubkey(), None)
+            .expect("single DepositStake + ComputeBudget + SPL Memo v2 must pass generic check");
+
+        let memo_v1 = Instruction {
+            program_id: MEMO_PROGRAM_ID_V1,
+            accounts: vec![],
+            data: b"legacy-memo".to_vec(),
+        };
+        let tx_v1 = sign_ixs(&[cu_limit, deposit, memo_v1], &player);
+        validate_signed_tx(&tx_v1, &player.pubkey(), Some("deposit_stake"))
+            .expect("single DepositStake + ComputeBudget + SPL Memo v1 must pass");
+    }
+
+    #[test]
+    fn validate_signed_tx_rejects_empty_or_truncated_signatures_vec() {
+        let player = Keypair::new();
+        let deposit = instructions::build_deposit_stake(3, &player.pubkey());
+        let mut tx = sign_ixs(&[deposit], &player);
+        // `Transaction::verify()` zips signatures with account_keys and returns Ok(())
+        // on an empty signatures vec, so `validate_signed_tx` must enforce exact count.
+        tx.signatures.clear();
+        let err = validate_signed_tx(&tx, &player.pubkey(), Some("deposit_stake"))
+            .expect_err("empty signatures vec must be rejected");
+        assert!(
+            err.to_string().contains("signature verification failed"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

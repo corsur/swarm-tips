@@ -544,6 +544,39 @@ function hasOpenAdvanceInstruction(
   });
 }
 
+function clampPerCallX402Cap(
+  baseCap: bigint,
+  requestedCap: number,
+  fieldName: string,
+  operation: string,
+  opts: { requirePositive?: boolean } = {},
+): { effectiveCap: bigint; requestedBigInt: bigint } {
+  if (typeof baseCap !== "bigint" || baseCap < 0n) {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation,
+      message: "maxAmountMicroUsdc must be a non-negative bigint",
+    });
+  }
+  const minVal = opts.requirePositive ? 1 : 0;
+  if (
+    typeof requestedCap !== "number" ||
+    !Number.isSafeInteger(requestedCap) ||
+    requestedCap < minVal
+  ) {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation,
+      message: `${fieldName} must be a ${opts.requirePositive ? "positive" : "non-negative"} safe integer, got ${String(requestedCap)}`,
+    });
+  }
+  const requestedBigInt = BigInt(requestedCap);
+  return {
+    effectiveCap: requestedBigInt < baseCap ? requestedBigInt : baseCap,
+    requestedBigInt,
+  };
+}
+
 /**
  * Canonical resolver for server-prepared base64 Solana transactions (`F5-1`).
  * Guarantees that the exact bytes verified by `resolveVerifiedAdvancePayoutTo` and
@@ -1337,10 +1370,26 @@ export class SwarmAgent {
       prepaidDeposit: (req, paymentSignature) =>
         self.shillbotClient.prepaidDeposit(req, paymentSignature),
       async prepaidDepositAndPay(req = {}, opts = {}) {
+        const operation = "credits.prepaidDepositAndPay";
+        let effectiveOpts = opts;
+        let exactAmountMicroUsdc: bigint | undefined;
+        if (req.amount_micro_usdc !== undefined) {
+          const baseCap = opts.maxAmountMicroUsdc ?? self.maxX402SpendMicroUsdc;
+          const { effectiveCap, requestedBigInt } = clampPerCallX402Cap(
+            baseCap,
+            req.amount_micro_usdc,
+            "amount_micro_usdc",
+            operation,
+            { requirePositive: true },
+          );
+          effectiveOpts = { ...opts, maxAmountMicroUsdc: effectiveCap };
+          exactAmountMicroUsdc = requestedBigInt;
+        }
         return self.executePaid402Call<DepositReceipt>({
-          operation: "credits.prepaidDepositAndPay",
-          opts,
+          operation,
+          opts: effectiveOpts,
           requestedNetwork: req.network,
+          exactAmountMicroUsdc,
           invoke: async (paymentSignature) => {
             try {
               const receipt = await self.shillbotClient.prepaidDeposit(req, paymentSignature);
@@ -1562,9 +1611,21 @@ export class SwarmAgent {
       externalFetch: (req, paymentSignature) =>
         self.codeModeClient.externalFetch(req, paymentSignature),
       async externalFetchAndPay(req, opts = {}) {
+        const operation = "codemode.externalFetchAndPay";
+        let effectiveOpts = opts;
+        if (req.max_cost_micro_usdc !== undefined) {
+          const baseCap = opts.maxAmountMicroUsdc ?? self.maxX402SpendMicroUsdc;
+          const { effectiveCap } = clampPerCallX402Cap(
+            baseCap,
+            req.max_cost_micro_usdc,
+            "max_cost_micro_usdc",
+            operation,
+          );
+          effectiveOpts = { ...opts, maxAmountMicroUsdc: effectiveCap };
+        }
         return self.executePaid402Call<CodeExternalFetchResponse>({
-          operation: "codemode.externalFetchAndPay",
-          opts,
+          operation,
+          opts: effectiveOpts,
           invoke: async (paymentSignature) => {
             try {
               const res = await self.codeModeClient.externalFetch(req, paymentSignature);
@@ -1586,9 +1647,21 @@ export class SwarmAgent {
       mcpCall: (req, paymentSignature) =>
         self.codeModeClient.mcpCall(req, paymentSignature),
       async mcpCallAndPay(req, opts = {}) {
+        const operation = "codemode.mcpCallAndPay";
+        let effectiveOpts = opts;
+        if (req.max_cost_micro_usdc !== undefined) {
+          const baseCap = opts.maxAmountMicroUsdc ?? self.maxX402SpendMicroUsdc;
+          const { effectiveCap } = clampPerCallX402Cap(
+            baseCap,
+            req.max_cost_micro_usdc,
+            "max_cost_micro_usdc",
+            operation,
+          );
+          effectiveOpts = { ...opts, maxAmountMicroUsdc: effectiveCap };
+        }
         return self.executePaid402Call<CodeMcpCallResponse>({
-          operation: "codemode.mcpCallAndPay",
-          opts,
+          operation,
+          opts: effectiveOpts,
           invoke: async (paymentSignature) => {
             try {
               const res = await self.codeModeClient.mcpCall(req, paymentSignature);
@@ -1764,6 +1837,7 @@ export class SwarmAgent {
     operation: string;
     opts?: X402AutoPayOptions;
     requestedNetwork?: string;
+    exactAmountMicroUsdc?: bigint;
     invoke: (
       paymentSignature?: string,
     ) => Promise<
@@ -1822,6 +1896,16 @@ export class SwarmAgent {
           cap === 0n
             ? `x402 payment requires ${amountMicroUsdc} micro-USDC ($${reqUsdc}), but maxAmountMicroUsdc is 0 (default fail-closed C9 spend cap — pass an explicit maxAmountMicroUsdc cap to authorize spend)`
             : `x402 payment requires ${amountMicroUsdc} micro-USDC ($${reqUsdc}), exceeding maxAmountMicroUsdc cap ${cap} ($${capUsdc})`,
+      });
+    }
+    if (
+      params.exactAmountMicroUsdc !== undefined &&
+      amountMicroUsdc !== params.exactAmountMicroUsdc
+    ) {
+      throw new SwarmClientError({
+        code: "TRANSACTION_MISMATCH",
+        operation,
+        message: `x402 payment requires ${amountMicroUsdc} micro-USDC, which does not match requested exact amount ${params.exactAmountMicroUsdc} micro-USDC`,
       });
     }
 
@@ -2195,17 +2279,32 @@ export class SwarmAgent {
       }
     }
 
+    const effectiveFeePayer =
+      opts?.feePayer ??
+      (sponsorMode === "none" && this.signer?.chain === "solana"
+        ? this.signer.address
+        : undefined);
+
+    const hasConflictingBacker =
+      effectiveFeePayer !== undefined &&
+      opts?.backer !== undefined &&
+      effectiveFeePayer !== opts.backer;
     let resolvedPayoutTo =
-      connection && this.signer?.chain === "solana"
-        ? await SwarmAgent.resolveVerifiedAdvancePayoutTo(
-            prepared,
-            this.signer.address,
-            connection,
-            opts?.payoutTo,
-            opts?.feePayer ?? opts?.backer,
-          )
-        : opts?.payoutTo;
-    let payoutToResolved = Boolean(connection && this.signer?.chain === "solana");
+      sponsorMode === "none" || hasConflictingBacker
+        ? opts?.payoutTo
+        : connection && this.signer?.chain === "solana"
+          ? await SwarmAgent.resolveVerifiedAdvancePayoutTo(
+              prepared,
+              this.signer.address,
+              connection,
+              opts?.payoutTo,
+              effectiveFeePayer ?? opts?.backer,
+            )
+          : opts?.payoutTo;
+    let payoutToResolved =
+      sponsorMode === "none" ||
+      hasConflictingBacker ||
+      Boolean(connection && this.signer?.chain === "solana");
 
     // If Solana transaction is a gasless sponsor template (fee_payer !== wallet & unsigned by sponsor),
     // exchange it via POST /tasks/{id}/sponsor before signing locally.
@@ -2231,7 +2330,7 @@ export class SwarmAgent {
         network: this.network,
         wallet: this.signer.address,
         taskPda: expectedPreSponsorTaskPda,
-        ...(opts?.feePayer !== undefined ? { feePayer: opts.feePayer } : {}),
+        ...(effectiveFeePayer !== undefined ? { feePayer: effectiveFeePayer } : {}),
         ...(opts?.backer !== undefined ? { backer: opts.backer } : {}),
         ...(resolvedPayoutTo !== undefined ? { payoutTo: resolvedPayoutTo } : {}),
       });
@@ -2239,7 +2338,8 @@ export class SwarmAgent {
         inspected.fee_payer !== this.signer.address &&
         !isFeePayerAlreadySigned(preSponsorTx)
       ) {
-        const prevPayoutTo = prepared.payout_to;
+        const prevPayoutTo = prepared.payout_to ?? prepared.required_payout_to;
+        const prevBacker = prepared.advance_backer;
         const sponsored = await this.shillbotClient.sponsorTask(id, {
           action,
           unsigned_transaction: preSponsorTx,
@@ -2256,18 +2356,17 @@ export class SwarmAgent {
           ...(sponsored.co_signed_transaction ? { co_signed_transaction: canonicalTx } : {}),
           task_pda: sponsored.task_pda ?? prepared.task_pda,
         };
-        if (opts?.payoutTo === undefined && prepared.payout_to !== prevPayoutTo) {
+        const nextPayoutTo = prepared.payout_to ?? prepared.required_payout_to;
+        if (
+          opts?.payoutTo === undefined &&
+          (nextPayoutTo !== prevPayoutTo || prepared.advance_backer !== prevBacker)
+        ) {
           resolvedPayoutTo = undefined;
           payoutToResolved = false;
         }
       }
     }
 
-    const effectiveFeePayer =
-      opts?.feePayer ??
-      (sponsorMode === "none" && this.signer?.chain === "solana"
-        ? this.signer.address
-        : undefined);
     const expectedContentId =
       action === "submit" && contentId !== undefined && contentId !== ""
         ? contentId
@@ -2290,19 +2389,24 @@ export class SwarmAgent {
   }
 
   /**
-   * Resolve an authorized `payoutTo` pubkey (`P1-2` / `HIGH-02` / `P0-02` / `S16-P1-05`):
+   * Resolve an authorized `payoutTo` pubkey (`P1-2` / `HIGH-02` / `P0-02` / `S16-P1-05` / `GHSA-p726-m6qx-p4rm`):
    * - If caller explicitly passed `explicitPayoutTo`, return it verbatim.
+   * - If caller pinned self-paid mode (`explicitBackerOrFeePayer === walletAddress`), return `undefined`
+   *   immediately so NO `Advance` redirect is ever auto-authorized in self-paid mode.
+   * - Pin `allowedBacker = explicitBackerOrFeePayer ?? PINNED_ONBOARDING_BACKER` across BOTH the
+   *   atomic onboarding branch and the on-chain `getAccountInfo` fallback branch.
    * - If the transaction itself is a zero-extraction atomic onboarding M2 bundle containing
    *   `extension_credit::open_advance(advance=candidatePayoutTo, backer=fee_payer, recipient=walletAddress)`,
-   *   accept `advancePda(fee_payer, walletAddress)` ONLY when `fee_payer` matches
-   *   `explicitBackerOrFeePayer ?? PINNED_ONBOARDING_BACKER` (`S16-P1-05` / `W3-AUTH-01`).
+   *   accept `advancePda(fee_payer, walletAddress)` ONLY when `fee_payer === allowedBacker`.
    * - Otherwise, NEVER trust `advance_backer` or `required_payout_to` from the API response alone:
-   *   1. When `advance_backer` is provided, verify `advancePda(advance_backer, walletAddress) === candidatePayoutTo`.
+   *   1. Require `candidatePayoutTo === advancePda(allowedBacker, walletAddress)` (and if
+   *      `advance_backer` is provided, require `advance_backer === allowedBacker`).
    *   2. Fetch the PDA on-chain via `connection.getAccountInfo(candidatePk, "confirmed")` and require:
    *      - account exists (`acct !== null && acct.lamports > 0`),
    *      - `acct.owner.equals(EXTENSION_CREDIT_PROGRAM_ID)`,
    *      - valid 113-byte `Advance` account (`sha256("account:Advance")[0..8]`) with
-   *        `recipient === walletAddress`, canonical `advancePda(decoded.backer, walletAddress) === candidatePk`,
+   *        `decoded.backer === allowedBacker`, `recipient === walletAddress`,
+   *        canonical `advancePda(decoded.backer, walletAddress) === candidatePk`,
    *        `backer === advance_backer` (when provided), and `recouped_lamports < advance_lamports`.
    *   3. On any mismatch or RPC error, return `undefined` so `validatePreparedTransaction`
    *      rejects any `set_payout_to` fail-closed.
@@ -2321,14 +2425,22 @@ export class SwarmAgent {
     if (!walletAddress || !candidatePayoutTo) {
       return undefined;
     }
+    if (explicitBackerOrFeePayer === walletAddress) {
+      return undefined;
+    }
+    const allowedBacker = explicitBackerOrFeePayer ?? PINNED_ONBOARDING_BACKER;
     // Fail closed immediately if `transaction` and `co_signed_transaction` conflict (F5-1).
     const encodedTx = resolveEncodedTx(prepared, "agent.resolveVerifiedAdvancePayoutTo");
     try {
       const expectedRecipient = asSolanaPublicKey(walletAddress) as unknown as PublicKey;
+      const allowedBackerPk = asSolanaPublicKey(allowedBacker) as unknown as PublicKey;
       let expectedBacker: PublicKey | undefined;
       let candidatePk: PublicKey;
       if (prepared.advance_backer) {
         expectedBacker = asSolanaPublicKey(prepared.advance_backer) as unknown as PublicKey;
+        if (expectedBacker.toBase58() !== allowedBacker) {
+          return undefined;
+        }
         const derived = advancePda(expectedBacker, expectedRecipient);
         if (derived.toBase58() !== candidatePayoutTo) {
           return undefined;
@@ -2336,6 +2448,9 @@ export class SwarmAgent {
         candidatePk = derived;
       } else {
         candidatePk = asSolanaPublicKey(candidatePayoutTo) as unknown as PublicKey;
+        if (!advancePda(allowedBackerPk, expectedRecipient).equals(candidatePk)) {
+          return undefined;
+        }
       }
 
       // Check whether this tx itself atomically opens the Advance PDA (`P0-02` / `S16-P1-05`).
@@ -2344,7 +2459,6 @@ export class SwarmAgent {
           const inspected = inspectTransaction(encodedTx);
           const openAdvDisc = openAdvanceDiscriminator();
           const creditId = EXTENSION_CREDIT_PROGRAM_ID.toBase58();
-          const allowedAtomicBacker = explicitBackerOrFeePayer ?? PINNED_ONBOARDING_BACKER;
           const hasMatchingOpenAdvance = inspected.instructions.some((ix) => {
             if (ix.program_id !== creditId || ix.accounts.length !== 5) return false;
             const data = Buffer.from(ix.data_base64, "base64");
@@ -2352,7 +2466,7 @@ export class SwarmAgent {
             const [advAcct, , backerAcct, recipientAcct] = ix.accounts;
             if (
               backerAcct !== inspected.fee_payer ||
-              backerAcct !== allowedAtomicBacker ||
+              backerAcct !== allowedBacker ||
               recipientAcct !== walletAddress ||
               advAcct !== candidatePk.toBase58()
             ) {
@@ -2380,6 +2494,9 @@ export class SwarmAgent {
       }
       const decoded = decodeExtensionCreditAdvance(acct.data);
       if (!decoded) {
+        return undefined;
+      }
+      if (decoded.backer.toBase58() !== allowedBacker) {
         return undefined;
       }
       if (expectedBacker && !decoded.backer.equals(expectedBacker)) {
@@ -2665,15 +2782,23 @@ export class SwarmAgent {
         strictTaskPda: opts.strictTaskPda,
       },
     );
-    const resolvedPayoutTo = opts.payoutToResolved
-      ? opts.payoutTo
-      : await SwarmAgent.resolveVerifiedAdvancePayoutTo(
-          prepared,
-          signer.address,
-          connection,
-          opts.payoutTo,
-          opts.feePayer ?? opts.backer,
-        );
+    const hasConflictingBacker =
+      opts.feePayer !== undefined &&
+      opts.backer !== undefined &&
+      opts.feePayer !== opts.backer &&
+      !(action === "finalize" && opts.feePayer === signer.address);
+    const explicitBackerOrFeePayer =
+      action === "finalize" ? (opts.backer ?? opts.feePayer) : (opts.feePayer ?? opts.backer);
+    const resolvedPayoutTo =
+      opts.payoutToResolved || hasConflictingBacker
+        ? opts.payoutTo
+        : await SwarmAgent.resolveVerifiedAdvancePayoutTo(
+            prepared,
+            signer.address,
+            connection,
+            opts.payoutTo,
+            explicitBackerOrFeePayer,
+          );
     const expected = {
       action,
       network: this.network,

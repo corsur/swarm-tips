@@ -626,12 +626,15 @@ export function verifyV2Offline(
     return { ok: false, reason: "owner_mismatch", mode };
   }
 
-  // Enforce Shillbot's on-chain platform <-> verification_kind invariant offline
-  // (mirrors crates/shillbot-core::validate_platform_and_kind).
+  // Enforce Shillbot's on-chain account_kind + platform <-> verification_kind invariants offline
+  // (mirrors crates/shillbot-core::validate_platform_and_kind; closes GHSA-vh8h parity gap on Tier 2).
   if (
     protocol.programId === SHILLBOT_VOW_PROGRAM_ID ||
     a.program_id === SHILLBOT_VOW_PROGRAM_ID
   ) {
+    if (a.account_kind !== "Task") {
+      return { ok: false, reason: "field_mismatch:account_kind", mode };
+    }
     if (a.platform > SHILLBOT_PLATFORM_MAX) {
       return { ok: false, reason: "field_mismatch:platform", mode };
     }

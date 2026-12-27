@@ -232,6 +232,7 @@ contract Handler is Test {
     function cancel(uint256 idxSeed) external {
         (uint64 id, ShillbotEscrow.Task memory t, bool ok) = _pick(idxSeed);
         if (!ok || t.state != ShillbotEscrow.TaskState.Open) return;
+        if (t.verificationKind == VerifyLib.KIND_DETERMINISTIC_ATTESTED && !t.requiresApproval) return;
         if (t.client == address(hostileClient)) {
             hostileClient.cancelTask(id);
         } else {

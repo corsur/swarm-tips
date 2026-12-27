@@ -83,11 +83,11 @@ def main() -> int:
     )
     parser.add_argument(
         "--statement",
-        help="Optional local statement file verified via SHA-256 against statement_commitment / content_hash.",
+        help="Optional local statement file verified via SHA-256 against Task statement_commitment / content_hash (unsupported for Extension attestations).",
     )
     parser.add_argument(
         "--artifact",
-        help="Optional local artifact file verified via SHA-256 against vow/v2 artifact_hash.",
+        help="Optional local artifact file verified via SHA-256 against vow/v2 Task artifact_hash (unsupported for Extension attestations).",
     )
     args = parser.parse_args()
 
@@ -110,10 +110,10 @@ def main() -> int:
     statement_bytes: Optional[bytes] = None
     artifact_bytes: Optional[bytes] = None
     try:
-        if args.statement:
+        if args.statement is not None:
             with open(args.statement, "rb") as f:
                 statement_bytes = f.read()
-        if args.artifact:
+        if args.artifact is not None:
             with open(args.artifact, "rb") as f:
                 artifact_bytes = f.read()
     except OSError as e:
