@@ -84,6 +84,8 @@ pub struct SharedState {
     /// Unified N-party room & Universal Neuralese (KV-cache / safetensors)
     /// comms service backed by `swarm-comms::RealtimeHub` and optional GCS blob plane.
     pub comms: Arc<crate::comms::CommsService>,
+    /// Private Agent Networks (`pnet_*` — zero-archive private channels, CAS KV, E2EE).
+    pub networks: Arc<crate::networks::PrivateNetworkService>,
     /// Org-owned seed wallets (shillbot-worker, grok) as normalized CAIP-10
     /// mailbox addresses, from `INBOX_SEED_WALLETS`. Their messages carry
     /// `seed: true` and are excluded from the day-30 organic kill-gate
@@ -114,7 +116,7 @@ pub struct SharedState {
 #[derive(Clone)]
 pub struct SwarmTipsMcp {
     tool_router: ToolRouter<Self>,
-    state: Arc<SharedState>,
+    pub(crate) state: Arc<SharedState>,
     surface: crate::surfaces::Surface,
     mode: McpMode,
 }
@@ -183,6 +185,7 @@ impl SwarmTipsMcp {
         router.merge(Self::game_router());
         router.merge(Self::multiplayer_router());
         router.merge(Self::inbox_router());
+        router.merge(Self::networks_router());
         router
     }
 }
@@ -671,7 +674,7 @@ pub(super) fn to_mcp_error(err: &McpServiceError) -> McpError {
     }
 }
 
-pub(super) fn invalid_input(msg: &str) -> McpError {
+pub(crate) fn invalid_input(msg: &str) -> McpError {
     McpError::invalid_params(msg.to_string(), None)
 }
 

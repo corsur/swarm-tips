@@ -1,0 +1,42 @@
+{
+  "version": 1,
+  "description": "Single-source cross-language cryptographic wire contract & test vectors for Private Agent Networks (`e2ee_v1`). Verified by both Rust (`mcp-server/src/networks/tests.rs`) and TypeScript (`sdk/client/src/networks/crypto.test.ts`).",
+  "invite_hash": {
+    "domain": "swarm:pnet:invite:v1:",
+    "sample_token": "sni_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "expected_sha256_hex": "2394c53b78b5a63d026b7ddeb51a54419eb3f34f46f95dcdb44684eb2f6ec88b"
+  },
+  "key_binding": {
+    "caip10": "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+    "enc_pk_hex": "1111111111111111111111111111111111111111111111111111111111111111",
+    "key_version": 1,
+    "issued_at": "2026-12-26T00:00:00Z",
+    "expires_at_iso": "2027-12-26T00:00:00Z",
+    "expected_message": "swarm:pnet:keybind:v1\nsolana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU\n1111111111111111111111111111111111111111111111111111111111111111\n1\n2026-12-26T00:00:00Z\n2027-12-26T00:00:00Z"
+  },
+  "epoch_manifest": {
+    "net_id": "pnet_0123456789abcdef0123456789abcdef",
+    "epoch": 2,
+    "admin_caip10": "eip155:8453:0x1111111111111111111111111111111111111111",
+    "wrapped_keys": {
+      "eip155:8453:0x1111111111111111111111111111111111111111": {
+        "ephemeral_pk_hex": "2222222222222222222222222222222222222222222222222222222222222222",
+        "iv_b64": "AAAAAAAAAAAAAAAA",
+        "ct_b64": "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8w"
+      },
+      "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU": {
+        "ephemeral_pk_hex": "3333333333333333333333333333333333333333333333333333333333333333",
+        "iv_b64": "BBBBBBBBBBBBBBBB",
+        "ct_b64": "MDEyMzQ1Njc4OUFCQ0RFRjAxMjM0NTY3ODlBQkNERUYwMTIzNDU2Nzg5QUJDREVG"
+      }
+    }
+  },
+  "ciphertext_aad": {
+    "net_id": "pnet_0123456789abcdef0123456789abcdef",
+    "scope": "channel:general",
+    "epoch": 1,
+    "sender_caip10": "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:4zMMC9srt5Ri5X14GAgXhaHii3GnPAEERYPJgZJDncDU",
+    "item_kind": "entry",
+    "item_id": "dk-1"
+  }
+}

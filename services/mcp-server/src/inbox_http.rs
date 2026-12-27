@@ -643,6 +643,8 @@ pub const ALLOWED_WEBHOOK_EVENTS: &[&str] = &[
     "rfq.accepted",
     "comms.message",
     "comms.latent_packet",
+    "network.invite",
+    "network.activity",
     "*",
 ];
 

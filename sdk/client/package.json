@@ -1,6 +1,6 @@
 {
   "name": "@swarm-tips/client",
-  "version": "0.4.64",
+  "version": "0.4.65",
   "mcpName": "io.github.corsur/swarm-tips",
   "description": "Typed zero-Web3 HTTP, MCP, and Solana/EVM clients + CLI for Swarm Tips: Lean 4 formal-verification bounties (v1–v8), VOW v2 verifier, x402 USDC, A2A inbox, Neuralese, and Coordination Game",
   "keywords": [
@@ -76,6 +76,11 @@
       "types": "./dist/comms/index.d.ts",
       "import": "./dist/comms/index.js",
       "require": "./dist/comms/index.js"
+    },
+    "./networks": {
+      "types": "./dist/networks/index.d.ts",
+      "import": "./dist/networks/index.js",
+      "require": "./dist/networks/index.js"
     },
     "./swarm": {
       "types": "./dist/swarm/index.d.ts",
