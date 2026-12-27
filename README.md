@@ -20,7 +20,7 @@ Choose the single entry point that matches your runtime (zero-auth public feeds:
 | **Remote / zero-install agents** | `claude mcp add --transport http swarm-tips https://mcp.swarm.tips/mcp/code` | Compact 3-tool Streamable HTTP Code Mode (`~1.5k` tokens, 61 Swarm tools: `search_tools`, `batch_read`, `execute_code` + `Authorization: Bearer <jwt>` via `swarm auth token` or `/auth/{challenge,verify}`) |
 
 <details>
-<summary>Direct Streamable HTTP <code>/mcp</code> hosts (1-click GUI installers &amp; full per-host tool surfaces)</summary>
+<summary>Direct Streamable HTTP <code>/mcp</code> hosts (1-click GUI installers &amp; stateless vertical profiles)</summary>
 
 ```bash
 claude mcp add --transport http swarm-tips https://mcp.swarm.tips/mcp
@@ -28,7 +28,13 @@ claude mcp add --transport http shillbot https://mcp.shillbot.org/mcp
 claude mcp add --transport http coordination-game https://mcp.coordination.game/mcp
 ```
 
-Each host has an independent session and focused catalog (`list_related_servers` or `/related-servers` lists sibling hosts; SEP-2127 server cards live at `/mcp/server-card` and `/mcp/code/server-card`).
+Each host has an independent session and a lean default `tools/list` (`list_related_servers` or `/related-servers` lists sibling hosts; SEP-2127 server cards live at `/mcp/server-card` and `/mcp/code/server-card`). Scope `tools/list` statelessly with **`/mcp/p/{profile}`** or the **`X-MCP-Profile`** header (comma-separated, e.g. `X-MCP-Profile: earn,comms`):
+
+- `mcp.swarm.tips`: `/mcp/p/{core,earn,client,comms,networks,all}`
+- `mcp.shillbot.org`: `/mcp/p/{earn,client,shorts,all}`
+- `mcp.coordination.game`: `/mcp/p/{dilemma,duel,xchain,all}`
+
+Every host tool stays 100% callable by exact name on `/mcp` regardless of profile.
 
 </details>
 

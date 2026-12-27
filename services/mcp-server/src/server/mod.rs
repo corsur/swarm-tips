@@ -448,14 +448,27 @@ impl ServerHandler for SwarmTipsMcp {
     async fn list_tools(
         &self,
         _request: Option<rmcp::model::PaginatedRequestParams>,
-        _context: rmcp::service::RequestContext<rmcp::RoleServer>,
+        context: rmcp::service::RequestContext<rmcp::RoleServer>,
     ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
         let tools = match self.mode {
-            McpMode::Standard => filter_tools_for_surface(
-                self.tool_router.list_all(),
-                self.surface,
-                self.state.show_testnet_tools,
-            ),
+            McpMode::Standard => {
+                let profile = context
+                    .extensions
+                    .get::<http::request::Parts>()
+                    .and_then(|parts| {
+                        parts
+                            .extensions
+                            .get::<crate::capabilities::McpProfileSelection>()
+                    })
+                    .cloned()
+                    .unwrap_or_default();
+                filter_tools_for_surface_profile(
+                    self.tool_router.list_all(),
+                    self.surface,
+                    &profile,
+                    self.state.show_testnet_tools,
+                )
+            }
             McpMode::Code => crate::code_mode::code_mode_tools(),
         };
         Ok(rmcp::model::ListToolsResult {
@@ -557,21 +570,37 @@ impl SwarmTipsMcp {
 #[cfg(test)]
 pub(crate) const HIDDEN_UNTIL_MAINNET: &[&str] = crate::capabilities::TESTNET_GAME_TOOLS;
 
+pub(crate) fn filter_tools_for_surface_profile(
+    tools: Vec<Tool>,
+    surface: crate::surfaces::Surface,
+    profile: &crate::capabilities::McpProfileSelection,
+    show_testnet: bool,
+) -> Vec<Tool> {
+    with_standard_tool_metadata(tools)
+        .into_iter()
+        .filter(|t| {
+            crate::capabilities::listed_on_profile(t.name.as_ref(), surface, profile, show_testnet)
+        })
+        .collect()
+}
+
+#[cfg(test)]
 pub(crate) fn filter_tools_for_surface(
     tools: Vec<Tool>,
     surface: crate::surfaces::Surface,
     show_testnet: bool,
 ) -> Vec<Tool> {
-    with_standard_tool_metadata(tools)
-        .into_iter()
-        .filter(|t| crate::capabilities::listed_on(t.name.as_ref(), surface, show_testnet))
-        .collect()
+    filter_tools_for_surface_profile(
+        tools,
+        surface,
+        &crate::capabilities::McpProfileSelection::default(),
+        show_testnet,
+    )
 }
 
 /// Filter tools to the full callable catalog for `surface` (including
-/// `DEFAULT_LIST_HIDDEN_TOOLS`) — used by `/mcp/code` (`search_tools`,
-/// `batch_read`, `execute_code`, `render_surface_dts`) so list-hidden tools
-/// stay discoverable and callable via Code Mode.
+/// profile-hidden tools) — used by `/mcp/code` (`search_tools`,
+/// `batch_read`, `execute_code`, `render_surface_dts`) and `/mcp/p/all`.
 pub(crate) fn filter_callable_tools_for_surface(
     tools: Vec<Tool>,
     surface: crate::surfaces::Surface,

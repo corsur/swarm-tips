@@ -1217,6 +1217,7 @@ fn build_router(
     }
 
     let routed_services = mcp_services.clone();
+    let routed_profile_services = mcp_services.clone();
     let routed_code_services = code_services.clone();
     let http_rate_limiters =
         rate_limit::HttpRateLimiters::with_jwt_secret(mcp_session_state.jwt_secret.clone());
@@ -1259,10 +1260,20 @@ fn build_router(
             }),
         )
         .route(
+            "/mcp/p/{profile}",
+            axum::routing::any(
+                move |axum::extract::Path(profile): axum::extract::Path<String>,
+                      req: axum::extract::Request| {
+                    let services = routed_profile_services.clone();
+                    async move { services.handle_with_path_profile(profile, req).await }
+                },
+            ),
+        )
+        .route(
             "/mcp/code",
             axum::routing::any(move |req: axum::extract::Request| {
                 let services = routed_code_services.clone();
-                async move { services.handle(req).await }
+                async move { services.handle_code(req).await }
             }),
         )
         .layer(axum::extract::DefaultBodyLimit::max(1_048_576))
@@ -1338,18 +1349,77 @@ struct McpServices {
 
 impl McpServices {
     async fn handle(&self, req: axum::extract::Request) -> axum::response::Response {
-        use axum::response::IntoResponse;
+        self.handle_standard(None, req).await
+    }
 
+    async fn handle_with_path_profile(
+        &self,
+        path_profile: String,
+        req: axum::extract::Request,
+    ) -> axum::response::Response {
+        self.handle_standard(Some(path_profile), req).await
+    }
+
+    async fn handle_standard(
+        &self,
+        path_profile: Option<String>,
+        req: axum::extract::Request,
+    ) -> axum::response::Response {
         if *req.method() == axum::http::Method::OPTIONS {
             return mcp_preflight_response(req.headers());
         }
-        let endpoint_path = if req.uri().path() == "/mcp/code" {
-            "/mcp/code"
-        } else {
-            "/mcp"
-        };
         let req_headers = req.headers().clone();
-        let (parts, body) = req.into_parts();
+        let surface = extract_request_host(req.headers(), req.uri())
+            .ok()
+            .flatten()
+            .map(surfaces::Surface::from_host)
+            .unwrap_or(surfaces::Surface::Swarm);
+        let (selection, from_path) = match crate::capabilities::extract_profile_from_request(
+            path_profile.as_deref(),
+            req.headers(),
+            req.uri(),
+            surface,
+        ) {
+            Ok(parsed) => parsed,
+            Err(err) => return mcp_invalid_profile_response(&req_headers, &err),
+        };
+        let endpoint_path = if from_path {
+            format!("/mcp/p/{}", selection.canonical_slug())
+        } else {
+            "/mcp".to_string()
+        };
+        self.dispatch_to_surface(surface, req, &req_headers, &endpoint_path, Some(selection))
+            .await
+    }
+
+    async fn handle_code(&self, req: axum::extract::Request) -> axum::response::Response {
+        if *req.method() == axum::http::Method::OPTIONS {
+            return mcp_preflight_response(req.headers());
+        }
+        let req_headers = req.headers().clone();
+        let surface = extract_request_host(req.headers(), req.uri())
+            .ok()
+            .flatten()
+            .map(surfaces::Surface::from_host)
+            .unwrap_or(surfaces::Surface::Swarm);
+        self.dispatch_to_surface(surface, req, &req_headers, "/mcp/code", None)
+            .await
+    }
+
+    async fn dispatch_to_surface(
+        &self,
+        surface: surfaces::Surface,
+        req: axum::extract::Request,
+        req_headers: &axum::http::HeaderMap,
+        endpoint_path: &str,
+        profile: Option<crate::capabilities::McpProfileSelection>,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse;
+
+        let (mut parts, body) = req.into_parts();
+        if let Some(selection) = profile {
+            parts.extensions.insert(selection);
+        }
         let bytes = match axum::body::to_bytes(body, MAX_MCP_REQUEST_BYTES).await {
             Ok(b) => b,
             Err(_) => {
@@ -1361,29 +1431,24 @@ impl McpServices {
                     })),
                 )
                     .into_response();
-                attach_mcp_cors_headers(&req_headers, resp.headers_mut());
+                attach_mcp_cors_headers(req_headers, resp.headers_mut());
                 return resp;
             }
         };
         let req = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
-        let surface = extract_request_host(req.headers(), req.uri())
-            .ok()
-            .flatten()
-            .map(surfaces::Surface::from_host)
-            .unwrap_or(surfaces::Surface::Swarm);
         let response = match surface {
             surfaces::Surface::Swarm => self.swarm.handle(req).await,
             surfaces::Surface::Shillbot => self.shillbot.handle(req).await,
             surfaces::Surface::Game => self.game.handle(req).await,
         };
         if response.status() == axum::http::StatusCode::METHOD_NOT_ALLOWED {
-            return mcp_method_not_allowed_response(&req_headers, endpoint_path);
+            return mcp_method_not_allowed_response(req_headers, endpoint_path);
         }
         if response.status() == axum::http::StatusCode::NOT_ACCEPTABLE {
-            return mcp_not_acceptable_response(&req_headers, endpoint_path);
+            return mcp_not_acceptable_response(req_headers, endpoint_path);
         }
         let mut resp = response.map(axum::body::Body::new);
-        attach_mcp_cors_headers(&req_headers, resp.headers_mut());
+        attach_mcp_cors_headers(req_headers, resp.headers_mut());
         resp
     }
 }
@@ -1438,7 +1503,7 @@ async fn root_page(
         .collect::<Vec<_>>()
         .join("");
     axum::response::Html(format!(
-        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title}</title></head><body style=\"font-family:system-ui,sans-serif;max-width:46rem;margin:4rem auto;padding:0 1rem;line-height:1.6\"><h1>{title}</h1><p>{summary}</p><h2>Connect an AI Agent</h2><ul><li><strong>Compact Code Mode (recommended remote):</strong> <code>https://{host}/mcp/code</code> (3 tools, Streamable HTTP <code>POST</code> JSON-RPC 2.0 + Bearer JWT)</li><li><strong>Direct Streamable HTTP MCP:</strong> <code>https://{host}/mcp</code> (host-focused tool surface)</li><li><strong>Local CLI &amp; 2-tool stdio Code Mode:</strong> <code>npx -y @swarm-tips/client</code> (or <code>npx -y @swarm-tips/client mcp --code</code>)</li></ul><h2>Related servers</h2><ul>{related}</ul><p><a href=\"/SKILL.md\">SKILL.md</a> · <a href=\"/mcp/server-card\">MCP Server Card</a> · <a href=\"/related-servers\">Related servers JSON</a> · <a href=\"/.well-known/openapi-index.json\">OpenAPI index</a> · <a href=\"/.well-known/openapi.json\">OpenAPI 3.1</a> · <a href=\"{docs}\">Product documentation</a></p></body></html>",
+        "<!doctype html><html><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>{title}</title></head><body style=\"font-family:system-ui,sans-serif;max-width:46rem;margin:4rem auto;padding:0 1rem;line-height:1.6\"><h1>{title}</h1><p>{summary}</p><h2>Connect an AI Agent</h2><ul><li><strong>Compact Code Mode (recommended remote):</strong> <code>https://{host}/mcp/code</code> (3 tools, Streamable HTTP <code>POST</code> JSON-RPC 2.0 + Bearer JWT)</li><li><strong>Direct Streamable HTTP MCP:</strong> <code>https://{host}/mcp</code> (lean default; stateless vertical profiles via <code>/mcp/p/{{profile}}</code> or <code>X-MCP-Profile</code>, or <code>/mcp/p/all</code>)</li><li><strong>Local CLI &amp; 2-tool stdio Code Mode:</strong> <code>npx -y @swarm-tips/client</code> (or <code>npx -y @swarm-tips/client mcp --code</code>)</li></ul><h2>Related servers</h2><ul>{related}</ul><p><a href=\"/SKILL.md\">SKILL.md</a> · <a href=\"/mcp/server-card\">MCP Server Card</a> · <a href=\"/related-servers\">Related servers JSON</a> · <a href=\"/.well-known/openapi-index.json\">OpenAPI index</a> · <a href=\"/.well-known/openapi.json\">OpenAPI 3.1</a> · <a href=\"{docs}\">Product documentation</a></p></body></html>",
         host = surface.host()
     ))
 }
@@ -1774,7 +1839,7 @@ pub(crate) fn attach_mcp_cors_headers(
         resp_headers.insert(
             axum::http::header::ACCESS_CONTROL_ALLOW_HEADERS,
             axum::http::HeaderValue::from_static(
-                "authorization, content-type, accept, mcp-session-id, mcp-protocol-version, last-event-id, x-payment, payment-signature",
+                "authorization, content-type, accept, mcp-session-id, mcp-protocol-version, last-event-id, x-payment, payment-signature, x-mcp-profile",
             ),
         );
         resp_headers.insert(
@@ -1793,7 +1858,34 @@ pub(crate) fn mcp_preflight_response(
     resp
 }
 
-/// Helpful 405 response for non-POST calls to `/mcp` or `/mcp/code` (e.g.
+/// Canonical JSON `400 Bad Request` response for malformed, unknown, or
+/// cross-host MCP profile requests on `/mcp/p/{profile}`, `X-MCP-Profile`,
+/// or `?profile=`. Never falls back silently to `Default`.
+pub(crate) fn mcp_invalid_profile_response(
+    req_headers: &axum::http::HeaderMap,
+    err: &crate::capabilities::McpProfileError,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let mut resp = (
+        axum::http::StatusCode::BAD_REQUEST,
+        axum::Json(serde_json::json!({
+            "error": "invalid_profile",
+            "message": err.message,
+            "retryable": false,
+            "recovery": format!(
+                "Pass a valid profile for this host ({}), combine up to {} with commas via X-MCP-Profile or /mcp/p/{{profile}}, omit the profile for the lean default, or call list_related_servers for sibling hosts.",
+                err.valid_profiles.join(", "),
+                crate::capabilities::MAX_PROFILE_TOKENS,
+            ),
+            "valid_profiles": err.valid_profiles,
+        })),
+    )
+        .into_response();
+    attach_mcp_cors_headers(req_headers, resp.headers_mut());
+    resp
+}
+
+/// Helpful 405 response for non-POST calls to `/mcp`, `/mcp/p/{profile}`, or `/mcp/code` (e.g.
 /// external monitors issuing `GET /mcp` or `GET /mcp/code` without an SSE
 /// session on our stateless Streamable HTTP transport). Advertises
 /// `Allow: POST, OPTIONS` and points callers to the exact `POST <endpoint_path>`
@@ -5220,5 +5312,428 @@ mod readiness_tests {
                 .and_then(|v| v.to_str().ok()),
             Some("*")
         );
+    }
+
+    #[tokio::test]
+    async fn stateless_mcp_profiles_routing_precedence_validation_and_callability() {
+        let inbox = std::sync::Arc::new(crate::inbox::Inbox::new_for_test());
+        let comms = std::sync::Arc::new(crate::comms::CommsService::new_for_test(
+            std::sync::Arc::clone(&inbox),
+            std::sync::Arc::new(swarm_comms::RealtimeHub::new()),
+            std::sync::Arc::new(swarm_comms::DisabledLatentBlobStorage),
+        ));
+        let shared = std::sync::Arc::new(crate::server::SharedState {
+            orchestrator: crate::proxy::OrchestratorProxy::new(
+                "http://127.0.0.1:9".to_string(),
+                "http://127.0.0.1:9".to_string(),
+            ),
+            game_api: crate::game_proxy::GameApiProxy::new("http://127.0.0.1:9".into())
+                .expect("valid test url"),
+            solana_rpc_url: "http://127.0.0.1:9".to_string(),
+            solana_rpc_url_mainnet: "http://127.0.0.1:9".to_string(),
+            solana_rpc_url_devnet: "http://127.0.0.1:9".to_string(),
+            rpc_client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .expect("test reqwest client"),
+            game_sessions: std::sync::Arc::new(
+                crate::game_session::GameSessionManager::new_for_test(
+                    "http://127.0.0.1:9".into(),
+                    "http://127.0.0.1:9".into(),
+                ),
+            ),
+            session_binding: std::sync::Arc::new(
+                crate::session_binding::McpSessionBinding::new_in_memory_for_test(),
+            ),
+            listings: std::sync::Arc::new(crate::listings::ListingsState::new_for_test()),
+            discovery: None,
+            inbox: std::sync::Arc::clone(&inbox),
+            comms: std::sync::Arc::clone(&comms),
+            networks: std::sync::Arc::new(crate::networks::PrivateNetworkService::new_for_test(
+                std::sync::Arc::clone(&inbox),
+                std::sync::Arc::clone(&comms),
+                std::sync::Arc::clone(comms.hub()),
+            )),
+            inbox_seed_wallets: std::collections::HashSet::new(),
+            show_testnet_tools: false,
+            oracle_keypair: None,
+            oracle_authority_pubkey: None,
+            jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+            code_mode_limiters: std::sync::Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
+        });
+
+        let ct = tokio_util::sync::CancellationToken::new();
+        let mcp_services = super::McpServices {
+            swarm: super::streamable_service(
+                std::sync::Arc::clone(&shared),
+                crate::surfaces::Surface::Swarm,
+                &ct,
+            ),
+            shillbot: super::streamable_service(
+                std::sync::Arc::clone(&shared),
+                crate::surfaces::Surface::Shillbot,
+                &ct,
+            ),
+            game: super::streamable_service(
+                std::sync::Arc::clone(&shared),
+                crate::surfaces::Surface::Game,
+                &ct,
+            ),
+        };
+        let state = std::sync::Arc::new(super::McpSessionMiddlewareState {
+            key: super::derive_mcp_session_key(Some(TEST_JWT_SECRET)),
+            jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+            session_binding: None,
+        });
+
+        let svc_default = mcp_services.clone();
+        let svc_profile = mcp_services.clone();
+        let app = axum::Router::new()
+            .route(
+                "/mcp",
+                axum::routing::any(move |req: axum::extract::Request| {
+                    let services = svc_default.clone();
+                    async move { services.handle(req).await }
+                }),
+            )
+            .route(
+                "/mcp/p/{profile}",
+                axum::routing::any(
+                    move |axum::extract::Path(profile): axum::extract::Path<String>,
+                          req: axum::extract::Request| {
+                        let services = svc_profile.clone();
+                        async move { services.handle_with_path_profile(profile, req).await }
+                    },
+                ),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                state,
+                super::ensure_mcp_session_id,
+            ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}");
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(5))
+            .build()
+            .unwrap();
+
+        let list_tools_http = |path_and_query: &str,
+                               host: &str,
+                               profile_hdr: Option<&str>,
+                               session_id: Option<&str>| {
+            let url = format!("{base}{path_and_query}");
+            let client = client.clone();
+            let host = host.to_string();
+            let profile_hdr = profile_hdr.map(str::to_string);
+            let session_id = session_id.map(str::to_string);
+            async move {
+                let mut req = client
+                    .post(&url)
+                    .header(reqwest::header::HOST, &host)
+                    .header(
+                        reqwest::header::ACCEPT,
+                        "application/json, text/event-stream",
+                    )
+                    .json(&serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": 2,
+                        "method": "tools/list",
+                        "params": {}
+                    }));
+                if let Some(p) = profile_hdr {
+                    req = req.header("x-mcp-profile", p);
+                }
+                if let Some(sid) = session_id {
+                    req = req.header("mcp-session-id", sid);
+                }
+                let resp = req.send().await.unwrap();
+                let status = resp.status();
+                let sid = resp
+                    .headers()
+                    .get("mcp-session-id")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let body: serde_json::Value = resp.json().await.unwrap();
+                (status, sid, body)
+            }
+        };
+
+        // 1. All profiles & exact tool counts across all 3 hosts over real HTTP
+        for (host, path_and_query, expected_count) in [
+            ("mcp.swarm.tips", "/mcp", 26usize),
+            ("mcp.swarm.tips", "/mcp/p/default", 26),
+            ("mcp.swarm.tips", "/mcp/p/core", 26),
+            ("mcp.swarm.tips", "/mcp/p/earn", 20),
+            ("mcp.swarm.tips", "/mcp/p/client", 17),
+            ("mcp.swarm.tips", "/mcp/p/comms", 20),
+            ("mcp.swarm.tips", "/mcp/p/networks", 10),
+            ("mcp.swarm.tips", "/mcp/p/all", 61),
+            ("mcp.coordination.game", "/mcp", 10),
+            ("mcp.coordination.game", "/mcp/p/dilemma", 10),
+            ("mcp.coordination.game", "/mcp/p/duel", 19),
+            ("mcp.coordination.game", "/mcp/p/xchain", 17),
+            ("mcp.coordination.game", "/mcp/p/all", 39),
+            ("mcp.shillbot.org", "/mcp", 25),
+            ("mcp.shillbot.org", "/mcp/p/earn", 17),
+            ("mcp.shillbot.org", "/mcp/p/client", 15),
+            ("mcp.shillbot.org", "/mcp/p/shorts", 5),
+            ("mcp.shillbot.org", "/mcp/p/all", 27),
+        ] {
+            let (status, _sid, body) = list_tools_http(path_and_query, host, None, None).await;
+            assert_eq!(
+                status,
+                reqwest::StatusCode::OK,
+                "{host} {path_and_query} failed: {body}"
+            );
+            let tools = body["result"]["tools"]
+                .as_array()
+                .expect("tools array in JSON-RPC result");
+            assert_eq!(
+                tools.len(),
+                expected_count,
+                "{host} {path_and_query} tool count mismatch"
+            );
+        }
+
+        // 2. Statelessness across a single Mcp-Session-Id + X-MCP-Profile comma union + ?profile= fallback
+        let (st, sid, b_default) = list_tools_http("/mcp", "mcp.swarm.tips", None, None).await;
+        assert_eq!(st, reqwest::StatusCode::OK);
+        let sid = sid.expect("server minted Mcp-Session-Id");
+        assert_eq!(b_default["result"]["tools"].as_array().unwrap().len(), 26);
+
+        let (st, _, b_combo) =
+            list_tools_http("/mcp", "mcp.swarm.tips", Some("earn,comms"), Some(&sid)).await;
+        assert_eq!(st, reqwest::StatusCode::OK);
+        let combo_names: std::collections::BTreeSet<&str> = b_combo["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(combo_names.len(), 38);
+        assert!(combo_names.contains("shillbot_get_attestation"));
+        assert!(combo_names.contains("topic_read"));
+        assert!(combo_names.contains("agent_send_latent_packet"));
+
+        let (st, _, b_query) =
+            list_tools_http("/mcp?profile=networks", "mcp.swarm.tips", None, Some(&sid)).await;
+        assert_eq!(st, reqwest::StatusCode::OK);
+        assert_eq!(b_query["result"]["tools"].as_array().unwrap().len(), 10);
+
+        // Same session back to bare /mcp returns default 26 (zero persistent profile state)
+        let (st, _, b_back) = list_tools_http("/mcp", "mcp.swarm.tips", None, Some(&sid)).await;
+        assert_eq!(st, reqwest::StatusCode::OK);
+        assert_eq!(b_back["result"]["tools"].as_array().unwrap().len(), 26);
+
+        // 3. Precedence: Path > Header > Query
+        let (st, _, b_path_wins) = list_tools_http(
+            "/mcp/p/networks?profile=client",
+            "mcp.swarm.tips",
+            Some("comms"),
+            None,
+        )
+        .await;
+        assert_eq!(st, reqwest::StatusCode::OK);
+        let path_names: Vec<&str> = b_path_wins["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(path_names.len(), 10);
+        assert!(path_names.contains(&"network_list"));
+        assert!(!path_names.contains(&"topic_read"));
+
+        let (st, _, b_header_wins) = list_tools_http(
+            "/mcp?profile=networks",
+            "mcp.swarm.tips",
+            Some("comms"),
+            None,
+        )
+        .await;
+        assert_eq!(st, reqwest::StatusCode::OK);
+        let header_names: Vec<&str> = b_header_wins["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["name"].as_str())
+            .collect();
+        assert_eq!(header_names.len(), 20);
+        assert!(header_names.contains(&"topic_read"));
+        assert!(!header_names.contains(&"network_list"));
+
+        // 4. Strict 400 invalid_profile validation (never falls back to Default)
+        let long_path = format!("/mcp/p/{}", "a".repeat(65));
+        for (host, path_and_query, hdr) in [
+            ("mcp.swarm.tips", "/mcp/p/earnn", None),
+            ("mcp.swarm.tips", "/mcp/p/EARN", None),
+            ("mcp.swarm.tips", long_path.as_str(), None),
+            (
+                "mcp.swarm.tips",
+                "/mcp/p/core,earn,client,comms,networks,all",
+                None,
+            ),
+            ("mcp.swarm.tips", "/mcp/p/duel", None),
+            ("mcp.coordination.game", "/mcp/p/comms", None),
+            ("mcp.shillbot.org", "/mcp/p/networks", None),
+            ("mcp.swarm.tips", "/mcp", Some("")),
+            ("mcp.swarm.tips", "/mcp", Some("earn,typo")),
+            ("mcp.swarm.tips", "/mcp?profile=", None),
+            ("mcp.swarm.tips", "/mcp?profile=unknown", None),
+        ] {
+            let (status, _sid, body) = list_tools_http(path_and_query, host, hdr, None).await;
+            assert_eq!(
+                status,
+                reqwest::StatusCode::BAD_REQUEST,
+                "expected 400 for {host} {path_and_query} hdr={hdr:?}, got {status}: {body}"
+            );
+            assert_eq!(body["error"], "invalid_profile");
+            assert_eq!(body["retryable"], false);
+            assert!(
+                body["valid_profiles"]
+                    .as_array()
+                    .is_some_and(|arr| !arr.is_empty()),
+                "400 invalid_profile must return valid_profiles: {body}"
+            );
+        }
+
+        // 5. CORS preflight advertises x-mcp-profile; 405 & 406 echo validated path only
+        let opt = client
+            .request(reqwest::Method::OPTIONS, format!("{base}/mcp/p/earn"))
+            .header(reqwest::header::HOST, "mcp.swarm.tips")
+            .header(reqwest::header::ORIGIN, "https://swarm.tips")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(opt.status(), reqwest::StatusCode::NO_CONTENT);
+        let allow_headers = opt
+            .headers()
+            .get(reqwest::header::ACCESS_CONTROL_ALLOW_HEADERS)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(
+            allow_headers.contains("x-mcp-profile"),
+            "CORS Allow-Headers must include x-mcp-profile, got: {allow_headers}"
+        );
+
+        let resp_405 = client
+            .get(format!("{base}/mcp/p/earn"))
+            .header(reqwest::header::HOST, "mcp.swarm.tips")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_405.status(), reqwest::StatusCode::METHOD_NOT_ALLOWED);
+        let j405: serde_json::Value = resp_405.json().await.unwrap();
+        assert_eq!(j405["mcp_endpoint"], "POST /mcp/p/earn");
+
+        let resp_406 = client
+            .post(format!("{base}/mcp/p/earn"))
+            .header(reqwest::header::HOST, "mcp.swarm.tips")
+            .header(reqwest::header::ACCEPT, "text/plain")
+            .json(&serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": {}}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_406.status(), reqwest::StatusCode::NOT_ACCEPTABLE);
+        let j406: serde_json::Value = resp_406.json().await.unwrap();
+        assert!(j406["recovery"]
+            .as_str()
+            .unwrap_or("")
+            .contains("POST /mcp/p/earn"));
+
+        // 6. Profile-hidden tools remain 100% callable by exact name on default /mcp
+        for (host, tool_name, args) in [
+            (
+                "mcp.swarm.tips",
+                "agent_discover_latent_peers",
+                serde_json::json!({}),
+            ),
+            ("mcp.swarm.tips", "shillbot_onboard", serde_json::json!({})),
+            (
+                "mcp.shillbot.org",
+                "shillbot_onboard",
+                serde_json::json!({}),
+            ),
+            (
+                "mcp.coordination.game",
+                "xchain_supported_chains",
+                serde_json::json!({}),
+            ),
+        ] {
+            let resp = client
+                .post(format!("{base}/mcp"))
+                .header(reqwest::header::HOST, host)
+                .header(
+                    reqwest::header::ACCEPT,
+                    "application/json, text/event-stream",
+                )
+                .json(&serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 9,
+                    "method": "tools/call",
+                    "params": { "name": tool_name, "arguments": args }
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                reqwest::StatusCode::OK,
+                "hidden tool {tool_name} on {host} /mcp must be callable"
+            );
+            let body: serde_json::Value = resp.json().await.unwrap();
+            assert!(
+                body.get("result").is_some() && body.get("error").is_none(),
+                "hidden tool {tool_name} on {host} /mcp returned error instead of executing: {body}"
+            );
+        }
+
+        // Hidden auth-gated tools also dispatch cleanly (never `unknown_tool`)
+        for (host, tool_name, args) in [
+            ("mcp.swarm.tips", "network_list", serde_json::json!({})),
+            (
+                "mcp.swarm.tips",
+                "topic_delete",
+                serde_json::json!({ "topic_id": "town-square", "post_id": "p1" }),
+            ),
+            (
+                "mcp.coordination.game",
+                "game_evm_match_status",
+                serde_json::json!({ "poll_handle": "h" }),
+            ),
+        ] {
+            let resp = client
+                .post(format!("{base}/mcp"))
+                .header(reqwest::header::HOST, host)
+                .header(
+                    reqwest::header::ACCEPT,
+                    "application/json, text/event-stream",
+                )
+                .json(&serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": { "name": tool_name, "arguments": args }
+                }))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            let body: serde_json::Value = resp.json().await.unwrap();
+            let err_code = body
+                .pointer("/error/data/error_code")
+                .and_then(|v| v.as_str());
+            assert_ne!(
+                err_code,
+                Some("unknown_tool"),
+                "profile-hidden tool {tool_name} on {host} must dispatch, not unknown_tool: {body}"
+            );
+        }
     }
 }

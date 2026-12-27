@@ -165,11 +165,14 @@ export class SwarmClient {
     return body.agents ?? [];
   }
 
-  async toolCount(): Promise<number | null> {
+  private async fetchToolCountFromEndpoint(
+    endpointPath: string,
+  ): Promise<{ count: number | null; fallbackEligible: boolean }> {
     const headers = { "Content-Type": "application/json", Accept: "application/json, text/event-stream" };
+    const url = `${this.baseUrl}${endpointPath}`;
     try {
       const init = await safeFetch(
-        `${this.baseUrl}/mcp`,
+        url,
         {
           method: "POST",
           headers,
@@ -187,15 +190,16 @@ export class SwarmClient {
         { fetch: this.fetchImpl, operation: "swarm.toolCount.initialize" },
       );
       if (!init.ok) {
+        const status = init.status;
         await init.body?.cancel?.().catch(() => undefined);
-        return null;
+        return { count: null, fallbackEligible: status === 404 || status === 400 };
       }
       const session = init.headers.get("mcp-session-id");
       await init.body?.cancel?.().catch(() => undefined);
-      if (!session) return null;
+      if (!session) return { count: null, fallbackEligible: false };
       const sessionHeaders = { ...headers, "mcp-session-id": session };
       const notif = await safeFetch(
-        `${this.baseUrl}/mcp`,
+        url,
         {
           method: "POST",
           headers: sessionHeaders,
@@ -205,7 +209,7 @@ export class SwarmClient {
       );
       await notif.body?.cancel?.().catch(() => undefined);
       const listed = await safeFetch(
-        `${this.baseUrl}/mcp`,
+        url,
         {
           method: "POST",
           headers: sessionHeaders,
@@ -214,12 +218,27 @@ export class SwarmClient {
         { fetch: this.fetchImpl, operation: "swarm.toolCount.list" },
       );
       if (!listed.ok) {
+        const status = listed.status;
         await listed.body?.cancel?.().catch(() => undefined);
-        return null;
+        return { count: null, fallbackEligible: status === 404 || status === 400 };
       }
       const text = await readBoundedText(listed, DEFAULT_MAX_HTTP_RESPONSE_BYTES, "swarm.toolCount.list");
       const tools = parseRpc(text)?.result?.tools;
-      return Array.isArray(tools) && tools.length ? tools.length : null;
-    } catch { return null; }
+      return {
+        count: Array.isArray(tools) && tools.length ? tools.length : null,
+        fallbackEligible: false,
+      };
+    } catch {
+      return { count: null, fallbackEligible: false };
+    }
+  }
+
+  async toolCount(): Promise<number | null> {
+    const full = await this.fetchToolCountFromEndpoint("/mcp/p/all");
+    if (full.count !== null || !full.fallbackEligible) {
+      return full.count;
+    }
+    const fallback = await this.fetchToolCountFromEndpoint("/mcp");
+    return fallback.count;
   }
 }

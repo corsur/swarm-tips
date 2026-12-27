@@ -584,7 +584,7 @@ impl SwarmTipsMcp {
 
     #[tool(
         name = "list_related_servers",
-        description = "[READ] First-party Swarm MCP directory (including /mcp/code endpoints, categories, and independent-session setup). Does not auto-connect. For external servers use search_mcp_servers.",
+        description = "[READ] First-party Swarm MCP directory (including /mcp/code endpoints, categories, and independent-session setup). Does not auto-connect. For external servers use search_mcp_servers (Swarm).",
         annotations(read_only_hint = true)
     )]
     pub(super) async fn list_related_servers(&self) -> Result<CallToolResult, McpError> {

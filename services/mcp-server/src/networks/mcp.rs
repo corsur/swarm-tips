@@ -3,10 +3,10 @@
 //! `network_create`, `network_join`, `network_admin`, `network_channel_post`,
 //! `network_kv_set`).
 //!
-//! All 8 tools live in `DEFAULT_LIST_HIDDEN_TOOLS` so `TOTAL_TOKEN_RATCHET <= 11_500`
-//! stays intact while remaining 100% callable by exact name on `/mcp`, 100%
-//! discoverable via `/mcp/code` (`search_tools` / `batch_read` / `execute_code`),
-//! and 100% covered by `REST_PARITY_MANIFEST` and `PRIVATE_DATA_TOOLS`.
+//! All 8 tools are scoped to `/mcp/p/networks` and `/mcp/p/all` so default
+//! `/mcp` context stays lean while remaining 100% callable by exact name on
+//! `/mcp`, 100% discoverable via `/mcp/code` (`search_tools` / `batch_read` /
+//! `execute_code`), and 100% covered by `REST_PARITY_MANIFEST` and `PRIVATE_DATA_TOOLS`.
 
 use crate::networks::types::*;
 use crate::networks::NetworkError;
