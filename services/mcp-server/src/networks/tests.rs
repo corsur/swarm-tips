@@ -29,6 +29,7 @@ fn sign_sol(sk: &SigningKey, msg: &str) -> String {
     bs58::encode(sig.to_bytes()).into_string()
 }
 
+#[allow(clippy::type_complexity)]
 fn make_test_env() -> (
     Arc<PrivateNetworkService>,
     Arc<Inbox>,

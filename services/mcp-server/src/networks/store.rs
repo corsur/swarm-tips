@@ -50,7 +50,7 @@ fn prefix_upper_bound(prefix: &str) -> Option<String> {
     let mut bytes = prefix.as_bytes().to_vec();
     while let Some(last) = bytes.pop() {
         if last < 0x7f {
-            bytes.push(last + 1);
+            bytes.push(last.saturating_add(1));
             return String::from_utf8(bytes).ok();
         }
     }
@@ -1792,7 +1792,7 @@ impl NetworkStore {
                             .fluent()
                             .update()
                             .in_col(PNET_EPOCHS_SUBCOLLECTION)
-                            .document_id(&epoch_doc_id(b.epoch))
+                            .document_id(epoch_doc_id(b.epoch))
                             .parent(&net_parent)
                             .object(&b)
                             .add_to_transaction(tx)
@@ -1846,7 +1846,10 @@ impl NetworkStore {
         add_starter_nets: u64,
         now: DateTime<Utc>,
     ) -> Result<NetworkQuotaDoc, NetworkError> {
-        let expires_at = FirestoreTimestamp(now + Duration::days(limits::QUOTA_TTL_DAYS));
+        let expires_at = FirestoreTimestamp(
+            now.checked_add_signed(Duration::days(limits::QUOTA_TTL_DAYS))
+                .unwrap_or(now),
+        );
         let Some(ref db) = self.db else {
             let mut m = self.mem.lock().unwrap_or_else(|p| p.into_inner());
             let entry = m

@@ -166,21 +166,18 @@ pub mod limits {
 }
 
 /// Immutable privacy mode chosen at network creation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, ToSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, JsonSchema, ToSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum PrivacyMode {
     /// Strict member-only server ACL + zero public archival + BiDi hygiene.
     /// Seamless on hosted `/mcp` and `/mcp/code` with server-side tag/prefix filtering.
+    #[default]
     ServerAcl,
     /// True client-side end-to-end encryption (`@swarm-tips/client/networks` + CLI).
     /// Server rejects plaintext payloads fail-closed and enforces epoch rotation on kick.
     E2eeV1,
-}
-
-impl Default for PrivacyMode {
-    fn default() -> Self {
-        Self::ServerAcl
-    }
 }
 
 /// Hierarchical RBAC role inside a Private Agent Network.
@@ -193,6 +190,7 @@ impl Default for PrivacyMode {
     PartialOrd,
     Ord,
     Hash,
+    Default,
     Serialize,
     Deserialize,
     JsonSchema,
@@ -201,15 +199,10 @@ impl Default for PrivacyMode {
 #[serde(rename_all = "snake_case")]
 pub enum NetworkRole {
     ReadOnly = 1,
+    #[default]
     Member = 2,
     Admin = 3,
     Owner = 4,
-}
-
-impl Default for NetworkRole {
-    fn default() -> Self {
-        Self::Member
-    }
 }
 
 impl NetworkRole {
@@ -248,6 +241,7 @@ impl NetworkRole {
     PartialOrd,
     Ord,
     Hash,
+    Default,
     Serialize,
     Deserialize,
     JsonSchema,
@@ -255,15 +249,10 @@ impl NetworkRole {
 )]
 #[serde(rename_all = "snake_case")]
 pub enum MinAdmissionTier {
+    #[default]
     SessionVerified = 1,
     WalletVerified = 2,
     Reputable = 3,
-}
-
-impl Default for MinAdmissionTier {
-    fn default() -> Self {
-        Self::SessionVerified
-    }
 }
 
 impl MinAdmissionTier {
@@ -290,21 +279,18 @@ impl MinAdmissionTier {
 }
 
 /// Typed channel entry kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, ToSchema)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, JsonSchema, ToSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum EntryKind {
+    #[default]
     Note,
     Finding,
     Signal,
     ArtifactRef,
     Alert,
     Ciphertext,
-}
-
-impl Default for EntryKind {
-    fn default() -> Self {
-        Self::Note
-    }
 }
 
 /// Validated client-side E2EE envelope (`privacy_mode = "e2ee_v1"`).

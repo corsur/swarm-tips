@@ -154,6 +154,7 @@ impl PrivateNetworkService {
         Ok((tier, limits::tier_quotas(tier)))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn consume_write_quota(
         &self,
         caip10: &str,
@@ -388,6 +389,7 @@ impl PrivateNetworkService {
     /// BOTH `inbox_webhooks.events` containing `"network.activity"` AND
     /// `pnet_members.notify_webhook == true`, bounded at `<= 16` fan-outs/write
     /// and debounced per `(net_id, recipient)`.
+    #[allow(clippy::too_many_arguments)]
     async fn trigger_activity_webhooks(
         &self,
         net_id: &str,
@@ -454,7 +456,7 @@ impl PrivateNetworkService {
                 .notify_private_network_webhook(&m.wallet, "network.activity", &payload, true, now)
                 .await
             {
-                sent += 1;
+                sent = sent.saturating_add(1);
             }
         }
     }
@@ -521,9 +523,9 @@ impl PrivateNetworkService {
         for link in &links {
             if let Some(net) = self.store.get_network(&link.net_id).await? {
                 if !net.closed && net.expires_at.as_ref().is_none_or(|e| e.0 > now) {
-                    active_joined += 1;
+                    active_joined = active_joined.saturating_add(1);
                     if net.owner_wallet == me {
-                        active_owned += 1;
+                        active_owned = active_owned.saturating_add(1);
                     }
                 }
             }
@@ -576,12 +578,13 @@ impl PrivateNetworkService {
 
         let ttl_days = match req.ttl_hours {
             Some(hrs) => {
-                let clamped_hrs = hrs.clamp(1, (quotas.network_ttl_days as u64) * 24);
+                let max_hrs = (quotas.network_ttl_days as u64).saturating_mul(24);
+                let clamped_hrs = hrs.clamp(1, max_hrs);
                 Duration::hours(clamped_hrs as i64)
             }
             None => Duration::days(quotas.network_ttl_days),
         };
-        let expires_at = FirestoreTimestamp(now + ttl_days);
+        let expires_at = FirestoreTimestamp(now.checked_add_signed(ttl_days).unwrap_or(now));
         let net_id = generate_net_id();
 
         let network = PrivateNetworkDoc {
@@ -745,7 +748,7 @@ impl PrivateNetworkService {
             if link.expires_at.as_ref().is_some_and(|e| e.0 <= now) {
                 continue;
             }
-            doc_reads += 1;
+            doc_reads = doc_reads.saturating_add(1);
             if let Some(net) = self.store.get_network(&link.net_id).await? {
                 if !net.closed && net.expires_at.as_ref().is_none_or(|e| e.0 > now) {
                     summaries.push(WalletNetworkSummary {
@@ -764,7 +767,7 @@ impl PrivateNetworkService {
         let mut pending_invites = Vec::new();
         if include_invites {
             let raw_invs = self.store.list_invites_for_target_wallet(&me, 20).await?;
-            doc_reads += raw_invs.len() as u64;
+            doc_reads = doc_reads.saturating_add(raw_invs.len() as u64);
             for inv in raw_invs {
                 if !inv.revoked && inv.expires_at.0 > now && inv.uses < inv.max_uses {
                     pending_invites.push(InviteMetaView::from(&inv));
@@ -876,7 +879,8 @@ impl PrivateNetworkService {
         net.closed = true;
         net.updated_at = FirestoreTimestamp(now);
         net.expires_at = Some(FirestoreTimestamp(
-            now + Duration::days(CLOSED_TOMBSTONE_TTL_DAYS),
+            now.checked_add_signed(Duration::days(CLOSED_TOMBSTONE_TTL_DAYS))
+                .unwrap_or(now),
         ));
         self.store.save_network(&net).await?;
         let _ = self.store.delete_wallet_link(&me, net_id).await;
@@ -973,7 +977,10 @@ impl PrivateNetworkService {
             uses: 0,
             revoked: false,
             created_at: FirestoreTimestamp(now),
-            expires_at: FirestoreTimestamp(now + Duration::hours(ttl_hours as i64)),
+            expires_at: FirestoreTimestamp(
+                now.checked_add_signed(Duration::hours(ttl_hours as i64))
+                    .unwrap_or(now),
+            ),
         };
         let receipt = CreatedInviteReceipt {
             invite_token: raw_token,
@@ -1060,7 +1067,7 @@ impl PrivateNetworkService {
             ));
         }
         let invs = self.store.list_invites_for_network(net_id, 50).await?;
-        self.meter_doc_reads(&me, quotas, 2 + invs.len() as u64, now)
+        self.meter_doc_reads(&me, quotas, 2u64.saturating_add(invs.len() as u64), now)
             .await?;
         Ok(invs
             .iter()
@@ -1575,17 +1582,20 @@ impl PrivateNetworkService {
         )
         .await?;
 
-        let max_entry_ttl_secs =
-            (owner_quotas.max_ttl_days.min(limits::ENTRY_MAX_TTL_DAYS) as u64) * 86_400;
+        let max_entry_ttl_secs = (owner_quotas.max_ttl_days.min(limits::ENTRY_MAX_TTL_DAYS) as u64)
+            .saturating_mul(86_400);
         let default_ttl_secs = (owner_quotas
             .max_ttl_days
             .min(limits::ENTRY_DEFAULT_TTL_DAYS) as u64)
-            * 86_400;
+            .saturating_mul(86_400);
         let ttl_secs = req
             .ttl_secs
             .unwrap_or(default_ttl_secs)
             .clamp(60, max_entry_ttl_secs.max(60));
-        let entry_expires = FirestoreTimestamp(now + Duration::seconds(ttl_secs as i64));
+        let entry_expires = FirestoreTimestamp(
+            now.checked_add_signed(Duration::seconds(ttl_secs as i64))
+                .unwrap_or(now),
+        );
 
         let doc = NetworkEntryDoc {
             entry_id: entry_id.clone(),
@@ -1660,6 +1670,7 @@ impl PrivateNetworkService {
         Ok(NetworkEntryView::from(&doc))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn read_entries(
         &self,
         caller_raw: &str,
@@ -1886,14 +1897,16 @@ impl PrivateNetworkService {
             None
         };
 
-        let max_ttl_secs = (owner_quotas.max_ttl_days as u64) * 86_400;
-        let default_ttl_secs =
-            (owner_quotas.max_ttl_days.min(limits::KV_DEFAULT_TTL_DAYS) as u64) * 86_400;
+        let max_ttl_secs = (owner_quotas.max_ttl_days as u64).saturating_mul(86_400);
+        let default_ttl_secs = (owner_quotas.max_ttl_days.min(limits::KV_DEFAULT_TTL_DAYS) as u64)
+            .saturating_mul(86_400);
         let ttl_secs = req
             .ttl_secs
             .unwrap_or(default_ttl_secs)
             .clamp(30, max_ttl_secs.max(30));
-        let expires_at = now + Duration::seconds(ttl_secs as i64);
+        let expires_at = now
+            .checked_add_signed(Duration::seconds(ttl_secs as i64))
+            .unwrap_or(now);
 
         let doc = self
             .store
@@ -2004,7 +2017,7 @@ impl PrivateNetworkService {
         };
 
         let docs = self.store.list_kv(net_id, clean_prefix, page_limit).await?;
-        self.meter_doc_reads(&me, quotas, 2 + docs.len() as u64, now)
+        self.meter_doc_reads(&me, quotas, 2u64.saturating_add(docs.len() as u64), now)
             .await?;
 
         let mut items = Vec::with_capacity(docs.len());
@@ -2015,7 +2028,7 @@ impl PrivateNetworkService {
                 continue;
             }
             let meta = NetworkKvMeta::from(&doc);
-            approx_bytes += meta.key.len() + 160;
+            approx_bytes = approx_bytes.saturating_add(meta.key.len().saturating_add(160));
             if approx_bytes > limits::MAX_LIST_RESPONSE_BYTES {
                 break;
             }
@@ -2056,7 +2069,8 @@ impl PrivateNetworkService {
             let k = validate_kv_key(raw_k)?;
             match self.store.get_kv(net_id, &k).await? {
                 Some(doc) if doc.expires_at.0 > now => {
-                    approx_bytes += doc.byte_len as usize + 256;
+                    approx_bytes =
+                        approx_bytes.saturating_add((doc.byte_len as usize).saturating_add(256));
                     if approx_bytes > limits::MAX_LIST_RESPONSE_BYTES && !entries.is_empty() {
                         break;
                     }
@@ -2065,7 +2079,7 @@ impl PrivateNetworkService {
                 _ => missing.push(k),
             }
         }
-        self.meter_doc_reads(&me, quotas, 2 + keys.len() as u64, now)
+        self.meter_doc_reads(&me, quotas, 2u64.saturating_add(keys.len() as u64), now)
             .await?;
 
         Ok(BatchGetKvResponse {
@@ -2184,7 +2198,8 @@ impl PrivateNetworkService {
             expires_at_iso: req.expires_at_iso,
             wallet_sig: req.wallet_sig,
             expires_at: Some(FirestoreTimestamp(
-                now + Duration::days(limits::KEY_BINDING_TTL_DAYS),
+                now.checked_add_signed(Duration::days(limits::KEY_BINDING_TTL_DAYS))
+                    .unwrap_or(now),
             )),
         };
         self.store.save_key_binding(&doc).await?;

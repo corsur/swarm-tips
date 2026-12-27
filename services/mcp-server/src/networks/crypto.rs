@@ -187,7 +187,7 @@ fn verify_evm_eip191(
     let v = sig_bytes[64];
     let recovery_id = match v {
         0 | 1 => v,
-        27 | 28 => v - 27,
+        27 | 28 => v.saturating_sub(27),
         _ => {
             return Err(NetworkError::bad_request(
                 "EVM signature recovery byte v must be 0, 1, 27, or 28",
