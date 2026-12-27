@@ -646,6 +646,40 @@ impl Inbox {
         })
     }
 
+    /// Fire a metadata-only Private Agent Network webhook via the member's
+    /// already-verified `inbox_webhooks` registration. When `require_explicit_opt_in`
+    /// is `true` (`"network.activity"`), the event MUST appear explicitly in
+    /// `webhook.events` (legacy empty `events: []` or `"*"` will NOT trigger it).
+    pub(crate) async fn notify_private_network_webhook(
+        &self,
+        to: &str,
+        event_name: &str,
+        payload_json: &str,
+        require_explicit_opt_in: bool,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> bool {
+        let Some(webhook) = self.webhook(to).await else {
+            return false;
+        };
+        if !webhook.verified || webhook.disabled_at.is_some() {
+            return false;
+        }
+        let target = event_name.trim().to_ascii_lowercase();
+        let accepted = if require_explicit_opt_in {
+            webhook
+                .events
+                .iter()
+                .any(|e| e.trim().eq_ignore_ascii_case(&target))
+        } else {
+            super::webhook_accepts_event(&webhook.events, event_name)
+        };
+        if !accepted {
+            return false;
+        }
+        self.notify_recipient_webhook_custom(to, event_name, payload_json, now)
+            .await
+    }
+
     /// Fire the recipient's registered HMAC webhook with a custom pre-serialized
     /// JSON payload (used by `sys:matchmaker`, `deliver-sublemma`, RFQ responses,
     /// and latent DM mirrors), respecting `webhook.events` subscriptions (`MCP-14`).

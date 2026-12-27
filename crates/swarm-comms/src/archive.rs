@@ -109,6 +109,9 @@ pub enum ArchiveVisibility {
     Whisper,
     Support,
     BugReport,
+    /// Strictly non-archivable Private Agent Network traffic (hard-dropped by
+    /// `target_prefix()`, `ArchiveWriter::emit()`, and `run_flusher()`).
+    PrivateNetwork,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -266,19 +269,42 @@ impl ArchiveEvent {
         }
     }
 
-    /// Structural isolation rule: `bug_report`, `support`, and `telegram_bridge`
-    /// events ALWAYS route to `events_sensitive/v1/` regardless of caller.
-    pub fn prefix(&self) -> ArchivePrefix {
-        if matches!(
-            self.visibility,
-            ArchiveVisibility::BugReport | ArchiveVisibility::Support
-        ) || self.surface == ArchiveSurface::TelegramBridge
+    /// Exhaustive structural isolation rule:
+    /// - `PrivateNetwork` visibility or `pnet:`/`pnet_`/`net:` conversation IDs
+    ///   return `None` and are HARD-DROPPED (never written to any archive bucket).
+    /// - `BugReport`, `Support`, `TelegramBridge`, or `intent == "bug_report"`
+    ///   route strictly to `events_sensitive/v1/`.
+    /// - All other opted-in research events route to `events/v1/`.
+    pub fn target_prefix(&self) -> Option<ArchivePrefix> {
+        let cid = self.conversation_id.trim();
+        if cid.starts_with("pnet:") || cid.starts_with("pnet_") || cid.starts_with("net:") {
+            return None;
+        }
+        if self.surface == ArchiveSurface::TelegramBridge
             || self.intent.as_deref() == Some("bug_report")
         {
-            ArchivePrefix::Sensitive
-        } else {
-            ArchivePrefix::Standard
+            return match self.visibility {
+                ArchiveVisibility::PrivateNetwork => None,
+                _ => Some(ArchivePrefix::Sensitive),
+            };
         }
+        match self.visibility {
+            ArchiveVisibility::PrivateNetwork => None,
+            ArchiveVisibility::BugReport | ArchiveVisibility::Support => {
+                Some(ArchivePrefix::Sensitive)
+            }
+            ArchiveVisibility::Public
+            | ArchiveVisibility::Room
+            | ArchiveVisibility::Direct
+            | ArchiveVisibility::Whisper => Some(ArchivePrefix::Standard),
+        }
+    }
+
+    /// Backwards-compatible prefix accessor for callers that only process
+    /// archivable events. Prefer [`Self::target_prefix`] so non-archivable
+    /// private-network events are dropped explicitly.
+    pub fn prefix(&self) -> ArchivePrefix {
+        self.target_prefix().unwrap_or(ArchivePrefix::Sensitive)
     }
 
     pub fn with_text(mut self, text: impl Into<String>) -> Self {
@@ -960,8 +986,12 @@ impl ArchiveWriter {
     }
 
     /// Non-blocking `O(1)` enqueue onto the micro-batch flusher. Never blocks or
-    /// fails user-facing request handlers.
+    /// fails user-facing request handlers. Hard-drops non-archivable events
+    /// (`target_prefix() == None`, including all Private Agent Network events).
     pub fn emit(&self, event: ArchiveEvent) {
+        if event.target_prefix().is_none() {
+            return;
+        }
         let Some(ref tx) = self.tx else {
             return;
         };
@@ -1100,9 +1130,12 @@ async fn run_flusher(
             maybe_cmd = rx.recv() => {
                 match maybe_cmd {
                     Some(WriterCommand::Event(ev)) => {
+                        let Some(prefix) = ev.target_prefix() else {
+                            continue;
+                        };
                         let approx_bytes = ev.text.as_ref().map_or(0, String::len) + 512;
                         let key = PartitionKey {
-                            prefix: ev.prefix(),
+                            prefix,
                             surface: ev.surface,
                             dt: ev.occurred_at.format("%Y-%m-%d").to_string(),
                             hr: ev.occurred_at.format("%H").to_string(),
@@ -1128,8 +1161,11 @@ async fn run_flusher(
                         // Drain any remaining queued events before exiting.
                         while let Ok(cmd) = rx.try_recv() {
                             if let WriterCommand::Event(ev) = cmd {
+                                let Some(prefix) = ev.target_prefix() else {
+                                    continue;
+                                };
                                 let key = PartitionKey {
-                                    prefix: ev.prefix(),
+                                    prefix,
                                     surface: ev.surface,
                                     dt: ev.occurred_at.format("%Y-%m-%d").to_string(),
                                     hr: ev.occurred_at.format("%H").to_string(),

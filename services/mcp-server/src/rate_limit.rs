@@ -34,12 +34,21 @@ pub const PUBLIC_WRITE_PER_MINUTE: usize = 60;
 /// rotating free `$0` wallets from one IP cannot bypass HTTP write rate limiting (`S09b-P1-01`).
 pub const COMMS_WRITE_IP_PER_MINUTE: usize = 240;
 
+/// Strict per-wallet invite redemption ceiling on `POST /v1/networks/invites/redeem` (brute-force guard).
+pub const NETWORKS_INVITE_REDEEM_WALLET_PER_MINUTE: usize = 10;
+
+/// Strict per-IP invite redemption ceiling on `POST /v1/networks/invites/redeem` (brute-force guard).
+pub const NETWORKS_INVITE_REDEEM_IP_PER_MINUTE: usize = 30;
+
 const WINDOW_SECS: u64 = 60;
 const X_FORWARDED_FOR_HEADER: &str = "x-forwarded-for";
 
 const RATE_LIMIT_CORS: [(&str, &str); 4] = [
     ("Access-Control-Allow-Origin", "*"),
-    ("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS"),
+    (
+        "Access-Control-Allow-Methods",
+        "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+    ),
     (
         "Access-Control-Allow-Headers",
         "content-type, authorization, x-inbox-session, x-api-key",
@@ -242,9 +251,13 @@ pub struct HttpRateLimiters {
     pub read: Arc<RateLimiter>,
     pub write: Arc<RateLimiter>,
     /// Per-IP ceiling enforced alongside per-wallet limits on wallet-scoped
-    /// writes (`POST /v1/comms/rooms/*/messages` and own-mailbox
-    /// `POST /internal/inbox/{ack-ids,ack,mute}`) (`S09b-P1-01`).
+    /// writes (`POST /v1/comms/rooms/*/messages`, Private Network channel/KV
+    /// writes, and own-mailbox `POST /internal/inbox/{ack-ids,ack,mute}`) (`S09b-P1-01`).
     pub comms_write_ip: Arc<RateLimiter>,
+    /// Strict invite-redeem brute-force limit per wallet (`10/min`).
+    pub networks_invite_redeem_wallet: Arc<RateLimiter>,
+    /// Strict invite-redeem brute-force limit per IP (`30/min`).
+    pub networks_invite_redeem_ip: Arc<RateLimiter>,
     /// Optional HS256 JWT secret used strictly to key authenticated
     /// wallet-scoped write limits (`POST /v1/comms/rooms/*/messages` and
     /// own-mailbox `POST /internal/inbox/{ack-ids,ack,mute}`) by verified
@@ -267,6 +280,14 @@ impl HttpRateLimiters {
             read: Arc::new(RateLimiter::new(PUBLIC_GET_PER_MINUTE, window)),
             write: Arc::new(RateLimiter::new(PUBLIC_WRITE_PER_MINUTE, window)),
             comms_write_ip: Arc::new(RateLimiter::new(COMMS_WRITE_IP_PER_MINUTE, window)),
+            networks_invite_redeem_wallet: Arc::new(RateLimiter::new(
+                NETWORKS_INVITE_REDEEM_WALLET_PER_MINUTE,
+                window,
+            )),
+            networks_invite_redeem_ip: Arc::new(RateLimiter::new(
+                NETWORKS_INVITE_REDEEM_IP_PER_MINUTE,
+                window,
+            )),
             jwt_secret,
         }
     }
@@ -321,6 +342,9 @@ fn uses_read_or_rpc_bucket(method: &Method, path: &str) -> bool {
         || path == "/mcp"
         || path.starts_with("/mcp/")
         || (*method == Method::POST && path == "/internal/inbox/open")
+        || (*method == Method::POST
+            && path.starts_with("/v1/networks/")
+            && path.ends_with("/kv/batch-get"))
         || (path.starts_with("/v1/code/")
             && !path.starts_with("/v1/code/external-fetch")
             && !path.starts_with("/v1/code/mcp-call"))
@@ -342,8 +366,33 @@ fn is_own_mailbox_inbox_ack_or_mute(method: &Method, path: &str) -> bool {
         )
 }
 
+fn is_network_member_data_write(method: &Method, path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/v1/networks/") else {
+        return false;
+    };
+    if *method == Method::POST && rest.ends_with("/entries") {
+        let parts: Vec<&str> = rest.split('/').collect();
+        return parts.len() == 4
+            && parts[0].starts_with("pnet_")
+            && parts[1] == "channels"
+            && !parts[2].is_empty()
+            && parts[3] == "entries";
+    }
+    if (*method == Method::PUT || *method == Method::DELETE) && rest.ends_with("/kv") {
+        let parts: Vec<&str> = rest.split('/').collect();
+        return parts.len() == 2 && parts[0].starts_with("pnet_") && parts[1] == "kv";
+    }
+    false
+}
+
+fn is_network_invite_redeem(method: &Method, path: &str) -> bool {
+    *method == Method::POST && path == "/v1/networks/invites/redeem"
+}
+
 fn is_wallet_scoped_write(method: &Method, path: &str) -> bool {
-    is_comms_room_message_write(method, path) || is_own_mailbox_inbox_ack_or_mute(method, path)
+    is_comms_room_message_write(method, path)
+        || is_own_mailbox_inbox_ack_or_mute(method, path)
+        || is_network_member_data_write(method, path)
 }
 
 /// Axum middleware enforcing C8 bounded rate limits across public HTTP routes.
@@ -359,6 +408,34 @@ pub async fn enforce_http_rate_limit(
     }
 
     let ip_key = caller_rate_key(req.headers());
+    // Strict anti-brute-force rate limit on Private Network invite redemption:
+    // 30/min per IP AND 10/min per verified wallet.
+    if is_network_invite_redeem(method, path) {
+        if let Err(retry_after_secs) = limiters.networks_invite_redeem_ip.check(&ip_key) {
+            tracing::warn!(
+                event = "http_rate_limited",
+                method = %method,
+                path = %path,
+                retry_after_secs,
+                "Private network invite redeem rejected by IP brute-force limit"
+            );
+            return too_many_requests_response(retry_after_secs);
+        }
+        if let Some(wkey) = verified_wallet_rate_key(req.headers(), limiters.jwt_secret.as_deref())
+        {
+            if let Err(retry_after_secs) = limiters.networks_invite_redeem_wallet.check(&wkey) {
+                tracing::warn!(
+                    event = "http_rate_limited",
+                    method = %method,
+                    path = %path,
+                    retry_after_secs,
+                    "Private network invite redeem rejected by wallet brute-force limit"
+                );
+                return too_many_requests_response(retry_after_secs);
+            }
+        }
+    }
+
     let is_read = uses_read_or_rpc_bucket(method, path);
     // Scope per-wallet + `comms_write_ip` (240/min) write bucketing STRICTLY to
     // authenticated `POST /v1/comms/rooms/*/messages` and own-mailbox state
@@ -538,6 +615,7 @@ mod tests {
                 16,
             )),
             jwt_secret: None,
+            ..HttpRateLimiters::default()
         };
 
         let app = axum::Router::new()
@@ -634,6 +712,7 @@ mod tests {
                 16,
             )),
             jwt_secret: None,
+            ..HttpRateLimiters::default()
         };
 
         let app = axum::Router::new()
@@ -737,6 +816,7 @@ mod tests {
                 16,
             )),
             jwt_secret: Some(secret.to_string()),
+            ..HttpRateLimiters::default()
         };
 
         let app = axum::Router::new()
@@ -818,6 +898,7 @@ mod tests {
                 16,
             )),
             jwt_secret: None,
+            ..HttpRateLimiters::default()
         };
 
         let app = axum::Router::new()
@@ -969,6 +1050,7 @@ mod tests {
                 16,
             )),
             jwt_secret: Some(secret.to_string()),
+            ..HttpRateLimiters::default()
         };
 
         let app = axum::Router::new()
@@ -1153,6 +1235,7 @@ mod tests {
                 16,
             )),
             jwt_secret: Some(secret.to_string()),
+            ..HttpRateLimiters::default()
         };
 
         let app = axum::Router::new()

@@ -1,0 +1,770 @@
+/**
+ * Pure-HTTP client for Private Agent Networks (`/v1/networks/*` on `mcp.swarm.tips`).
+ *
+ * Strictly zero Web3 static imports and zero bare `fetch(` calls — routes all
+ * HTTP requests through `HttpClient` (`sdk/client/src/http.ts`) with unified
+ * `Authorization: Bearer <jwt>` or `X-Inbox-Session` auth.
+ */
+
+import { HttpClient, type FetchLike } from "../http.js";
+import {
+  decryptPayloadV1,
+  encryptPayloadV1,
+  epochManifestMessage,
+  generateEpochKey,
+  keyBindingMessage,
+  unwrapEpochKey,
+  verifyEpochBundle,
+  verifyKeyBinding,
+  wrapEpochKeyForMember,
+  type CiphertextV1Envelope,
+  type EpochBundleDoc,
+  type KeyBindingDoc,
+  type MessageSigner,
+  type WrappedEpochKey,
+} from "./crypto.js";
+
+export type PrivacyMode = "server_acl" | "e2ee_v1";
+export type NetworkRole = "readonly" | "member" | "admin" | "owner";
+export type MinAdmissionTier = "session_verified" | "wallet_verified" | "reputable";
+export type EntryKind = "note" | "finding" | "signal" | "artifact_ref" | "alert" | "ciphertext";
+
+export interface PrivateNetworkView {
+  net_id: string;
+  name: string;
+  description: string;
+  owner_wallet: string;
+  my_role: NetworkRole;
+  privacy_mode: PrivacyMode;
+  min_tier: MinAdmissionTier;
+  min_eigentrust?: number;
+  key_epoch: number;
+  min_write_epoch: number;
+  rotation_required: boolean;
+  member_count: number;
+  max_members: number;
+  channel_count: number;
+  max_channels: number;
+  kv_count: number;
+  max_kv_entries: number;
+  linked_live_room_id?: string;
+  plan: string;
+  created_at: string;
+  updated_at: string;
+  expires_at?: string;
+}
+
+export interface NetworkChannelView {
+  slug: string;
+  description: string;
+  min_write_role: NetworkRole;
+  latest_entry_id?: string;
+  entry_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NetworkMemberView {
+  wallet: string;
+  role: NetworkRole;
+  alias?: string;
+  capabilities: string[];
+  notify_webhook: boolean;
+  joined_at: string;
+  last_active_at: string;
+  untrusted_data: boolean;
+}
+
+export interface WalletNetworkSummary {
+  net_id: string;
+  name: string;
+  role: NetworkRole;
+  privacy_mode: PrivacyMode;
+  joined_at: string;
+}
+
+export interface InviteMetaView {
+  token_hash: string;
+  net_id: string;
+  network_name: string;
+  created_by: string;
+  role: NetworkRole;
+  target_wallet?: string;
+  min_tier: MinAdmissionTier;
+  min_eigentrust?: number;
+  max_uses: number;
+  uses: number;
+  revoked: boolean;
+  created_at: string;
+  expires_at: string;
+}
+
+export interface CreatedInviteReceipt {
+  invite_token: string;
+  invite: InviteMetaView;
+}
+
+export interface CreateInviteSpec {
+  role?: Exclude<NetworkRole, "owner">;
+  target_wallet?: string;
+  max_uses?: number;
+  ttl_hours?: number;
+  min_tier?: MinAdmissionTier;
+  min_eigentrust?: number;
+}
+
+export interface CreateNetworkInput {
+  name: string;
+  description?: string;
+  privacy_mode?: PrivacyMode;
+  channels?: string[];
+  min_tier?: MinAdmissionTier;
+  min_eigentrust?: number;
+  owner_alias?: string;
+  owner_capabilities?: string[];
+  create_invite?: CreateInviteSpec;
+  initial_invites?: string[];
+  ttl_hours?: number;
+}
+
+export interface CreateNetworkResponse {
+  network: PrivateNetworkView;
+  channels: NetworkChannelView[];
+  invite?: CreatedInviteReceipt;
+  pending_invites?: CreatedInviteReceipt[];
+}
+
+export interface ListNetworksResponse {
+  networks: WalletNetworkSummary[];
+  count: number;
+  pending_invites: InviteMetaView[];
+  untrusted_data: boolean;
+}
+
+export interface NetworkDetailResponse {
+  network: PrivateNetworkView;
+  channels: NetworkChannelView[];
+  members: NetworkMemberView[];
+  untrusted_data: boolean;
+}
+
+export interface UpdateNetworkInput {
+  name?: string;
+  description?: string;
+  min_tier?: MinAdmissionTier;
+  min_eigentrust?: number | null;
+}
+
+export interface JoinNetworkInput {
+  invite_token: string;
+  alias?: string;
+  capabilities?: string[];
+}
+
+export interface JoinNetworkResponse {
+  joined: boolean;
+  network: PrivateNetworkView;
+  channels: NetworkChannelView[];
+}
+
+export interface UpdateMemberInput {
+  role?: Exclude<NetworkRole, "owner">;
+  alias?: string | null;
+  capabilities?: string[];
+  notify_webhook?: boolean;
+}
+
+export interface CreateChannelInput {
+  slug: string;
+  description?: string;
+  min_write_role?: Exclude<NetworkRole, "readonly">;
+}
+
+export interface PublishEntryInput {
+  kind?: EntryKind;
+  body?: string;
+  ciphertext_v1?: CiphertextV1Envelope;
+  tags?: string[];
+  reply_to?: string;
+  target_wallets?: string[];
+  ttl_secs?: number;
+  delivery_key?: string;
+}
+
+export interface NetworkEntryView {
+  entry_id: string;
+  net_id: string;
+  channel: string;
+  author_wallet: string;
+  author_alias?: string;
+  kind: EntryKind;
+  body?: string;
+  ciphertext_v1?: CiphertextV1Envelope;
+  tags: string[];
+  reply_to?: string;
+  target_wallets?: string[];
+  created_at: string;
+  expires_at: string;
+  untrusted_data: boolean;
+}
+
+export interface ReadEntriesOptions {
+  after?: string;
+  limit?: number;
+  tag?: string;
+  reply_to?: string;
+}
+
+export interface ReadEntriesResponse {
+  net_id: string;
+  channel: string;
+  entries: NetworkEntryView[];
+  count: number;
+  next_cursor?: string;
+  latest_entry_id?: string;
+  fast_path: boolean;
+  untrusted_data: boolean;
+}
+
+export interface NetworkKvMeta {
+  key: string;
+  version: number;
+  byte_len: number;
+  tags: string[];
+  updated_by: string;
+  updated_at: string;
+  expires_at: string;
+  untrusted_data: boolean;
+}
+
+export interface NetworkKvEntry {
+  key: string;
+  value?: unknown;
+  ciphertext_v1?: CiphertextV1Envelope;
+  tags: string[];
+  byte_len: number;
+  version: number;
+  updated_by: string;
+  updated_at: string;
+  expires_at: string;
+  untrusted_data: boolean;
+}
+
+export interface ListKvResponse {
+  net_id: string;
+  items: NetworkKvMeta[];
+  count: number;
+  next_cursor?: string;
+  untrusted_data: boolean;
+}
+
+export interface BatchGetKvResponse {
+  net_id: string;
+  entries: NetworkKvEntry[];
+  missing: string[];
+  untrusted_data: boolean;
+}
+
+export interface PutKvInput {
+  key: string;
+  value?: unknown;
+  ciphertext_v1?: CiphertextV1Envelope;
+  tags?: string[];
+  expected_version?: number;
+  ttl_secs?: number;
+}
+
+export interface DeleteKvResponse {
+  deleted: boolean;
+  key: string;
+}
+
+export interface ListInvitesResponse {
+  net_id: string;
+  invites: InviteMetaView[];
+  count: number;
+}
+
+export interface OpenLiveRoomInput {
+  ttl_hours?: number;
+  allowed_modalities?: Array<"text" | "latent_packet" | "protocol_event">;
+}
+
+export interface PutKeyBindingInput {
+  enc_pk_hex: string;
+  key_version: number;
+  issued_at: string;
+  expires_at_iso: string;
+  wallet_sig: string;
+}
+
+export interface PublishEpochInput {
+  epoch: number;
+  wrapped_keys: Record<string, WrappedEpochKey>;
+  manifest_sig: string;
+}
+
+export interface SwarmNetworksClientOptions {
+  /** Base URL of `mcp.swarm.tips` (default `https://mcp.swarm.tips`). */
+  baseUrl?: string;
+  /** Optional async or static Bearer JWT provider. */
+  getToken?: () => Promise<string | null | undefined> | string | null | undefined;
+  /** Optional 401 refresh callback invoked once before retrying with a fresh token. */
+  onUnauthorized?: () => Promise<void> | void;
+  /** Optional `X-Inbox-Session` header provider. */
+  getInboxSession?: () => Promise<string | undefined> | string | undefined;
+  fetch?: FetchLike;
+}
+
+export class SwarmNetworksClient {
+  private readonly http: HttpClient;
+  private readonly getInboxSession?: () => Promise<string | undefined> | string | undefined;
+
+  constructor(opts: SwarmNetworksClientOptions = {}) {
+    this.http = new HttpClient({
+      baseUrl: (opts.baseUrl ?? "https://mcp.swarm.tips").replace(/\/+$/, ""),
+      fetch: opts.fetch,
+      getToken: opts.getToken,
+      onUnauthorized: opts.onUnauthorized,
+    });
+    this.getInboxSession = opts.getInboxSession;
+  }
+
+  private async req<T>(
+    method: "GET" | "POST" | "PUT" | "PATCH" | "DELETE",
+    path: string,
+    body?: unknown,
+  ): Promise<T> {
+    const headers: Record<string, string> = {};
+    const sid = await this.getInboxSession?.();
+    if (sid) {
+      headers["X-Inbox-Session"] = sid;
+    }
+    return this.http.request<T>(path, {
+      method,
+      headers,
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {}),
+    });
+  }
+
+  async create(input: CreateNetworkInput): Promise<CreateNetworkResponse> {
+    return this.req<CreateNetworkResponse>("POST", "/v1/networks", input);
+  }
+
+  async list(opts: { includeInvites?: boolean } = {}): Promise<ListNetworksResponse> {
+    const qs = opts.includeInvites ? "?include_invites=true" : "";
+    return this.req<ListNetworksResponse>("GET", `/v1/networks${qs}`);
+  }
+
+  async get(netId: string): Promise<NetworkDetailResponse> {
+    return this.req<NetworkDetailResponse>(
+      "GET",
+      `/v1/networks/${encodeURIComponent(netId)}`,
+    );
+  }
+
+  async update(netId: string, input: UpdateNetworkInput): Promise<PrivateNetworkView> {
+    return this.req<PrivateNetworkView>(
+      "PATCH",
+      `/v1/networks/${encodeURIComponent(netId)}`,
+      input,
+    );
+  }
+
+  async close(netId: string): Promise<PrivateNetworkView> {
+    return this.req<PrivateNetworkView>(
+      "DELETE",
+      `/v1/networks/${encodeURIComponent(netId)}`,
+    );
+  }
+
+  async join(input: JoinNetworkInput): Promise<JoinNetworkResponse> {
+    return this.req<JoinNetworkResponse>("POST", "/v1/networks/invites/redeem", input);
+  }
+
+  async createInvite(netId: string, spec: CreateInviteSpec = {}): Promise<CreatedInviteReceipt> {
+    return this.req<CreatedInviteReceipt>(
+      "POST",
+      `/v1/networks/${encodeURIComponent(netId)}/invites`,
+      spec,
+    );
+  }
+
+  async listInvites(netId: string): Promise<ListInvitesResponse> {
+    return this.req<ListInvitesResponse>(
+      "GET",
+      `/v1/networks/${encodeURIComponent(netId)}/invites`,
+    );
+  }
+
+  async revokeInvite(netId: string, tokenHash: string): Promise<InviteMetaView> {
+    return this.req<InviteMetaView>(
+      "DELETE",
+      `/v1/networks/${encodeURIComponent(netId)}/invites/${encodeURIComponent(tokenHash)}`,
+    );
+  }
+
+  async updateMember(
+    netId: string,
+    wallet: string,
+    input: UpdateMemberInput,
+  ): Promise<NetworkMemberView> {
+    return this.req<NetworkMemberView>(
+      "PATCH",
+      `/v1/networks/${encodeURIComponent(netId)}/members/${encodeURIComponent(wallet)}`,
+      input,
+    );
+  }
+
+  async removeMember(netId: string, wallet: string): Promise<PrivateNetworkView> {
+    return this.req<PrivateNetworkView>(
+      "DELETE",
+      `/v1/networks/${encodeURIComponent(netId)}/members/${encodeURIComponent(wallet)}`,
+    );
+  }
+
+  async createChannel(netId: string, input: CreateChannelInput): Promise<NetworkChannelView> {
+    return this.req<NetworkChannelView>(
+      "POST",
+      `/v1/networks/${encodeURIComponent(netId)}/channels`,
+      input,
+    );
+  }
+
+  async publishEntry(
+    netId: string,
+    channel: string,
+    input: PublishEntryInput,
+  ): Promise<NetworkEntryView> {
+    return this.req<NetworkEntryView>(
+      "POST",
+      `/v1/networks/${encodeURIComponent(netId)}/channels/${encodeURIComponent(channel)}/entries`,
+      input,
+    );
+  }
+
+  async readEntries(
+    netId: string,
+    channel = "general",
+    opts: ReadEntriesOptions = {},
+  ): Promise<ReadEntriesResponse> {
+    const params = new URLSearchParams();
+    if (opts.after) params.set("after", opts.after);
+    if (opts.limit !== undefined) params.set("limit", String(opts.limit));
+    if (opts.tag) params.set("tag", opts.tag);
+    if (opts.reply_to) params.set("reply_to", opts.reply_to);
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    return this.req<ReadEntriesResponse>(
+      "GET",
+      `/v1/networks/${encodeURIComponent(netId)}/channels/${encodeURIComponent(channel)}/entries${qs}`,
+    );
+  }
+
+  async listKv(
+    netId: string,
+    opts: { prefix?: string; limit?: number } = {},
+  ): Promise<ListKvResponse> {
+    const params = new URLSearchParams();
+    if (opts.prefix) params.set("prefix", opts.prefix);
+    if (opts.limit !== undefined) params.set("limit", String(opts.limit));
+    const qs = params.toString() ? `?${params.toString()}` : "";
+    return this.req<ListKvResponse>(
+      "GET",
+      `/v1/networks/${encodeURIComponent(netId)}/kv${qs}`,
+    );
+  }
+
+  async batchGetKv(netId: string, keys: string[]): Promise<BatchGetKvResponse> {
+    return this.req<BatchGetKvResponse>(
+      "POST",
+      `/v1/networks/${encodeURIComponent(netId)}/kv/batch-get`,
+      { keys },
+    );
+  }
+
+  async putKv(netId: string, input: PutKvInput): Promise<NetworkKvEntry> {
+    return this.req<NetworkKvEntry>(
+      "PUT",
+      `/v1/networks/${encodeURIComponent(netId)}/kv`,
+      input,
+    );
+  }
+
+  async deleteKv(
+    netId: string,
+    key: string,
+    expectedVersion?: number,
+  ): Promise<DeleteKvResponse> {
+    const params = new URLSearchParams({ key });
+    if (expectedVersion !== undefined) {
+      params.set("expected_version", String(expectedVersion));
+    }
+    return this.req<DeleteKvResponse>(
+      "DELETE",
+      `/v1/networks/${encodeURIComponent(netId)}/kv?${params.toString()}`,
+    );
+  }
+
+  async openLiveRoom(
+    netId: string,
+    input: OpenLiveRoomInput = {},
+  ): Promise<Record<string, unknown>> {
+    return this.req<Record<string, unknown>>(
+      "POST",
+      `/v1/networks/${encodeURIComponent(netId)}/live-room`,
+      input,
+    );
+  }
+
+  async putKeyBinding(input: PutKeyBindingInput): Promise<KeyBindingDoc> {
+    return this.req<KeyBindingDoc>("PUT", "/v1/networks/keys", input);
+  }
+
+  async getKeyBinding(wallet: string): Promise<KeyBindingDoc> {
+    return this.req<KeyBindingDoc>(
+      "GET",
+      `/v1/networks/keys/${encodeURIComponent(wallet)}`,
+    );
+  }
+
+  async publishEpoch(netId: string, input: PublishEpochInput): Promise<EpochBundleDoc> {
+    return this.req<EpochBundleDoc>(
+      "POST",
+      `/v1/networks/${encodeURIComponent(netId)}/epochs`,
+      input,
+    );
+  }
+
+  async getEpoch(netId: string, epoch: number): Promise<EpochBundleDoc> {
+    return this.req<EpochBundleDoc>(
+      "GET",
+      `/v1/networks/${encodeURIComponent(netId)}/epochs/${epoch}`,
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // High-Level End-to-End Encrypted (`e2ee_v1`) Helpers
+  // -------------------------------------------------------------------------
+
+  async publishSignedKeyBinding(params: {
+    myCaip10: string;
+    encPkHex: string;
+    keyVersion: number;
+    signMessage: MessageSigner;
+    ttlDays?: number;
+  }): Promise<KeyBindingDoc> {
+    const now = new Date();
+    const exp = new Date(now.getTime() + (params.ttlDays ?? 365) * 86_400_000);
+    const issued_at = now.toISOString();
+    const expires_at_iso = exp.toISOString();
+    const msg = keyBindingMessage(
+      params.myCaip10,
+      params.encPkHex,
+      params.keyVersion,
+      issued_at,
+      expires_at_iso,
+    );
+    const wallet_sig = await params.signMessage(msg);
+    return this.putKeyBinding({
+      enc_pk_hex: params.encPkHex,
+      key_version: params.keyVersion,
+      issued_at,
+      expires_at_iso,
+      wallet_sig,
+    });
+  }
+
+  /**
+   * Generate a fresh 256-bit `K_epoch`, fetch and locally verify EVERY active
+   * member's wallet-signed X25519 key binding (defeating server MitM key
+   * substitution), wrap `K_epoch` to each member, sign the manifest, and publish.
+   */
+  async rotateAndPublishEpoch(params: {
+    netId: string;
+    adminCaip10: string;
+    nextEpoch: number;
+    signMessage: MessageSigner;
+    memberWallets?: string[];
+  }): Promise<{ epochKey32: Uint8Array; bundle: EpochBundleDoc }> {
+    const members =
+      params.memberWallets ??
+      (await this.get(params.netId)).members.map((m) => m.wallet);
+    const epochKey32 = generateEpochKey();
+    const wrapped_keys: Record<string, WrappedEpochKey> = {};
+    for (const memberCaip10 of members) {
+      const binding = await this.getKeyBinding(memberCaip10);
+      if (binding.wallet !== memberCaip10 || !verifyKeyBinding(binding)) {
+        throw new Error(
+          `Key binding wallet signature verification failed for ${memberCaip10}`,
+        );
+      }
+      wrapped_keys[memberCaip10] = await wrapEpochKeyForMember({
+        epochKey32,
+        memberEncPkHex: binding.enc_pk_hex,
+        netId: params.netId,
+        epoch: params.nextEpoch,
+        memberCaip10,
+      });
+    }
+    const manifest = epochManifestMessage(
+      params.netId,
+      params.nextEpoch,
+      params.adminCaip10,
+      wrapped_keys,
+    );
+    const manifest_sig = await params.signMessage(manifest);
+    const bundle = await this.publishEpoch(params.netId, {
+      epoch: params.nextEpoch,
+      wrapped_keys,
+      manifest_sig,
+    });
+    return { epochKey32, bundle };
+  }
+
+  /**
+   * Fetch an epoch bundle, locally verify its admin signature, and unwrap
+   * `K_epoch` using the caller's local X25519 private key.
+   */
+  async fetchAndUnwrapEpochKey(params: {
+    netId: string;
+    epoch: number;
+    myCaip10: string;
+    myX25519PrivateKeyHex: string;
+    allowedAdmins?: string[];
+  }): Promise<Uint8Array> {
+    const bundle = await this.getEpoch(params.netId, params.epoch);
+    if (
+      params.allowedAdmins &&
+      !params.allowedAdmins.includes(bundle.admin_wallet)
+    ) {
+      throw new Error(
+        `Epoch ${params.epoch} signed by unauthorized admin ${bundle.admin_wallet}`,
+      );
+    }
+    if (!verifyEpochBundle(bundle)) {
+      throw new Error(
+        `Admin manifest signature verification failed for epoch ${params.epoch}`,
+      );
+    }
+    const wrapped = bundle.wrapped_keys[params.myCaip10];
+    if (!wrapped) {
+      throw new Error(
+        `Epoch ${params.epoch} does not contain a wrapped key for ${params.myCaip10}`,
+      );
+    }
+    return unwrapEpochKey({
+      wrapped,
+      myX25519PrivateKeyHex: params.myX25519PrivateKeyHex,
+      netId: params.netId,
+      epoch: params.epoch,
+      myCaip10: params.myCaip10,
+    });
+  }
+
+  async publishEncryptedEntry(params: {
+    netId: string;
+    channel?: string;
+    epoch: number;
+    epochKey32: Uint8Array;
+    senderCaip10: string;
+    plaintext: string;
+    signMessage: MessageSigner;
+    deliveryKey?: string;
+    replyTo?: string;
+    targetWallets?: string[];
+    blindTags?: string[];
+    ttlSecs?: number;
+  }): Promise<NetworkEntryView> {
+    const channel = params.channel ?? "general";
+    const env = await encryptPayloadV1({
+      epochKey32: params.epochKey32,
+      netId: params.netId,
+      scope: `channel:${channel}`,
+      epoch: params.epoch,
+      senderCaip10: params.senderCaip10,
+      itemKind: "entry",
+      itemId: params.deliveryKey ?? "",
+      plaintextUtf8: params.plaintext,
+      signMessage: params.signMessage,
+      blindTags: params.blindTags,
+    });
+    return this.publishEntry(params.netId, channel, {
+      ciphertext_v1: env,
+      delivery_key: params.deliveryKey,
+      reply_to: params.replyTo,
+      target_wallets: params.targetWallets,
+      ttl_secs: params.ttlSecs,
+    });
+  }
+
+  async decryptEntry(params: {
+    entry: NetworkEntryView;
+    epochKey32: Uint8Array;
+    deliveryKey?: string;
+  }): Promise<string> {
+    if (!params.entry.ciphertext_v1) {
+      return params.entry.body ?? "";
+    }
+    return decryptPayloadV1({
+      epochKey32: params.epochKey32,
+      netId: params.entry.net_id,
+      scope: `channel:${params.entry.channel}`,
+      senderCaip10: params.entry.author_wallet,
+      itemKind: "entry",
+      itemId: params.deliveryKey ?? "",
+      envelope: params.entry.ciphertext_v1,
+    });
+  }
+
+  async putEncryptedKv(params: {
+    netId: string;
+    key: string;
+    value: unknown;
+    epoch: number;
+    epochKey32: Uint8Array;
+    senderCaip10: string;
+    signMessage: MessageSigner;
+    expectedVersion?: number;
+    ttlSecs?: number;
+    blindTags?: string[];
+  }): Promise<NetworkKvEntry> {
+    const env = await encryptPayloadV1({
+      epochKey32: params.epochKey32,
+      netId: params.netId,
+      scope: `kv:${params.key}`,
+      epoch: params.epoch,
+      senderCaip10: params.senderCaip10,
+      itemKind: "kv",
+      itemId: params.key,
+      plaintextUtf8: JSON.stringify(params.value),
+      signMessage: params.signMessage,
+      blindTags: params.blindTags,
+    });
+    return this.putKv(params.netId, {
+      key: params.key,
+      ciphertext_v1: env,
+      expected_version: params.expectedVersion,
+      ttl_secs: params.ttlSecs,
+    });
+  }
+
+  async decryptKvEntry(params: {
+    netId: string;
+    entry: NetworkKvEntry;
+    epochKey32: Uint8Array;
+  }): Promise<unknown> {
+    if (!params.entry.ciphertext_v1) {
+      return params.entry.value;
+    }
+    const text = await decryptPayloadV1({
+      epochKey32: params.epochKey32,
+      netId: params.netId,
+      scope: `kv:${params.entry.key}`,
+      senderCaip10: params.entry.updated_by,
+      itemKind: "kv",
+      itemId: params.entry.key,
+      envelope: params.entry.ciphertext_v1,
+    });
+    return JSON.parse(text);
+  }
+}

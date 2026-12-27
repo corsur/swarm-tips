@@ -24,6 +24,7 @@ pub mod jwt;
 mod listings;
 #[cfg(test)]
 mod matrix_tests;
+pub mod networks;
 pub mod openapi;
 mod proxy;
 mod rate_limit;
@@ -366,12 +367,30 @@ pub async fn initialize_with_dependencies(
         inbox_seed_wallets: inbox_seed_wallets.clone(),
         jwt_secret: game_jwt_secret.clone(),
     });
-    let comms_http_state = Arc::new(comms_http::CommsHttpState::new(
+    let reputation_db =
+        Arc::new(open_firestore_with_db(&cfg.gcp_project_id, database_id_override).await);
+    let networks_state = Arc::new(networks::PrivateNetworkService::new(
+        Some(Arc::clone(&reputation_db)),
+        Arc::clone(&inbox_state),
         Arc::clone(&comms_state),
-        inbox_session_binding,
-        Arc::clone(&session_binding),
-        game_jwt_secret.clone(),
+        Arc::clone(comms_state.hub()),
     ));
+    let networks_http_state = Arc::new(networks::NetworksHttpState {
+        networks: Arc::clone(&networks_state),
+        inbox_session_binding: Arc::clone(&inbox_session_binding),
+        mcp_session_binding: Arc::clone(&session_binding),
+        jwt_secret: game_jwt_secret.clone(),
+        jwt_secret_previous: None,
+    });
+    let comms_http_state = Arc::new(
+        comms_http::CommsHttpState::new(
+            Arc::clone(&comms_state),
+            inbox_session_binding,
+            Arc::clone(&session_binding),
+            game_jwt_secret.clone(),
+        )
+        .with_networks(Arc::clone(&networks_state)),
+    );
 
     let mut orchestrator =
         OrchestratorProxy::new(cfg.orchestrator_url.clone(), cfg.shorts_api_url.clone());
@@ -405,8 +424,6 @@ pub async fn initialize_with_dependencies(
         None if dependencies.offline_secrets => None,
         None => config::load_optional_secret(&cfg.gcp_project_id, "egress-internal-token").await,
     };
-    let reputation_db =
-        Arc::new(open_firestore_with_db(&cfg.gcp_project_id, database_id_override).await);
     let mut code_mode_limiters = code_mode::CodeModeRateLimiters::from_env_with_secrets(
         egress_internal_token.clone(),
         internal_api_key.clone(),
@@ -439,6 +456,7 @@ pub async fn initialize_with_dependencies(
         discovery: discovery_state.clone(),
         inbox: inbox_state,
         comms: comms_state,
+        networks: networks_state,
         inbox_seed_wallets,
         show_testnet_tools,
         oracle_keypair: oracle_keypair.clone(),
@@ -489,6 +507,7 @@ pub async fn initialize_with_dependencies(
         verify_state,
         inbox_http_state,
         comms_http_state,
+        networks_http_state,
         mcp_session_binding,
         services,
         code_services,
@@ -963,6 +982,7 @@ fn build_router(
     verify_state: BuildVerifyState,
     inbox_http_state: Arc<inbox_http::InboxHttpState>,
     comms_http_state: Arc<comms_http::CommsHttpState>,
+    networks_http_state: Arc<networks::NetworksHttpState>,
     session_binding: Arc<McpSessionBinding>,
     mcp_services: McpServices,
     code_services: McpServices,
@@ -1102,6 +1122,8 @@ fn build_router(
             .route("/a2a", inbox_http::a2a_handler(inbox_http_state))
             // Unified N-party room & Universal Neuralese (/v1/comms/* + /v1/comms/ws).
             .merge(comms_http::comms_router(comms_http_state))
+            // Private Agent Networks (/v1/networks/* — zero-archive private swarms).
+            .merge(networks::networks_router(networks_http_state))
             .route(
                 "/internal/build-verify-tx",
                 axum::routing::get(move || {

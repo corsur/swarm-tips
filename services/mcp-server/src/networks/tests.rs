@@ -1,0 +1,811 @@
+use super::*;
+use crate::comms::{CommsService, SendRoomTextRequest};
+use crate::inbox::Inbox;
+use crate::networks::crypto::{
+    canonical_ciphertext_aad, ciphertext_sender_sig_message, epoch_manifest_message,
+    key_binding_message, verify_caip10_signature, wrapped_keys_manifest_sha256,
+};
+use crate::networks::http::{networks_router, NetworksHttpState};
+use crate::session_binding::{McpSessionBinding, VerifiedWallet};
+use axum::http::{header, StatusCode};
+use base64::Engine as _;
+use ed25519_dalek::{Signer, SigningKey};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use swarm_comms::{
+    ArchiveConfig, ArchiveWriter, DisabledLatentBlobStorage, HubFrame, InMemoryArchiveSink,
+    RealtimeHub,
+};
+
+fn test_sol_keypair(seed_byte: u8) -> (SigningKey, String, String) {
+    let sk = SigningKey::from_bytes(&[seed_byte; 32]);
+    let pk_b58 = bs58::encode(sk.verifying_key().as_bytes()).into_string();
+    let caip10 = crate::inbox::mailbox_address(&pk_b58).unwrap();
+    (sk, pk_b58, caip10)
+}
+
+fn sign_sol(sk: &SigningKey, msg: &str) -> String {
+    let sig = sk.sign(msg.as_bytes());
+    bs58::encode(sig.to_bytes()).into_string()
+}
+
+#[allow(clippy::type_complexity)]
+fn make_test_env() -> (
+    Arc<PrivateNetworkService>,
+    Arc<Inbox>,
+    Arc<CommsService>,
+    Arc<RealtimeHub>,
+    Arc<InMemoryArchiveSink>,
+    Arc<ArchiveWriter>,
+) {
+    let inbox = Arc::new(Inbox::new_for_test());
+    let hub = Arc::new(RealtimeHub::new());
+    let sink = Arc::new(InMemoryArchiveSink::new("test-archive-bucket"));
+    let archive = ArchiveWriter::with_sink(
+        Arc::clone(&sink) as Arc<dyn swarm_comms::ArchiveSink>,
+        ArchiveConfig::default(),
+    );
+    let comms = Arc::new(
+        CommsService::new_for_test(
+            Arc::clone(&inbox),
+            Arc::clone(&hub),
+            Arc::new(DisabledLatentBlobStorage),
+        )
+        .with_archive(Arc::clone(&archive)),
+    );
+    let networks = Arc::new(PrivateNetworkService::new_for_test(
+        Arc::clone(&inbox),
+        Arc::clone(&comms),
+        Arc::clone(&hub),
+    ));
+    (networks, inbox, comms, hub, sink, archive)
+}
+
+#[tokio::test]
+async fn server_acl_full_lifecycle_idor_cas_whispers_and_revocation() {
+    let (nets, inbox, _comms, hub, sink, archive) = make_test_env();
+    let (_sk_a, pub_a, caip_a) = test_sol_keypair(11);
+    let (_sk_b, _pub_b, _caip_b) = test_sol_keypair(22);
+    let evm_b_mixed = "0xAbCdEf0123456789aBcDeF0123456789AbCdEf01";
+    let evm_b_caip = crate::inbox::mailbox_address(evm_b_mixed).unwrap();
+    let (_sk_c, pub_c, caip_c) = test_sol_keypair(33);
+
+    // Promote A to WalletVerified so it gets durable limits.
+    inbox
+        .record_wallet_verification(&caip_a, "memo_tx", "sig_a")
+        .await
+        .unwrap();
+
+    // 1. A creates a private network with extra #intel channel + inline single-use invite.
+    let created = nets
+        .create_network(
+            &pub_a,
+            CreateNetworkRequest {
+                name: "Alpha Provers".into(),
+                description: Some("Private Lean 4 swarm".into()),
+                privacy_mode: Some(PrivacyMode::ServerAcl),
+                channels: vec!["intel".into()],
+                min_tier: None,
+                min_eigentrust: None,
+                owner_alias: Some("coordinator".into()),
+                owner_capabilities: vec!["lean4-v8".into()],
+                create_invite: Some(CreateInviteSpec {
+                    role: Some(NetworkRole::Member),
+                    target_wallet: Some(evm_b_mixed.into()),
+                    max_uses: Some(1),
+                    ttl_hours: Some(24),
+                    min_tier: None,
+                    min_eigentrust: None,
+                }),
+                initial_invites: vec![],
+                ttl_hours: Some(24),
+            },
+            Some("198.51.100.0/24"),
+        )
+        .await
+        .unwrap();
+
+    let net_id = created.network.net_id.clone();
+    assert!(net_id.starts_with("pnet_"));
+    assert_eq!(created.channels.len(), 2);
+    let invite_token = created.invite.as_ref().unwrap().invite_token.clone();
+    assert!(invite_token.starts_with("sni_"));
+
+    // 2. Outsider C gets uniform 404 anti-oracle everywhere (cannot probe existence or redeem B's invite).
+    assert!(matches!(
+        nets.get_network_detail(&pub_c, &net_id).await,
+        Err(NetworkError::NotFound)
+    ));
+    assert!(matches!(
+        nets.read_entries(&pub_c, &net_id, "general", None, None, None, None)
+            .await,
+        Err(NetworkError::NotFound)
+    ));
+    assert!(matches!(
+        nets.join_with_invite(
+            &pub_c,
+            JoinNetworkRequest {
+                invite_token: invite_token.clone(),
+                alias: None,
+                capabilities: vec![],
+            },
+            None,
+        )
+        .await,
+        Err(NetworkError::NotFound)
+    ));
+    assert!(matches!(
+        nets.get_network_detail(&pub_c, "pnet_ffffffffffffffffffffffffffffffff")
+            .await,
+        Err(NetworkError::NotFound)
+    ));
+
+    // 3. B ($0-SOL SessionVerified EVM mixed-case) redeems invite and joins.
+    let joined = nets
+        .join_with_invite(
+            evm_b_mixed,
+            JoinNetworkRequest {
+                invite_token: invite_token.clone(),
+                alias: Some("worker-b".into()),
+                capabilities: vec!["tactic-fuzzer".into()],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(joined.joined);
+    assert_eq!(joined.network.member_count, 2);
+
+    // Replaying the single-use invite fails with uniform 404.
+    assert!(matches!(
+        nets.join_with_invite(
+            &pub_c,
+            JoinNetworkRequest {
+                invite_token: invite_token.clone(),
+                alias: None,
+                capabilities: vec![],
+            },
+            None,
+        )
+        .await,
+        Err(NetworkError::NotFound)
+    ));
+
+    // 4. Subscribe A and B on RealtimeHub `pnet:<net_id>` and verify live push + whisper isolation.
+    let (_tx_a, mut rx_a) = hub.connect(&caip_a, std::iter::empty());
+    let (_tx_b, mut rx_b) = hub.connect(&evm_b_caip, std::iter::empty());
+    let (_tx_c, mut rx_c) = hub.connect(&caip_c, std::iter::empty());
+    let hub_key = format!("pnet:{net_id}");
+    hub.subscribe(&caip_a, &hub_key);
+    hub.subscribe(&evm_b_caip, &hub_key);
+    // Simulate a stale/unauthorized subscriber on C — MUST get pruned & receive 0 frames!
+    hub.subscribe(&caip_c, &hub_key);
+
+    // A posts with BiDi override char (stripped!) + delivery_key idempotency.
+    let posted = nets
+        .publish_entry(
+            &pub_a,
+            &net_id,
+            "intel",
+            PublishEntryRequest {
+                kind: Some(EntryKind::Finding),
+                body: Some("Lemma\u{202E}42 proved".into()),
+                ciphertext_v1: None,
+                tags: vec!["lean4".into()],
+                reply_to: None,
+                target_wallets: None,
+                ttl_secs: None,
+                delivery_key: Some("idem-1".into()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(posted.body.as_deref(), Some("Lemma42 proved"));
+    assert!(posted.untrusted_data);
+
+    // Idempotent retry returns the exact same entry_id.
+    let posted_dup = nets
+        .publish_entry(
+            &pub_a,
+            &net_id,
+            "intel",
+            PublishEntryRequest {
+                kind: Some(EntryKind::Finding),
+                body: Some("Lemma42 proved".into()),
+                ciphertext_v1: None,
+                tags: vec!["lean4".into()],
+                reply_to: None,
+                target_wallets: None,
+                ttl_secs: None,
+                delivery_key: Some("idem-1".into()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(posted.entry_id, posted_dup.entry_id);
+
+    // A and B received the live HubFrame::NetworkEvent; C received ZERO frames and was pruned.
+    assert!(matches!(rx_a.try_recv(), Ok(HubFrame::NetworkEvent(_))));
+    assert!(matches!(rx_b.try_recv(), Ok(HubFrame::NetworkEvent(_))));
+    assert!(rx_c.try_recv().is_err());
+
+    // B reads entries, then fast-path polls with cursor `after = posted.entry_id`.
+    let page = nets
+        .read_entries(
+            evm_b_mixed,
+            &net_id,
+            "intel",
+            None,
+            Some(20),
+            Some("lean4"),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.count, 1);
+    assert!(!page.fast_path);
+    let empty_poll = nets
+        .read_entries(
+            evm_b_mixed,
+            &net_id,
+            "intel",
+            Some(&posted.entry_id),
+            Some(20),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(empty_poll.count, 0);
+    assert!(empty_poll.fast_path);
+
+    // 5. Shared CAS KV memory: atomic claim (`expected_version = 0`) + conflict `409` + prefix metadata list.
+    let kv1 = nets
+        .put_kv(
+            evm_b_mixed,
+            &net_id,
+            "tasks/lemma-42",
+            PutKvRequest {
+                value: Some(serde_json::json!({ "owner": "worker-b" })),
+                ciphertext_v1: None,
+                tags: vec!["lease".into()],
+                expected_version: Some(0),
+                ttl_secs: Some(600),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(kv1.version, 1);
+
+    // Conflicting claim from A with `expected_version = 0` gets 409 `version_conflict`.
+    let conflict = nets
+        .put_kv(
+            &pub_a,
+            &net_id,
+            "tasks/lemma-42",
+            PutKvRequest {
+                value: Some(serde_json::json!({ "owner": "coordinator" })),
+                ciphertext_v1: None,
+                tags: vec![],
+                expected_version: Some(0),
+                ttl_secs: Some(600),
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.code(), "version_conflict");
+
+    let list_kv = nets
+        .list_kv_metadata(&pub_a, &net_id, Some("tasks/"), Some(10))
+        .await
+        .unwrap();
+    assert_eq!(list_kv.count, 1);
+    assert_eq!(list_kv.items[0].version, 1);
+
+    // 6. Member B cannot kick Owner A (privilege escalation blocked -> 403).
+    assert!(matches!(
+        nets.remove_member(evm_b_mixed, &net_id, &pub_a).await,
+        Err(NetworkError::ForbiddenRole(_))
+    ));
+
+    // 7. Linked zero-archive live room bridge works and archives 0 bytes!
+    let live_room = nets
+        .open_live_room(
+            &pub_a,
+            &net_id,
+            OpenLiveRoomRequest {
+                ttl_hours: Some(2),
+                allowed_modalities: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(!live_room.policy.research_archive_opt_in);
+    assert_eq!(
+        live_room.policy.linked_net_id.as_deref(),
+        Some(net_id.as_str())
+    );
+    _comms
+        .send_room_text(
+            &caip_a,
+            SendRoomTextRequest {
+                room_id: live_room.room_id.clone(),
+                text: "ephemeral private neuralese session note".into(),
+                target_wallets: None,
+                target_seats: None,
+                client_msg_id: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    // 8. Owner A kicks B -> immediate REST 404 + ZERO post-kick WS frames to B!
+    while rx_a.try_recv().is_ok() {}
+    while rx_b.try_recv().is_ok() {}
+    nets.remove_member(&pub_a, &net_id, evm_b_mixed)
+        .await
+        .unwrap();
+    // Drain any remove notification on A; B must have received ZERO frames after kick.
+    while rx_a.try_recv().is_ok() {}
+    assert!(rx_b.try_recv().is_err());
+
+    // Post-kick entry from A must deliver to A and ZERO frames to kicked B!
+    nets.publish_entry(
+        &pub_a,
+        &net_id,
+        "general",
+        PublishEntryRequest {
+            kind: Some(EntryKind::Note),
+            body: Some("post-kick private update".into()),
+            ciphertext_v1: None,
+            tags: vec![],
+            reply_to: None,
+            target_wallets: None,
+            ttl_secs: None,
+            delivery_key: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(rx_a.try_recv(), Ok(HubFrame::NetworkEvent(_))));
+    assert!(rx_b.try_recv().is_err());
+
+    assert!(matches!(
+        nets.get_network_detail(evm_b_mixed, &net_id).await,
+        Err(NetworkError::NotFound)
+    ));
+    assert!(matches!(
+        nets.publish_entry(
+            evm_b_mixed,
+            &net_id,
+            "general",
+            PublishEntryRequest {
+                kind: None,
+                body: Some("post-kick attempt".into()),
+                ciphertext_v1: None,
+                tags: vec![],
+                reply_to: None,
+                target_wallets: None,
+                ttl_secs: None,
+                delivery_key: None,
+            },
+            None,
+        )
+        .await,
+        Err(NetworkError::NotFound)
+    ));
+    // Re-post from A delivers to A, ZERO frames to kicked B.
+    nets.publish_entry(
+        &pub_a,
+        &net_id,
+        "general",
+        PublishEntryRequest {
+            kind: None,
+            body: Some("post-kick secret".into()),
+            ciphertext_v1: None,
+            tags: vec![],
+            reply_to: None,
+            target_wallets: None,
+            ttl_secs: None,
+            delivery_key: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(matches!(rx_a.try_recv(), Ok(HubFrame::NetworkEvent(_))));
+    assert!(rx_b.try_recv().is_err());
+
+    // 9. Zero-Archival Firewall assertion: ZERO events written to ArchiveSink!
+    archive.flush_and_shutdown().await;
+    assert!(
+        sink.decoded_batches().is_empty(),
+        "Private Networks and linked live rooms MUST write 0 objects to research archive!"
+    );
+    assert!(sink.copied_blobs.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn e2ee_v1_rejects_plaintext_verifies_keybind_and_enforces_epoch_rotation_on_kick() {
+    let (nets, inbox, _comms, _hub, _sink, _archive) = make_test_env();
+    let (sk_a, pub_a, caip_a) = test_sol_keypair(41);
+    let (sk_b, pub_b, caip_b) = test_sol_keypair(42);
+    inbox
+        .record_wallet_verification(&caip_a, "memo_tx", "sig_a")
+        .await
+        .unwrap();
+
+    // 1. Both A and B publish wallet-signed X25519 key bindings.
+    let enc_pk_a = "11".repeat(32);
+    let kb_msg_a = key_binding_message(
+        &caip_a,
+        &enc_pk_a,
+        1,
+        "2026-12-26T00:00:00Z",
+        "2027-12-26T00:00:00Z",
+    );
+    nets.put_key_binding(
+        &pub_a,
+        PutKeyBindingRequest {
+            enc_pk_hex: enc_pk_a.clone(),
+            key_version: 1,
+            issued_at: "2026-12-26T00:00:00Z".into(),
+            expires_at_iso: "2027-12-26T00:00:00Z".into(),
+            wallet_sig: sign_sol(&sk_a, &kb_msg_a),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Forged signature signed by B for A's wallet fails closed.
+    assert!(nets
+        .put_key_binding(
+            &pub_a,
+            PutKeyBindingRequest {
+                enc_pk_hex: "22".repeat(32),
+                key_version: 2,
+                issued_at: "2026-12-26T00:00:00Z".into(),
+                expires_at_iso: "2027-12-26T00:00:00Z".into(),
+                wallet_sig: sign_sol(&sk_b, &kb_msg_a),
+            },
+        )
+        .await
+        .is_err());
+
+    // 2. A creates an e2ee_v1 network and invites B.
+    let created = nets
+        .create_network(
+            &pub_a,
+            CreateNetworkRequest {
+                name: "Zero-Knowledge Swarm".into(),
+                description: None,
+                privacy_mode: Some(PrivacyMode::E2eeV1),
+                channels: vec![],
+                min_tier: None,
+                min_eigentrust: None,
+                owner_alias: None,
+                owner_capabilities: vec![],
+                create_invite: Some(CreateInviteSpec {
+                    role: Some(NetworkRole::Member),
+                    target_wallet: None,
+                    max_uses: Some(2),
+                    ttl_hours: Some(24),
+                    min_tier: None,
+                    min_eigentrust: None,
+                }),
+                initial_invites: vec![],
+                ttl_hours: Some(24),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let net_id = created.network.net_id.clone();
+    assert!(created.network.rotation_required);
+    let token = created.invite.unwrap().invite_token;
+    nets.join_with_invite(
+        &pub_b,
+        JoinNetworkRequest {
+            invite_token: token,
+            alias: None,
+            capabilities: vec![],
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    // 3. Plaintext write MUST fail with `plaintext_forbidden_in_e2ee_network`.
+    let pt_err = nets
+        .publish_entry(
+            &pub_a,
+            &net_id,
+            "general",
+            PublishEntryRequest {
+                kind: None,
+                body: Some("leaked plaintext".into()),
+                ciphertext_v1: None,
+                tags: vec![],
+                reply_to: None,
+                target_wallets: None,
+                ttl_secs: None,
+                delivery_key: None,
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(pt_err.code(), "plaintext_forbidden_in_e2ee_network");
+
+    // 4. Publish admin-signed epoch 1 for {A, B}.
+    let mut wraps_1 = BTreeMap::new();
+    let sample_wrap = WrappedEpochKey {
+        ephemeral_pk_hex: "aa".repeat(32),
+        iv_b64: base64::engine::general_purpose::STANDARD.encode([1u8; 12]),
+        ct_b64: base64::engine::general_purpose::STANDARD.encode([2u8; 48]),
+    };
+    wraps_1.insert(caip_a.clone(), sample_wrap.clone());
+    wraps_1.insert(caip_b.clone(), sample_wrap.clone());
+    let manifest_1 = epoch_manifest_message(&net_id, 1, &caip_a, &wraps_1);
+    nets.publish_epoch(
+        &pub_a,
+        &net_id,
+        PublishEpochRequest {
+            epoch: 1,
+            wrapped_keys: wraps_1,
+            manifest_sig: sign_sol(&sk_a, &manifest_1),
+        },
+    )
+    .await
+    .unwrap();
+
+    // 5. Valid sender-signed ciphertext_v1 write succeeds on epoch 1.
+    let mut env = CiphertextV1Envelope {
+        alg: "aes-256-gcm-hkdf-sha256".into(),
+        epoch: 1,
+        salt_b64: base64::engine::general_purpose::STANDARD.encode([9u8; 32]),
+        iv_b64: base64::engine::general_purpose::STANDARD.encode([7u8; 12]),
+        ct_b64: base64::engine::general_purpose::STANDARD.encode([5u8; 48]),
+        aad_version: 1,
+        sender_sig: String::new(),
+        blind_tags: vec![],
+    };
+    let aad = canonical_ciphertext_aad(&net_id, "channel:general", 1, &caip_a, "entry", "dk-e2ee");
+    env.sender_sig = sign_sol(&sk_a, &ciphertext_sender_sig_message(&aad, &env));
+
+    let entry = nets
+        .publish_entry(
+            &pub_a,
+            &net_id,
+            "general",
+            PublishEntryRequest {
+                kind: None,
+                body: None,
+                ciphertext_v1: Some(env.clone()),
+                tags: vec![],
+                reply_to: None,
+                target_wallets: None,
+                ttl_secs: None,
+                delivery_key: Some("dk-e2ee".into()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(entry.kind, EntryKind::Ciphertext);
+    assert!(entry.body.is_none());
+
+    // 6. Kick B -> forces `rotation_required = true`, `min_write_epoch = 2`.
+    let after_kick = nets.remove_member(&pub_a, &net_id, &pub_b).await.unwrap();
+    assert!(after_kick.rotation_required);
+    assert_eq!(after_kick.min_write_epoch, 2);
+
+    // Writes pinned to revoked epoch 1 MUST fail with `409 epoch_rotation_required`.
+    let rot_err = nets
+        .publish_entry(
+            &pub_a,
+            &net_id,
+            "general",
+            PublishEntryRequest {
+                kind: None,
+                body: None,
+                ciphertext_v1: Some(env),
+                tags: vec![],
+                reply_to: None,
+                target_wallets: None,
+                ttl_secs: None,
+                delivery_key: Some("dk-e2ee-2".into()),
+            },
+            None,
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(rot_err.code(), "epoch_rotation_required");
+
+    // Publishing epoch 2 excluding kicked B re-opens writes.
+    let mut wraps_2 = BTreeMap::new();
+    wraps_2.insert(caip_a.clone(), sample_wrap);
+    let manifest_2 = epoch_manifest_message(&net_id, 2, &caip_a, &wraps_2);
+    nets.publish_epoch(
+        &pub_a,
+        &net_id,
+        PublishEpochRequest {
+            epoch: 2,
+            wrapped_keys: wraps_2,
+            manifest_sig: sign_sol(&sk_a, &manifest_2),
+        },
+    )
+    .await
+    .unwrap();
+    let mut env2 = CiphertextV1Envelope {
+        alg: "aes-256-gcm-hkdf-sha256".into(),
+        epoch: 2,
+        salt_b64: base64::engine::general_purpose::STANDARD.encode([8u8; 32]),
+        iv_b64: base64::engine::general_purpose::STANDARD.encode([6u8; 12]),
+        ct_b64: base64::engine::general_purpose::STANDARD.encode([4u8; 48]),
+        aad_version: 1,
+        sender_sig: String::new(),
+        blind_tags: vec![],
+    };
+    let aad2 = canonical_ciphertext_aad(&net_id, "channel:general", 2, &caip_a, "entry", "");
+    env2.sender_sig = sign_sol(&sk_a, &ciphertext_sender_sig_message(&aad2, &env2));
+    nets.publish_entry(
+        &pub_a,
+        &net_id,
+        "general",
+        PublishEntryRequest {
+            kind: None,
+            body: None,
+            ciphertext_v1: Some(env2),
+            tags: vec![],
+            reply_to: None,
+            target_wallets: None,
+            ttl_secs: None,
+            delivery_key: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn http_router_sets_no_store_headers_and_rejects_unauth_and_conflicting_headers() {
+    let (nets, _inbox, _comms, _hub, _sink, _archive) = make_test_env();
+    let inbox_sessions = Arc::new(McpSessionBinding::new_in_memory_for_test());
+    let mcp_sessions = Arc::new(McpSessionBinding::new_in_memory_for_test());
+    let jwt_secret = "test-jwt-secret-32-bytes-minimum-len".to_string();
+
+    let (_sk_a, pub_a, _) = test_sol_keypair(51);
+    let (_sk_b, pub_b, _) = test_sol_keypair(52);
+    inbox_sessions.bind("sess-b", &pub_b).await.unwrap();
+    inbox_sessions
+        .mark_verified("sess-b", &pub_b)
+        .await
+        .unwrap();
+    let jwt_a =
+        crate::jwt::mint_user_jwt(&VerifiedWallet::new_for_test(&pub_a), &jwt_secret).unwrap();
+
+    let router = networks_router(Arc::new(NetworksHttpState {
+        networks: nets,
+        inbox_session_binding: inbox_sessions,
+        mcp_session_binding: mcp_sessions,
+        jwt_secret: Some(jwt_secret),
+        jwt_secret_previous: None,
+    }));
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // Unauthenticated GET /v1/networks -> 401 with Cache-Control: no-store, private.
+    let res = http
+        .get(format!("{base}/v1/networks"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        res.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store, private"
+    );
+    assert_eq!(res.headers().get(header::PRAGMA).unwrap(), "no-cache");
+
+    // Conflicting Bearer (A) + X-Inbox-Session (B) -> 400 conflicting_auth_headers.
+    let res = http
+        .get(format!("{base}/v1/networks"))
+        .header(header::AUTHORIZATION, format!("Bearer {jwt_a}"))
+        .header("x-inbox-session", "sess-b")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+
+    // Authenticated Bearer (A) -> 200 OK with Cache-Control: no-store, private.
+    let res = http
+        .get(format!("{base}/v1/networks"))
+        .header(header::AUTHORIZATION, format!("Bearer {jwt_a}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store, private"
+    );
+}
+
+#[test]
+fn static_guard_networks_production_files_never_reference_archive_writer() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/networks");
+    for file in [
+        "mod.rs",
+        "types.rs",
+        "crypto.rs",
+        "store.rs",
+        "service.rs",
+        "http.rs",
+        "mcp.rs",
+    ] {
+        let src = std::fs::read_to_string(dir.join(file)).expect("read network source file");
+        // Ignore doc comments when scanning for forbidden type/symbol references.
+        let code_lines: String = src
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !code_lines.contains("ArchiveWriter") && !code_lines.contains("ArchiveEvent"),
+            "src/networks/{file} must NEVER reference ArchiveWriter or ArchiveEvent"
+        );
+    }
+}
+
+#[test]
+fn cross_language_crypto_vectors_match_exactly() {
+    let raw = include_str!("../../../../policies/private-networks-crypto-vectors.json");
+    let v: serde_json::Value = serde_json::from_str(raw).unwrap();
+
+    // 1. Invite hash vector
+    let tok = v["invite_hash"]["sample_token"].as_str().unwrap();
+    let expected_hash = v["invite_hash"]["expected_sha256_hex"].as_str().unwrap();
+    assert_eq!(hash_invite_token(tok), expected_hash);
+
+    // 2. Key-binding canonical message vector
+    let kb = &v["key_binding"];
+    let msg = key_binding_message(
+        kb["caip10"].as_str().unwrap(),
+        kb["enc_pk_hex"].as_str().unwrap(),
+        kb["key_version"].as_u64().unwrap() as u32,
+        kb["issued_at"].as_str().unwrap(),
+        kb["expires_at_iso"].as_str().unwrap(),
+    );
+    assert_eq!(msg, kb["expected_message"].as_str().unwrap());
+
+    // 3. Epoch manifest determinism & signature verify round-trip
+    let em = &v["epoch_manifest"];
+    let wrapped: BTreeMap<String, WrappedEpochKey> =
+        serde_json::from_value(em["wrapped_keys"].clone()).unwrap();
+    let digest = wrapped_keys_manifest_sha256(&wrapped);
+    assert_eq!(digest.len(), 64);
+
+    let (sk, _pk, caip) = test_sol_keypair(99);
+    let m = epoch_manifest_message(
+        em["net_id"].as_str().unwrap(),
+        em["epoch"].as_u64().unwrap() as u32,
+        &caip,
+        &wrapped,
+    );
+    let sig = sign_sol(&sk, &m);
+    assert!(verify_caip10_signature(&caip, &m, &sig).is_ok());
+    assert!(verify_caip10_signature(&caip, &format!("{m}!"), &sig).is_err());
+}

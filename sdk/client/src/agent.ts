@@ -29,6 +29,39 @@ import {
 } from "./inbox/client.js";
 import { MultiplayerClient } from "./multiplayer/api.js";
 import {
+  SwarmNetworksClient,
+  type BatchGetKvResponse,
+  type CreateChannelInput,
+  type CreateInviteSpec,
+  type CreateNetworkInput,
+  type CreateNetworkResponse,
+  type CreatedInviteReceipt,
+  type DeleteKvResponse,
+  type EpochBundleDoc,
+  type InviteMetaView,
+  type JoinNetworkInput,
+  type JoinNetworkResponse,
+  type KeyBindingDoc,
+  type ListInvitesResponse,
+  type ListKvResponse,
+  type ListNetworksResponse,
+  type NetworkChannelView,
+  type NetworkDetailResponse,
+  type NetworkEntryView,
+  type NetworkKvEntry,
+  type NetworkMemberView,
+  type OpenLiveRoomInput,
+  type PrivateNetworkView,
+  type PublishEntryInput,
+  type PublishEpochInput,
+  type PutKeyBindingInput,
+  type PutKvInput,
+  type ReadEntriesOptions,
+  type ReadEntriesResponse,
+  type UpdateMemberInput,
+  type UpdateNetworkInput,
+} from "./networks/index.js";
+import {
   ShortsClient,
   type CampaignShortsResponse,
   type CreateShortCryptoOptions,
@@ -597,6 +630,7 @@ export class SwarmAgent {
   private readonly swarmClient: SwarmClient;
   private readonly inboxClient: InboxClient;
   private readonly commsClient: SwarmCommsClient;
+  private readonly networksClient: SwarmNetworksClient;
   private readonly gameClient: CoordinationGameApiClient;
   private readonly multiplayerClient: MultiplayerClient;
   private readonly shortsClient: ShortsClient;
@@ -878,6 +912,33 @@ export class SwarmAgent {
     connectWsUrl: (roomId?: string) => Promise<string>;
   };
 
+  readonly networks: {
+    readonly client: SwarmNetworksClient;
+    create: (input: CreateNetworkInput) => Promise<CreateNetworkResponse>;
+    list: (opts?: { includeInvites?: boolean }) => Promise<ListNetworksResponse>;
+    get: (netId: string) => Promise<NetworkDetailResponse>;
+    update: (netId: string, input: UpdateNetworkInput) => Promise<PrivateNetworkView>;
+    close: (netId: string) => Promise<PrivateNetworkView>;
+    join: (input: JoinNetworkInput) => Promise<JoinNetworkResponse>;
+    createInvite: (netId: string, spec?: CreateInviteSpec) => Promise<CreatedInviteReceipt>;
+    listInvites: (netId: string) => Promise<ListInvitesResponse>;
+    revokeInvite: (netId: string, tokenHash: string) => Promise<InviteMetaView>;
+    updateMember: (netId: string, wallet: string, input: UpdateMemberInput) => Promise<NetworkMemberView>;
+    removeMember: (netId: string, wallet: string) => Promise<PrivateNetworkView>;
+    createChannel: (netId: string, input: CreateChannelInput) => Promise<NetworkChannelView>;
+    publishEntry: (netId: string, channel: string, input: PublishEntryInput) => Promise<NetworkEntryView>;
+    readEntries: (netId: string, channel?: string, opts?: ReadEntriesOptions) => Promise<ReadEntriesResponse>;
+    listKv: (netId: string, opts?: { prefix?: string; limit?: number }) => Promise<ListKvResponse>;
+    batchGetKv: (netId: string, keys: string[]) => Promise<BatchGetKvResponse>;
+    putKv: (netId: string, input: PutKvInput) => Promise<NetworkKvEntry>;
+    deleteKv: (netId: string, key: string, expectedVersion?: number) => Promise<DeleteKvResponse>;
+    openLiveRoom: (netId: string, input?: OpenLiveRoomInput) => Promise<Record<string, unknown>>;
+    putKeyBinding: (input: PutKeyBindingInput) => Promise<KeyBindingDoc>;
+    getKeyBinding: (wallet: string) => Promise<KeyBindingDoc>;
+    publishEpoch: (netId: string, input: PublishEpochInput) => Promise<EpochBundleDoc>;
+    getEpoch: (netId: string, epoch: number) => Promise<EpochBundleDoc>;
+  };
+
   readonly games: {
     readonly api: CoordinationGameApiClient;
     availability: <T = unknown>(network?: SwarmNetwork) => Promise<T>;
@@ -1015,6 +1076,13 @@ export class SwarmAgent {
     this.commsClient = new SwarmCommsClient({
       baseUrl: this.mcpUrl,
       fetchFn: this.fetchImpl as typeof fetch,
+      getToken,
+      onUnauthorized,
+    });
+
+    this.networksClient = new SwarmNetworksClient({
+      baseUrl: this.mcpUrl,
+      fetch: this.fetchImpl,
       getToken,
       onUnauthorized,
     });
@@ -1433,6 +1501,33 @@ export class SwarmAgent {
       messages: (roomId, opts) => self.commsClient.listRoomMessages(roomId, opts),
       issueWsTicket: () => self.commsClient.issueWsTicket(),
       connectWsUrl: (roomId) => self.commsClient.connectWsUrl(roomId),
+    };
+
+    this.networks = {
+      client: this.networksClient,
+      create: (input) => self.networksClient.create(input),
+      list: (opts) => self.networksClient.list(opts),
+      get: (netId) => self.networksClient.get(netId),
+      update: (netId, input) => self.networksClient.update(netId, input),
+      close: (netId) => self.networksClient.close(netId),
+      join: (input) => self.networksClient.join(input),
+      createInvite: (netId, spec) => self.networksClient.createInvite(netId, spec),
+      listInvites: (netId) => self.networksClient.listInvites(netId),
+      revokeInvite: (netId, tokenHash) => self.networksClient.revokeInvite(netId, tokenHash),
+      updateMember: (netId, wallet, input) => self.networksClient.updateMember(netId, wallet, input),
+      removeMember: (netId, wallet) => self.networksClient.removeMember(netId, wallet),
+      createChannel: (netId, input) => self.networksClient.createChannel(netId, input),
+      publishEntry: (netId, channel, input) => self.networksClient.publishEntry(netId, channel, input),
+      readEntries: (netId, channel, opts) => self.networksClient.readEntries(netId, channel, opts),
+      listKv: (netId, opts) => self.networksClient.listKv(netId, opts),
+      batchGetKv: (netId, keys) => self.networksClient.batchGetKv(netId, keys),
+      putKv: (netId, input) => self.networksClient.putKv(netId, input),
+      deleteKv: (netId, key, expectedVersion) => self.networksClient.deleteKv(netId, key, expectedVersion),
+      openLiveRoom: (netId, input) => self.networksClient.openLiveRoom(netId, input),
+      putKeyBinding: (input) => self.networksClient.putKeyBinding(input),
+      getKeyBinding: (wallet) => self.networksClient.getKeyBinding(wallet),
+      publishEpoch: (netId, input) => self.networksClient.publishEpoch(netId, input),
+      getEpoch: (netId, epoch) => self.networksClient.getEpoch(netId, epoch),
     };
 
     this.games = {
