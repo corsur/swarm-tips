@@ -6,8 +6,8 @@
     {
       "id": "shillbot-solana",
       "name": "Shillbot Solana Escrow & Lean 4 Verification",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet"
@@ -23,22 +23,22 @@
       "excluded_paths": [
         "crates/lean-check/src/spec_wall.rs"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-27",
+      "audit_commit": "4078eabbb19edcc06c0bfec709938905c8980dad",
       "required_checks": [
         "shillbot-program.yml",
         "proof-registry-ci.yml",
         "rust-aeneas-extract.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Live Solana Mainnet escrow, VOW v1/v2 OnChainAction, and Lean 4 Policies v1-v8 (`crates/lean-check/src/spec_wall.rs` tracked separately in `lean-check-spec-wall`). Demoted to pre_audit pending blind re-audit after PR #115 `crates/shillbot-chain` hardening changes."
+      "notes": "Live Solana Mainnet escrow, VOW v1/v2 OnChainAction, and Lean 4 Policies v1-v8 (`crates/lean-check/src/spec_wall.rs` tracked separately in `lean-check-spec-wall`). Re-promoted to in_scope after PR #115 `crates/shillbot-chain` hardening at 4078eabb."
     },
     {
       "id": "coordination-game-solana",
       "name": "Coordination Game & Cross-Chain Float (Solana)",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet"
@@ -48,15 +48,15 @@
         "crates/xchain-core",
         "crates/game-chain"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-27",
+      "audit_commit": "4078eabbb19edcc06c0bfec709938905c8980dad",
       "required_checks": [
         "coordination-game.yml",
         "rust-aeneas-extract.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Live Solana Mainnet Coordination Game, unified 8-window cross-chain schedule (WinAll downgrade & late-mirror rebuttal guarantees), XPoolDailyWindow PDA, and XPoolShortfall/XMatchShortfall parity. Demoted to pre_audit pending blind re-audit after PR #115 `crates/game-chain` hardening changes."
+      "notes": "Live Solana Mainnet Coordination Game, unified 8-window cross-chain schedule (WinAll downgrade & late-mirror rebuttal guarantees), XPoolDailyWindow PDA, and XPoolShortfall/XMatchShortfall parity. Re-promoted to in_scope after PR #115 `crates/game-chain` hardening at 4078eabb."
     },
     {
       "id": "coordination-game-evm",
@@ -162,8 +162,8 @@
     {
       "id": "sdk-client",
       "name": "Unified Client SDK & CLI (@swarm-tips/client)",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
@@ -195,15 +195,15 @@
         "sdk/client/src/vow",
         "sdk/client/src/x402"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-27",
+      "audit_commit": "4078eabbb19edcc06c0bfec709938905c8980dad",
       "required_checks": [
         "client-publish.yml",
         "mcp-server.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Published @swarm-tips/client transaction verification, keyfile permissions, and CLI surface. Demoted to pre_audit pending blind re-audit after CLI --json and systems-audit hardening changes."
+      "notes": "Published @swarm-tips/client transaction verification, keyfile permissions, payout-route pinning, x402 per-call caps, and CLI surface. Re-promoted to in_scope after PR #115 + PR #117 CLI/HTTP hardening at 4078eabb."
     },
     {
       "id": "sdk-client-x402",
@@ -296,8 +296,8 @@
     {
       "id": "sdk-client-vow",
       "name": "Client SDK VOW v1/v2 On-Chain Verification Subpath",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet"
@@ -305,14 +305,14 @@
       "paths": [
         "sdk/client/src/vow"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-27",
+      "audit_commit": "4078eabbb19edcc06c0bfec709938905c8980dad",
       "required_checks": [
         "client-publish.yml",
         "xtask-guards.yml"
       ],
-      "notes": "VOW v1/v2 on-chain verification subpath (`sdk/client/src/vow`). Demoted to pre_audit pending blind re-audit after PR #115 VOW verifier hardening changes."
+      "notes": "VOW v1/v2 on-chain verification subpath (`sdk/client/src/vow`). Re-promoted to in_scope after PR #115 VOW v2 account_kind hardening at 4078eabb."
     },
     {
       "id": "mcp-code-mode-gateway",
@@ -386,8 +386,8 @@
     {
       "id": "shillbot-escrow-evm",
       "name": "ShillbotEscrow.sol (Base Sepolia & Verity-Verified Escrow)",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
       "networks": [
         "eip155:84532"
@@ -395,14 +395,14 @@
       "paths": [
         "evm/src/ShillbotEscrow.sol"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-27",
+      "audit_commit": "4078eabbb19edcc06c0bfec709938905c8980dad",
       "required_checks": [
         "evm-ci.yml",
         "solidity-verity-extract.yml"
       ],
-      "notes": "Testnet-only (Base Sepolia; None on Mainnets). Demoted to pre_audit pending blind re-audit after PR #115 `cancelTask` hardening changes."
+      "notes": "Testnet-only (Base Sepolia; None on Mainnets). Re-promoted to in_scope after PR #115 `cancelTask` + Verity extraction hardening at 4078eabb."
     },
     {
       "id": "extension-programs-solana",
@@ -450,8 +450,8 @@
     {
       "id": "vow-verifier-py",
       "name": "Python VOW v1/v2 Reference Verifier",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet"
@@ -459,14 +459,14 @@
       "paths": [
         "sdk/vow-verifier-py"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-27",
+      "audit_commit": "4078eabbb19edcc06c0bfec709938905c8980dad",
       "required_checks": [
         "client-publish.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Standalone Python VOW v1/v2 reference verifier. Demoted to pre_audit pending blind re-audit after PR #115 extension VOW verifier hardening changes."
+      "notes": "Standalone Python VOW v1/v2 reference verifier. Re-promoted to in_scope after PR #115 extension VOW verifier hardening at 4078eabb."
     },
     {
       "id": "aeneas-cert",
