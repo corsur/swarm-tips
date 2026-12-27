@@ -300,6 +300,21 @@ fn is_exempt_probe_or_preflight(method: &Method, path: &str) -> bool {
     matches!(path, "/health" | "/ready" | "/internal/scaling-metric")
 }
 
+/// OIDC-verified `/_internal/mcp/*` callbacks dispatched in-process by `combined-api`
+/// carry both `api_transport::current_caller().is_some()` (impossible over external HTTP)
+/// and `x-combined-callback-verified: 1` (stripped on entry by `combined-api`), and are
+/// rewritten to `/internal/*` paths.
+/// Exempting them from the 60/min public write bucket prevents Google Cloud Workflows
+/// callbacks from colliding on one shared Cloud Run peer IP (`MEDIUM-6`).
+fn is_verified_combined_internal_callback(path: &str, headers: &HeaderMap) -> bool {
+    path.starts_with("/internal/")
+        && api_transport::current_caller().is_some()
+        && headers
+            .get(crate::COMBINED_CALLBACK_VERIFIED_HEADER)
+            .and_then(|v| v.to_str().ok())
+            == Some("1")
+}
+
 fn verified_wallet_rate_key(headers: &HeaderMap, jwt_secret: Option<&str>) -> Option<String> {
     let secret = jwt_secret?;
     let token = crate::jwt::extract_bearer_token(headers).ok()??;
@@ -395,7 +410,9 @@ pub async fn enforce_http_rate_limit(
 ) -> Response {
     let method = req.method();
     let path = req.uri().path();
-    if is_exempt_probe_or_preflight(method, path) {
+    if is_exempt_probe_or_preflight(method, path)
+        || is_verified_combined_internal_callback(path, req.headers())
+    {
         return next.run(req).await;
     }
 
@@ -1473,5 +1490,153 @@ mod tests {
             None,
             "duplicate Authorization headers must fail closed"
         );
+    }
+
+    #[tokio::test]
+    async fn medium6_verified_combined_internal_callbacks_bypass_public_write_rate_limit_while_spoofed_fail(
+    ) {
+        let limiters = HttpRateLimiters {
+            read: Arc::new(RateLimiter::with_max_buckets(
+                2,
+                Duration::from_secs(60),
+                16,
+            )),
+            write: Arc::new(RateLimiter::with_max_buckets(
+                1,
+                Duration::from_secs(60),
+                16,
+            )),
+            comms_write_ip: Arc::new(RateLimiter::with_max_buckets(
+                4,
+                Duration::from_secs(60),
+                16,
+            )),
+            jwt_secret: None,
+            ..HttpRateLimiters::default()
+        };
+
+        let in_process_app = axum::Router::new()
+            .route(
+                "/internal/webhooks/delivery-result",
+                axum::routing::post(|| async { StatusCode::OK }),
+            )
+            .route(
+                "/v1/comms/rooms",
+                axum::routing::post(|| async { StatusCode::OK }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                limiters.clone(),
+                enforce_http_rate_limit,
+            ))
+            .layer(axum::middleware::from_fn(|req: Request, next: Next| {
+                let caller = api_transport::Caller {
+                    peer: "10.0.0.1:443".parse().unwrap(),
+                    user_agent: None,
+                };
+                api_transport::with_caller(caller, next.run(req))
+            }));
+        let listener_in = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_in = listener_in.local_addr().unwrap();
+        let server_in = tokio::spawn(async move {
+            let _ = axum::serve(listener_in, in_process_app).await;
+        });
+
+        let external_app = axum::Router::new()
+            .route(
+                "/internal/webhooks/delivery-result",
+                axum::routing::post(|| async { StatusCode::OK }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                limiters,
+                enforce_http_rate_limit,
+            ));
+        let listener_ext = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr_ext = listener_ext.local_addr().unwrap();
+        let server_ext = tokio::spawn(async move {
+            let _ = axum::serve(listener_ext, external_app).await;
+        });
+
+        let client = reqwest::Client::new();
+
+        // 1. Verified in-process combined-api callbacks bypass the 1/min write bucket.
+        for i in 0..5 {
+            let resp = client
+                .post(format!(
+                    "http://{addr_in}/internal/webhooks/delivery-result"
+                ))
+                .header(crate::COMBINED_CALLBACK_VERIFIED_HEADER, "1")
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "verified callback #{i} must not hit public write rate limiter"
+            );
+        }
+
+        // 2. In-process request WITHOUT `x-combined-callback-verified: 1` stays rate-limited.
+        let unv_1 = client
+            .post(format!(
+                "http://{addr_in}/internal/webhooks/delivery-result"
+            ))
+            .header("x-forwarded-for", "198.51.100.201")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unv_1.status(), StatusCode::OK);
+        let unv_2 = client
+            .post(format!(
+                "http://{addr_in}/internal/webhooks/delivery-result"
+            ))
+            .header("x-forwarded-for", "198.51.100.201")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(unv_2.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        // 2b. Public non-`/internal/` route NEVER bypasses rate limits even with
+        //     `with_caller` + `x-combined-callback-verified: 1` (shares the 10.0.0.1
+        //     write bucket already exhausted by `unv_1`/`unv_2` above -> immediate 429).
+        let pub_blocked = client
+            .post(format!("http://{addr_in}/v1/comms/rooms"))
+            .header(crate::COMBINED_CALLBACK_VERIFIED_HEADER, "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            pub_blocked.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "non-/internal/ routes must remain rate-limited even with verified callback header"
+        );
+
+        // 3. External spoofed `x-combined-callback-verified: 1` WITHOUT `with_caller` stays rate-limited.
+        let spoof_1 = client
+            .post(format!(
+                "http://{addr_ext}/internal/webhooks/delivery-result"
+            ))
+            .header("x-forwarded-for", "198.51.100.200")
+            .header(crate::COMBINED_CALLBACK_VERIFIED_HEADER, "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(spoof_1.status(), StatusCode::OK);
+        let spoof_2 = client
+            .post(format!(
+                "http://{addr_ext}/internal/webhooks/delivery-result"
+            ))
+            .header("x-forwarded-for", "198.51.100.200")
+            .header(crate::COMBINED_CALLBACK_VERIFIED_HEADER, "1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            spoof_2.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "spoofed external x-combined-callback-verified header must NEVER bypass rate limit"
+        );
+
+        server_in.abort();
+        server_ext.abort();
     }
 }
