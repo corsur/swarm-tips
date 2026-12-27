@@ -291,7 +291,10 @@ pub async fn initialize_with_dependencies(
     };
     let combined_isolated = dependencies.offline_secrets
         || std::env::var("COMBINED_ISOLATED")
-            .map(|v| v.trim().eq_ignore_ascii_case("true"))
+            .map(|v| {
+                let trimmed = v.trim();
+                trimmed.eq_ignore_ascii_case("true") || trimmed == "1"
+            })
             .unwrap_or(false);
     let archive_writer = if combined_isolated {
         swarm_comms::ArchiveWriter::disabled()
@@ -1430,19 +1433,27 @@ impl McpServices {
         if let Some(selection) = profile {
             parts.extensions.insert(selection);
         }
-        let bytes = match axum::body::to_bytes(body, MAX_MCP_REQUEST_BYTES).await {
-            Ok(b) => b,
-            Err(_) => {
-                let mut resp = (
-                    axum::http::StatusCode::PAYLOAD_TOO_LARGE,
-                    axum::Json(serde_json::json!({
-                        "error": "payload_too_large",
-                        "message": "MCP request body exceeds 1 MiB limit.",
-                    })),
-                )
-                    .into_response();
-                attach_mcp_cors_headers(req_headers, resp.headers_mut());
-                return resp;
+        // Defense-in-depth (`CA-H1` / `F-01`): stateless `mcp-server` is POST-only
+        // JSON-RPC (`NeverSessionManager` + `with_json_response(true)`). Never await
+        // a request body on non-`POST` methods (`GET`/`HEAD`/`DELETE`/`PUT`/`PATCH`)
+        // so slow-dribbled bodies cannot stall before returning 405 Method Not Allowed.
+        let bytes = if parts.method != axum::http::Method::POST {
+            axum::body::Bytes::new()
+        } else {
+            match axum::body::to_bytes(body, MAX_MCP_REQUEST_BYTES).await {
+                Ok(b) => b,
+                Err(_) => {
+                    let mut resp = (
+                        axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                        axum::Json(serde_json::json!({
+                            "error": "payload_too_large",
+                            "message": "MCP request body exceeds 1 MiB limit.",
+                        })),
+                    )
+                        .into_response();
+                    attach_mcp_cors_headers(req_headers, resp.headers_mut());
+                    return resp;
+                }
             }
         };
         let req = axum::extract::Request::from_parts(parts, axum::body::Body::from(bytes));
