@@ -310,23 +310,10 @@ pub(super) fn extract_bearer_verified(
     let Some(parts) = parts else {
         return Ok(None);
     };
-    let Some(header_val) = parts.headers.get(http::header::AUTHORIZATION) else {
+    let Some(token) = crate::jwt::extract_bearer_token(&parts.headers).map_err(invalid_input)?
+    else {
         return Ok(None);
     };
-    let raw = header_val
-        .to_str()
-        .map_err(|_| invalid_input("invalid Authorization header"))?
-        .trim();
-    let Some((scheme, token)) = raw.split_once(' ') else {
-        return Err(invalid_input("Authorization header must use Bearer <jwt>"));
-    };
-    if !scheme.eq_ignore_ascii_case("bearer") {
-        return Err(invalid_input("Authorization header must use Bearer <jwt>"));
-    }
-    let token = token.trim();
-    if token.is_empty() {
-        return Err(invalid_input("Bearer token must not be empty"));
-    }
     let Some(secret) = jwt_secret else {
         return Err(invalid_input(
             "Bearer JWT verification is not configured on this server",
@@ -1253,5 +1240,43 @@ impl SwarmTipsMcp {
                 .map_err(|_| invalid_input("invalid bound mailbox")),
             None => Ok(crate::inbox::synthetic_session_sender(&session)),
         }
+    }
+}
+
+#[cfg(test)]
+mod f1_2_auth_tests {
+    use super::extract_bearer_verified;
+
+    #[test]
+    fn extract_bearer_verified_accepts_uppercase_bearer_and_rejects_duplicate_headers() {
+        let secret = "f1-2-auth-test-secret";
+        let w = "4Nd1mBQtrMJVYVfKf2PJy9NZUZdTAsp7D4xWLs4gDB4T";
+        let vw = crate::session_binding::VerifiedWallet::new_for_test(w);
+        let jwt = crate::jwt::mint_user_jwt(&vw, secret).expect("mint jwt");
+
+        let (parts_upper, _) = http::Request::builder()
+            .header(http::header::AUTHORIZATION, format!("BEARER {jwt}"))
+            .body(())
+            .unwrap()
+            .into_parts();
+        let (verified, tok) = extract_bearer_verified(Some(secret), Some(&parts_upper))
+            .expect("uppercase BEARER must succeed")
+            .expect("bearer must be present");
+        assert_eq!(verified.as_str(), w);
+        assert_eq!(tok, jwt);
+
+        let (parts_dup, _) = http::Request::builder()
+            .header(http::header::AUTHORIZATION, format!("Bearer {jwt}"))
+            .header(http::header::AUTHORIZATION, format!("Bearer {jwt}"))
+            .body(())
+            .unwrap()
+            .into_parts();
+        let err = extract_bearer_verified(Some(secret), Some(&parts_dup))
+            .expect_err("duplicate Authorization headers must be rejected");
+        assert!(
+            err.message.contains("multiple Authorization headers"),
+            "unexpected error: {}",
+            err.message
+        );
     }
 }

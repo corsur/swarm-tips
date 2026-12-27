@@ -154,8 +154,14 @@ async fn require_verified_caller(
     }
 
     if headers.contains_key(INBOX_SESSION_HEADER) {
-        let inbox_outcome = match headers
-            .get(INBOX_SESSION_HEADER)
+        let mut all_inbox = headers.get_all(INBOX_SESSION_HEADER).iter();
+        let first_inbox = all_inbox.next();
+        if all_inbox.next().is_some() {
+            return Err(NetworkError::ConflictingAuthHeaders(
+                "multiple X-Inbox-Session headers are not allowed".into(),
+            ));
+        }
+        let inbox_outcome = match first_inbox
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -177,8 +183,14 @@ async fn require_verified_caller(
     }
 
     if headers.contains_key("mcp-session-id") {
-        let mcp_outcome = match headers
-            .get("mcp-session-id")
+        let mut all_mcp = headers.get_all("mcp-session-id").iter();
+        let first_mcp = all_mcp.next();
+        if all_mcp.next().is_some() {
+            return Err(NetworkError::ConflictingAuthHeaders(
+                "multiple Mcp-Session-Id headers are not allowed".into(),
+            ));
+        }
+        let mcp_outcome = match first_mcp
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
             .filter(|s| !s.is_empty())

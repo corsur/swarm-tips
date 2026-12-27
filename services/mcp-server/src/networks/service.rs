@@ -1587,8 +1587,8 @@ impl PrivateNetworkService {
             (Some(a), None) | (None, Some(a)) => Some(a),
             (None, None) => None,
         };
+        let actual_score = self.inbox.lookup_eigentrust_score(&me).await;
         if let Some(min_score) = req_score {
-            let actual_score = self.inbox.lookup_eigentrust_score(&me).await;
             if actual_score < min_score {
                 return Err(NetworkError::ForbiddenRole(format!(
                     "network admission requires EigenTrust score >= {min_score:.6}"
@@ -1598,9 +1598,11 @@ impl PrivateNetworkService {
 
         let links = self.store.list_wallet_links(&me, 60).await?;
         let mut doc_reads = 3u64.saturating_add(links.len() as u64);
-        let mut active_joined = 0usize;
+        let mut active_joined_ids: Vec<String> = Vec::new();
+        let mut stale_link_ids: Vec<String> = Vec::new();
         for link in &links {
             if link.expires_at.as_ref().is_some_and(|e| e.0 <= now) {
+                stale_link_ids.push(link.net_id.clone());
                 let _ = self.store.delete_wallet_link(&me, &link.net_id).await;
                 continue;
             }
@@ -1610,9 +1612,10 @@ impl PrivateNetworkService {
                     if !existing_net.closed
                         && existing_net.expires_at.as_ref().is_none_or(|e| e.0 > now) =>
                 {
-                    active_joined = active_joined.saturating_add(1);
+                    active_joined_ids.push(link.net_id.clone());
                 }
                 _ => {
+                    stale_link_ids.push(link.net_id.clone());
                     let _ = self.store.delete_wallet_link(&me, &link.net_id).await;
                 }
             }
@@ -1635,10 +1638,13 @@ impl PrivateNetworkService {
             .redeem_invite_atomic(
                 &token_hash,
                 &me,
+                tier,
+                actual_score,
                 alias,
                 capabilities,
                 quotas.max_joined_networks,
-                active_joined,
+                &active_joined_ids,
+                &stale_link_ids,
                 now,
             )
             .await?;
@@ -2527,9 +2533,13 @@ impl PrivateNetworkService {
         )
         .await?;
 
-        // Reconcile kv_count via 1-read Firestore COUNT() if near/at ceiling (Cost Bomb #3 fix).
-        let reconciled = if net.kv_count >= u64::from(net.max_kv_entries) {
-            Some(self.store.count_live_kv(net_id, now).await?)
+        // Reconcile kv_count via 1-read Firestore COUNT() if near/at ceiling (Cost Bomb #3 fix),
+        // fenced on observed `net.updated_at` inside `put_kv_atomic` (`F2.2`).
+        let reconcile_hint = if net.kv_count >= u64::from(net.max_kv_entries) {
+            Some((
+                net.updated_at.0,
+                self.store.count_live_kv(net_id, now).await?,
+            ))
         } else {
             None
         };
@@ -2562,7 +2572,7 @@ impl PrivateNetworkService {
                 req.expected_version,
                 &me,
                 expires_at,
-                reconciled,
+                reconcile_hint,
                 now,
             )
             .await?;

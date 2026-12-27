@@ -18,13 +18,13 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
-struct WalletMembershipTrackerDoc {
+pub(crate) struct WalletMembershipTrackerDoc {
     #[serde(default)]
-    owned_net_ids: Vec<String>,
+    pub(crate) owned_net_ids: Vec<String>,
     #[serde(default)]
-    joined_net_ids: Vec<String>,
+    pub(crate) joined_net_ids: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    updated_at: Option<FirestoreTimestamp>,
+    pub(crate) updated_at: Option<FirestoreTimestamp>,
 }
 
 #[derive(Default)]
@@ -32,6 +32,7 @@ struct InMemoryStore {
     networks: HashMap<String, PrivateNetworkDoc>,
     members: HashMap<(String, String), NetworkMemberDoc>,
     wallet_links: HashMap<(String, String), WalletNetworkLinkDoc>,
+    wallet_trackers: HashMap<String, WalletMembershipTrackerDoc>,
     channels: HashMap<(String, String), NetworkChannelDoc>,
     entries: HashMap<(String, String, String), NetworkEntryDoc>,
     kv: HashMap<(String, String), NetworkKvDoc>,
@@ -266,28 +267,62 @@ impl NetworkStore {
                     stale_links.push(nid.clone());
                 }
             }
-            for stale_nid in stale_links {
+            for stale_nid in &stale_links {
                 m.wallet_links
-                    .remove(&(owner_member.wallet.clone(), stale_nid));
+                    .remove(&(owner_member.wallet.clone(), stale_nid.clone()));
             }
-            if active_owned >= max_owned_networks {
+            let stale_set: std::collections::HashSet<&str> =
+                stale_link_ids.iter().map(String::as_str).collect();
+            let mut owned_set: std::collections::BTreeSet<String> =
+                pre_scanned_owned_ids.iter().cloned().collect();
+            let mut joined_set: std::collections::BTreeSet<String> =
+                pre_scanned_joined_ids.iter().cloned().collect();
+            if let Some(tracker) = m.wallet_trackers.get(&owner_member.wallet).cloned() {
+                for id in tracker.owned_net_ids {
+                    if !stale_set.contains(id.as_str()) {
+                        owned_set.insert(id);
+                    }
+                }
+                for id in tracker.joined_net_ids {
+                    if !stale_set.contains(id.as_str()) {
+                        joined_set.insert(id);
+                    }
+                }
+            }
+            for stale_nid in &stale_links {
+                owned_set.remove(stale_nid);
+                joined_set.remove(stale_nid);
+            }
+            let effective_owned = active_owned.max(owned_set.len());
+            let effective_joined = active_joined.max(joined_set.len());
+            if effective_owned >= max_owned_networks {
                 return Err(NetworkError::QuotaExceeded {
                     code: "max_owned_networks_reached",
                     message: format!(
-                        "wallet already owns {active_owned} active networks (max {max_owned_networks})"
+                        "wallet already owns {effective_owned} active networks (max {max_owned_networks})"
                     ),
                     retry_after_secs: None,
                 });
             }
-            if active_joined >= max_joined_networks {
+            if effective_joined >= max_joined_networks {
                 return Err(NetworkError::QuotaExceeded {
                     code: "max_joined_networks_reached",
                     message: format!(
-                        "wallet already belongs to {active_joined} active networks (max {max_joined_networks})"
+                        "wallet already belongs to {effective_joined} active networks (max {max_joined_networks})"
                     ),
                     retry_after_secs: None,
                 });
             }
+            owned_set.insert(network.net_id.clone());
+            joined_set.insert(network.net_id.clone());
+            m.wallet_trackers.insert(
+                owner_member.wallet.clone(),
+                WalletMembershipTrackerDoc {
+                    owned_net_ids: owned_set.into_iter().collect(),
+                    joined_net_ids: joined_set.into_iter().collect(),
+                    updated_at: Some(FirestoreTimestamp(now)),
+                },
+            );
             m.networks.insert(network.net_id.clone(), network.clone());
             m.members.insert(
                 (network.net_id.clone(), owner_member.wallet.clone()),
@@ -659,6 +694,11 @@ impl NetworkStore {
             m.networks.insert(net_id.to_string(), net.clone());
             m.wallet_links
                 .remove(&(actor_caip10.to_string(), net_id.to_string()));
+            if let Some(tracker) = m.wallet_trackers.get_mut(actor_caip10) {
+                tracker.owned_net_ids.retain(|id| id != net_id);
+                tracker.joined_net_ids.retain(|id| id != net_id);
+                tracker.updated_at = Some(FirestoreTimestamp(now));
+            }
             return Ok((net, actor.role));
         };
 
@@ -1723,10 +1763,13 @@ impl NetworkStore {
         &self,
         token_hash: &str,
         caller_caip10: &str,
+        caller_tier: crate::inbox::SenderTier,
+        caller_eigentrust_score: f64,
         alias: Option<String>,
         capabilities: Vec<String>,
         max_joined_for_caller: usize,
-        active_joined_count: usize,
+        pre_scanned_joined_ids: &[String],
+        stale_link_ids: &[String],
         now: DateTime<Utc>,
     ) -> Result<(PrivateNetworkDoc, NetworkMemberDoc), NetworkError> {
         validate_firestore_doc_id(token_hash)?;
@@ -1749,13 +1792,49 @@ impl NetworkStore {
             if net.closed || is_expired(net.expires_at.as_ref(), now) {
                 return Err(NetworkError::NotFound);
             }
+            let req_tier = MinAdmissionTier::strictest(net.min_tier, inv.min_tier);
+            if !req_tier.satisfied_by(caller_tier) {
+                return Err(NetworkError::ForbiddenRole(format!(
+                    "network admission requires tier `{req_tier:?}`"
+                )));
+            }
+            let req_score = match (net.min_eigentrust, inv.min_eigentrust) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (Some(a), None) | (None, Some(a)) => Some(a),
+                (None, None) => None,
+            };
+            if let Some(min_score) = req_score {
+                if caller_eigentrust_score < min_score {
+                    return Err(NetworkError::ForbiddenRole(format!(
+                        "network admission requires EigenTrust score >= {min_score:.6}"
+                    )));
+                }
+            }
             if let Some(existing) = m
                 .members
                 .get(&(net.net_id.clone(), caller_caip10.to_string()))
             {
                 return Ok((net, existing.clone()));
             }
-            if active_joined_count >= max_joined_for_caller {
+            let stale_set: std::collections::HashSet<&str> =
+                stale_link_ids.iter().map(String::as_str).collect();
+            let mut owned_set: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            let mut merged_joined: std::collections::BTreeSet<String> =
+                pre_scanned_joined_ids.iter().cloned().collect();
+            if let Some(tracker) = m.wallet_trackers.get(caller_caip10).cloned() {
+                for id in tracker.owned_net_ids {
+                    if !stale_set.contains(id.as_str()) {
+                        owned_set.insert(id);
+                    }
+                }
+                for id in tracker.joined_net_ids {
+                    if !stale_set.contains(id.as_str()) {
+                        merged_joined.insert(id);
+                    }
+                }
+            }
+            if merged_joined.len() >= max_joined_for_caller {
                 return Err(NetworkError::QuotaExceeded {
                     code: "network_join_limit_reached",
                     message: format!(
@@ -1803,6 +1882,15 @@ impl NetworkStore {
             } else {
                 m.invites.insert(token_hash.to_string(), inv);
             }
+            merged_joined.insert(net.net_id.clone());
+            m.wallet_trackers.insert(
+                caller_caip10.to_string(),
+                WalletMembershipTrackerDoc {
+                    owned_net_ids: owned_set.into_iter().collect(),
+                    joined_net_ids: merged_joined.into_iter().collect(),
+                    updated_at: Some(FirestoreTimestamp(now)),
+                },
+            );
             m.networks.insert(net.net_id.clone(), net.clone());
             m.members.insert(
                 (net.net_id.clone(), caller_caip10.to_string()),
@@ -1815,6 +1903,8 @@ impl NetworkStore {
 
         let th = token_hash.to_string();
         let caller = caller_caip10.to_string();
+        let pre_joined = pre_scanned_joined_ids.to_vec();
+        let stale_ids = stale_link_ids.to_vec();
         let outcome: Result<(PrivateNetworkDoc, NetworkMemberDoc), TxReject> = db
             .run_transaction_with_options::<_, _, firestore::errors::FirestoreError>(
                 move |tx_db, tx| {
@@ -1822,6 +1912,8 @@ impl NetworkStore {
                     let caller = caller.clone();
                     let alias = alias.clone();
                     let capabilities = capabilities.clone();
+                    let pre_joined = pre_joined.clone();
+                    let stale_ids = stale_ids.clone();
                     Box::pin(async move {
                         let inv_opt: Option<InviteDoc> = tx_db
                             .fluent()
@@ -1856,6 +1948,24 @@ impl NetworkStore {
                         if net.closed || is_expired(net.expires_at.as_ref(), now) {
                             return Ok(Err(TxReject::NotFound));
                         }
+                        let req_tier = MinAdmissionTier::strictest(net.min_tier, inv.min_tier);
+                        if !req_tier.satisfied_by(caller_tier) {
+                            return Ok(Err(TxReject::ForbiddenRole(format!(
+                                "network admission requires tier `{req_tier:?}`"
+                            ))));
+                        }
+                        let req_score = match (net.min_eigentrust, inv.min_eigentrust) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            (Some(a), None) | (None, Some(a)) => Some(a),
+                            (None, None) => None,
+                        };
+                        if let Some(min_score) = req_score {
+                            if caller_eigentrust_score < min_score {
+                                return Ok(Err(TxReject::ForbiddenRole(format!(
+                                    "network admission requires EigenTrust score >= {min_score:.6}"
+                                ))));
+                            }
+                        }
                         let net_parent = tx_db
                             .parent_path(PRIVATE_NETWORKS_COLLECTION, &net.net_id)
                             .map_err(backoff::Error::Permanent)?;
@@ -1871,7 +1981,36 @@ impl NetworkStore {
                         if let Some(existing_member) = existing {
                             return Ok(Ok((net, existing_member)));
                         }
-                        if active_joined_count >= max_joined_for_caller {
+                        let wallet_parent = tx_db
+                            .parent_path(WALLET_PNET_MEMBERSHIPS_COLLECTION, &caller)
+                            .map_err(backoff::Error::Permanent)?;
+                        let tracker_opt: Option<WalletMembershipTrackerDoc> = tx_db
+                            .fluent()
+                            .select()
+                            .by_id_in(WALLET_PNET_MEMBERSHIPS_COLLECTION)
+                            .obj()
+                            .one(&caller)
+                            .await
+                            .map_err(backoff::Error::Permanent)?;
+                        let stale_set: std::collections::HashSet<&str> =
+                            stale_ids.iter().map(String::as_str).collect();
+                        let mut owned_set: std::collections::BTreeSet<String> =
+                            std::collections::BTreeSet::new();
+                        let mut merged_joined: std::collections::BTreeSet<String> =
+                            pre_joined.into_iter().collect();
+                        if let Some(tracker) = tracker_opt {
+                            for id in tracker.owned_net_ids {
+                                if !stale_set.contains(id.as_str()) {
+                                    owned_set.insert(id);
+                                }
+                            }
+                            for id in tracker.joined_net_ids {
+                                if !stale_set.contains(id.as_str()) {
+                                    merged_joined.insert(id);
+                                }
+                            }
+                        }
+                        if merged_joined.len() >= max_joined_for_caller {
                             return Ok(Err(TxReject::QuotaExceeded {
                                 code: "network_join_limit_reached",
                                 message: format!(
@@ -1915,17 +2054,12 @@ impl NetworkStore {
                             joined_at: FirestoreTimestamp(now),
                             expires_at: net.expires_at.clone(),
                         };
-                        let wallet_parent = tx_db
-                            .parent_path(WALLET_PNET_MEMBERSHIPS_COLLECTION, &caller)
-                            .map_err(backoff::Error::Permanent)?;
-                        let tracker_opt: Option<WalletMembershipTrackerDoc> = tx_db
-                            .fluent()
-                            .select()
-                            .by_id_in(WALLET_PNET_MEMBERSHIPS_COLLECTION)
-                            .obj()
-                            .one(&caller)
-                            .await
-                            .map_err(backoff::Error::Permanent)?;
+                        merged_joined.insert(net.net_id.clone());
+                        let next_tracker = WalletMembershipTrackerDoc {
+                            owned_net_ids: owned_set.into_iter().collect(),
+                            joined_net_ids: merged_joined.into_iter().collect(),
+                            updated_at: Some(FirestoreTimestamp(now)),
+                        };
                         if inv.uses >= inv.max_uses {
                             net.active_invite_count = net.active_invite_count.saturating_sub(1);
                             tx_db
@@ -1945,20 +2079,14 @@ impl NetworkStore {
                                 .add_to_transaction(tx)
                                 .map_err(backoff::Error::Permanent)?;
                         }
-                        if let Some(mut tracker) = tracker_opt {
-                            if !tracker.joined_net_ids.contains(&net.net_id) {
-                                tracker.joined_net_ids.push(net.net_id.clone());
-                            }
-                            tracker.updated_at = Some(FirestoreTimestamp(now));
-                            tx_db
-                                .fluent()
-                                .update()
-                                .in_col(WALLET_PNET_MEMBERSHIPS_COLLECTION)
-                                .document_id(&caller)
-                                .object(&tracker)
-                                .add_to_transaction(tx)
-                                .map_err(backoff::Error::Permanent)?;
-                        }
+                        tx_db
+                            .fluent()
+                            .update()
+                            .in_col(WALLET_PNET_MEMBERSHIPS_COLLECTION)
+                            .document_id(&caller)
+                            .object(&next_tracker)
+                            .add_to_transaction(tx)
+                            .map_err(backoff::Error::Permanent)?;
                         tx_db
                             .fluent()
                             .update()
@@ -2046,6 +2174,11 @@ impl NetworkStore {
                 .remove(&(net_id.to_string(), target_caip10.to_string()));
             m.wallet_links
                 .remove(&(target_caip10.to_string(), net_id.to_string()));
+            if let Some(tracker) = m.wallet_trackers.get_mut(target_caip10) {
+                tracker.joined_net_ids.retain(|id| id != net_id);
+                tracker.owned_net_ids.retain(|id| id != net_id);
+                tracker.updated_at = Some(FirestoreTimestamp(now));
+            }
             net.member_count = net.member_count.saturating_sub(1);
             net.membership_rev = net.membership_rev.saturating_add(1);
             if target.notify_webhook {
@@ -2823,7 +2956,7 @@ impl NetworkStore {
         expected_version: Option<u64>,
         updated_by: &str,
         expires_at: DateTime<Utc>,
-        reconciled_live_kv: Option<u64>,
+        reconcile_hint: Option<(DateTime<Utc>, u64)>,
         now: DateTime<Utc>,
     ) -> Result<NetworkKvDoc, NetworkError> {
         let doc_id = kv_doc_id(key);
@@ -2863,9 +2996,6 @@ impl NetworkStore {
                     ));
                 }
             }
-            if let Some(reconciled) = reconciled_live_kv {
-                net.kv_count = reconciled;
-            }
             let existing =
                 m.kv.get(&(net_id.to_string(), doc_id.clone()))
                     .filter(|d| d.expires_at.0 > now)
@@ -2887,12 +3017,19 @@ impl NetworkStore {
                 }
             }
             let is_new = existing.is_none();
-            if is_new && net.kv_count >= u64::from(net.max_kv_entries) {
-                return Err(NetworkError::QuotaExceeded {
-                    code: "kv_limit_reached",
-                    message: format!("network reached max_kv_entries ({})", net.max_kv_entries),
-                    retry_after_secs: None,
-                });
+            if is_new {
+                if let Some((observed_updated_at, reconciled)) = reconcile_hint {
+                    if net.updated_at.0 == observed_updated_at {
+                        net.kv_count = reconciled;
+                    }
+                }
+                if net.kv_count >= u64::from(net.max_kv_entries) {
+                    return Err(NetworkError::QuotaExceeded {
+                        code: "kv_limit_reached",
+                        message: format!("network reached max_kv_entries ({})", net.max_kv_entries),
+                        retry_after_secs: None,
+                    });
+                }
             }
             let doc = NetworkKvDoc {
                 key: key.to_string(),
@@ -3021,8 +3158,10 @@ impl NetworkStore {
                         }
                         let is_new = existing.is_none();
                         if is_new {
-                            if let Some(reconciled) = reconciled_live_kv {
-                                net.kv_count = reconciled;
+                            if let Some((observed_updated_at, reconciled)) = reconcile_hint {
+                                if net.updated_at.0 == observed_updated_at {
+                                    net.kv_count = reconciled;
+                                }
                             }
                             if net.kv_count >= u64::from(net.max_kv_entries) {
                                 return Ok(Err(TxReject::QuotaExceeded {
@@ -3797,5 +3936,18 @@ impl NetworkStore {
         )
         .await?
         .ok_or_else(|| NetworkError::Internal(anyhow::anyhow!("unbounded bump_quota rejected")))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn wallet_tracker_for_test(
+        &self,
+        caip10: &str,
+    ) -> Option<WalletMembershipTrackerDoc> {
+        self.mem
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .wallet_trackers
+            .get(caip10)
+            .cloned()
     }
 }

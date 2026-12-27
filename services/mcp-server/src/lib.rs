@@ -1623,10 +1623,7 @@ pub(crate) fn bearer_authorized(
     headers: &axum::http::HeaderMap,
     expected_key: Option<&str>,
 ) -> bool {
-    let provided = headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|h| h.strip_prefix("Bearer "));
+    let provided = crate::jwt::extract_bearer_token(headers).ok().flatten();
     matches!(
         (expected_key, provided),
         (Some(exp), Some(got)) if !exp.is_empty() && constant_time_eq_bytes(got.as_bytes(), exp.as_bytes())
@@ -2076,17 +2073,32 @@ pub(crate) async fn ensure_mcp_session_id(
         .headers()
         .contains_key(axum::http::header::AUTHORIZATION)
     {
-        let Some(token) = extract_bearer_token(req.headers()).map(str::to_owned) else {
-            return with_cors(
-                (
-                    axum::http::StatusCode::UNAUTHORIZED,
-                    axum::Json(serde_json::json!({
-                        "error": "invalid_bearer_token",
-                        "message": "Authorization header must use Bearer <jwt>.",
-                    })),
-                )
-                    .into_response(),
-            );
+        let token = match crate::jwt::extract_bearer_token(req.headers()) {
+            Ok(Some(t)) => t.to_owned(),
+            Ok(None) => {
+                return with_cors(
+                    (
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        axum::Json(serde_json::json!({
+                            "error": "invalid_bearer_token",
+                            "message": "Authorization header must use Bearer <jwt>.",
+                        })),
+                    )
+                        .into_response(),
+                );
+            }
+            Err(msg) => {
+                return with_cors(
+                    (
+                        axum::http::StatusCode::UNAUTHORIZED,
+                        axum::Json(serde_json::json!({
+                            "error": "invalid_bearer_token",
+                            "message": msg,
+                        })),
+                    )
+                        .into_response(),
+                );
+            }
         };
         let Some(secret) = state.jwt_secret.as_deref() else {
             return with_cors(
@@ -2794,20 +2806,6 @@ async fn build_verify_tx_ready_handler(state: BuildVerifyState) -> axum::respons
         .into_response()
 }
 
-fn extract_bearer_token(headers: &axum::http::HeaderMap) -> Option<&str> {
-    let raw = headers
-        .get(axum::http::header::AUTHORIZATION)?
-        .to_str()
-        .ok()?
-        .trim();
-    let (scheme, token) = raw.split_once(' ')?;
-    if !scheme.eq_ignore_ascii_case("bearer") {
-        return None;
-    }
-    let token = token.trim();
-    (!token.is_empty()).then_some(token)
-}
-
 /// HTTP handler for `/internal/build-verify-tx`.
 ///
 /// Requires `Authorization: Bearer <user_jwt>` (`aud: "mcp"`, `typ: "user"`),
@@ -2825,13 +2823,19 @@ async fn build_verify_tx_handler(
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
 
-    let Some(token) = extract_bearer_token(&headers) else {
-        return build_verify_error(
-            StatusCode::UNAUTHORIZED,
-            "unauthorized",
-            "missing or invalid Authorization: Bearer header",
-            false,
-        );
+    let token = match crate::jwt::extract_bearer_token(&headers) {
+        Ok(Some(t)) => t,
+        Ok(None) => {
+            return build_verify_error(
+                StatusCode::UNAUTHORIZED,
+                "unauthorized",
+                "missing or invalid Authorization: Bearer header",
+                false,
+            );
+        }
+        Err(msg) => {
+            return build_verify_error(StatusCode::UNAUTHORIZED, "unauthorized", msg, false);
+        }
     };
     let Some(jwt_secret) = state.jwt_secret.as_deref() else {
         return build_verify_error(

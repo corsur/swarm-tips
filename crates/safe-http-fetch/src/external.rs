@@ -1186,74 +1186,214 @@ pub mod reqwest_ext {
         Ok(())
     }
 
-    /// Extract the first SSE event carrying non-empty `data:` lines from `buf`, returning
-    /// `Ok(Some((payload, trailing_has_second_data_event)))` once a blank-line event boundary
-    /// is observed (or `eof == true`).
-    fn extract_single_sse_data_frame(
-        buf: &[u8],
-        eof: bool,
-    ) -> Result<Option<Vec<u8>>, McpFetchError> {
-        let text = std::str::from_utf8(buf).map_err(|_| {
+    /// Locate the next SSE blank-line delimiter (`\n\n`, `\r\n\r\n`, `\r\r`, or mixed EOL pair)
+    /// in `buf` starting at `start >= parsed_offset`, returning `Some((block_end, delim_end))` in
+    /// strictly linear time with zero heap allocations.
+    fn find_next_sse_delimiter(buf: &[u8], start: usize) -> Option<(usize, usize)> {
+        let len = buf.len();
+        let mut i = start;
+        while i < len {
+            match buf[i] {
+                b'\n' => {
+                    let j = i + 1;
+                    if j < len {
+                        if buf[j] == b'\n' {
+                            return Some((i, j + 1));
+                        }
+                        if buf[j] == b'\r' {
+                            if buf.get(j + 1) == Some(&b'\n') {
+                                return Some((i, j + 2));
+                            }
+                            return Some((i, j + 1));
+                        }
+                    }
+                    i += 1;
+                }
+                b'\r' => {
+                    if i + 1 >= len {
+                        // Trailing CR may be the first byte of a CRLF line ending split across chunks.
+                        return None;
+                    }
+                    let j = if buf[i + 1] == b'\n' { i + 2 } else { i + 1 };
+                    if j < len {
+                        if buf[j] == b'\n' {
+                            return Some((i, j + 1));
+                        }
+                        if buf[j] == b'\r' {
+                            if buf.get(j + 1) == Some(&b'\n') {
+                                return Some((i, j + 2));
+                            }
+                            return Some((i, j + 1));
+                        }
+                    }
+                    i = j;
+                }
+                _ => i += 1,
+            }
+        }
+        None
+    }
+
+    /// Parse one complete SSE event block (`raw_block`, UTF-8 validated once on event completion)
+    /// and return its joined non-empty `data:` payload, or `Ok(None)` for comment/empty events.
+    fn parse_sse_event_block(raw_block: &[u8]) -> Result<Option<String>, McpFetchError> {
+        let text = std::str::from_utf8(raw_block).map_err(|_| {
             McpFetchError::Fetch(ExternalFetchError::SafeFetch(SafeFetchError::HttpClient(
                 "non-UTF-8 text/event-stream payload".to_string(),
             )))
         })?;
-        // Normalize CRLF to LF for deterministic SSE event boundary splitting.
-        let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-        let mut cursor = 0usize;
-        let mut first_payload: Option<String> = None;
-
-        while cursor < normalized.len() {
-            let remaining = &normalized[cursor..];
-            let (block, next_cursor, terminated) = match remaining.find("\n\n") {
-                Some(idx) => (&remaining[..idx], cursor + idx + 2, true),
-                None if eof => (remaining, normalized.len(), true),
-                None => break,
+        let mut data_lines: Vec<&str> = Vec::new();
+        let mut rest = text;
+        while !rest.is_empty() {
+            let (line, next) = match rest.find(['\n', '\r']) {
+                Some(idx) => {
+                    let bytes = rest.as_bytes();
+                    let advance = if bytes[idx] == b'\r' && bytes.get(idx + 1) == Some(&b'\n') {
+                        2
+                    } else {
+                        1
+                    };
+                    (&rest[..idx], &rest[idx + advance..])
+                }
+                None => (rest, ""),
             };
-            cursor = next_cursor;
-            if !terminated {
-                break;
-            }
-            let mut data_lines: Vec<&str> = Vec::new();
-            for line in block.split('\n') {
-                if line.is_empty() || line.starts_with(':') {
-                    continue;
-                }
-                if let Some(rest) = line.strip_prefix("data:") {
-                    // SSE spec: strip at most one leading ASCII space after `data:`.
-                    let value = rest.strip_prefix(' ').unwrap_or(rest);
-                    data_lines.push(value);
-                }
-            }
-            if data_lines.is_empty() {
+            rest = next;
+            if line.is_empty() || line.starts_with(':') {
                 continue;
             }
-            let joined = data_lines.join("\n");
-            if joined.trim().is_empty() {
-                continue;
-            }
-            if first_payload.is_some() {
-                return Err(McpFetchError::MultiEventSse);
-            }
-            first_payload = Some(joined);
-        }
-
-        // Also check any unterminated trailing fragment for a second `data:` line already sent.
-        if first_payload.is_some() && cursor < normalized.len() {
-            let tail = &normalized[cursor..];
-            let has_more_data = tail.split('\n').any(|line| {
-                line.strip_prefix("data:")
-                    .is_some_and(|rest| !rest.trim().is_empty())
-            });
-            if has_more_data {
-                return Err(McpFetchError::MultiEventSse);
+            if let Some(val_rest) = line.strip_prefix("data:") {
+                // SSE spec: strip at most one leading ASCII space after `data:`.
+                let value = val_rest.strip_prefix(' ').unwrap_or(val_rest);
+                data_lines.push(value);
             }
         }
+        if data_lines.is_empty() {
+            return Ok(None);
+        }
+        let joined = data_lines.join("\n");
+        if joined.trim().is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(joined))
+    }
 
-        match first_payload {
-            Some(payload) => Ok(Some(payload.into_bytes())),
-            None if eof => Err(McpFetchError::EmptySse),
-            None => Ok(None),
+    /// Check raw trailing bytes after a completed first event for any non-empty `data:` line
+    /// (without requiring the trailing fragment to end on a UTF-8 codepoint boundary).
+    fn tail_has_non_empty_data_line(tail: &[u8]) -> bool {
+        let mut idx = 0usize;
+        while idx < tail.len() {
+            let line_start = idx;
+            while idx < tail.len() && tail[idx] != b'\n' && tail[idx] != b'\r' {
+                idx += 1;
+            }
+            let line = &tail[line_start..idx];
+            if idx < tail.len() {
+                if tail[idx] == b'\r' && tail.get(idx + 1) == Some(&b'\n') {
+                    idx += 2;
+                } else {
+                    idx += 1;
+                }
+            }
+            if let Some(rest) = line.strip_prefix(b"data:") {
+                if rest.iter().any(|b| !b.is_ascii_whitespace()) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Incremental, `O(N)` bounded single-event SSE parser that scans raw bytes with a
+    /// sliding `scan_offset` cursor and only decodes UTF-8 once a blank-line event boundary
+    /// or EOF is observed (eliminating `O(N^2)` per-chunk re-scans and mid-codepoint splits).
+    struct IncrementalSingleSseParser {
+        raw_buf: Vec<u8>,
+        max_bytes: usize,
+        parsed_offset: usize,
+        scan_offset: usize,
+    }
+
+    impl IncrementalSingleSseParser {
+        fn new(max_bytes: usize) -> Self {
+            Self {
+                raw_buf: Vec::with_capacity(4096.min(max_bytes)),
+                max_bytes,
+                parsed_offset: 0,
+                scan_offset: 0,
+            }
+        }
+
+        fn push_chunk(&mut self, chunk: &[u8]) -> Result<Option<Vec<u8>>, McpFetchError> {
+            let next_len = self.raw_buf.len().checked_add(chunk.len()).ok_or(
+                ExternalFetchError::SafeFetch(SafeFetchError::ResponseTooLarge {
+                    max: self.max_bytes,
+                }),
+            )?;
+            if next_len > self.max_bytes {
+                return Err(McpFetchError::Fetch(ExternalFetchError::SafeFetch(
+                    SafeFetchError::ResponseTooLarge {
+                        max: self.max_bytes,
+                    },
+                )));
+            }
+            self.raw_buf.extend_from_slice(chunk);
+
+            let mut first_payload: Option<String> = None;
+            loop {
+                let search_from = self.scan_offset.saturating_sub(3).max(self.parsed_offset);
+                let Some((block_end, delim_end)) =
+                    find_next_sse_delimiter(&self.raw_buf, search_from)
+                else {
+                    self.scan_offset = self.raw_buf.len();
+                    break;
+                };
+                let block = &self.raw_buf[self.parsed_offset..block_end];
+                self.parsed_offset = delim_end;
+                self.scan_offset = delim_end;
+                if let Some(payload) = parse_sse_event_block(block)? {
+                    if first_payload.is_some() {
+                        return Err(McpFetchError::MultiEventSse);
+                    }
+                    first_payload = Some(payload);
+                }
+            }
+
+            if let Some(payload) = first_payload {
+                if self.parsed_offset < self.raw_buf.len()
+                    && tail_has_non_empty_data_line(&self.raw_buf[self.parsed_offset..])
+                {
+                    return Err(McpFetchError::MultiEventSse);
+                }
+                return Ok(Some(payload.into_bytes()));
+            }
+            Ok(None)
+        }
+
+        fn finish(&mut self) -> Result<Vec<u8>, McpFetchError> {
+            let mut first_payload: Option<String> = None;
+            while let Some((block_end, delim_end)) =
+                find_next_sse_delimiter(&self.raw_buf, self.parsed_offset)
+            {
+                let block = &self.raw_buf[self.parsed_offset..block_end];
+                self.parsed_offset = delim_end;
+                if let Some(payload) = parse_sse_event_block(block)? {
+                    if first_payload.is_some() {
+                        return Err(McpFetchError::MultiEventSse);
+                    }
+                    first_payload = Some(payload);
+                }
+            }
+            if self.parsed_offset < self.raw_buf.len() {
+                if let Some(payload) = parse_sse_event_block(&self.raw_buf[self.parsed_offset..])? {
+                    if first_payload.is_some() {
+                        return Err(McpFetchError::MultiEventSse);
+                    }
+                    first_payload = Some(payload);
+                }
+            }
+            first_payload
+                .map(String::into_bytes)
+                .ok_or(McpFetchError::EmptySse)
         }
     }
 
@@ -1297,26 +1437,13 @@ pub mod reqwest_ext {
             return Err(McpFetchError::UnsupportedContentType(media_type));
         }
 
-        let mut raw_buf: Vec<u8> = Vec::with_capacity(4096.min(max_bytes));
+        let mut parser = IncrementalSingleSseParser::new(max_bytes);
         while let Some(chunk) = resp
             .chunk()
             .await
             .map_err(|e| ExternalFetchError::SafeFetch(SafeFetchError::HttpClient(e.to_string())))?
         {
-            let next_len =
-                raw_buf
-                    .len()
-                    .checked_add(chunk.len())
-                    .ok_or(ExternalFetchError::SafeFetch(
-                        SafeFetchError::ResponseTooLarge { max: max_bytes },
-                    ))?;
-            if next_len > max_bytes {
-                return Err(McpFetchError::Fetch(ExternalFetchError::SafeFetch(
-                    SafeFetchError::ResponseTooLarge { max: max_bytes },
-                )));
-            }
-            raw_buf.extend_from_slice(&chunk);
-            if let Some(frame_bytes) = extract_single_sse_data_frame(&raw_buf, false)? {
+            if let Some(frame_bytes) = parser.push_chunk(&chunk)? {
                 // Drop `resp` immediately after frame 1 so open SSE keep-alives can never pin slots.
                 drop(resp);
                 return Ok(SafeMcpResponse {
@@ -1328,9 +1455,7 @@ pub mod reqwest_ext {
             }
         }
 
-        let Some(frame_bytes) = extract_single_sse_data_frame(&raw_buf, true)? else {
-            return Err(McpFetchError::EmptySse);
-        };
+        let frame_bytes = parser.finish()?;
         Ok(SafeMcpResponse {
             status,
             headers,
@@ -1428,5 +1553,81 @@ pub mod reqwest_ext {
                 "total fetch timeout exceeded".to_string(),
             )))
         })?
+    }
+
+    #[cfg(test)]
+    mod sse_incremental_tests {
+        use super::*;
+
+        fn feed_one_byte_chunks(
+            payload: &[u8],
+            max_bytes: usize,
+        ) -> Result<Vec<u8>, McpFetchError> {
+            let mut parser = IncrementalSingleSseParser::new(max_bytes);
+            for b in payload.chunks(1) {
+                if let Some(frame) = parser.push_chunk(b)? {
+                    return Ok(frame);
+                }
+            }
+            parser.finish()
+        }
+
+        #[test]
+        fn f6_1_multibyte_utf8_emoji_and_cjk_split_across_1_byte_sse_chunks_succeeds() {
+            let expected =
+                r#"{"jsonrpc":"2.0","id":1,"result":{"text":"Hello 🚀 日本語テスト 🦀"}}"#;
+            for delim in ["\n\n", "\r\n\r\n", "\r\r"] {
+                let raw = format!(": keepalive{delim}data: {expected}{delim}");
+                let got = feed_one_byte_chunks(raw.as_bytes(), 64 * 1024)
+                    .expect("multi-byte UTF-8 split across 1-byte chunks must succeed");
+                assert_eq!(
+                    std::str::from_utf8(&got).unwrap(),
+                    expected,
+                    "delimiter {delim:?} must decode cleanly"
+                );
+            }
+
+            // EOF without trailing delimiter also succeeds with split multi-byte UTF-8.
+            let raw_eof = format!("data: {expected}");
+            let got_eof = feed_one_byte_chunks(raw_eof.as_bytes(), 64 * 1024)
+                .expect("EOF-terminated multi-byte UTF-8 must succeed");
+            assert_eq!(std::str::from_utf8(&got_eof).unwrap(), expected);
+
+            // Multi-event SSE in a single chunk is still rejected fail-closed.
+            let mut parser = IncrementalSingleSseParser::new(64 * 1024);
+            let err = parser
+                .push_chunk(b"data: {\"a\":1}\n\ndata: {\"b\":2}\n\n")
+                .expect_err("multi-event SSE must fail closed");
+            assert!(matches!(err, McpFetchError::MultiEventSse));
+
+            // Multi-event SSE where trailing event has split UTF-8 byte is still rejected.
+            let mut parser2 = IncrementalSingleSseParser::new(64 * 1024);
+            let mut mixed = b"data: {\"a\":1}\n\ndata: ".to_vec();
+            mixed.push(0xF0); // incomplete 4-byte emoji prefix
+            let err2 = parser2.push_chunk(&mixed).expect_err(
+                "trailing second data: line must be rejected even with incomplete UTF-8",
+            );
+            assert!(matches!(err2, McpFetchError::MultiEventSse));
+        }
+
+        #[test]
+        fn f6_1_256kib_1_byte_chunk_stream_completes_fast_in_linear_time() {
+            let pad_len = 256 * 1024 - 64;
+            let pad = "a".repeat(pad_len);
+            let expected = format!(r#"{{"jsonrpc":"2.0","id":1,"result":{{"pad":"{pad}"}}}}"#);
+            let raw = format!("data: {expected}\n\n");
+            assert!(raw.len() > 256 * 1024 - 64);
+
+            let started = std::time::Instant::now();
+            let got = feed_one_byte_chunks(raw.as_bytes(), 512 * 1024)
+                .expect("256 KiB 1-byte chunk stream must succeed");
+            let elapsed = started.elapsed();
+
+            assert_eq!(got, expected.as_bytes());
+            assert!(
+                elapsed < std::time::Duration::from_secs(2),
+                "256 KiB 1-byte SSE stream took {elapsed:?} (expected linear time << 2s)"
+            );
+        }
     }
 }

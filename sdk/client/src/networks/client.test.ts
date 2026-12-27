@@ -3,6 +3,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  statSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -14,7 +15,7 @@ import { secp256k1 } from "@noble/curves/secp256k1.js";
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import bs58 from "bs58";
 import { SwarmAgent } from "../agent.js";
-import { runNetCommand } from "../cli/networks.js";
+import { loadLocalX25519Keys, runNetCommand } from "../cli/networks.js";
 import type { SwarmSigner } from "../signer/types.js";
 import {
   SwarmNetworksClient,
@@ -797,7 +798,7 @@ describe("SwarmNetworksClient", () => {
           writeOutput: () => {},
           stderr: { write: () => true },
         }),
-      ).rejects.toThrow(/regular file/i);
+      ).rejects.toThrow(/regular file|symbolic link/i);
 
       const symlinkKeys = join(tmpDir, "link-keys.json");
       symlinkSync(keysFile, symlinkKeys);
@@ -814,7 +815,7 @@ describe("SwarmNetworksClient", () => {
           writeOutput: () => {},
           stderr: { write: () => true },
         }),
-      ).rejects.toThrow(/regular file/i);
+      ).rejects.toThrow(/regular file|symbolic link/i);
 
       // 4. `rotate-epoch --members <csv> --epoch 2`: pins exact recipients, skips server member list, zero stderr warning!
       stderrBuf = "";
@@ -1234,6 +1235,7 @@ describe("SwarmNetworksClient", () => {
       expect(readOut?.entries[0]?.decrypted).toBe("classified alpha finding");
       expect(readOut?.entries[0]?.decrypt_error).toBeUndefined();
       expect(readOut?.entries[1]?.decrypted_body).toBeUndefined();
+      expect("body" in (readOut?.entries[1] ?? {})).toBe(false);
       expect(String(readOut?.entries[1]?.decrypt_error)).toMatch(/ciphertext_v1 is missing/i);
 
       // `--raw` skips decryption cleanly (even without keys file)
@@ -1320,6 +1322,636 @@ describe("SwarmNetworksClient", () => {
       ).toBe(0);
       expect(kvRawOut?.entries[0]?.decrypted_value).toBeUndefined();
       expect(kvRawOut?.entries[0]?.ciphertext_v1).toBeDefined();
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("NET-01..NET-03, NET-05..NET-07: hardens CLI E2EE pinning, min-epoch, rotation_required, keyfile atomic I/O, minKeyVersions & KV version validation", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "swarm-net-audit-hardening-"));
+    try {
+      const admin = makeEvmTestSigner(121);
+      const rogueAdmin = makeEvmTestSigner(122);
+      const netId = "pnet_audit_hardening_01";
+      const keysFile = join(tmpDir, "keys.json");
+
+      const keyBindings = new Map<string, KeyBindingDoc>();
+      const epochs = new Map<number, EpochBundleDoc>();
+      let keyEpoch = 0;
+      let minWriteEpoch = 1;
+      let rotationRequired = false;
+      let privacyMode: "e2ee_v1" | "server_acl" = "e2ee_v1";
+      let serverMembers = [
+        { wallet: admin.caip10, role: "owner" as const, capabilities: [], joined_at: new Date().toISOString() },
+        { wallet: rogueAdmin.caip10, role: "admin" as const, capabilities: [], joined_at: new Date().toISOString() },
+      ];
+      let getEpochCalls = 0;
+      let failKeyBindingPublish = false;
+      let mockEntries: NetworkEntryView[] = [];
+      let mockKvEntries: NetworkKvEntry[] = [];
+
+      const mockFetch: typeof fetch = async (input, init) => {
+        const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url);
+        const method = (init?.method ?? "GET").toUpperCase();
+        const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+
+        if (url.pathname === "/v1/networks/keys" && method === "PUT") {
+          if (failKeyBindingPublish) {
+            return new Response(JSON.stringify({ error: "server_down" }), {
+              status: 503,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          const doc: KeyBindingDoc = {
+            wallet: admin.caip10,
+            enc_pk_hex: body.enc_pk_hex,
+            key_version: body.key_version,
+            issued_at: body.issued_at,
+            expires_at_iso: body.expires_at_iso,
+            wallet_sig: body.wallet_sig,
+          };
+          keyBindings.set(admin.caip10, doc);
+          return new Response(JSON.stringify(doc), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        const keyGetMatch = url.pathname.match(/^\/v1\/networks\/keys\/(.+)$/);
+        if (keyGetMatch && method === "GET") {
+          const w = decodeURIComponent(keyGetMatch[1]!);
+          const doc = keyBindings.get(w);
+          if (!doc) return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+          return new Response(JSON.stringify(doc), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.pathname === `/v1/networks/${netId}` && method === "GET") {
+          return new Response(
+            JSON.stringify({
+              network: {
+                net_id: netId,
+                name: "Hardened E2EE Net",
+                owner_wallet: admin.caip10,
+                privacy_mode: privacyMode,
+                min_tier: "session_verified",
+                key_epoch: keyEpoch,
+                min_write_epoch: minWriteEpoch,
+                rotation_required: rotationRequired,
+                max_members: 16,
+                max_channels: 10,
+                max_kv_entries: 100,
+                member_count: serverMembers.length,
+                channel_count: 1,
+                kv_count: mockKvEntries.length,
+                closed: false,
+                created_at: new Date().toISOString(),
+                updated_at: new Date().toISOString(),
+                my_role: "owner",
+              },
+              channels: [{ slug: "general", description: "general", min_write_role: "member", entry_count: mockEntries.length }],
+              members: serverMembers,
+              untrusted_data: true,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.pathname === `/v1/networks/${netId}/epochs` && method === "POST") {
+          const bundle: EpochBundleDoc = {
+            net_id: netId,
+            epoch: body.epoch,
+            admin_wallet: admin.caip10,
+            wrapped_keys: body.wrapped_keys,
+            manifest_sig: body.manifest_sig,
+            created_at: new Date().toISOString(),
+          };
+          epochs.set(bundle.epoch, bundle);
+          keyEpoch = bundle.epoch;
+          rotationRequired = false;
+          return new Response(JSON.stringify(bundle), {
+            status: 201,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        const epochGetMatch = url.pathname.match(new RegExp(`^/v1/networks/${netId}/epochs/(\\d+)$`));
+        if (epochGetMatch && method === "GET") {
+          getEpochCalls += 1;
+          const ep = Number(epochGetMatch[1]!);
+          const bundle = epochs.get(ep);
+          if (!bundle) return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+          return new Response(JSON.stringify(bundle), {
+            status: 200,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        if (url.pathname === `/v1/networks/${netId}/channels/general/entries` && method === "GET") {
+          return new Response(
+            JSON.stringify({
+              net_id: netId,
+              channel: "general",
+              entries: mockEntries,
+              count: mockEntries.length,
+              fast_path: false,
+              untrusted_data: true,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.pathname === `/v1/networks/${netId}/kv/batch-get` && method === "POST") {
+          return new Response(
+            JSON.stringify({
+              net_id: netId,
+              entries: mockKvEntries,
+              count: mockKvEntries.length,
+              untrusted_data: true,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+      };
+
+      const adminSignMsg = (msg: string): Promise<string> =>
+        admin.signer.chain === "evm"
+          ? admin.signer.signMessage(msg)
+          : Promise.reject(new Error("expected evm signer"));
+      const agent = new SwarmAgent({
+        signer: admin.signer,
+        token: "jwt-audit-hardening",
+        mcpUrl: "https://mcp.swarm.tips",
+        fetch: mockFetch,
+      });
+
+      // 1. NET-05: Persist-before-publish — even when server rejects publish with 503,
+      //    the new 0o600 keypair is already atomically persisted locally (zero key loss!).
+      failKeyBindingPublish = true;
+      await expect(
+        runNetCommand({
+          agent,
+          signer: admin.signer,
+          sub: "keys",
+          rest: ["init"],
+          flags: new Map([["--keys-file", keysFile]]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: () => {},
+          stderr: { write: () => true },
+        }),
+      ).rejects.toThrow(/server_down/i);
+      const persistedAfterFail = JSON.parse(readFileSync(keysFile, "utf8")) as {
+        privateKeyHex: string;
+        publicKeyHex: string;
+        keyVersion: number;
+      };
+      expect(persistedAfterFail.keyVersion).toBe(1);
+      if (process.platform !== "win32") {
+        expect(statSync(keysFile).mode & 0o777).toBe(0o600);
+      }
+
+      // 2. NET-05: Malformed existing keyfile refuses overwrite without --force, succeeds with --force!
+      const malformedFile = join(tmpDir, "malformed.json");
+      writeFileSync(malformedFile, "{bad json", { mode: 0o600 });
+      failKeyBindingPublish = false;
+      await expect(
+        runNetCommand({
+          agent,
+          signer: admin.signer,
+          sub: "keys",
+          rest: ["init"],
+          flags: new Map([["--keys-file", malformedFile]]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: () => {},
+          stderr: { write: () => true },
+        }),
+      ).rejects.toThrow(/--force/i);
+
+      expect(
+        await runNetCommand({
+          agent,
+          signer: admin.signer,
+          sub: "keys",
+          rest: ["init"],
+          flags: new Map<string, string | boolean>([
+            ["--keys-file", malformedFile],
+            ["--force", true],
+          ]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: () => {},
+          stderr: { write: () => true },
+        }),
+      ).toBe(0);
+
+      // 3. NET-05: loadLocalX25519Keys rejects mismatched privateKeyHex/publicKeyHex & symlinks!
+      const mismatchedFile = join(tmpDir, "mismatch.json");
+      const kpA = generateX25519Keypair();
+      const kpB = generateX25519Keypair();
+      writeFileSync(
+        mismatchedFile,
+        JSON.stringify({
+          privateKeyHex: kpA.privateKeyHex,
+          publicKeyHex: kpB.publicKeyHex,
+          keyVersion: 1,
+          createdAt: new Date().toISOString(),
+        }),
+        { mode: 0o600 },
+      );
+      expect(() =>
+        loadLocalX25519Keys(new Map([["--keys-file", mismatchedFile]]), {}),
+      ).toThrow(/Malformed local X25519 keys file/i);
+
+      const symlinkKeys = join(tmpDir, "sym-keys.json");
+      symlinkSync(malformedFile, symlinkKeys);
+      expect(() =>
+        loadLocalX25519Keys(new Map([["--keys-file", symlinkKeys]]), {}),
+      ).toThrow(/symbolic link/i);
+
+      // Initialize clean keysFile (now keyVersion=2 preserving history from #1!)
+      expect(
+        await runNetCommand({
+          agent,
+          signer: admin.signer,
+          sub: "keys",
+          rest: ["init"],
+          flags: new Map([["--keys-file", keysFile]]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: () => {},
+          stderr: { write: () => true },
+        }),
+      ).toBe(0);
+      const loadedKeys = loadLocalX25519Keys(new Map([["--keys-file", keysFile]]), {});
+      expect(loadedKeys.current.keyVersion).toBe(2);
+      expect(loadedKeys.history).toHaveLength(1);
+
+      // 4. NET-06: rotateAndPublishEpoch enforces `minKeyVersions` per member!
+      await expect(
+        agent.networks.client.rotateAndPublishEpoch({
+          netId,
+          adminCaip10: admin.caip10,
+          nextEpoch: 1,
+          memberWallets: [admin.caip10],
+          strictAllMembers: true,
+          minKeyVersions: { [admin.caip10]: 3 },
+          signMessage: adminSignMsg,
+        }),
+      ).rejects.toThrow(/verification failed/i);
+
+      // Valid minKeyVersions == 2 succeeds and publishes epoch 1!
+      const { epochKey32: ep1Key } = await agent.networks.client.rotateAndPublishEpoch({
+        netId,
+        adminCaip10: admin.caip10,
+        nextEpoch: 1,
+        memberWallets: [admin.caip10],
+        strictAllMembers: true,
+        minKeyVersions: { [admin.caip10]: 2 },
+        signMessage: adminSignMsg,
+      });
+
+      // 5. NET-06: putEncryptedKv rejects malicious server `version` (-5, NaN->null, string, float) from batchGetKv!
+      for (const badVersion of [
+        -5,
+        Number.NaN,
+        null as unknown as number,
+        "1" as unknown as number,
+        1.5,
+      ]) {
+        mockKvEntries = [
+          {
+            key: "secret/k",
+            version: badVersion,
+            byte_len: 10,
+            updated_by: admin.caip10,
+            updated_at: new Date().toISOString(),
+            expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+            tags: [],
+            untrusted_data: true,
+          },
+        ];
+        await expect(
+          agent.networks.client.putEncryptedKv({
+            netId,
+            key: "secret/k",
+            value: { ok: true },
+            epoch: 1,
+            epochKey32: ep1Key,
+            senderCaip10: admin.caip10,
+            signMessage: adminSignMsg,
+          }),
+        ).rejects.toThrow(/Invalid expectedVersion/i);
+      }
+
+      // 6. NET-01..NET-03 & NET-07:
+      //    (a) Write fails closed when rotation_required === true or epoch < max(minEpoch, min_write_epoch)
+      rotationRequired = true;
+      await expect(
+        runNetCommand({
+          agent,
+          signer: admin.signer,
+          sub: "post",
+          rest: [netId, "general", "blocked while rotating"],
+          flags: new Map([
+            ["--keys-file", keysFile],
+            ["--allowed-admins", admin.caip10],
+          ]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: () => {},
+          stderr: { write: () => true },
+        }),
+      ).rejects.toThrow(/rotation_required=true/i);
+      rotationRequired = false;
+
+      minWriteEpoch = 3;
+      await expect(
+        runNetCommand({
+          agent,
+          signer: admin.signer,
+          sub: "kv",
+          rest: [netId, "set", "k1", '{"a":1}'],
+          flags: new Map([
+            ["--keys-file", keysFile],
+            ["--allowed-admins", admin.caip10],
+          ]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: () => {},
+          stderr: { write: () => true },
+        }),
+      ).rejects.toThrow(/required epoch >= 3/i);
+      minWriteEpoch = 1;
+
+      //    (b) `--e2ee` on `read` and `kv get` refuses `server_acl` network!
+      privacyMode = "server_acl";
+      await expect(
+        runNetCommand({
+          agent,
+          signer: admin.signer,
+          sub: "read",
+          rest: [netId, "general"],
+          flags: new Map<string, string | boolean>([
+            ["--e2ee", true],
+            ["--keys-file", keysFile],
+          ]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: () => {},
+          stderr: { write: () => true },
+        }),
+      ).rejects.toThrow(/not "e2ee_v1"/i);
+      await expect(
+        runNetCommand({
+          agent,
+          signer: admin.signer,
+          sub: "kv",
+          rest: [netId, "get", "k1"],
+          flags: new Map<string, string | boolean>([
+            ["--e2ee", true],
+            ["--keys-file", keysFile],
+          ]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: () => {},
+          stderr: { write: () => true },
+        }),
+      ).rejects.toThrow(/not "e2ee_v1"/i);
+      privacyMode = "e2ee_v1";
+
+      //    (c) NET-07: 10 concurrent encrypted entries in epoch 1 fetch `/epochs/1` ONLY ONCE!
+      //        Also emit stderr warning when `--allowed-admins` is omitted!
+      const env1 = await encryptPayloadV1({
+        epochKey32: ep1Key,
+        netId,
+        scope: "channel:general",
+        epoch: 1,
+        senderCaip10: admin.caip10,
+        itemKind: "entry",
+        itemId: "reply:",
+        plaintextUtf8: "hello net07",
+        signMessage: adminSignMsg,
+        aadVersion: 2,
+      });
+      mockEntries = Array.from({ length: 10 }, (_, i) => ({
+        entry_id: `ent_${i}`,
+        net_id: netId,
+        channel: "general",
+        author_wallet: admin.caip10,
+        kind: "ciphertext" as const,
+        ciphertext_v1: env1,
+        tags: [],
+        created_at: new Date().toISOString(),
+        expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+        untrusted_data: true as const,
+      }));
+      getEpochCalls = 0;
+      let warnStderr = "";
+      let readDedupeOut: { entries: Array<Record<string, unknown>> } | undefined;
+      expect(
+        await runNetCommand({
+          agent,
+          signer: admin.signer,
+          sub: "read",
+          rest: [netId, "general"],
+          flags: new Map<string, string | boolean>([
+            ["--e2ee", true],
+            ["--keys-file", keysFile],
+          ]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: (d) => {
+            readDedupeOut = d as { entries: Array<Record<string, unknown>> };
+          },
+          stderr: { write: (s) => ((warnStderr += s), true) },
+        }),
+      ).toBe(0);
+      expect(getEpochCalls).toBe(1);
+      expect(warnStderr).toMatch(/--allowed-admins not specified/i);
+      expect(readDedupeOut?.entries.every((e) => e.decrypted_body === "hello net07")).toBe(true);
+
+      //    (d) `--allowed-admins` rejects epoch signed by unpinned admin even if server listed them!
+      let pinnedRejectOut: { entries: Array<Record<string, unknown>> } | undefined;
+      let pinnedStderr = "";
+      expect(
+        await runNetCommand({
+          agent,
+          signer: admin.signer,
+          sub: "read",
+          rest: [netId, "general"],
+          flags: new Map<string, string | boolean>([
+            ["--e2ee", true],
+            ["--keys-file", keysFile],
+            ["--allowed-admins", rogueAdmin.signer.address],
+          ]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: (d) => {
+            pinnedRejectOut = d as { entries: Array<Record<string, unknown>> };
+          },
+          stderr: { write: (s) => ((pinnedStderr += s), true) },
+        }),
+      ).toBe(0);
+      expect(pinnedStderr).toBe("");
+      expect(String(pinnedRejectOut?.entries[0]?.decrypt_error)).toMatch(/unauthorized admin/i);
+
+      //    (e) `--min-epoch 2` rejects epoch-1 entry and strips `body`!
+      mockEntries = [
+        {
+          entry_id: "ent_old",
+          net_id: netId,
+          channel: "general",
+          author_wallet: admin.caip10,
+          kind: "ciphertext",
+          body: "forged-body-must-be-stripped",
+          ciphertext_v1: env1,
+          tags: [],
+          created_at: new Date().toISOString(),
+          expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+          untrusted_data: true,
+        },
+      ];
+      let minEpochReadOut: { entries: Array<Record<string, unknown>> } | undefined;
+      expect(
+        await runNetCommand({
+          agent,
+          signer: admin.signer,
+          sub: "read",
+          rest: [netId, "general"],
+          flags: new Map<string, string | boolean>([
+            ["--e2ee", true],
+            ["--keys-file", keysFile],
+            ["--allowed-admins", admin.caip10],
+            ["--min-epoch", "2"],
+          ]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: (d) => {
+            minEpochReadOut = d as { entries: Array<Record<string, unknown>> };
+          },
+          stderr: { write: () => true },
+        }),
+      ).toBe(0);
+      expect(String(minEpochReadOut?.entries[0]?.decrypt_error)).toMatch(/--min-epoch 2/i);
+      expect("body" in (minEpochReadOut?.entries[0] ?? {})).toBe(false);
+
+      //    (f) `kv get` rejects unrequested server-substituted keys (stripping `value`)
+      //        AND enforces `requireVersionBinding: true` by default (rejecting aad_version=1
+      //        unless `--allow-legacy-aad-v1` is explicitly passed)!
+      const kvEnvV1 = await encryptPayloadV1({
+        epochKey32: ep1Key,
+        netId,
+        scope: "kv:requested/k",
+        epoch: 1,
+        senderCaip10: admin.caip10,
+        itemKind: "kv",
+        itemId: "requested/k",
+        plaintextUtf8: JSON.stringify({ legacy: true }),
+        signMessage: adminSignMsg,
+        aadVersion: 1,
+      });
+      const kvEnvSub = await encryptPayloadV1({
+        epochKey32: ep1Key,
+        netId,
+        scope: "kv:injected/other",
+        epoch: 1,
+        senderCaip10: admin.caip10,
+        itemKind: "kv",
+        itemId: "injected/other@v1",
+        plaintextUtf8: JSON.stringify({ forged: true }),
+        signMessage: adminSignMsg,
+        aadVersion: 2,
+      });
+      mockKvEntries = [
+        {
+          key: "requested/k",
+          value: { forged_plaintext: "must-be-stripped" },
+          ciphertext_v1: kvEnvV1,
+          version: 1,
+          byte_len: 32,
+          updated_by: admin.caip10,
+          updated_at: new Date().toISOString(),
+          expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+          tags: [],
+          untrusted_data: true,
+        },
+        {
+          key: "injected/other",
+          value: { forged_injected: "must-be-stripped" },
+          ciphertext_v1: kvEnvSub,
+          version: 1,
+          byte_len: 32,
+          updated_by: admin.caip10,
+          updated_at: new Date().toISOString(),
+          expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+          tags: [],
+          untrusted_data: true,
+        },
+      ];
+      let kvStrictOut: { entries: Array<Record<string, unknown>> } | undefined;
+      expect(
+        await runNetCommand({
+          agent,
+          signer: admin.signer,
+          sub: "kv",
+          rest: [netId, "get", "requested/k"],
+          flags: new Map<string, string | boolean>([
+            ["--e2ee", true],
+            ["--keys-file", keysFile],
+            ["--allowed-admins", admin.caip10],
+          ]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: (d) => {
+            kvStrictOut = d as { entries: Array<Record<string, unknown>> };
+          },
+          stderr: { write: () => true },
+        }),
+      ).toBe(0);
+      expect(kvStrictOut?.entries).toHaveLength(2);
+      // aad_version=1 rejected by default requireVersionBinding=true, raw value stripped!
+      expect(String(kvStrictOut?.entries[0]?.decrypt_error)).toMatch(/aad_version=2|version/i);
+      expect("value" in (kvStrictOut?.entries[0] ?? {})).toBe(false);
+      // Unrequested key rejected before decrypting, raw value stripped!
+      expect(String(kvStrictOut?.entries[1]?.decrypt_error)).toMatch(/unrequested KV key/i);
+      expect("value" in (kvStrictOut?.entries[1] ?? {})).toBe(false);
+
+      // With `--allow-legacy-aad-v1`, aad_version=1 decrypts cleanly while unrequested key still fails!
+      let kvLegacyOut: { entries: Array<Record<string, unknown>> } | undefined;
+      expect(
+        await runNetCommand({
+          agent,
+          signer: admin.signer,
+          sub: "kv",
+          rest: [netId, "get", "requested/k"],
+          flags: new Map<string, string | boolean>([
+            ["--e2ee", true],
+            ["--allow-legacy-aad-v1", true],
+            ["--keys-file", keysFile],
+            ["--allowed-admins", admin.caip10],
+          ]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: (d) => {
+            kvLegacyOut = d as { entries: Array<Record<string, unknown>> };
+          },
+          stderr: { write: () => true },
+        }),
+      ).toBe(0);
+      expect(kvLegacyOut?.entries[0]?.decrypted_value).toEqual({ legacy: true });
+      expect(String(kvLegacyOut?.entries[1]?.decrypt_error)).toMatch(/unrequested KV key/i);
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }

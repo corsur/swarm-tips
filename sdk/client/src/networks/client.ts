@@ -602,6 +602,8 @@ export class SwarmNetworksClient {
     signMessage: MessageSigner;
     memberWallets?: string[];
     strictAllMembers?: boolean;
+    /** Optional per-member minimum required `key_version` (anti-downgrade). */
+    minKeyVersions?: Readonly<Record<string, number>>;
   }): Promise<{ epochKey32: Uint8Array; bundle: EpochBundleDoc; skippedMembers: string[] }> {
     if (!Number.isSafeInteger(params.nextEpoch) || params.nextEpoch < 1) {
       throw new Error(`Invalid nextEpoch "${String(params.nextEpoch)}": must be a positive safe integer (>= 1)`);
@@ -627,7 +629,17 @@ export class SwarmNetworksClient {
         skippedMembers.push(memberCaip10);
         continue;
       }
-      if (binding.wallet !== memberCaip10 || !verifyKeyBinding(binding)) {
+      const minKeyVersion =
+        params.minKeyVersions && Object.hasOwn(params.minKeyVersions, memberCaip10)
+          ? params.minKeyVersions[memberCaip10]
+          : undefined;
+      if (
+        binding.wallet !== memberCaip10 ||
+        !verifyKeyBinding(
+          binding,
+          minKeyVersion !== undefined ? { minKeyVersion } : undefined,
+        )
+      ) {
         if (strict) {
           throw new Error(
             `Key binding wallet signature verification failed for ${memberCaip10}`,
@@ -824,17 +836,22 @@ export class SwarmNetworksClient {
   }): Promise<NetworkKvEntry> {
     const aadVersion: 1 | 2 = params.aadVersion ?? 2;
     let expectedVersion = params.expectedVersion;
-    if (expectedVersion !== undefined) {
-      if (!Number.isSafeInteger(expectedVersion) || expectedVersion < 0) {
+    if (expectedVersion === undefined && aadVersion === 2) {
+      // Resolve current version so v2 CAS anti-rollback binding is always enforced by default.
+      const batch = await this.batchGetKv(params.netId, [params.key]);
+      const existing = batch.entries.find((e) => e.key === params.key);
+      expectedVersion = existing !== undefined ? existing.version : 0;
+    }
+    if (expectedVersion !== undefined || aadVersion === 2) {
+      if (
+        typeof expectedVersion !== "number" ||
+        !Number.isSafeInteger(expectedVersion) ||
+        expectedVersion < 0
+      ) {
         throw new Error(
           `Invalid expectedVersion "${String(expectedVersion)}": must be a non-negative safe integer`,
         );
       }
-    } else if (aadVersion === 2) {
-      // Resolve current version so v2 CAS anti-rollback binding is always enforced by default.
-      const batch = await this.batchGetKv(params.netId, [params.key]);
-      const existing = batch.entries.find((e) => e.key === params.key);
-      expectedVersion = existing?.version ?? 0;
     }
     const itemId =
       aadVersion === 2 ? `${params.key}@v${(expectedVersion ?? 0) + 1}` : params.key;

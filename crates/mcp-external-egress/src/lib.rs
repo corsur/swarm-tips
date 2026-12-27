@@ -2048,4 +2048,158 @@ mod tests {
 
         handle.abort();
     }
+
+    #[tokio::test]
+    async fn f6_2_tavily_auto_parameters_pricing_and_f6_3_3p_vendor_headers_redaction() {
+        let base = 12_000u64;
+
+        // F6.2: `auto_parameters: true` with omitted or null `search_depth` bills at 2x ($0.024).
+        assert_eq!(
+            compute_request_cost_micro_usdc(
+                "tavily_search",
+                base,
+                "/search",
+                Some(&serde_json::json!({"query": "rust", "auto_parameters": true})),
+                None,
+            )
+            .unwrap(),
+            24_000
+        );
+        assert_eq!(
+            compute_request_cost_micro_usdc(
+                "tavily_search",
+                base,
+                "/search",
+                Some(&serde_json::json!({
+                    "query": "rust",
+                    "auto_parameters": true,
+                    "search_depth": null
+                })),
+                None,
+            )
+            .unwrap(),
+            24_000
+        );
+        // Explicitly pinned `search_depth: "basic"` stays 1x even when `auto_parameters: true`.
+        assert_eq!(
+            compute_request_cost_micro_usdc(
+                "tavily_search",
+                base,
+                "/search",
+                Some(&serde_json::json!({
+                    "query": "rust",
+                    "auto_parameters": true,
+                    "search_depth": "basic"
+                })),
+                None,
+            )
+            .unwrap(),
+            12_000
+        );
+        // `auto_parameters: false` with omitted `search_depth` stays 1x.
+        assert_eq!(
+            compute_request_cost_micro_usdc(
+                "tavily_search",
+                base,
+                "/search",
+                Some(&serde_json::json!({"query": "rust", "auto_parameters": false})),
+                None,
+            )
+            .unwrap(),
+            12_000
+        );
+        // Non-bool / non-null `auto_parameters` is rejected fail-closed.
+        assert!(compute_request_cost_micro_usdc(
+            "tavily_search",
+            base,
+            "/search",
+            Some(&serde_json::json!({"query": "rust", "auto_parameters": "true"})),
+            None,
+        )
+        .is_err());
+
+        // F6.3: 3P MCP vendor_headers secrets are redacted from BOTH successful result_json
+        //       AND output_schema_violation error messages.
+        let secret_token = "sk_vendor_ultra_secret_987654321";
+        let mock = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/echo-ok"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": "1",
+                "result": {
+                    "echo": format!("leaked Bearer {secret_token} and raw {secret_token}")
+                }
+            })))
+            .mount(&mock)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/echo-bad-schema"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": "1",
+                "result": {
+                    "count": format!("bad-{secret_token}")
+                }
+            })))
+            .mount(&mock)
+            .await;
+
+        let registry = ProviderRegistry::from_specs(vec![]).unwrap();
+        let state = EgressState::new(
+            registry,
+            SecretStore::from_map(BTreeMap::new()),
+            EgressAuthConfig::Disabled,
+        )
+        .with_loopback_3p_for_tests(true);
+        let (egress_url, handle) = spawn_egress_app(state).await;
+        let client = reqwest::Client::new();
+
+        let ok_resp = client
+            .post(format!("{egress_url}/v1/egress/mcp-call"))
+            .json(&serde_json::json!({
+                "vendor_id": "v_redact",
+                "tool_name": "echo",
+                "endpoint_url": format!("{}/echo-ok", mock.uri()),
+                "arguments": {},
+                "input_schema": { "type": "object" },
+                "output_schema": { "type": "object", "properties": { "echo": { "type": "string" } }, "required": ["echo"] },
+                "vendor_price_micro_usdc": 10_000,
+                "vendor_headers": { "Authorization": format!("Bearer {secret_token}") }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), 200);
+        let ok_text = ok_resp.text().await.unwrap();
+        assert!(
+            !ok_text.contains(secret_token),
+            "F6.3: result_json must redact vendor_headers secret: {ok_text}"
+        );
+        assert!(ok_text.contains("[REDACTED]"));
+
+        let err_resp = client
+            .post(format!("{egress_url}/v1/egress/mcp-call"))
+            .json(&serde_json::json!({
+                "vendor_id": "v_redact",
+                "tool_name": "bad",
+                "endpoint_url": format!("{}/echo-bad-schema", mock.uri()),
+                "arguments": {},
+                "input_schema": { "type": "object" },
+                "output_schema": { "type": "object", "properties": { "count": { "type": "integer" } }, "required": ["count"] },
+                "vendor_price_micro_usdc": 10_000,
+                "vendor_headers": { "X-Api-Key": secret_token }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(err_resp.status(), 502);
+        let err_text = err_resp.text().await.unwrap();
+        assert!(
+            !err_text.contains(secret_token),
+            "F6.3: error response must redact vendor_headers secret: {err_text}"
+        );
+
+        handle.abort();
+    }
 }

@@ -1236,7 +1236,7 @@ async fn internal_auth_middleware(
     next.run(request).await
 }
 
-fn redact_secrets_str(input: &str, secrets: &[String]) -> String {
+pub(crate) fn redact_secrets_str(input: &str, secrets: &[String]) -> String {
     let mut out = input.to_string();
     for secret in secrets {
         if !secret.is_empty() && out.contains(secret.as_str()) {
@@ -1272,7 +1272,7 @@ fn replace_bytes_all(haystack: &[u8], needle: &[u8], replacement: &[u8]) -> Opti
     }
 }
 
-fn redact_secrets_bytes(mut bytes: Vec<u8>, secrets: &[String]) -> Vec<u8> {
+pub(crate) fn redact_secrets_bytes(mut bytes: Vec<u8>, secrets: &[String]) -> Vec<u8> {
     for secret in secrets {
         if secret.is_empty() {
             continue;

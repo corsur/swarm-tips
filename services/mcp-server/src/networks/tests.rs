@@ -549,7 +549,7 @@ async fn e2ee_v1_rejects_plaintext_verifies_keybind_and_enforces_epoch_rotation_
     // 4. Publish admin-signed epoch 1 for {A, B}.
     let mut wraps_1 = BTreeMap::new();
     let sample_wrap = WrappedEpochKey {
-        ephemeral_pk_hex: "aa".repeat(32),
+        ephemeral_pk_hex: "11".repeat(32),
         iv_b64: base64::engine::general_purpose::STANDARD.encode([1u8; 12]),
         ct_b64: base64::engine::general_purpose::STANDARD.encode([2u8; 48]),
     };
@@ -1480,7 +1480,7 @@ async fn pn_aud_3_transactional_mutations_empty_update_member_and_membership_rev
     assert_eq!(net_after.membership_rev, 1);
 
     let sample_wrap = WrappedEpochKey {
-        ephemeral_pk_hex: "aa".repeat(32),
+        ephemeral_pk_hex: "11".repeat(32),
         iv_b64: base64::engine::general_purpose::STANDARD.encode([1u8; 12]),
         ct_b64: base64::engine::general_purpose::STANDARD.encode([2u8; 48]),
     };
@@ -1577,7 +1577,7 @@ async fn pn_aud_4_aad_version_2_binds_kv_version_and_reply_to() {
     wraps.insert(
         caip_a.clone(),
         WrappedEpochKey {
-            ephemeral_pk_hex: "aa".repeat(32),
+            ephemeral_pk_hex: "11".repeat(32),
             iv_b64: base64::engine::general_purpose::STANDARD.encode([1u8; 12]),
             ct_b64: base64::engine::general_purpose::STANDARD.encode([2u8; 48]),
         },
@@ -2410,7 +2410,7 @@ async fn pn_aud_9_strict_sequential_epoch_and_wrapped_key_validation() {
     let net_id = created.network.net_id;
 
     let good_wrap = WrappedEpochKey {
-        ephemeral_pk_hex: "aa".repeat(32),
+        ephemeral_pk_hex: "11".repeat(32),
         iv_b64: base64::engine::general_purpose::STANDARD.encode([1u8; 12]),
         ct_b64: base64::engine::general_purpose::STANDARD.encode([2u8; 48]),
     };
@@ -3540,4 +3540,353 @@ async fn pn_1_2_3_4_hardening_invariants() {
         nets.get_epoch(&pub_a, &net_id, 1).await.unwrap_err().code(),
         "global_daily_breaker_open"
     );
+}
+
+#[tokio::test]
+async fn f2_1_to_f2_4_networks_audit_remediations() {
+    use crate::inbox::SenderTier;
+    let (_sk_owner, pub_owner, caip_owner) = test_sol_keypair(201);
+    let (_sk_joiner, _pub_joiner, caip_joiner) = test_sol_keypair(202);
+    let reputable_rep = reputation_indexer::AgentReputation {
+        wallet: pub_owner.clone(),
+        eigentrust_score: 0.25,
+        rank: 1,
+        rank_normalized: 1.0,
+        is_anchor: false,
+        settlements_received: 5,
+        settlements_paid: 2,
+        bug_bounties_received: 0,
+        counterparty_count: 4,
+        computed_at: chrono::Utc::now(),
+        newest_edge_settled_at: Some(chrono::Utc::now()),
+    };
+    let inbox = Arc::new(
+        Inbox::new_for_test()
+            .with_test_wallet_verified(&caip_owner)
+            .with_test_reputation(&pub_owner, reputable_rep),
+    );
+    let hub = Arc::new(RealtimeHub::new());
+    let comms = Arc::new(CommsService::new_for_test(
+        Arc::clone(&inbox),
+        Arc::clone(&hub),
+        Arc::new(DisabledLatentBlobStorage),
+    ));
+    let nets = Arc::new(PrivateNetworkService::new_for_test(
+        Arc::clone(&inbox),
+        Arc::clone(&comms),
+        Arc::clone(&hub),
+    ));
+
+    // ---------------------------------------------------------------------
+    // F2.3: WrappedEpochKey::validate_canonical rejects low-order, >= p,
+    //       and high-bit ephemeral_pk_hex values.
+    // ---------------------------------------------------------------------
+    let valid_iv = base64::engine::general_purpose::STANDARD.encode([1u8; 12]);
+    let valid_ct = base64::engine::general_purpose::STANDARD.encode([2u8; 48]);
+    let bad_ephemeral_keys = [
+        // all-zero (u = 0)
+        "0000000000000000000000000000000000000000000000000000000000000000",
+        // u = 1
+        "0100000000000000000000000000000000000000000000000000000000000000",
+        // order-8 point
+        "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+        // order-8 point
+        "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+        // u = p - 1
+        "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        // non-canonical u == p
+        "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        // non-canonical u == p + 1
+        "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+        // high-bit set (bit 255 = 1)
+        "0900000000000000000000000000000000000000000000000000000000000080",
+    ];
+    for bad_pk in bad_ephemeral_keys {
+        let wk = WrappedEpochKey {
+            ephemeral_pk_hex: bad_pk.to_string(),
+            iv_b64: valid_iv.clone(),
+            ct_b64: valid_ct.clone(),
+        };
+        assert!(
+            wk.validate_canonical().is_err(),
+            "F2.3: invalid ephemeral_pk_hex {bad_pk} must be rejected"
+        );
+    }
+    // Canonical high-order basepoint (u = 9) succeeds.
+    let good_wk = WrappedEpochKey {
+        ephemeral_pk_hex: "0900000000000000000000000000000000000000000000000000000000000000"
+            .to_string(),
+        iv_b64: valid_iv,
+        ct_b64: valid_ct,
+    };
+    assert!(good_wk.validate_canonical().is_ok());
+
+    // ---------------------------------------------------------------------
+    // F2.1: redeem_invite_atomic enforces transactional WalletMembershipTrackerDoc
+    //       cap even when pre_scanned_joined_ids is stale/empty, AND unconditionally
+    //       upserts tracker when tracker_opt was None.
+    // ---------------------------------------------------------------------
+    let mut invites = Vec::new();
+    let mut net_ids = Vec::new();
+    for i in 0..4 {
+        let created = nets
+            .create_network(
+                &pub_owner,
+                CreateNetworkRequest {
+                    name: format!("Race Cap Net {i}"),
+                    description: None,
+                    privacy_mode: Some(PrivacyMode::ServerAcl),
+                    channels: vec![],
+                    min_tier: Some(MinAdmissionTier::SessionVerified),
+                    min_eigentrust: None,
+                    owner_alias: None,
+                    owner_capabilities: vec![],
+                    create_invite: Some(CreateInviteSpec {
+                        role: Some(NetworkRole::Member),
+                        target_wallet: None,
+                        max_uses: Some(5),
+                        ttl_hours: Some(24),
+                        min_tier: Some(MinAdmissionTier::SessionVerified),
+                        min_eigentrust: None,
+                    }),
+                    initial_invites: vec![],
+                    ttl_hours: Some(24),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        net_ids.push(created.network.net_id);
+        invites.push(created.invite.unwrap().invite_token);
+    }
+
+    let now = chrono::Utc::now();
+    // Joiner has NO tracker doc yet; redeem 3 invites passing STALE empty `pre_scanned_joined_ids`
+    // (simulating concurrent requests that all observed 0 links before any tx committed).
+    assert!(nets
+        .store_for_test()
+        .wallet_tracker_for_test(&caip_joiner)
+        .is_none());
+    for invite in invites.iter().take(3) {
+        let th = hash_invite_token(invite);
+        nets.store_for_test()
+            .redeem_invite_atomic(
+                &th,
+                &caip_joiner,
+                SenderTier::SessionVerified,
+                0.0,
+                None,
+                vec![],
+                3,   // max_joined_for_caller
+                &[], // stale pre_scanned_joined_ids!
+                &[],
+                now,
+            )
+            .await
+            .expect("join within cap succeeds");
+    }
+    // Tracker doc MUST have been unconditionally upserted with all 3 joined net_ids!
+    let tracker = nets
+        .store_for_test()
+        .wallet_tracker_for_test(&caip_joiner)
+        .expect("F2.1: tracker doc must be unconditionally upserted even when initially None");
+    assert_eq!(tracker.joined_net_ids.len(), 3);
+
+    // 4th concurrent redeem with stale empty pre_scanned_joined_ids MUST be rejected by tracker cap!
+    let th4 = hash_invite_token(&invites[3]);
+    let cap_err = nets
+        .store_for_test()
+        .redeem_invite_atomic(
+            &th4,
+            &caip_joiner,
+            SenderTier::SessionVerified,
+            0.0,
+            None,
+            vec![],
+            3,
+            &[],
+            &[],
+            now,
+        )
+        .await
+        .expect_err("F2.1: 4th concurrent redeem must fail closed on tracker cap");
+    assert_eq!(cap_err.code(), "network_join_limit_reached");
+
+    // ---------------------------------------------------------------------
+    // F2.4 (tx): redeem_invite_atomic re-verifies live net.min_tier and
+    //            net.min_eigentrust inside the transaction.
+    // ---------------------------------------------------------------------
+    let gated_net = nets
+        .create_network(
+            &pub_owner,
+            CreateNetworkRequest {
+                name: "Live Gated Net".into(),
+                description: None,
+                privacy_mode: Some(PrivacyMode::ServerAcl),
+                channels: vec![],
+                min_tier: Some(MinAdmissionTier::WalletVerified),
+                min_eigentrust: Some(0.5),
+                owner_alias: None,
+                owner_capabilities: vec![],
+                create_invite: Some(CreateInviteSpec {
+                    role: Some(NetworkRole::Member),
+                    target_wallet: None,
+                    max_uses: Some(5),
+                    ttl_hours: Some(24),
+                    min_tier: Some(MinAdmissionTier::SessionVerified),
+                    min_eigentrust: None,
+                }),
+                initial_invites: vec![],
+                ttl_hours: Some(24),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let gated_th = hash_invite_token(&gated_net.invite.unwrap().invite_token);
+    let (_sk_d, _pub_d, caip_d) = test_sol_keypair(203);
+    // Low tier rejected inside tx:
+    let tier_err = nets
+        .store_for_test()
+        .redeem_invite_atomic(
+            &gated_th,
+            &caip_d,
+            SenderTier::SessionVerified,
+            0.9,
+            None,
+            vec![],
+            10,
+            &[],
+            &[],
+            now,
+        )
+        .await
+        .expect_err("F2.4: live min_tier must be re-verified inside tx");
+    assert!(matches!(tier_err, NetworkError::ForbiddenRole(_)));
+    // Sufficient tier but low EigenTrust score rejected inside tx:
+    let score_err = nets
+        .store_for_test()
+        .redeem_invite_atomic(
+            &gated_th,
+            &caip_d,
+            SenderTier::WalletVerified,
+            0.25,
+            None,
+            vec![],
+            10,
+            &[],
+            &[],
+            now,
+        )
+        .await
+        .expect_err("F2.4: live min_eigentrust must be re-verified inside tx");
+    assert!(matches!(score_err, NetworkError::ForbiddenRole(_)));
+
+    // ---------------------------------------------------------------------
+    // F2.2: put_kv_atomic only applies reconcile_hint when observed_updated_at
+    //       matches live net.updated_at.0.
+    // ---------------------------------------------------------------------
+    let kv_net_id = &net_ids[0];
+    let mut kv_net = nets
+        .store_for_test()
+        .get_network(kv_net_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let stale_observed_ts = kv_net.updated_at.0 - chrono::Duration::seconds(5);
+    let current_ts = kv_net.updated_at.0;
+    kv_net.max_kv_entries = 1;
+    kv_net.kv_count = 1;
+    nets.store_for_test().save_network(&kv_net).await.unwrap();
+
+    // Stale reconcile_hint (observed_updated_at != live updated_at) MUST be ignored -> quota exceeded!
+    let stale_err = nets
+        .store_for_test()
+        .put_kv_atomic(
+            kv_net_id,
+            "k_stale",
+            Some(serde_json::json!(1)),
+            None,
+            vec![],
+            1,
+            Some(0),
+            &caip_owner,
+            now + chrono::Duration::hours(1),
+            Some((stale_observed_ts, 0)),
+            now,
+        )
+        .await
+        .expect_err("F2.2: stale reconcile_hint must not overwrite kv_count");
+    assert_eq!(stale_err.code(), "kv_limit_reached");
+
+    // Matching reconcile_hint (observed_updated_at == live updated_at) applies reconciliation -> succeeds!
+    nets.store_for_test()
+        .put_kv_atomic(
+            kv_net_id,
+            "k_fresh",
+            Some(serde_json::json!(1)),
+            None,
+            vec![],
+            1,
+            Some(0),
+            &caip_owner,
+            now + chrono::Duration::hours(1),
+            Some((current_ts, 0)),
+            now,
+        )
+        .await
+        .expect("F2.2: matching observed_updated_at reconcile_hint must apply cleanly");
+
+    // ---------------------------------------------------------------------
+    // F2.4 (HTTP): duplicate X-Inbox-Session / Mcp-Session-Id headers return
+    //              400 conflicting_auth_headers.
+    // ---------------------------------------------------------------------
+    let inbox_sessions = Arc::new(McpSessionBinding::new_in_memory_for_test());
+    let mcp_sessions = Arc::new(McpSessionBinding::new_in_memory_for_test());
+    inbox_sessions.bind("s1", &pub_owner).await.unwrap();
+    inbox_sessions
+        .mark_verified("s1", &pub_owner)
+        .await
+        .unwrap();
+    mcp_sessions.bind("m1", &pub_owner).await.unwrap();
+    mcp_sessions.mark_verified("m1", &pub_owner).await.unwrap();
+    let router = networks_router(Arc::new(NetworksHttpState {
+        networks: Arc::clone(&nets),
+        inbox_session_binding: inbox_sessions,
+        mcp_session_binding: mcp_sessions,
+        jwt_secret: None,
+        jwt_secret_previous: None,
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, router).await;
+    });
+    let http = reqwest::Client::new();
+
+    let mut dup_inbox_hdrs = reqwest::header::HeaderMap::new();
+    dup_inbox_hdrs.append("x-inbox-session", "s1".parse().unwrap());
+    dup_inbox_hdrs.append("x-inbox-session", "s2".parse().unwrap());
+    let resp_dup_inbox = http
+        .get(format!("http://{addr}/v1/networks"))
+        .headers(dup_inbox_hdrs)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_dup_inbox.status(), StatusCode::BAD_REQUEST);
+    let body_inbox: serde_json::Value = resp_dup_inbox.json().await.unwrap();
+    assert_eq!(body_inbox["error"], "conflicting_auth_headers");
+
+    let mut dup_mcp_hdrs = reqwest::header::HeaderMap::new();
+    dup_mcp_hdrs.append("mcp-session-id", "m1".parse().unwrap());
+    dup_mcp_hdrs.append("mcp-session-id", "m2".parse().unwrap());
+    let resp_dup_mcp = http
+        .get(format!("http://{addr}/v1/networks"))
+        .headers(dup_mcp_hdrs)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_dup_mcp.status(), StatusCode::BAD_REQUEST);
+    let body_mcp: serde_json::Value = resp_dup_mcp.json().await.unwrap();
+    assert_eq!(body_mcp["error"], "conflicting_auth_headers");
 }

@@ -410,6 +410,18 @@ export interface CreateCodeModeToolMapOptions {
    * Requires `allowMutations: true` (and `allowSpend: true` for approve/fund). Default `false`.
    */
   executeSigned?: boolean;
+  /**
+   * Optional host-trusted cold payout wallet passed to `hostSigners`
+   * (`claimAndExecute`, `submitAndExecute`, `verifyAndExecute`, `finalizeAndExecute`).
+   * Never populated from untrusted LLM tool arguments (`SDK-01`).
+   */
+  hostPayoutTo?: string;
+  /**
+   * Optional host-trusted fee-payer address passed to `hostSigners`
+   * (`claimAndExecute`, `submitAndExecute`).
+   * Never populated from untrusted LLM tool arguments (`SDK-01`).
+   */
+  hostFeePayer?: string;
   /** Optional per-tool-map call budget guard (fails closed with `RATE_LIMITED` once reached). */
   maxCalls?: number;
   /** Optional per-call trace hook for logging / auditability. */
@@ -661,7 +673,7 @@ export function createCodeModeToolMap(
       });
     });
 
-    register("shillbot_preflight_task", "read", async (args) => {
+    register("shillbot_preflight_task", "mutation", async (args) => {
       const taskId = requireStringArg(args, ["task_id", "id"], "codemode.shillbot_preflight_task");
       return shillbot.preflightTask(taskId, {
         proof_lean: optionalStringArg(args, ["proof_lean", "proofLean"]),

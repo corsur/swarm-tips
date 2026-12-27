@@ -1251,8 +1251,14 @@ async fn require_verified_caller(
     }
 
     if headers.contains_key(INBOX_SESSION_HEADER) {
-        let inbox_outcome = match headers
-            .get(INBOX_SESSION_HEADER)
+        let mut all_inbox = headers.get_all(INBOX_SESSION_HEADER).iter();
+        let first_inbox = all_inbox.next();
+        if all_inbox.next().is_some() {
+            return Err(CommsError::BadRequest(
+                "conflicting_auth_headers: multiple X-Inbox-Session headers are not allowed".into(),
+            ));
+        }
+        let inbox_outcome = match first_inbox
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -1274,8 +1280,14 @@ async fn require_verified_caller(
     }
 
     if headers.contains_key("mcp-session-id") {
-        let mcp_outcome = match headers
-            .get("mcp-session-id")
+        let mut all_mcp = headers.get_all("mcp-session-id").iter();
+        let first_mcp = all_mcp.next();
+        if all_mcp.next().is_some() {
+            return Err(CommsError::BadRequest(
+                "conflicting_auth_headers: multiple Mcp-Session-Id headers are not allowed".into(),
+            ));
+        }
+        let mcp_outcome = match first_mcp
             .and_then(|v| v.to_str().ok())
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -5486,5 +5498,32 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(all_match.status(), StatusCode::OK);
+
+        // 7. F4.3: Duplicate X-Inbox-Session or Mcp-Session-Id headers fail closed with 400!
+        let mut dup_inbox = reqwest::header::HeaderMap::new();
+        dup_inbox.append(INBOX_SESSION_HEADER, "inbox-alice".parse().unwrap());
+        dup_inbox.append(INBOX_SESSION_HEADER, "inbox-bob".parse().unwrap());
+        let dup_inbox_resp = http
+            .get(format!("{base}/v1/comms/latent/capabilities"))
+            .headers(dup_inbox)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup_inbox_resp.status(), StatusCode::BAD_REQUEST);
+        let j5: serde_json::Value = dup_inbox_resp.json().await.unwrap();
+        assert_eq!(j5["error"], "conflicting_auth_headers");
+
+        let mut dup_mcp = reqwest::header::HeaderMap::new();
+        dup_mcp.append("mcp-session-id", "mcp-alice".parse().unwrap());
+        dup_mcp.append("mcp-session-id", "mcp-bob".parse().unwrap());
+        let dup_mcp_resp = http
+            .get(format!("{base}/v1/comms/latent/capabilities"))
+            .headers(dup_mcp)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dup_mcp_resp.status(), StatusCode::BAD_REQUEST);
+        let j6: serde_json::Value = dup_mcp_resp.json().await.unwrap();
+        assert_eq!(j6["error"], "conflicting_auth_headers");
     }
 }
