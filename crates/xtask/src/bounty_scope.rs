@@ -559,13 +559,18 @@ pub fn render_security_md_scope_block(policy: &BountyScopePolicy) -> String {
     out.push_str("\n### Pre-Audit (Not Eligible for Cash SOL Bounties Yet)\n\n");
     out.push_str("| Component ID | Paths | Notes |\n");
     out.push_str("|---|---|---|\n");
-    for comp in policy
+    let pre_audit_components: Vec<_> = policy
         .components
         .iter()
         .filter(|c| c.status == ScopeStatus::PreAudit)
-    {
-        let paths = format_component_paths_for_markdown(comp);
-        out.push_str(&format!("| `{}` | {} | {} |\n", comp.id, paths, comp.notes));
+        .collect();
+    if pre_audit_components.is_empty() {
+        out.push_str("| _(none)_ | — | All registered production components are currently `in_scope`; any newly added component starts as `pre_audit` by default. |\n");
+    } else {
+        for comp in pre_audit_components {
+            let paths = format_component_paths_for_markdown(comp);
+            out.push_str(&format!("| `{}` | {} | {} |\n", comp.id, paths, comp.notes));
+        }
     }
 
     out.push_str("\n### Out of Scope (No Cash Bounties)\n\n");
@@ -814,13 +819,12 @@ mod tests {
         let root = repo_root();
         let mut policy = load_bounty_scope(&root).expect("load policy");
 
-        // 1. PreAudit with cash_bounty_eligible=true must fail.
+        // 1. PreAudit with cash_bounty_eligible=true must fail (synthesize a
+        //    pre_audit entry so this invariant remains verified even when all
+        //    production components in the live registry are promoted to in_scope).
         let mut p1 = policy.clone();
-        let pre = p1
-            .components
-            .iter_mut()
-            .find(|c| c.status == ScopeStatus::PreAudit)
-            .expect("expected at least one pre_audit component");
+        let pre = &mut p1.components[0];
+        pre.status = ScopeStatus::PreAudit;
         pre.cash_bounty_eligible = true;
         assert!(validate_bounty_scope(&root, &p1)
             .unwrap_err()

@@ -150,13 +150,13 @@
       ],
       "approved_by": "corsur",
       "approved_at": "2026-12-26",
-      "audit_commit": "c1eb1d828a09e92a959cbe39b4590ee624fe56a9",
+      "audit_commit": "85014b9c8d31322b850f125dced0bcfa0c0558f2",
       "required_checks": [
         "mcp-server.yml",
         "eigentrust.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Production mcp.swarm.tips surface, wallet/EVM auth, SSRF guards, inbox quarantine, and EigenTrust graph (`mcp-code-mode-gateway` and `mcp-comms-http` tracked in separate in_scope entries). Blind re-audited 2026-12-26."
+      "notes": "Production mcp.swarm.tips surface, wallet/EVM auth, SSRF guards, inbox quarantine, and EigenTrust graph (`mcp-code-mode-gateway` and `mcp-comms-http` tracked in separate in_scope entries). Blind re-audited and refreshed at 85014b9c."
     },
     {
       "id": "sdk-client",
@@ -309,12 +309,12 @@
       ],
       "approved_by": "corsur",
       "approved_at": "2026-12-26",
-      "audit_commit": "c1eb1d828a09e92a959cbe39b4590ee624fe56a9",
+      "audit_commit": "85014b9c8d31322b850f125dced0bcfa0c0558f2",
       "required_checks": [
         "mcp-server.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Swarm Comms HTTP/WS rooms and playground vertical. Blind audited and hardened (COMMS-1, COMMS-2) and promoted to in_scope 2026-12-26."
+      "notes": "Swarm Comms HTTP/WS rooms and playground vertical. Blind audited and hardened (COMMS-1, COMMS-2, SC-AUD-2, SC-AUD-4) and refreshed at 85014b9c."
     },
     {
       "id": "lean-check-spec-wall",
@@ -339,24 +339,24 @@
     },
     {
       "id": "shillbot-escrow-evm",
-      "name": "ShillbotEscrow.sol (Base Sepolia Pre-Audit)",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
-      "eigentrust_scope": "example",
+      "name": "ShillbotEscrow.sol (Base Sepolia & Verity-Verified Escrow)",
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
+      "eigentrust_scope": "prod_code",
       "networks": [
         "eip155:84532"
       ],
       "paths": [
         "evm/src/ShillbotEscrow.sol"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-26",
+      "audit_commit": "85014b9c8d31322b850f125dced0bcfa0c0558f2",
       "required_checks": [
         "evm-ci.yml",
         "solidity-verity-extract.yml"
       ],
-      "notes": "Testnet-only (Base Sepolia; None on Mainnets). Cash bounties OFF until pre-mainnet blind internal audit completes and founder promotes to in_scope."
+      "notes": "Testnet-only (Base Sepolia; None on Mainnets). Blind audited, hardened (SE-AUD-1..4: commit-reveal open competition, claim timeout, client cancel, zero-payout immediate finalize, owner arms-length, Halmos/Slither/Verity verified), and promoted to in_scope at 85014b9c."
     },
     {
       "id": "extension-programs-solana",
@@ -385,59 +385,61 @@
     {
       "id": "swarm-comms-neuralese",
       "name": "Universal Neuralese Wire Protocol (swarm-comms)",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
-      "eigentrust_scope": "example",
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
+      "eigentrust_scope": "prod_code",
       "networks": [],
       "paths": [
         "crates/swarm-comms"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-26",
+      "audit_commit": "85014b9c8d31322b850f125dced0bcfa0c0558f2",
       "required_checks": [
         "xtask-guards.yml",
         "neuralese-parity.yml"
       ],
-      "notes": "Experimental latent tensor wire protocol. Cash bounties OFF until blind internal audit + founder promotion."
+      "notes": "Latent tensor wire protocol and bounded realtime fan-out hub. Blind audited, hardened (SC-AUD-1..4: WHATWG non-special host SSRF check, per-principal whisper notify isolation, bounded hub maps, shape byte ceilings), and promoted to in_scope at 85014b9c."
     },
     {
       "id": "vow-verifier-py",
-      "name": "Python VOW v1 Reference Verifier",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
-      "eigentrust_scope": "example",
-      "networks": [],
+      "name": "Python VOW v1/v2 Reference Verifier",
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
+      "eigentrust_scope": "prod_code",
+      "networks": [
+        "solana:mainnet"
+      ],
       "paths": [
         "sdk/vow-verifier-py"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-26",
+      "audit_commit": "85014b9c8d31322b850f125dced0bcfa0c0558f2",
       "required_checks": [
         "client-publish.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Reference verifier; cash bounties OFF unless promoted by founder."
+      "notes": "Standalone Python VOW v1/v2 reference verifier. Blind audited, hardened to full TS parity (VOW-PY-1..5: TaskReopened reverse binding, bundled create_task splice check, CPI submit_work, Sealevel write-lock filter & 20-page budget, Keccak-256 pad10*1 fix), and promoted to in_scope at 85014b9c."
     },
     {
       "id": "aeneas-cert",
       "name": "Aeneas-Verified Interval & Root-Enclosure Certificate Checker (aeneas-cert)",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
-      "eigentrust_scope": "example",
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
+      "eigentrust_scope": "prod_code",
       "networks": [],
       "paths": [
         "crates/aeneas-cert"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-26",
+      "audit_commit": "85014b9c8d31322b850f125dced0bcfa0c0558f2",
       "required_checks": [
         "rust-aeneas-extract.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Pre-audit pure no_std dyadic-rational interval arithmetic and 1D IVT + Krawczyk root-enclosure certificate checker extracted via Charon+Aeneas to Lean 4."
+      "notes": "Pure no_std dyadic-rational interval arithmetic and 1D IVT + Krawczyk root-enclosure certificate checker extracted via Charon+Aeneas to Lean 4. Blind audited (0 blocking findings, CI test+clippy wired in AC-AUD-1) and promoted to in_scope at 85014b9c."
     },
     {
       "id": "mcp-code-sandbox",
