@@ -101,6 +101,7 @@ const BOOLEAN_FLAGS = new Set([
   "--e2ee",
   "--plaintext",
   "--raw",
+  "--strict-all-members",
 ]);
 
 export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
@@ -3173,7 +3174,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
 
     if (cmd === "net" || cmd === "networks") {
       const { runNetCommand } = await import("./networks.js");
-      return runNetCommand({
+      return await runNetCommand({
         agent,
         signer,
         sub,

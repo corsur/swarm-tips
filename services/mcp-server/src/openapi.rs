@@ -1857,6 +1857,7 @@ impl Modify for SwarmSecurityAddon {
             crate::code_mode::CodeModeQuotaError,
             crate::code_mode::CodeSearchRequest,
             crate::code_mode::CodeToolMatch,
+            crate::code_mode::RelatedHostHint,
             crate::code_mode::CodeSearchResponse,
             crate::code_mode::BatchReadCall,
             crate::code_mode::CodeBatchReadRequest,

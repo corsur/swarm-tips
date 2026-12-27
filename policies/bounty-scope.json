@@ -6,8 +6,8 @@
     {
       "id": "shillbot-solana",
       "name": "Shillbot Solana Escrow & Lean 4 Verification",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet"
@@ -23,22 +23,22 @@
       "excluded_paths": [
         "crates/lean-check/src/spec_wall.rs"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-26",
-      "audit_commit": "c1eb1d828a09e92a959cbe39b4590ee624fe56a9",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "shillbot-program.yml",
         "proof-registry-ci.yml",
         "rust-aeneas-extract.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Live Solana Mainnet escrow, VOW v1/v2 OnChainAction, and Lean 4 Policies v1-v8 (`crates/lean-check/src/spec_wall.rs` tracked separately in `lean-check-spec-wall`). Blind re-audited 2026-12-26."
+      "notes": "Live Solana Mainnet escrow, VOW v1/v2 OnChainAction, and Lean 4 Policies v1-v8 (`crates/lean-check/src/spec_wall.rs` tracked separately in `lean-check-spec-wall`). Demoted to pre_audit pending blind re-audit after PR #115 `crates/shillbot-chain` hardening changes."
     },
     {
       "id": "coordination-game-solana",
       "name": "Coordination Game & Cross-Chain Float (Solana)",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet"
@@ -48,15 +48,15 @@
         "crates/xchain-core",
         "crates/game-chain"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-26",
-      "audit_commit": "c1eb1d828a09e92a959cbe39b4590ee624fe56a9",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "coordination-game.yml",
         "rust-aeneas-extract.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Live Solana Mainnet Coordination Game, unified 8-window cross-chain schedule (WinAll downgrade & late-mirror rebuttal guarantees), XPoolDailyWindow PDA, and XPoolShortfall/XMatchShortfall parity. Blind re-audited 2026-12-26."
+      "notes": "Live Solana Mainnet Coordination Game, unified 8-window cross-chain schedule (WinAll downgrade & late-mirror rebuttal guarantees), XPoolDailyWindow PDA, and XPoolShortfall/XMatchShortfall parity. Demoted to pre_audit pending blind re-audit after PR #115 `crates/game-chain` hardening changes."
     },
     {
       "id": "coordination-game-evm",
@@ -88,8 +88,8 @@
     {
       "id": "mcp-server-and-reputation",
       "name": "MCP Server, Inbox Quarantine, Auth & EigenTrust",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
@@ -149,21 +149,21 @@
         "services/mcp-server/src/comms_playground.rs",
         "services/mcp-server/src/networks"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-27",
-      "audit_commit": "55738a517f90404163e319bfc727b5ec6651e79c",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "mcp-server.yml",
         "eigentrust.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Production mcp.swarm.tips surface, wallet/EVM auth, SSRF guards, inbox quarantine, and EigenTrust graph (`mcp-code-mode-gateway` and `mcp-comms-http` tracked in separate in_scope entries). Blind re-audited and refreshed at 85014b9c."
+      "notes": "Production mcp.swarm.tips surface, wallet/EVM auth, SSRF guards, inbox quarantine, and EigenTrust graph. Demoted to pre_audit pending blind re-audit after unified auth, listings, and Dockerfile hardening changes."
     },
     {
       "id": "sdk-client",
       "name": "Unified Client SDK & CLI (@swarm-tips/client)",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
@@ -195,15 +195,15 @@
         "sdk/client/src/vow",
         "sdk/client/src/x402"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-27",
-      "audit_commit": "55738a517f90404163e319bfc727b5ec6651e79c",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "client-publish.yml",
         "mcp-server.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Published @swarm-tips/client transaction verification, keyfile permissions, and signing safety (`x402`, `codemode`, and `vow` tracked in separate in_scope entries). Blind re-audited 2026-12-26."
+      "notes": "Published @swarm-tips/client transaction verification, keyfile permissions, and CLI surface. Demoted to pre_audit pending blind re-audit after CLI --json and systems-audit hardening changes."
     },
     {
       "id": "sdk-client-x402",
@@ -230,8 +230,8 @@
     {
       "id": "sdk-client-codemode",
       "name": "Client SDK Compact Code Mode & Local Stdio Bridge",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
@@ -240,20 +240,20 @@
       "paths": [
         "sdk/client/src/codemode"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-26",
-      "audit_commit": "c1eb1d828a09e92a959cbe39b4590ee624fe56a9",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "client-publish.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Compact Code Mode SDK and local stdio MCP bridge (`sdk/client/src/codemode`). Blind audited and hardened (CM-1..3) and promoted to in_scope 2026-12-26."
+      "notes": "Compact Code Mode SDK and local stdio MCP bridge (`sdk/client/src/codemode`). Demoted to pre_audit pending blind re-audit after post-audit source changes."
     },
     {
       "id": "mcp-private-networks",
       "name": "Private Agent Networks Server Vertical",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
@@ -262,20 +262,20 @@
       "paths": [
         "services/mcp-server/src/networks"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-27",
-      "audit_commit": "55738a517f90404163e319bfc727b5ec6651e79c",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "mcp-server.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Private Agent Networks (`/v1/networks/*`, 8 `network_*` MCP tools, RBAC, CAS KV, linked live rooms, and `e2ee_v1` envelope verification). Blind-audited (Audit #6), hardened (PN-AUD-2..14, PN-OBS-1..6 in PR #111), and promoted to `in_scope` at 55738a51."
+      "notes": "Private Agent Networks (`/v1/networks/*`, 8 `network_*` MCP tools, RBAC, CAS KV, linked live rooms, and `e2ee_v1` envelope verification). Demoted to pre_audit pending blind re-audit after PN-1..PN-4 hardening changes."
     },
     {
       "id": "sdk-client-networks",
       "name": "Client SDK Private Agent Networks Subpath & E2EE Crypto",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
@@ -284,20 +284,20 @@
       "paths": [
         "sdk/client/src/networks"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-27",
-      "audit_commit": "55738a517f90404163e319bfc727b5ec6651e79c",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "client-publish.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Zero-Web3 pure-HTTP `@swarm-tips/client/networks` client and client-side `e2ee_v1` encryption (`sdk/client/src/networks`). Blind-audited (Audit #6), hardened (PN-AUD-1/4/5/6/10/11, PN-OBS-5 in PR #111, `@swarm-tips/client@0.4.67`), and promoted to `in_scope` at 55738a51."
+      "notes": "Zero-Web3 pure-HTTP `@swarm-tips/client/networks` client and client-side `e2ee_v1` encryption (`sdk/client/src/networks`). Demoted to pre_audit pending blind re-audit after PN-3 crypto and rotation hardening changes."
     },
     {
       "id": "sdk-client-vow",
       "name": "Client SDK VOW v1/v2 On-Chain Verification Subpath",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet"
@@ -305,20 +305,20 @@
       "paths": [
         "sdk/client/src/vow"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-26",
-      "audit_commit": "c1eb1d828a09e92a959cbe39b4590ee624fe56a9",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "client-publish.yml",
         "xtask-guards.yml"
       ],
-      "notes": "VOW v1/v2 on-chain verification subpath (`sdk/client/src/vow`). Blind audited and hardened (VOW-1..3) and promoted to in_scope 2026-12-26."
+      "notes": "VOW v1/v2 on-chain verification subpath (`sdk/client/src/vow`). Demoted to pre_audit pending blind re-audit after PR #115 VOW verifier hardening changes."
     },
     {
       "id": "mcp-code-mode-gateway",
       "name": "MCP Server Code Mode Execution & Prepaid Gateway",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
@@ -330,20 +330,20 @@
         "services/mcp-server/src/code_mode_idempotency.rs",
         "services/mcp-server/src/code_mode_matrix_tests.rs"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-27",
-      "audit_commit": "55738a517f90404163e319bfc727b5ec6651e79c",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "mcp-server.yml",
         "xtask-guards.yml"
       ],
-      "notes": "MCP Code Mode execution and paid x402 gateway vertical. Blind audited and hardened (GW-1) and promoted to in_scope 2026-12-26."
+      "notes": "MCP Code Mode execution and paid x402 gateway vertical. Demoted to pre_audit pending blind re-audit after search ranking and host-honesty changes."
     },
     {
       "id": "mcp-comms-http",
       "name": "MCP Server Swarm Comms Rooms, WebSockets & Playground",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet"
@@ -353,14 +353,14 @@
         "services/mcp-server/src/comms_http.rs",
         "services/mcp-server/src/comms_playground.rs"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-27",
-      "audit_commit": "55738a517f90404163e319bfc727b5ec6651e79c",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "mcp-server.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Swarm Comms HTTP/WS rooms and playground vertical. Blind audited and hardened (COMMS-1, COMMS-2, SC-AUD-2, SC-AUD-4) and refreshed at 85014b9c."
+      "notes": "Swarm Comms HTTP/WS rooms and playground vertical. Demoted to pre_audit pending blind re-audit after unified 3-way auth-header conflict hardening."
     },
     {
       "id": "lean-check-spec-wall",
@@ -386,8 +386,8 @@
     {
       "id": "shillbot-escrow-evm",
       "name": "ShillbotEscrow.sol (Base Sepolia & Verity-Verified Escrow)",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "eip155:84532"
@@ -395,14 +395,14 @@
       "paths": [
         "evm/src/ShillbotEscrow.sol"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-26",
-      "audit_commit": "85014b9c8d31322b850f125dced0bcfa0c0558f2",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "evm-ci.yml",
         "solidity-verity-extract.yml"
       ],
-      "notes": "Testnet-only (Base Sepolia; None on Mainnets). Blind audited, hardened (SE-AUD-1..4: commit-reveal open competition, claim timeout, client cancel, zero-payout immediate finalize, owner arms-length, Halmos/Slither/Verity verified), and promoted to in_scope at 85014b9c."
+      "notes": "Testnet-only (Base Sepolia; None on Mainnets). Demoted to pre_audit pending blind re-audit after PR #115 `cancelTask` hardening changes."
     },
     {
       "id": "extension-programs-solana",
@@ -431,27 +431,27 @@
     {
       "id": "swarm-comms-neuralese",
       "name": "Universal Neuralese Wire Protocol (swarm-comms)",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [],
       "paths": [
         "crates/swarm-comms"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-26",
-      "audit_commit": "08b6da4bec7cff35418296dd7a6b84d532fa5a59",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "xtask-guards.yml",
         "neuralese-parity.yml"
       ],
-      "notes": "Latent tensor wire protocol and bounded realtime fan-out hub. Blind audited, hardened (SC-AUD-1..4: WHATWG non-special host SSRF check, per-principal whisper notify isolation, bounded hub maps, shape byte ceilings), and promoted to in_scope at 08b6da4b."
+      "notes": "Latent tensor wire protocol and bounded realtime fan-out hub. Demoted to pre_audit pending blind re-audit after RealtimeHub subscriber-check changes."
     },
     {
       "id": "vow-verifier-py",
       "name": "Python VOW v1/v2 Reference Verifier",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet"
@@ -459,14 +459,14 @@
       "paths": [
         "sdk/vow-verifier-py"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-26",
-      "audit_commit": "85014b9c8d31322b850f125dced0bcfa0c0558f2",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "client-publish.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Standalone Python VOW v1/v2 reference verifier. Blind audited, hardened to full TS parity (VOW-PY-1..5: TaskReopened reverse binding, bundled create_task splice check, CPI submit_work, Sealevel write-lock filter & 20-page budget, Keccak-256 pad10*1 fix), and promoted to in_scope at 85014b9c."
+      "notes": "Standalone Python VOW v1/v2 reference verifier. Demoted to pre_audit pending blind re-audit after PR #115 extension VOW verifier hardening changes."
     },
     {
       "id": "aeneas-cert",
@@ -511,8 +511,8 @@
     {
       "id": "mcp-external-egress",
       "name": "Isolated External Tool Egress Proxy (mcp-external-egress)",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
@@ -521,14 +521,14 @@
       "paths": [
         "crates/mcp-external-egress"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-26",
-      "audit_commit": "c1eb1d828a09e92a959cbe39b4590ee624fe56a9",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "mcp-server.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Isolated SSRF-hardened external API egress proxy and stateless 3P Streamable HTTP MCP bridge (offline jsonschema DAG-budget validation, hard spawn_blocking execution timeout, single-frame SSE gate, 4-slot per-vendor bulkheads). Blind audited and hardened (EG-1, EG-2) and promoted to in_scope 2026-12-26."
+      "notes": "Isolated SSRF-hardened external API egress proxy and stateless 3P Streamable HTTP MCP bridge. Demoted to pre_audit pending next blind re-audit cycle."
     },
     {
       "id": "examples",

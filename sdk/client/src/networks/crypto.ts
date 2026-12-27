@@ -37,7 +37,54 @@ const SECP256K1_HALF_N =
   0x7fffffffffffffffffffffffffffffff5d576e7357a4501ddfe92f46681b20a0n;
 
 const STRICT_HEX_64_RE = /^[0-9a-f]{64}$/;
-const ALL_ZERO_HEX_64 = "0".repeat(64);
+/**
+ * Canonical (`< p = 2^255 - 19`, high bit clear) low-order Curve25519 Montgomery
+ * u-coordinates. Non-canonical `>= p` encodings (`edff..7f`, `eeff..7f`, ...) and
+ * high-bit variants (`bytes[31] & 0x80 != 0`) are rejected structurally by
+ * `isValidX25519PublicKeyHex`. Exact parity with Rust `networks::crypto`.
+ */
+const CURVE25519_CANONICAL_LOW_ORDER_HEX = new Set<string>([
+  "0000000000000000000000000000000000000000000000000000000000000000",
+  "0100000000000000000000000000000000000000000000000000000000000000",
+  "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800",
+  "5f9c95bca3508c24b1d0b1559c83ef5b04445cc4581c8e86d8224eddd09f1157",
+  "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+]);
+
+/**
+ * Validate a canonical 32-byte lowercase-hex X25519 public key: rejects all
+ * Curve25519 low-order points (RFC 7748 §6.1), all non-canonical `>= 2^255 - 19`
+ * encodings (including `edff..7f`, `eeff..7f`), and all high-bit variants.
+ */
+export function isValidX25519PublicKeyHex(hex: string): boolean {
+  if (typeof hex !== "string" || !STRICT_HEX_64_RE.test(hex)) {
+    return false;
+  }
+  const bytes = hexToBytes(hex);
+  if (bytes.length !== 32) return false;
+  // Reject non-canonical high bit (bit 255 set).
+  if ((bytes[31]! & 0x80) !== 0) return false;
+  // Reject non-canonical u >= p = 2^255 - 19 (ed ff..ff 7f through ff ff..ff 7f).
+  if (bytes[31] === 0x7f && bytes[0]! >= 0xed) {
+    let allFf = true;
+    for (let i = 1; i < 31; i += 1) {
+      if (bytes[i] !== 0xff) {
+        allFf = false;
+        break;
+      }
+    }
+    if (allFf) return false;
+  }
+  return !CURVE25519_CANONICAL_LOW_ORDER_HEX.has(hex);
+}
+
+function isAllZeroBytes(bytes: Uint8Array): boolean {
+  let acc = 0;
+  for (let i = 0; i < bytes.length; i += 1) {
+    acc |= bytes[i]!;
+  }
+  return acc === 0;
+}
 const STRICT_CANONICAL_B64_RE = /^[A-Za-z0-9+/]+={0,2}$/;
 const STRICT_RFC3339_RE =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|[+-]\d{2}:\d{2})$/;
@@ -497,11 +544,20 @@ export function canonicalCiphertextAad(
   senderCaip10: string,
   itemKind: string,
   itemId: string,
+  aadVersion: 1 | 2 = 1,
 ): Uint8Array {
+  const domain =
+    aadVersion === 1
+      ? "swarm:pnet:msg:v1"
+      : aadVersion === 2
+        ? "swarm:pnet:msg:v2"
+        : (() => {
+            throw new Error(`Unsupported e2ee_v1 aad_version: ${String(aadVersion)}`);
+          })();
   const epochBytes = new Uint8Array(4);
   new DataView(epochBytes.buffer).setUint32(0, epoch, false);
   return concatBytes(
-    pushLengthPrefixed("swarm:pnet:msg:v1"),
+    pushLengthPrefixed(domain),
     pushLengthPrefixed(netId),
     pushLengthPrefixed(scope),
     epochBytes,
@@ -636,11 +692,7 @@ export function verifyKeyBinding(
 ): boolean {
   if (!binding || typeof binding !== "object") return false;
   if (!isValidCaip10(binding.wallet)) return false;
-  if (
-    typeof binding.enc_pk_hex !== "string" ||
-    !STRICT_HEX_64_RE.test(binding.enc_pk_hex) ||
-    binding.enc_pk_hex === ALL_ZERO_HEX_64
-  ) {
+  if (!isValidX25519PublicKeyHex(binding.enc_pk_hex)) {
     return false;
   }
   if (!Number.isSafeInteger(binding.key_version) || binding.key_version < 1) {
@@ -781,13 +833,18 @@ export async function wrapEpochKeyForMember(params: {
   if (!Number.isSafeInteger(params.epoch) || params.epoch < 1) {
     throw new Error("epoch must be a positive safe integer (>= 1)");
   }
+  if (!isValidX25519PublicKeyHex(params.memberEncPkHex)) {
+    throw new Error(
+      "memberEncPkHex must be a canonical non-low-order 64-char lowercase hex X25519 public key",
+    );
+  }
   const ephSk = x25519.utils.randomSecretKey();
   const ephPk = x25519.getPublicKey(ephSk);
   const memberPk = hexToBytes(params.memberEncPkHex);
-  if (memberPk.length !== 32) {
-    throw new Error("memberEncPkHex must decode to 32 bytes");
-  }
   const shared = x25519.getSharedSecret(ephSk, memberPk);
+  if (isAllZeroBytes(shared)) {
+    throw new Error("X25519 ECDH produced an all-zero shared secret (low-order peer key)");
+  }
   const info = encoder.encode(
     `swarm:pnet:wrap:v1|${params.netId}|${params.epoch}|${params.memberCaip10}`,
   );
@@ -822,6 +879,9 @@ export async function unwrapEpochKey(params: {
   }
   const myPk = x25519.getPublicKey(mySk);
   const shared = x25519.getSharedSecret(mySk, ephPk);
+  if (isAllZeroBytes(shared)) {
+    throw new Error("X25519 ECDH produced an all-zero shared secret (low-order ephemeral key)");
+  }
   const info = encoder.encode(
     `swarm:pnet:wrap:v1|${params.netId}|${params.epoch}|${params.myCaip10}`,
   );
@@ -868,6 +928,7 @@ export async function encryptPayloadV1(params: {
     params.senderCaip10,
     params.itemKind,
     params.itemId,
+    aadVersion,
   );
   const salt = randomBytes(32);
   const iv = randomBytes(12);
@@ -958,6 +1019,7 @@ export async function decryptPayloadV1(params: {
     params.senderCaip10,
     params.itemKind,
     params.itemId,
+    params.envelope.aad_version,
   );
   const sigMsg = ciphertextSenderSigMessage(aad, params.envelope);
   if (!verifyCaip10Signature(params.senderCaip10, sigMsg, params.envelope.sender_sig)) {

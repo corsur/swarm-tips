@@ -50,7 +50,11 @@ where
             }
         }
         Err(e) => {
-            tracing::warn!(source = %source, error = %e, "fetch failed");
+            if source == "shillbot" {
+                tracing::warn!(source = %source, error = %e, "fetch failed");
+            } else {
+                tracing::debug!(source = %source, error = %e, "third-party listing fetch failed");
+            }
             FetchResult {
                 source: source.to_string(),
                 listings: vec![],
@@ -77,7 +81,7 @@ pub async fn fetch_botbounty(client: &reqwest::Client) -> FetchResult {
 
         let status = res.status().as_u16();
         if !res.status().is_success() {
-            tracing::warn!(source = "botbounty", status, "non-success response");
+            tracing::debug!(source = "botbounty", status, "non-success response");
             return Ok::<(Vec<RawListing>, u16), anyhow::Error>((vec![], status));
         }
 
@@ -411,7 +415,7 @@ pub async fn fetch_bountycaster(client: &reqwest::Client) -> FetchResult {
 
         let status = res.status().as_u16();
         if !res.status().is_success() {
-            tracing::warn!(source = "bountycaster", status, "non-success response");
+            tracing::debug!(source = "bountycaster", status, "non-success response");
             return Ok::<(Vec<RawListing>, u16), anyhow::Error>((vec![], status));
         }
 
@@ -508,7 +512,7 @@ pub async fn fetch_0xwork(client: &reqwest::Client) -> FetchResult {
 
         let status = res.status().as_u16();
         if !res.status().is_success() {
-            tracing::warn!(source = "0xwork", status, "non-success response");
+            tracing::debug!(source = "0xwork", status, "non-success response");
             return Ok::<(Vec<RawListing>, u16), anyhow::Error>((vec![], status));
         }
 
