@@ -809,3 +809,314 @@ fn cross_language_crypto_vectors_match_exactly() {
     assert!(verify_caip10_signature(&caip, &m, &sig).is_ok());
     assert!(verify_caip10_signature(&caip, &format!("{m}!"), &sig).is_err());
 }
+
+#[tokio::test]
+async fn starter_network_cidr_ip_cluster_quota_keys_are_firestore_safe_and_enforced() {
+    use crate::networks::store::validate_firestore_doc_id;
+
+    // Regression guard: raw CIDR ip_cluster strings contain `/` which Firestore rejects.
+    assert!(validate_firestore_doc_id("starter_ip:174.21.150.0/24:20261227").is_err());
+    assert!(validate_firestore_doc_id("starter_ip:2001:db8:1::/48:20261227").is_err());
+    assert!(validate_firestore_doc_id(".").is_err());
+    assert!(validate_firestore_doc_id("..").is_err());
+    assert!(validate_firestore_doc_id("__reserved__").is_err());
+    assert!(validate_firestore_doc_id("").is_err());
+    assert!(validate_firestore_doc_id("starter_ip:174.21.150.0_24:20261227").is_ok());
+    assert!(validate_firestore_doc_id("global:20261227").is_ok());
+
+    let (nets, _inbox, _comms, _hub, _sink, _archive) = make_test_env();
+    let (_sk1, pub1, _) = test_sol_keypair(41);
+    let (_sk2, pub2, _) = test_sol_keypair(42);
+    let (_sk3, pub3, _) = test_sol_keypair(43);
+    let (_sk4, pub4, _) = test_sol_keypair(44);
+
+    // Three distinct SessionVerified wallets behind the same IPv4 /24: first 2 succeed, 3rd hits cap.
+    for (i, wallet) in [&pub1, &pub2].iter().enumerate() {
+        let res = nets
+            .create_network(
+                wallet,
+                CreateNetworkRequest {
+                    name: format!("Starter Net {i}"),
+                    description: None,
+                    privacy_mode: Some(PrivacyMode::E2eeV1),
+                    channels: vec![],
+                    min_tier: None,
+                    min_eigentrust: None,
+                    owner_alias: None,
+                    owner_capabilities: vec![],
+                    create_invite: None,
+                    initial_invites: vec![],
+                    ttl_hours: Some(24),
+                },
+                Some("174.21.150.0/24"),
+            )
+            .await;
+        assert!(res.is_ok(), "starter net {i} should succeed: {res:?}");
+    }
+
+    let err = nets
+        .create_network(
+            &pub3,
+            CreateNetworkRequest {
+                name: "Starter Net 3".into(),
+                description: None,
+                privacy_mode: Some(PrivacyMode::E2eeV1),
+                channels: vec![],
+                min_tier: None,
+                min_eigentrust: None,
+                owner_alias: None,
+                owner_capabilities: vec![],
+                create_invite: None,
+                initial_invites: vec![],
+                ttl_hours: Some(24),
+            },
+            Some("174.21.150.0/24"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "starter_network_ip_limit");
+
+    // IPv6 /48 cluster also succeeds cleanly.
+    let v6_res = nets
+        .create_network(
+            &pub4,
+            CreateNetworkRequest {
+                name: "Starter IPv6".into(),
+                description: None,
+                privacy_mode: Some(PrivacyMode::ServerAcl),
+                channels: vec![],
+                min_tier: None,
+                min_eigentrust: None,
+                owner_alias: None,
+                owner_capabilities: vec![],
+                create_invite: None,
+                initial_invites: vec![],
+                ttl_hours: Some(24),
+            },
+            Some("2001:db8:1::/48"),
+        )
+        .await;
+    assert!(
+        v6_res.is_ok(),
+        "IPv6 starter net should succeed: {v6_res:?}"
+    );
+}
+
+#[test]
+fn firestore_doc_serde_roundtrip_all_pnet_documents() {
+    use chrono::Utc;
+    use firestore::{FirestoreDb, FirestoreTimestamp};
+
+    let now = Utc::now();
+    let ts = FirestoreTimestamp(now);
+    let (_sk, _pk, sol_caip) = test_sol_keypair(55);
+    let evm_caip = "eip155:8453:0xabcdef0123456789abcdef0123456789abcdef01".to_string();
+    let net_id = "pnet_0123456789abcdef0123456789abcdef".to_string();
+
+    let ct = CiphertextV1Envelope {
+        alg: "aes-256-gcm-hkdf-sha256".into(),
+        epoch: 1,
+        salt_b64: base64::engine::general_purpose::STANDARD.encode([7u8; 32]),
+        iv_b64: base64::engine::general_purpose::STANDARD.encode([9u8; 12]),
+        ct_b64: base64::engine::general_purpose::STANDARD.encode([3u8; 32]),
+        aad_version: 1,
+        sender_sig: "sig123".into(),
+        blind_tags: vec!["a".repeat(32)],
+    };
+
+    let net_doc = PrivateNetworkDoc {
+        net_id: net_id.clone(),
+        name: "Serde Net".into(),
+        description: "desc".into(),
+        owner_wallet: sol_caip.clone(),
+        owner_tier: crate::inbox::SenderTier::SessionVerified,
+        privacy_mode: PrivacyMode::E2eeV1,
+        min_tier: MinAdmissionTier::SessionVerified,
+        min_eigentrust: Some(0.1),
+        key_epoch: 1,
+        min_write_epoch: 1,
+        rotation_required: false,
+        max_members: 8,
+        max_channels: 2,
+        max_kv_entries: 32,
+        member_count: 2,
+        channel_count: 1,
+        kv_count: 1,
+        linked_live_room_id: Some("swarm:pnet-abc".into()),
+        closed: false,
+        plan: "free".into(),
+        plan_expires_at: None,
+        created_at: ts.clone(),
+        updated_at: ts.clone(),
+        expires_at: Some(ts.clone()),
+    };
+    let d = FirestoreDb::serialize_to_doc("private_networks/pnet_1", &net_doc).unwrap();
+    let rt_net: PrivateNetworkDoc = FirestoreDb::deserialize_doc_to(&d).unwrap();
+    assert_eq!(rt_net.net_id, net_id);
+    assert_eq!(rt_net.privacy_mode, PrivacyMode::E2eeV1);
+
+    let member = NetworkMemberDoc {
+        wallet: sol_caip.clone(),
+        role: NetworkRole::Owner,
+        alias: Some("lead".into()),
+        capabilities: vec!["lean4".into()],
+        notify_webhook: false,
+        joined_at: ts.clone(),
+        last_active_at: ts.clone(),
+        expires_at: Some(ts.clone()),
+    };
+    let d = FirestoreDb::serialize_to_doc("pnet_members/m1", &member).unwrap();
+    let rt_mem: NetworkMemberDoc = FirestoreDb::deserialize_doc_to(&d).unwrap();
+    assert_eq!(rt_mem.wallet, sol_caip);
+
+    let link = WalletNetworkLinkDoc {
+        net_id: net_id.clone(),
+        name: "Serde Net".into(),
+        role: NetworkRole::Owner,
+        privacy_mode: PrivacyMode::E2eeV1,
+        joined_at: ts.clone(),
+        expires_at: Some(ts.clone()),
+    };
+    let d = FirestoreDb::serialize_to_doc("pnet_links/l1", &link).unwrap();
+    let rt_link: WalletNetworkLinkDoc = FirestoreDb::deserialize_doc_to(&d).unwrap();
+    assert_eq!(rt_link.net_id, net_id);
+
+    let ch = NetworkChannelDoc {
+        slug: "general".into(),
+        description: "default".into(),
+        min_write_role: NetworkRole::Member,
+        latest_entry_id: Some("0000000000001_0000000000000001".into()),
+        entry_count: 1,
+        created_at: ts.clone(),
+        updated_at: ts.clone(),
+        expires_at: Some(ts.clone()),
+    };
+    let d = FirestoreDb::serialize_to_doc("pnet_channels/general", &ch).unwrap();
+    let rt_ch: NetworkChannelDoc = FirestoreDb::deserialize_doc_to(&d).unwrap();
+    assert_eq!(rt_ch.slug, "general");
+
+    let entry = NetworkEntryDoc {
+        entry_id: "0000000000001_0000000000000001".into(),
+        net_id: net_id.clone(),
+        channel: "general".into(),
+        author_wallet: sol_caip.clone(),
+        author_alias: Some("lead".into()),
+        kind: EntryKind::Ciphertext,
+        body: None,
+        ciphertext_v1: Some(ct.clone()),
+        tags: vec!["t1".into()],
+        reply_to: None,
+        target_wallets: Some(vec![evm_caip.clone()]),
+        delivery_key_hash: Some("b".repeat(64)),
+        created_at: ts.clone(),
+        expires_at: ts.clone(),
+        untrusted_data: true,
+    };
+    let d = FirestoreDb::serialize_to_doc("pnet_entries/e1", &entry).unwrap();
+    let rt_entry: NetworkEntryDoc = FirestoreDb::deserialize_doc_to(&d).unwrap();
+    assert_eq!(rt_entry.ciphertext_v1, Some(ct.clone()));
+
+    let kv_plain = NetworkKvDoc {
+        key: "tasks/lemma-1".into(),
+        net_id: net_id.clone(),
+        value: Some(serde_json::json!({"status": "open", "steps": [1, 2, 3], "ok": true})),
+        ciphertext_v1: None,
+        tags: vec!["t".into()],
+        byte_len: 42,
+        version: 1,
+        updated_by: sol_caip.clone(),
+        updated_at: ts.clone(),
+        expires_at: ts.clone(),
+    };
+    let d = FirestoreDb::serialize_to_doc("pnet_kv/k1", &kv_plain).unwrap();
+    let rt_kv_plain: NetworkKvDoc = FirestoreDb::deserialize_doc_to(&d).unwrap();
+    assert_eq!(rt_kv_plain.value, kv_plain.value);
+
+    let kv_e2ee = NetworkKvDoc {
+        key: "secrets/k".into(),
+        net_id: net_id.clone(),
+        value: None,
+        ciphertext_v1: Some(ct.clone()),
+        tags: vec![],
+        byte_len: 128,
+        version: 2,
+        updated_by: evm_caip.clone(),
+        updated_at: ts.clone(),
+        expires_at: ts.clone(),
+    };
+    let d = FirestoreDb::serialize_to_doc("pnet_kv/k2", &kv_e2ee).unwrap();
+    let rt_kv_e2ee: NetworkKvDoc = FirestoreDb::deserialize_doc_to(&d).unwrap();
+    assert_eq!(rt_kv_e2ee.ciphertext_v1, Some(ct));
+
+    let inv = InviteDoc {
+        token_hash: "c".repeat(64),
+        net_id: net_id.clone(),
+        network_name: "Serde Net".into(),
+        created_by: sol_caip.clone(),
+        role: NetworkRole::Member,
+        target_wallet: Some(evm_caip.clone()),
+        min_tier: MinAdmissionTier::SessionVerified,
+        min_eigentrust: None,
+        max_uses: 1,
+        uses: 0,
+        revoked: false,
+        created_at: ts.clone(),
+        expires_at: ts.clone(),
+    };
+    let d = FirestoreDb::serialize_to_doc("pnet_invites/i1", &inv).unwrap();
+    let rt_inv: InviteDoc = FirestoreDb::deserialize_doc_to(&d).unwrap();
+    assert_eq!(rt_inv.token_hash, inv.token_hash);
+
+    let mut wrapped_keys = BTreeMap::new();
+    wrapped_keys.insert(
+        sol_caip.clone(),
+        WrappedEpochKey {
+            ephemeral_pk_hex: "11".repeat(32),
+            iv_b64: base64::engine::general_purpose::STANDARD.encode([1u8; 12]),
+            ct_b64: base64::engine::general_purpose::STANDARD.encode([2u8; 48]),
+        },
+    );
+    wrapped_keys.insert(
+        evm_caip.clone(),
+        WrappedEpochKey {
+            ephemeral_pk_hex: "22".repeat(32),
+            iv_b64: base64::engine::general_purpose::STANDARD.encode([3u8; 12]),
+            ct_b64: base64::engine::general_purpose::STANDARD.encode([4u8; 48]),
+        },
+    );
+    let epoch = EpochBundleDoc {
+        net_id: net_id.clone(),
+        epoch: 1,
+        admin_wallet: sol_caip.clone(),
+        wrapped_keys,
+        manifest_sig: "msig".into(),
+        created_at: now,
+        expires_at: Some(ts.clone()),
+    };
+    let d = FirestoreDb::serialize_to_doc("pnet_epochs/0000000001", &epoch).unwrap();
+    let rt_ep: EpochBundleDoc = FirestoreDb::deserialize_doc_to(&d).unwrap();
+    assert_eq!(rt_ep.wrapped_keys.len(), 2);
+
+    let kb = KeyBindingDoc {
+        wallet: sol_caip.clone(),
+        enc_pk_hex: "33".repeat(32),
+        key_version: 1,
+        issued_at: now.to_rfc3339(),
+        expires_at_iso: now.to_rfc3339(),
+        wallet_sig: "wsig".into(),
+        expires_at: Some(ts.clone()),
+    };
+    let d = FirestoreDb::serialize_to_doc("pnet_key_bindings/kb1", &kb).unwrap();
+    let rt_kb: KeyBindingDoc = FirestoreDb::deserialize_doc_to(&d).unwrap();
+    assert_eq!(rt_kb.enc_pk_hex, kb.enc_pk_hex);
+
+    let quota = NetworkQuotaDoc {
+        writes: 5,
+        doc_reads: 100,
+        starter_nets_created: 1,
+        expires_at: ts,
+    };
+    let d = FirestoreDb::serialize_to_doc("pnet_quotas/q1", &quota).unwrap();
+    let rt_q: NetworkQuotaDoc = FirestoreDb::deserialize_doc_to(&d).unwrap();
+    assert_eq!(rt_q.starter_nets_created, 1);
+}

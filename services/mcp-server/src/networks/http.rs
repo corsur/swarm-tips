@@ -62,11 +62,14 @@ fn network_err_response(err: NetworkError) -> Response {
             retry_after_secs,
             ..
         } => (message.clone(), None, *retry_after_secs),
-        NetworkError::Internal(_) => (
-            "internal server error while processing private network request".to_string(),
-            None,
-            None,
-        ),
+        NetworkError::Internal(ref e) => {
+            tracing::error!(error = ?e, "private network internal error");
+            (
+                "internal server error while processing private network request".to_string(),
+                None,
+                None,
+            )
+        }
         other => (other.to_string(), None, None),
     };
     let mut obj = serde_json::json!({

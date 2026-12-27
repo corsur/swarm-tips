@@ -37,8 +37,15 @@ fn map_net_err(err: NetworkError) -> McpError {
         NetworkError::Conflict { details, .. } => details.clone(),
         _ => None,
     };
+    let message = match &err {
+        NetworkError::Internal(ref e) => {
+            tracing::error!(error = ?e, "private network MCP tool internal error");
+            "internal server error while processing private network request".to_string()
+        }
+        other => other.to_string(),
+    };
     McpError::invalid_params(
-        err.to_string(),
+        message,
         Some(serde_json::json!({
             "error": code,
             "retryable": err.retryable(),

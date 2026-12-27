@@ -57,6 +57,21 @@ fn prefix_upper_bound(prefix: &str) -> Option<String> {
     None
 }
 
+pub(crate) fn validate_firestore_doc_id(id: &str) -> Result<(), NetworkError> {
+    if id.is_empty()
+        || id.len() > 1_500
+        || id.contains('/')
+        || id == "."
+        || id == ".."
+        || (id.starts_with("__") && id.ends_with("__"))
+    {
+        return Err(NetworkError::Internal(anyhow::anyhow!(
+            "invalid Firestore document id: `{id}`"
+        )));
+    }
+    Ok(())
+}
+
 fn epoch_doc_id(epoch: u32) -> String {
     format!("{epoch:010}")
 }
@@ -144,6 +159,15 @@ impl NetworkStore {
         channels: &[NetworkChannelDoc],
         invites: &[InviteDoc],
     ) -> Result<(), NetworkError> {
+        validate_firestore_doc_id(&network.net_id)?;
+        validate_firestore_doc_id(&owner_member.wallet)?;
+        validate_firestore_doc_id(&owner_link.net_id)?;
+        for c in channels {
+            validate_firestore_doc_id(&c.slug)?;
+        }
+        for inv in invites {
+            validate_firestore_doc_id(&inv.token_hash)?;
+        }
         let Some(ref db) = self.db else {
             let mut m = self.mem.lock().unwrap_or_else(|p| p.into_inner());
             m.networks.insert(network.net_id.clone(), network.clone());
@@ -1672,6 +1696,7 @@ impl NetworkStore {
         &self,
         caip10: &str,
     ) -> Result<Option<KeyBindingDoc>, NetworkError> {
+        validate_firestore_doc_id(caip10)?;
         let Some(ref db) = self.db else {
             let m = self.mem.lock().unwrap_or_else(|p| p.into_inner());
             return Ok(m.key_bindings.get(caip10).cloned());
@@ -1687,6 +1712,7 @@ impl NetworkStore {
     }
 
     pub async fn save_key_binding(&self, doc: &KeyBindingDoc) -> Result<(), NetworkError> {
+        validate_firestore_doc_id(&doc.wallet)?;
         let Some(ref db) = self.db else {
             let mut m = self.mem.lock().unwrap_or_else(|p| p.into_inner());
             m.key_bindings.insert(doc.wallet.clone(), doc.clone());
@@ -1824,6 +1850,7 @@ impl NetworkStore {
         &self,
         bucket_id: &str,
     ) -> Result<Option<NetworkQuotaDoc>, NetworkError> {
+        validate_firestore_doc_id(bucket_id)?;
         let Some(ref db) = self.db else {
             let m = self.mem.lock().unwrap_or_else(|p| p.into_inner());
             return Ok(m.quotas.get(bucket_id).cloned());
@@ -1846,6 +1873,7 @@ impl NetworkStore {
         add_starter_nets: u64,
         now: DateTime<Utc>,
     ) -> Result<NetworkQuotaDoc, NetworkError> {
+        validate_firestore_doc_id(bucket_id)?;
         let expires_at = FirestoreTimestamp(
             now.checked_add_signed(Duration::days(limits::QUOTA_TTL_DAYS))
                 .unwrap_or(now),

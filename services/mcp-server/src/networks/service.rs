@@ -50,6 +50,14 @@ fn day_key(now: DateTime<Utc>) -> String {
     now.format("%Y%m%d").to_string()
 }
 
+/// Build a Firestore-safe `pnet_quotas` document ID from a CIDR IP cluster
+/// (`174.21.150.0/24` or `2001:db8:1::/48`). Firestore rejects `/` inside
+/// document IDs with `INVALID_ARGUMENT` (odd path segment count).
+fn starter_ip_quota_key(ip_cluster: &str, day: &str) -> String {
+    let safe_ip = ip_cluster.replace('/', "_");
+    format!("starter_ip:{safe_ip}:{day}")
+}
+
 fn canonical_verified_caller(raw: &str) -> Result<String, NetworkError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -499,7 +507,7 @@ impl PrivateNetworkService {
         // Strict /24 IP-cluster cap on $0-SOL SessionVerified starter network creations.
         if tier == SenderTier::SessionVerified {
             if let Some(ip) = ip_cluster {
-                let ip_day_key = format!("starter_ip:{ip}:{}", day_key(now));
+                let ip_day_key = starter_ip_quota_key(ip, &day_key(now));
                 if let Some(q) = self.store.get_quota(&ip_day_key).await? {
                     if q.starter_nets_created >= u64::from(limits::IP_CLUSTER_STARTER_NETS_PER_DAY)
                     {
@@ -571,7 +579,7 @@ impl PrivateNetworkService {
             .await?;
         if tier == SenderTier::SessionVerified {
             if let Some(ip) = ip_cluster {
-                let ip_day_key = format!("starter_ip:{ip}:{}", day_key(now));
+                let ip_day_key = starter_ip_quota_key(ip, &day_key(now));
                 let _ = self.store.bump_quota(&ip_day_key, 0, 0, 1, now).await?;
             }
         }
