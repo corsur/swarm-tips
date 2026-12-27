@@ -29,6 +29,7 @@ contract ShillbotEscrowHalmos is Test {
     bytes32 internal constant ARTIFACT = keccak256("halmos-artifact");
     bytes32 internal constant CONTENT_2 = keccak256("halmos-content-2");
     bytes32 internal constant ARTIFACT_2 = keccak256("halmos-artifact-2");
+    bytes32 internal constant SALT = keccak256("halmos-salt");
 
     uint64 internal constant CONCRETE_MID_SCORE = 600_000;
     uint128 internal constant MIN_ESCROW = 0.001 ether;
@@ -37,8 +38,11 @@ contract ShillbotEscrowHalmos is Test {
     bytes32 internal chainTag;
     address internal attester;
     bytes internal preSignedVerifySig;
+    bytes internal preSignedZeroVerifySig;
     bytes internal preSignedReopenZeroSig;
     bytes internal preSignedReopenPassSig;
+    bytes internal preSignedCommitPassSig;
+    bytes32 internal preComputedCommitHash;
 
     function setUp() public {
         vm.warp(1_765_000_000);
@@ -54,8 +58,12 @@ contract ShillbotEscrowHalmos is Test {
         // Pre-signing the concrete digests lets Halmos evaluate `ecrecover`
         // concretely while keeping all economic parameters 100% symbolic!
         preSignedVerifySig = _preSign(0, POLICY, ARTIFACT, CONCRETE_MID_SCORE);
-        preSignedReopenZeroSig = _preSign(1, VerifyLib.ONCHAIN_ACTION_POLICY_V1_ID, ARTIFACT, 0);
-        preSignedReopenPassSig = _preSign(1, VerifyLib.ONCHAIN_ACTION_POLICY_V1_ID, ARTIFACT_2, VerifyLib.MAX_SCORE);
+        preSignedZeroVerifySig = _preSign(0, POLICY, ARTIFACT, DEFAULT_THRESHOLD - 1);
+        preSignedReopenZeroSig = _preSign(0, VerifyLib.ONCHAIN_ACTION_POLICY_V1_ID, ARTIFACT, 0);
+        preSignedReopenPassSig = _preSign(0, VerifyLib.ONCHAIN_ACTION_POLICY_V1_ID, ARTIFACT_2, VerifyLib.MAX_SCORE);
+        preSignedCommitPassSig = _preSign(1, POLICY, ARTIFACT, VerifyLib.MAX_SCORE);
+        preComputedCommitHash =
+            keccak256(abi.encode(block.chainid, address(esc), uint64(0), WORKER, CONTENT, ARTIFACT, SALT));
     }
 
     function _preSign(uint8 kind, bytes32 policyId, bytes32 artifactHash, uint64 score)
@@ -366,7 +374,7 @@ contract ShillbotEscrowHalmos is Test {
 
         vm.prank(CLIENT);
         uint64 id = esc.createTask{value: escrow}(
-            STATEMENT, VerifyLib.ONCHAIN_ACTION_POLICY_V1_ID, 1, uint64(block.timestamp + 2 days), false
+            STATEMENT, VerifyLib.ONCHAIN_ACTION_POLICY_V1_ID, 0, uint64(block.timestamp + 2 days), false
         );
 
         vm.prank(WORKER);
@@ -461,6 +469,93 @@ contract ShillbotEscrowHalmos is Test {
         assert(address(esc).balance == balBefore);
         assert(esc.withdrawable(WORKER) + esc.withdrawable(TREASURY) + esc.withdrawable(CLIENT) == uint256(escrow));
     }
+
+    /// @notice Symbolic proof (SE-AUD-1): `cancelTask` refunds 100% of `escrow`
+    ///         to `CLIENT` with exact conservation and prevents double-cancel.
+    function check_cancelTask_conservation(uint128 escrow) public {
+        vm.assume(escrow >= MIN_ESCROW && escrow <= MAX_ESCROW);
+
+        vm.prank(CLIENT);
+        uint64 id = esc.createTask{value: escrow}(STATEMENT, POLICY, 1, uint64(block.timestamp + 1 days), false);
+
+        vm.prank(CLIENT);
+        esc.cancelTask(id);
+
+        assert(esc.getTask(id).state == ShillbotEscrow.TaskState.Resolved);
+        assert(esc.withdrawable(CLIENT) == uint256(escrow));
+        assert(address(esc).balance == uint256(escrow));
+
+        vm.prank(CLIENT);
+        (bool okDoubleCancel,) = address(esc).call(abi.encodeCall(ShillbotEscrow.cancelTask, (id)));
+        assert(!okDoubleCancel);
+    }
+
+    /// @notice Symbolic proof (SE-AUD-1 / SE-AUD-2): commit-reveal rejects
+    ///         same-block reveals before commitment maturity.
+    function check_commitReveal_sameBlockReverts() public {
+        vm.prank(CLIENT);
+        uint64 id = esc.createTask{value: MIN_ESCROW}(STATEMENT, POLICY, 1, uint64(block.timestamp + 1 days), false);
+
+        vm.prank(WORKER);
+        esc.commitWork(id, preComputedCommitHash);
+
+        vm.prank(WORKER);
+        (bool okSameBlock,) = address(esc)
+            .call(
+                abi.encodeCall(
+                    ShillbotEscrow.submitCommittedWork,
+                    (id, CONTENT, ARTIFACT, SALT, VerifyLib.MAX_SCORE, preSignedCommitPassSig)
+                )
+            );
+        assert(!okSameBlock);
+        assert(esc.getTask(id).state == ShillbotEscrow.TaskState.Open);
+    }
+
+    /// @notice Symbolic proof (SE-AUD-1 / SE-AUD-2): commit-reveal atomic
+    ///         submission for `kind == 1 && !requiresApproval` preserves exact
+    ///         ETH conservation across all symbolic `escrow` values.
+    function check_commitReveal_solvency(uint128 escrow) public {
+        vm.assume(escrow >= MIN_ESCROW && escrow <= MAX_ESCROW);
+
+        vm.prank(CLIENT);
+        uint64 id = esc.createTask{value: escrow}(STATEMENT, POLICY, 1, uint64(block.timestamp + 1 days), false);
+
+        vm.prank(WORKER);
+        esc.commitWork(id, preComputedCommitHash);
+
+        vm.roll(block.number + 1);
+        vm.prank(WORKER);
+        esc.submitCommittedWork(id, CONTENT, ARTIFACT, SALT, VerifyLib.MAX_SCORE, preSignedCommitPassSig);
+
+        ShillbotEscrow.Task memory t = esc.getTask(id);
+        assert(t.state == ShillbotEscrow.TaskState.Verified);
+        vm.warp(uint256(t.challengeDeadline) + 1);
+        esc.finalizeTask(id);
+
+        assert(esc.withdrawable(WORKER) + esc.withdrawable(TREASURY) + esc.withdrawable(CLIENT) == uint256(escrow));
+        assert(address(esc).balance == uint256(escrow));
+    }
+
+    /// @notice Symbolic proof (SE-AUD-3): zero-payout verification immediately
+    ///         finalizes and credits 100% of `escrow` to `CLIENT` with zero lockup.
+    function check_zeroPayout_immediateFinalizeConservation(uint128 escrow) public {
+        vm.assume(escrow >= MIN_ESCROW && escrow <= MAX_ESCROW);
+
+        vm.prank(CLIENT);
+        uint64 id = esc.createTask{value: escrow}(STATEMENT, POLICY, 0, uint64(block.timestamp + 1 days), false);
+        vm.prank(WORKER);
+        esc.claimTask(id);
+        vm.prank(WORKER);
+        esc.submitWork(id, CONTENT, ARTIFACT);
+
+        esc.verifyTaskAttested(id, DEFAULT_THRESHOLD - 1, preSignedZeroVerifySig);
+
+        assert(esc.getTask(id).state == ShillbotEscrow.TaskState.Finalized);
+        assert(esc.withdrawable(CLIENT) == uint256(escrow));
+        assert(esc.withdrawable(WORKER) == 0);
+        assert(esc.withdrawable(TREASURY) == 0);
+        assert(address(esc).balance == uint256(escrow));
+    }
 }
 
 /// @dev Foundry fuzz bridge exercising all `ShillbotEscrowHalmos.check_*`
@@ -541,5 +636,24 @@ contract ShillbotEscrowHalmosFuzzBridge is ShillbotEscrowHalmos {
         vm.assume(attacker != attester && attacker != address(esc) && attacker != address(this));
         escrow = uint128(bound(escrow, MIN_ESCROW, MAX_ESCROW));
         check_nonParticipantCannotDrain(attacker, escrow);
+    }
+
+    function testFuzz_check_cancelTask_conservation(uint128 escrow) public {
+        escrow = uint128(bound(escrow, MIN_ESCROW, MAX_ESCROW));
+        check_cancelTask_conservation(escrow);
+    }
+
+    function test_check_commitReveal_sameBlockReverts() public {
+        check_commitReveal_sameBlockReverts();
+    }
+
+    function testFuzz_check_commitReveal_solvency(uint128 escrow) public {
+        escrow = uint128(bound(escrow, MIN_ESCROW, MAX_ESCROW));
+        check_commitReveal_solvency(escrow);
+    }
+
+    function testFuzz_check_zeroPayout_immediateFinalizeConservation(uint128 escrow) public {
+        escrow = uint128(bound(escrow, MIN_ESCROW, MAX_ESCROW));
+        check_zeroPayout_immediateFinalizeConservation(escrow);
     }
 }

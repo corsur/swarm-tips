@@ -87,9 +87,9 @@ def keccak256(data: bytes) -> bytes:
 
     padded = bytearray(data)
     padded.append(0x01)
-    while len(padded) % rate != rate - 1:
+    while len(padded) % rate != 0:
         padded.append(0x00)
-    padded.append(0x80)
+    padded[-1] |= 0x80
 
     for offset in range(0, len(padded), rate):
         block = padded[offset : offset + rate]

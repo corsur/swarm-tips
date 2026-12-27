@@ -156,6 +156,17 @@ sol! {
         ) external payable returns (uint64);
 
         function claimTask(uint64 taskId) external;
+        function cancelTask(uint64 taskId) external;
+        function reclaimExpiredClaim(uint64 taskId) external;
+        function commitWork(uint64 taskId, bytes32 commitHash) external;
+        function submitCommittedWork(
+            uint64 taskId,
+            bytes32 contentIdHash,
+            bytes32 artifactHash,
+            bytes32 salt,
+            uint64 score,
+            bytes sig
+        ) external;
         function submitWork(uint64 taskId, bytes32 contentIdHash, bytes32 artifactHash) external;
         function approveTask(uint64 taskId) external;
         function verifyTaskAttested(uint64 taskId, uint64 score, bytes sig) external;
@@ -1117,6 +1128,148 @@ pub fn build_shillbot_claim_task(contract: Address, task_id: u64) -> UnsignedEvm
 /// Byte-array variant of [`build_shillbot_claim_task`].
 pub fn build_shillbot_claim_task_parts(contract: [u8; 20], task_id: u64) -> UnsignedEvmCall {
     build_shillbot_claim_task(Address::from(contract), task_id)
+}
+
+/// Build an unsigned `cancelTask` call (client-signed while `Open`, `SE-AUD-1`).
+pub fn build_shillbot_cancel_task(contract: Address, task_id: u64) -> UnsignedEvmCall {
+    let data = IShillbotEscrow::cancelTaskCall { taskId: task_id }.abi_encode();
+    call(contract, data, U256::ZERO)
+}
+
+/// Byte-array variant of [`build_shillbot_cancel_task`].
+pub fn build_shillbot_cancel_task_parts(contract: [u8; 20], task_id: u64) -> UnsignedEvmCall {
+    build_shillbot_cancel_task(Address::from(contract), task_id)
+}
+
+/// Build an unsigned permissionless `reclaimExpiredClaim` crank (`SE-AUD-1`).
+pub fn build_shillbot_reclaim_expired_claim(contract: Address, task_id: u64) -> UnsignedEvmCall {
+    let data = IShillbotEscrow::reclaimExpiredClaimCall { taskId: task_id }.abi_encode();
+    call(contract, data, U256::ZERO)
+}
+
+/// Byte-array variant of [`build_shillbot_reclaim_expired_claim`].
+pub fn build_shillbot_reclaim_expired_claim_parts(
+    contract: [u8; 20],
+    task_id: u64,
+) -> UnsignedEvmCall {
+    build_shillbot_reclaim_expired_claim(Address::from(contract), task_id)
+}
+
+/// Build an unsigned `commitWork` call (step 1 of deterministic open-competition
+/// commit-reveal, `SE-AUD-1` / `SE-AUD-2`).
+pub fn build_shillbot_commit_work(
+    contract: Address,
+    task_id: u64,
+    commit_hash: [u8; 32],
+) -> UnsignedEvmCall {
+    let data = IShillbotEscrow::commitWorkCall {
+        taskId: task_id,
+        commitHash: commit_hash.into(),
+    }
+    .abi_encode();
+    call(contract, data, U256::ZERO)
+}
+
+/// Byte-array variant of [`build_shillbot_commit_work`].
+pub fn build_shillbot_commit_work_parts(
+    contract: [u8; 20],
+    task_id: u64,
+    commit_hash: [u8; 32],
+) -> UnsignedEvmCall {
+    build_shillbot_commit_work(Address::from(contract), task_id, commit_hash)
+}
+
+/// Build an unsigned `submitCommittedWork` call (step 2 of deterministic
+/// open-competition commit-reveal, `SE-AUD-1` / `SE-AUD-2`).
+#[allow(clippy::too_many_arguments)]
+pub fn build_shillbot_submit_committed_work(
+    contract: Address,
+    task_id: u64,
+    content_id_hash: [u8; 32],
+    artifact_hash: [u8; 32],
+    salt: [u8; 32],
+    score: u64,
+    attester_sig: [u8; 65],
+) -> UnsignedEvmCall {
+    let data = IShillbotEscrow::submitCommittedWorkCall {
+        taskId: task_id,
+        contentIdHash: content_id_hash.into(),
+        artifactHash: artifact_hash.into(),
+        salt: salt.into(),
+        score,
+        sig: attester_sig.to_vec().into(),
+    }
+    .abi_encode();
+    call(contract, data, U256::ZERO)
+}
+
+/// Byte-array variant of [`build_shillbot_submit_committed_work`].
+#[allow(clippy::too_many_arguments)]
+pub fn build_shillbot_submit_committed_work_parts(
+    contract: [u8; 20],
+    task_id: u64,
+    content_id_hash: [u8; 32],
+    artifact_hash: [u8; 32],
+    salt: [u8; 32],
+    score: u64,
+    attester_sig: [u8; 65],
+) -> UnsignedEvmCall {
+    build_shillbot_submit_committed_work(
+        Address::from(contract),
+        task_id,
+        content_id_hash,
+        artifact_hash,
+        salt,
+        score,
+        attester_sig,
+    )
+}
+
+/// Fallible variant of [`build_shillbot_submit_committed_work`] validating
+/// `attester_sig` via [`validate_eth_signature`] before ABI-encoding.
+#[allow(clippy::too_many_arguments)]
+pub fn try_build_shillbot_submit_committed_work(
+    contract: Address,
+    task_id: u64,
+    content_id_hash: [u8; 32],
+    artifact_hash: [u8; 32],
+    salt: [u8; 32],
+    score: u64,
+    attester_sig: [u8; 65],
+) -> Result<UnsignedEvmCall, &'static str> {
+    validate_eth_signature(&attester_sig)?;
+    Ok(build_shillbot_submit_committed_work(
+        contract,
+        task_id,
+        content_id_hash,
+        artifact_hash,
+        salt,
+        score,
+        attester_sig,
+    ))
+}
+
+/// Fallible byte-array variant of [`build_shillbot_submit_committed_work_parts`]
+/// validating `attester_sig` via [`validate_eth_signature`].
+#[allow(clippy::too_many_arguments)]
+pub fn try_build_shillbot_submit_committed_work_parts(
+    contract: [u8; 20],
+    task_id: u64,
+    content_id_hash: [u8; 32],
+    artifact_hash: [u8; 32],
+    salt: [u8; 32],
+    score: u64,
+    attester_sig: [u8; 65],
+) -> Result<UnsignedEvmCall, &'static str> {
+    try_build_shillbot_submit_committed_work(
+        Address::from(contract),
+        task_id,
+        content_id_hash,
+        artifact_hash,
+        salt,
+        score,
+        attester_sig,
+    )
 }
 
 /// Build an unsigned `submitWork` call (worker-signed). The hashes are the
@@ -2317,6 +2470,62 @@ mod tests {
         assert_eq!(vt_ok.data, vt_raw.data);
         for bad in [bad_v, bad_high_s, zero_r] {
             assert!(try_build_shillbot_verify_task_attested(contract, 7, 1_000_000, bad).is_err());
+        }
+
+        // SE-AUD-1/2: cancelTask, reclaimExpiredClaim, commitWork, submitCommittedWork
+        let cancel_typed = build_shillbot_cancel_task(contract, 7);
+        let cancel_parts = build_shillbot_cancel_task_parts(contract_bytes, 7);
+        assert_eq!(cancel_typed.data, cancel_parts.data);
+        assert_eq!(cancel_typed.value, U256::ZERO);
+        assert_eq!(
+            &cancel_typed.data[..4],
+            &chain_core::cert_schema::keccak256(b"cancelTask(uint64)")[..4]
+        );
+
+        let reclaim_typed = build_shillbot_reclaim_expired_claim(contract, 7);
+        let reclaim_parts = build_shillbot_reclaim_expired_claim_parts(contract_bytes, 7);
+        assert_eq!(reclaim_typed.data, reclaim_parts.data);
+        assert_eq!(reclaim_typed.value, U256::ZERO);
+        assert_eq!(
+            &reclaim_typed.data[..4],
+            &chain_core::cert_schema::keccak256(b"reclaimExpiredClaim(uint64)")[..4]
+        );
+
+        let commit_typed = build_shillbot_commit_work(contract, 7, [0xC0; 32]);
+        let commit_parts = build_shillbot_commit_work_parts(contract_bytes, 7, [0xC0; 32]);
+        assert_eq!(commit_typed.data, commit_parts.data);
+        assert_eq!(commit_typed.value, U256::ZERO);
+        assert_eq!(
+            &commit_typed.data[..4],
+            &chain_core::cert_schema::keccak256(b"commitWork(uint64,bytes32)")[..4]
+        );
+
+        let scw_ok = try_build_shillbot_submit_committed_work_parts(
+            contract_bytes,
+            7,
+            [0xC1; 32],
+            [0xA1; 32],
+            [0x51; 32],
+            1_000_000,
+            good_sig,
+        )
+        .unwrap();
+        let scw_raw = build_shillbot_submit_committed_work(
+            contract, 7, [0xC1; 32], [0xA1; 32], [0x51; 32], 1_000_000, good_sig,
+        );
+        assert_eq!(scw_ok.data, scw_raw.data);
+        assert_eq!(scw_ok.value, U256::ZERO);
+        assert_eq!(
+            &scw_ok.data[..4],
+            &chain_core::cert_schema::keccak256(
+                b"submitCommittedWork(uint64,bytes32,bytes32,bytes32,uint64,bytes)"
+            )[..4]
+        );
+        for bad in [bad_v, bad_high_s, zero_r] {
+            assert!(try_build_shillbot_submit_committed_work(
+                contract, 7, [0xC1; 32], [0xA1; 32], [0x51; 32], 1_000_000, bad,
+            )
+            .is_err());
         }
     }
 }

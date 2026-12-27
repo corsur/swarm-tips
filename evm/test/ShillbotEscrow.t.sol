@@ -30,6 +30,7 @@ contract ShillbotEscrowTest is BoundaryBattery {
     bytes32 internal constant POLICY = keccak256("policy");
     bytes32 internal constant CONTENT = keccak256("content");
     bytes32 internal constant ARTIFACT = keccak256("artifact");
+    bytes32 internal constant SALT = keccak256("salt");
 
     uint128 internal constant ESCROW = 1 ether;
     uint16 internal constant FEE_BPS = 1000; // 10%
@@ -119,12 +120,47 @@ contract ShillbotEscrowTest is BoundaryBattery {
         esc.verifyTaskAttested(id, score, sig);
     }
 
-    /// Full path to Verified with a kind-1 passing score.
+    function _commitHashOn(
+        ShillbotEscrow target,
+        uint64 id,
+        address workerAddr,
+        bytes32 contentHash,
+        bytes32 artifactHash,
+        bytes32 salt
+    ) internal view returns (bytes32) {
+        return keccak256(abi.encode(block.chainid, address(target), id, workerAddr, contentHash, artifactHash, salt));
+    }
+
+    function _digestForArtifactOn(ShillbotEscrow target, uint64 id, bytes32 artifactHash, uint64 score)
+        internal
+        view
+        returns (bytes32)
+    {
+        ShillbotEscrow.Task memory t = target.getTask(id);
+        return VerifyLib.attestationDigest(
+            target.CHAIN_TAG(),
+            bytes32(uint256(uint160(address(target)))),
+            id,
+            VerifyLib.Descriptor(t.verificationKind, t.statementCommitment, t.policyId, artifactHash),
+            score
+        );
+    }
+
+    function _commitAndSubmit(uint64 id) internal {
+        bytes32 commitHash = _commitHashOn(esc, id, worker, CONTENT, ARTIFACT, SALT);
+        vm.prank(worker);
+        esc.commitWork(id, commitHash);
+        vm.roll(vm.getBlockNumber() + 1);
+        bytes memory sig = _sign(attesterPk, _digestForArtifactOn(esc, id, ARTIFACT, VerifyLib.MAX_SCORE));
+        vm.prank(worker);
+        esc.submitCommittedWork(id, CONTENT, ARTIFACT, SALT, VerifyLib.MAX_SCORE, sig);
+    }
+
+    /// Full path to Verified with a kind-1 open-competition passing score via
+    /// the frontrun-proof 2-step commit-reveal flow.
     function _toVerified() internal returns (uint64 id) {
         id = _create(1, false);
-        _claim(id);
-        _submit(id);
-        _verify(id, VerifyLib.MAX_SCORE);
+        _commitAndSubmit(id);
     }
 
     /// Full path to Disputed.
@@ -320,11 +356,12 @@ contract ShillbotEscrowTest is BoundaryBattery {
     // ----- claimTask --------------------------------------------------------
 
     function test_claimTask_setsWorker() public {
-        uint64 id = _create(1, false);
+        uint64 id = _create(0, false);
         _claim(id);
         ShillbotEscrow.Task memory t = esc.getTask(id);
         assertEq(t.worker, worker);
         assertEq(uint8(t.state), uint8(ShillbotEscrow.TaskState.Claimed));
+        assertEq(esc.taskClaimedAt(id), uint64(block.timestamp));
     }
 
     function test_revert_claimTask_rejections() public {
@@ -333,6 +370,11 @@ contract ShillbotEscrowTest is BoundaryBattery {
         vm.prank(worker);
         vm.expectRevert(ShillbotEscrow.InvalidStatus.selector);
         esc.claimTask(id + 1);
+        // Deterministic open-competition tasks (kind 1 && !requiresApproval) forbid bare claims (SE-AUD-1/2).
+        uint64 detOpen = _create(1, false);
+        vm.prank(worker);
+        vm.expectRevert(ShillbotEscrow.InvalidStatus.selector);
+        esc.claimTask(detOpen);
         // Arms-length for BOTH kinds: the client can't claim its own task.
         vm.prank(client);
         vm.expectRevert(ShillbotEscrow.NotParticipant.selector);
@@ -352,25 +394,26 @@ contract ShillbotEscrowTest is BoundaryBattery {
     /// Claim closes strictly BEFORE the deadline; the deadline second itself
     /// is dead (expiry opens strictly after — no overlap, no gap ambiguity).
     function test_boundary_claimTask_deadline() public {
-        batteryId = _create(1, false);
+        batteryId = _create(0, false);
         assertLiveStrictlyBefore(esc.getTask(batteryId).deadline, ShillbotEscrow.DeadlinePassed.selector, _actClaim);
     }
 
     // ----- submitWork -------------------------------------------------------
 
     function test_submitWork_stampsSubmission() public {
-        uint64 id = _create(1, false);
+        uint64 id = _create(0, false);
         _claim(id);
         _submit(id);
         ShillbotEscrow.Task memory t = esc.getTask(id);
         assertEq(t.contentIdHash, CONTENT);
         assertEq(t.artifactHash, ARTIFACT);
         assertEq(t.submittedAt, uint64(block.timestamp));
+        assertEq(esc.taskClaimedAt(id), 0, "taskClaimedAt cleared on submit");
         assertEq(uint8(t.state), uint8(ShillbotEscrow.TaskState.Submitted));
     }
 
     function test_revert_submitWork_rejections() public {
-        uint64 id = _create(1, false);
+        uint64 id = _create(0, false);
         // Not yet claimed.
         vm.prank(worker);
         vm.expectRevert(ShillbotEscrow.InvalidStatus.selector);
@@ -423,7 +466,7 @@ contract ShillbotEscrowTest is BoundaryBattery {
         vm.expectRevert(ShillbotEscrow.NotParticipant.selector);
         esc.approveTask(approvalTask);
         // Tasks without requiresApproval can't be approved.
-        uint64 plain = _create(1, false);
+        uint64 plain = _create(0, false);
         _claim(plain);
         _submit(plain);
         vm.prank(client);
@@ -434,9 +477,12 @@ contract ShillbotEscrowTest is BoundaryBattery {
     // ----- verifyTaskAttested ----------------------------------------------
 
     function test_verify_kind1Pass_pinsFullEscrowMinusFee() public {
-        uint64 id = _create(1, false);
+        // Approval-gated kind-1 task uses claim -> submit -> approve -> verifyTaskAttested.
+        uint64 id = _create(1, true);
         _claim(id);
         _submit(id);
+        vm.prank(client);
+        esc.approveTask(id);
         uint64 verifyTime = uint64(block.timestamp);
         // Permissionless relay: a random address submits the attester's sig.
         vm.prank(makeAddr("relayer"));
@@ -453,7 +499,7 @@ contract ShillbotEscrowTest is BoundaryBattery {
 
     function test_verify_kind1Fail_pinsZero() public {
         // With requiresApproval=true, deterministic score-0 does NOT reopen (Solana parity);
-        // it pins zero payment/fee and transitions to Verified(0).
+        // under SE-AUD-3 it immediately finalizes and refunds full escrow with zero lockup.
         uint64 id = _create(1, true);
         _claim(id);
         _submit(id);
@@ -463,13 +509,17 @@ contract ShillbotEscrowTest is BoundaryBattery {
         ShillbotEscrow.Task memory t = esc.getTask(id);
         assertEq(t.paymentWei, 0, "failing proof pays nothing");
         assertEq(t.feeWei, 0, "no fee on a failing proof");
-        assertEq(uint8(t.state), uint8(ShillbotEscrow.TaskState.Verified));
+        assertEq(t.challengeDeadline, 0, "zero challenge-window lockup");
+        assertEq(uint8(t.state), uint8(ShillbotEscrow.TaskState.Finalized));
+        assertEq(esc.withdrawable(client), ESCROW, "full escrow immediately refunded");
     }
 
     function test_revert_verify_kind1NonBinaryScore() public {
-        uint64 id = _create(1, false);
+        uint64 id = _create(1, true);
         _claim(id);
         _submit(id);
+        vm.prank(client);
+        esc.approveTask(id);
         _verifyExpectRevert(id, 500_000, ShillbotEscrow.BadScore.selector);
     }
 
@@ -493,6 +543,8 @@ contract ShillbotEscrowTest is BoundaryBattery {
         ShillbotEscrow.Task memory t = esc.getTask(id);
         assertEq(t.paymentWei, 0);
         assertEq(t.feeWei, 0);
+        assertEq(uint8(t.state), uint8(ShillbotEscrow.TaskState.Finalized), "SE-AUD-3 immediate finalization");
+        assertEq(esc.withdrawable(client), ESCROW, "full escrow immediately refunded");
     }
 
     function test_revert_verify_kind0ScoreAboveMax() public {
@@ -503,7 +555,7 @@ contract ShillbotEscrowTest is BoundaryBattery {
     }
 
     function test_revert_verify_wrongStateAndDoubleVerify() public {
-        uint64 id = _create(1, false);
+        uint64 id = _create(0, false);
         _claim(id);
         // Claimed, not Submitted.
         _verifyExpectRevert(id, VerifyLib.MAX_SCORE, ShillbotEscrow.InvalidStatus.selector);
@@ -516,13 +568,13 @@ contract ShillbotEscrowTest is BoundaryBattery {
     function test_revert_verify_armsLength_attesterIsWorker() public {
         // Worker claims and submits before attester rotation; rotating
         // attesterSigner to worker still blocks self-attestation at verifyTaskAttested.
-        uint64 id = _create(1, false);
+        uint64 id = _create(0, false);
         _claim(id);
         _submit(id);
         uint256 workerPk = 0xB0B0;
         address workerKey = vm.addr(workerPk);
         // Create a second task worked by `workerKey`, then rotate attesterSigner to `workerKey`.
-        uint64 id2 = _create(1, false);
+        uint64 id2 = _create(0, false);
         vm.prank(workerKey);
         esc.claimTask(id2);
         vm.prank(workerKey);
@@ -545,18 +597,22 @@ contract ShillbotEscrowTest is BoundaryBattery {
     // ----- signature tamper battery ----------------------------------------
 
     function test_revert_verify_wrongKey() public {
-        uint64 id = _create(1, false);
+        uint64 id = _create(1, true);
         _claim(id);
         _submit(id);
+        vm.prank(client);
+        esc.approveTask(id);
         bytes memory wrongKeySig = _sign(0xBEEF, _digestOn(esc, id, VerifyLib.MAX_SCORE));
         vm.expectRevert(ShillbotEscrow.BadSignature.selector);
         esc.verifyTaskAttested(id, VerifyLib.MAX_SCORE, wrongKeySig);
     }
 
     function test_revert_verify_tamperedScore() public {
-        uint64 id = _create(1, false);
+        uint64 id = _create(1, true);
         _claim(id);
         _submit(id);
+        vm.prank(client);
+        esc.approveTask(id);
         // Signed for MAX (pass), relayed with 0 (fail): 0 passes the binary
         // score gate but the digest binds the score → BadSignature.
         bytes memory sigForMax = _sign(attesterPk, _digestOn(esc, id, VerifyLib.MAX_SCORE));
@@ -567,12 +623,16 @@ contract ShillbotEscrowTest is BoundaryBattery {
     function test_revert_verify_replayOntoSecondTask() public {
         // Two byte-identical tasks; the digest binds the task id, so the
         // attestation for one can't pay out the other.
-        uint64 a = _create(1, false);
-        uint64 b = _create(1, false);
+        uint64 a = _create(1, true);
+        uint64 b = _create(1, true);
         _claim(a);
         _claim(b);
         _submit(a);
         _submit(b);
+        vm.startPrank(client);
+        esc.approveTask(a);
+        esc.approveTask(b);
+        vm.stopPrank();
         bytes memory sigForA = _sign(attesterPk, _digestOn(esc, a, VerifyLib.MAX_SCORE));
         vm.expectRevert(ShillbotEscrow.BadSignature.selector);
         esc.verifyTaskAttested(b, VerifyLib.MAX_SCORE, sigForA);
@@ -581,9 +641,11 @@ contract ShillbotEscrowTest is BoundaryBattery {
     }
 
     function test_revert_verify_tamperedArtifactHash() public {
-        uint64 id = _create(1, false);
+        uint64 id = _create(1, true);
         _claim(id);
         _submit(id);
+        vm.prank(client);
+        esc.approveTask(id);
         // Attester signed a digest over a DIFFERENT artifact than the one
         // submitted on-chain.
         ShillbotEscrow.Task memory t = esc.getTask(id);
@@ -607,17 +669,21 @@ contract ShillbotEscrowTest is BoundaryBattery {
         vm.chainId(84532);
         ShillbotEscrow sameChain = new ShillbotEscrow(CHAIN_TAG, owner, _cfg());
 
-        uint64 id = _create(1, false);
+        uint64 id = _create(1, true);
         _claim(id);
         _submit(id);
+        vm.prank(client);
+        esc.approveTask(id);
         for (uint256 i = 0; i < 2; i++) {
             ShillbotEscrow target = i == 0 ? otherChain : sameChain;
             vm.prank(client);
-            uint64 tid = target.createTask{value: ESCROW}(STATEMENT, POLICY, 1, uint64(block.timestamp + 1 days), false);
+            uint64 tid = target.createTask{value: ESCROW}(STATEMENT, POLICY, 1, uint64(block.timestamp + 1 days), true);
             vm.prank(worker);
             target.claimTask(tid);
             vm.prank(worker);
             target.submitWork(tid, CONTENT, ARTIFACT);
+            vm.prank(client);
+            target.approveTask(tid);
             // Signature over the ORIGINAL escrow's digest (its chain tag +
             // contract id) — must not execute on the other deployment.
             bytes memory foreignSig = _sign(attesterPk, _digestOn(esc, id, VerifyLib.MAX_SCORE));
@@ -704,16 +770,19 @@ contract ShillbotEscrowTest is BoundaryBattery {
     }
 
     function test_finalizeTask_failingProofRefundsClient() public {
-        uint64 id = _create(1, false);
+        uint64 id = _create(1, true);
         _claim(id);
         _submit(id);
-        // At/after deadline, score-0 does not reopen; it pins 0 and refunds the client on finalize.
-        vm.warp(esc.getTask(id).deadline);
+        vm.prank(client);
+        esc.approveTask(id);
+        // Under SE-AUD-3, a zero-payout verification immediately finalizes and
+        // refunds the client without locking funds for `challengeWindowSecs`.
         _verify(id, 0);
-        vm.warp(esc.getTask(id).challengeDeadline + 1);
-        esc.finalizeTask(id);
+        assertEq(uint8(_state(id)), uint8(ShillbotEscrow.TaskState.Finalized));
         assertEq(esc.withdrawable(worker), 0, "failing proof pays nothing");
-        assertEq(esc.withdrawable(client), ESCROW, "full escrow home to the client");
+        assertEq(esc.withdrawable(client), ESCROW, "full escrow immediately home to the client");
+        vm.expectRevert(ShillbotEscrow.InvalidStatus.selector);
+        esc.finalizeTask(id);
     }
 
     function test_revert_finalizeTask_wrongState() public {
@@ -809,7 +878,7 @@ contract ShillbotEscrowTest is BoundaryBattery {
 
     function test_expireTask_openAndClaimed() public {
         uint64 openTask = _create(1, false);
-        uint64 claimedTask = _create(1, false);
+        uint64 claimedTask = _create(0, false);
         _claim(claimedTask);
         vm.warp(uint256(esc.getTask(openTask).deadline) + 1);
 
@@ -817,6 +886,7 @@ contract ShillbotEscrowTest is BoundaryBattery {
         esc.expireTask(claimedTask);
         assertEq(uint8(_state(openTask)), uint8(ShillbotEscrow.TaskState.Resolved), "EVM expiry maps to Resolved");
         assertEq(uint8(_state(claimedTask)), uint8(ShillbotEscrow.TaskState.Resolved));
+        assertEq(esc.taskClaimedAt(claimedTask), 0, "taskClaimedAt cleared on Claimed expiry");
         assertEq(esc.withdrawable(client), 2 * uint256(ESCROW), "both escrows home");
     }
 
@@ -827,7 +897,7 @@ contract ShillbotEscrowTest is BoundaryBattery {
     /// Verification-timeout battery: Submitted tasks expire strictly after
     /// submittedAt + the SNAPSHOTTED timeout.
     function test_boundary_expireTask_verificationTimeout() public {
-        batteryId = _create(1, false);
+        batteryId = _create(0, false);
         _claim(batteryId);
         _submit(batteryId);
         ShillbotEscrow.Task memory t = esc.getTask(batteryId);
@@ -873,9 +943,13 @@ contract ShillbotEscrowTest is BoundaryBattery {
         uint64 verifiedForFinalize = _toVerified();
         uint64 verifiedForChallenge = _toVerified();
         uint64 disputed = _toDisputed();
-        uint64 claimed = _create(1, false);
+        uint64 claimed = _create(0, false);
         _claim(claimed);
-        uint64 open = _create(1, false);
+        uint64 open = _create(0, false);
+        uint64 detOpen = _create(1, false);
+        vm.prank(worker);
+        esc.commitWork(detOpen, _commitHashOn(esc, detOpen, worker, CONTENT, ARTIFACT, SALT));
+        vm.roll(vm.getBlockNumber() + 1);
 
         vm.prank(owner);
         esc.pause();
@@ -888,12 +962,24 @@ contract ShillbotEscrowTest is BoundaryBattery {
         esc.claimTask(open);
         vm.prank(worker);
         vm.expectRevert(Pausable.EnforcedPause.selector);
+        esc.commitWork(detOpen, _commitHashOn(esc, detOpen, worker, CONTENT, ARTIFACT, SALT));
+        bytes memory detSig = _sign(attesterPk, _digestForArtifactOn(esc, detOpen, ARTIFACT, VerifyLib.MAX_SCORE));
+        vm.prank(worker);
+        vm.expectRevert(Pausable.EnforcedPause.selector);
+        esc.submitCommittedWork(detOpen, CONTENT, ARTIFACT, SALT, VerifyLib.MAX_SCORE, detSig);
+        vm.prank(worker);
+        vm.expectRevert(Pausable.EnforcedPause.selector);
         esc.submitWork(claimed, CONTENT, ARTIFACT);
         vm.expectRevert(Pausable.EnforcedPause.selector);
         esc.verifyTaskAttested(claimed, 0, "");
         vm.prank(client);
         vm.expectRevert(Pausable.EnforcedPause.selector);
         esc.approveTask(claimed);
+
+        // SE-AUD-1: cancelTask and reclaimExpiredClaim remain available while paused.
+        vm.prank(client);
+        esc.cancelTask(detOpen);
+        assertEq(uint8(_state(detOpen)), uint8(ShillbotEscrow.TaskState.Resolved));
 
         // HIGH-18: challengeTask and resolveChallenge MUST succeed while paused
         // so an emergency pause cannot run out challengeDeadline unchallenged.
@@ -959,12 +1045,14 @@ contract ShillbotEscrowTest is BoundaryBattery {
         uint64 deadline = uint64(block.timestamp + 2 days);
         vm.prank(client);
         uint64 id = esc.createTask{value: ESCROW}(
-            STATEMENT, VerifyLib.ONCHAIN_ACTION_POLICY_V1_ID, VerifyLib.KIND_DETERMINISTIC_ATTESTED, deadline, false
+            STATEMENT, VerifyLib.ONCHAIN_ACTION_POLICY_V1_ID, VerifyLib.KIND_DETERMINISTIC_ATTESTED, deadline, true
         );
 
-        // Worker 1 claims and submits an action receipt that fails RPC-quorum verification (score = 0).
+        // Worker 1 claims, submits, and client approves an action receipt that fails RPC-quorum verification (score = 0).
         _claim(id);
         _submit(id);
+        vm.prank(client);
+        esc.approveTask(id);
         bytes32 failDigest = _digestOn(esc, id, 0);
         bytes memory failSig = _sign(attesterPk, failDigest);
 
@@ -986,7 +1074,7 @@ contract ShillbotEscrowTest is BoundaryBattery {
         assertEq(reopened.escrowWei, ESCROW, "escrow preserved");
         assertEq(address(esc).balance, ESCROW, "contract balance intact");
 
-        // Second worker claims, submits valid proof, verifies MAX_SCORE, and finalizes.
+        // Second worker claims, submits valid proof, client approves, verifies MAX_SCORE, and finalizes.
         address worker2 = makeAddr("worker2");
         bytes32 content2 = keccak256("tx-hash-2");
         bytes32 artifact2 = keccak256("receipt-2");
@@ -994,6 +1082,8 @@ contract ShillbotEscrowTest is BoundaryBattery {
         esc.claimTask(id);
         vm.prank(worker2);
         esc.submitWork(id, content2, artifact2);
+        vm.prank(client);
+        esc.approveTask(id);
 
         bytes32 passDigest = _digestOn(esc, id, VerifyLib.MAX_SCORE);
         esc.verifyTaskAttested(id, VerifyLib.MAX_SCORE, _sign(attesterPk, passDigest));
@@ -1017,24 +1107,22 @@ contract ShillbotEscrowTest is BoundaryBattery {
         uint64 deadline = uint64(block.timestamp + 1 days);
         vm.prank(client);
         uint64 id = esc.createTask{value: ESCROW}(
-            STATEMENT, VerifyLib.ONCHAIN_ACTION_POLICY_V1_ID, VerifyLib.KIND_DETERMINISTIC_ATTESTED, deadline, false
+            STATEMENT, VerifyLib.ONCHAIN_ACTION_POLICY_V1_ID, VerifyLib.KIND_ORACLE_METRICS, deadline, false
         );
 
         _claim(id);
         _submit(id);
 
-        // Verification lands AT the deadline (not strictly before) -> must NOT reopen into a dead window.
+        // Verification lands AT the deadline (not strictly before) -> must NOT reopen into a dead window;
+        // under SE-AUD-3 it immediately finalizes and refunds full escrow with zero lockup.
         vm.warp(deadline);
         esc.verifyTaskAttested(id, 0, _sign(attesterPk, _digestOn(esc, id, 0)));
 
         ShillbotEscrow.Task memory t = esc.getTask(id);
-        assertEq(uint8(t.state), uint8(ShillbotEscrow.TaskState.Verified), "falls through to Verified(0)");
+        assertEq(uint8(t.state), uint8(ShillbotEscrow.TaskState.Finalized), "SE-AUD-3 immediate finalization");
         assertEq(t.paymentWei, 0);
         assertEq(t.feeWei, 0);
-
-        vm.warp(uint256(t.challengeDeadline) + 1);
-        esc.finalizeTask(id);
-        assertEq(esc.withdrawable(client), ESCROW, "client recovers full escrow");
+        assertEq(esc.withdrawable(client), ESCROW, "client immediately recovers full escrow");
     }
 
     function test_onChainAction_enforcesBinaryScoreEvenOnKind0() public {
@@ -1082,9 +1170,7 @@ contract ShillbotEscrowTest is BoundaryBattery {
         vm.prank(owner);
         esc.setConfig(cfg);
 
-        _claim(id);
-        _submit(id);
-        _verify(id, VerifyLib.MAX_SCORE);
+        _commitAndSubmit(id);
         assertEq(
             esc.getTask(id).challengeDeadline,
             uint64(block.timestamp) + CHALLENGE_WINDOW,
@@ -1136,7 +1222,7 @@ contract ShillbotEscrowTest is BoundaryBattery {
         uint64 deadline = uint64(block.timestamp + 1 days);
         vm.prank(client);
         uint64 id = esc.createTask{value: ESCROW}(
-            STATEMENT, VerifyLib.ONCHAIN_ACTION_POLICY_V1_ID, VerifyLib.KIND_DETERMINISTIC_ATTESTED, deadline, false
+            STATEMENT, VerifyLib.ONCHAIN_ACTION_POLICY_V1_ID, VerifyLib.KIND_ORACLE_METRICS, deadline, false
         );
 
         _claim(id);
@@ -1158,7 +1244,7 @@ contract ShillbotEscrowTest is BoundaryBattery {
         esc.submitWork(id, CONTENT, ARTIFACT);
 
         // Submitting a fresh artifact after reopen still succeeds and resolves
-        // cleanly (cannot replay old failSig, and fresh score-0 post-deadline refunds).
+        // cleanly (cannot replay old failSig, and fresh score-0 post-deadline refunds immediately under SE-AUD-3).
         bytes32 freshArtifact = keccak256("fresh-attempt-2");
         vm.prank(worker2);
         esc.submitWork(id, CONTENT, freshArtifact);
@@ -1170,8 +1256,9 @@ contract ShillbotEscrowTest is BoundaryBattery {
         bytes32 freshFailDigest = _digestOn(esc, id, 0);
         bytes memory freshFailSig = _sign(attesterPk, freshFailDigest);
         esc.verifyTaskAttested(id, 0, freshFailSig);
-        assertEq(uint8(esc.getTask(id).state), uint8(ShillbotEscrow.TaskState.Verified));
+        assertEq(uint8(esc.getTask(id).state), uint8(ShillbotEscrow.TaskState.Finalized));
         assertEq(esc.getTask(id).paymentWei, 0, "post-deadline score-0 resolves cleanly to client refund");
+        assertEq(esc.withdrawable(client), ESCROW, "client immediately refunded");
     }
 
     function test_P2_09_setConfig_cannotRepriceOrChangeSlashBpsOfLiveTasks() public {
@@ -1239,7 +1326,7 @@ contract ShillbotEscrowTest is BoundaryBattery {
         assertEq(uint8(_state(idApprove)), uint8(ShillbotEscrow.TaskState.Resolved));
 
         // 2) verifyTaskAttested succeeds AT submittedAt + verificationTimeoutSecs and reverts at +1.
-        uint64 idVerify = _create(1, false);
+        uint64 idVerify = _create(0, false);
         _claim(idVerify);
         _submit(idVerify);
         uint64 submittedAtV = esc.getTask(idVerify).submittedAt;
@@ -1248,7 +1335,7 @@ contract ShillbotEscrowTest is BoundaryBattery {
         _verifyExpectRevert(idVerify, VerifyLib.MAX_SCORE, ShillbotEscrow.DeadlinePassed.selector);
 
         // At exact boundary (`<=`), verification still succeeds.
-        uint64 idExact = _create(1, false);
+        uint64 idExact = _create(0, false);
         _claim(idExact);
         _submit(idExact);
         uint64 submittedAtE = esc.getTask(idExact).submittedAt;
@@ -1261,7 +1348,7 @@ contract ShillbotEscrowTest is BoundaryBattery {
         uint64 deadline = uint64(block.timestamp + 1 days);
         vm.prank(client);
         uint64 id = esc.createTask{value: ESCROW}(
-            STATEMENT, VerifyLib.ONCHAIN_ACTION_POLICY_V1_ID, VerifyLib.KIND_DETERMINISTIC_ATTESTED, deadline, false
+            STATEMENT, VerifyLib.ONCHAIN_ACTION_POLICY_V1_ID, VerifyLib.KIND_ORACLE_METRICS, deadline, false
         );
 
         _claim(id);
@@ -1295,35 +1382,40 @@ contract ShillbotEscrowTest is BoundaryBattery {
         assertEq(esc.getTask(id).worker, worker, "worker allowed after cooldown elapses");
     }
 
-    /// F3-4 (Solana ShillbotCore.lean parity): a deterministic attested task
-    /// (`kind == 1`, e.g. LeanProof with non-OnChainAction `POLICY`) without
-    /// client approval (`requiresApproval == false`) MUST reopen to `Open` on
-    /// `score == 0` strictly before `deadline` rather than terminating the task.
-    function test_F3_4_deterministicLeanProof_scoreZeroBeforeDeadline_reopensTask() public {
+    /// F3-4 + SE-AUD-1/2: deterministic open-competition tasks (`kind == 1 &&
+    /// !requiresApproval`) cannot be squatted with bare `claimTask` or blocked
+    /// by a score-0 submission — failed attempts revert without locking the task,
+    /// leaving it `Open` for any honest prover to commit + reveal a valid proof.
+    function test_F3_4_deterministicLeanProof_openCompetitionStaysOpenUntilValidCommitReveal() public {
         uint64 id = _create(VerifyLib.KIND_DETERMINISTIC_ATTESTED, false);
-        _claim(id);
-        _submit(id);
 
-        bytes32 failDigest = _digestOn(esc, id, 0);
-        bytes memory failSig = _sign(attesterPk, failDigest);
-        vm.expectEmit(true, true, false, true);
-        emit ShillbotEscrow.TaskReopened(id, worker, failDigest);
-        esc.verifyTaskAttested(id, 0, failSig);
-
-        ShillbotEscrow.Task memory reopened = esc.getTask(id);
-        assertEq(uint8(reopened.state), uint8(ShillbotEscrow.TaskState.Open), "deterministic task reopened");
-        assertEq(reopened.worker, address(0), "worker cleared");
-        assertEq(reopened.artifactHash, bytes32(0), "artifact cleared");
-        assertEq(reopened.escrowWei, ESCROW, "escrow preserved");
-        assertTrue(esc.rejectedArtifacts(id, ARTIFACT), "bad proof artifact marked rejected");
-
-        // Second honest prover claims, submits valid proof, verifies at MAX_SCORE, and gets paid!
-        address prover2 = makeAddr("prover2");
-        vm.prank(prover2);
+        // Bare claimTask is rejected on deterministic open-competition tasks.
+        vm.prank(worker);
+        vm.expectRevert(ShillbotEscrow.InvalidStatus.selector);
         esc.claimTask(id);
+
+        // A worker attempting to reveal a score-0 proof is rejected without locking escrow.
+        bytes32 badCommit = _commitHashOn(esc, id, worker, CONTENT, ARTIFACT, SALT);
+        vm.prank(worker);
+        esc.commitWork(id, badCommit);
+        vm.roll(vm.getBlockNumber() + 1);
+        bytes memory zeroSig = _sign(attesterPk, _digestForArtifactOn(esc, id, ARTIFACT, 0));
+        vm.prank(worker);
+        vm.expectRevert(ShillbotEscrow.BadScore.selector);
+        esc.submitCommittedWork(id, CONTENT, ARTIFACT, SALT, 0, zeroSig);
+        assertEq(uint8(_state(id)), uint8(ShillbotEscrow.TaskState.Open), "task remains Open");
+
+        // Second honest prover commits + reveals a valid MAX_SCORE proof and gets paid!
+        address prover2 = makeAddr("prover2");
+        bytes32 c2 = keccak256("valid-proof-content");
+        bytes32 a2 = keccak256("valid-proof-artifact");
+        bytes32 s2 = keccak256("valid-proof-salt");
         vm.prank(prover2);
-        esc.submitWork(id, keccak256("valid-proof-content"), keccak256("valid-proof-artifact"));
-        _verify(id, VerifyLib.MAX_SCORE);
+        esc.commitWork(id, _commitHashOn(esc, id, prover2, c2, a2, s2));
+        vm.roll(vm.getBlockNumber() + 1);
+        bytes memory passSig = _sign(attesterPk, _digestForArtifactOn(esc, id, a2, VerifyLib.MAX_SCORE));
+        vm.prank(prover2);
+        esc.submitCommittedWork(id, c2, a2, s2, VerifyLib.MAX_SCORE, passSig);
         assertEq(uint8(_state(id)), uint8(ShillbotEscrow.TaskState.Verified));
 
         vm.warp(esc.getTask(id).challengeDeadline + 1);
@@ -1359,10 +1451,15 @@ contract ShillbotEscrowTest is BoundaryBattery {
         vm.expectRevert(ShillbotEscrow.NotParticipant.selector);
         esc.createTask{value: ESCROW}(STATEMENT, POLICY, 1, uint64(block.timestamp + 1 days), false);
 
-        uint64 id = _create(1, false);
+        uint64 id = _create(0, false);
         vm.prank(attester);
         vm.expectRevert(ShillbotEscrow.NotParticipant.selector);
         esc.claimTask(id);
+
+        uint64 detId = _create(1, false);
+        vm.prank(attester);
+        vm.expectRevert(ShillbotEscrow.NotParticipant.selector);
+        esc.commitWork(detId, _commitHashOn(esc, detId, attester, CONTENT, ARTIFACT, SALT));
     }
 
     function test_SE02_challengeBondMultiplierSnapshottedAtCreate() public {
@@ -1426,9 +1523,9 @@ contract ShillbotEscrowTest is BoundaryBattery {
         assertEq(esc.maxConcurrentClaims(), 2);
 
         // 2) Worker can hold at most maxConcurrentClaims (2) Claimed tasks simultaneously.
-        uint64 id0 = _create(1, false);
-        uint64 id1 = _create(1, false);
-        uint64 id2 = _create(1, false);
+        uint64 id0 = _create(0, false);
+        uint64 id1 = _create(0, false);
+        uint64 id2 = _create(0, false);
 
         _claim(id0);
         _claim(id1);
@@ -1452,5 +1549,377 @@ contract ShillbotEscrowTest is BoundaryBattery {
         assertEq(esc.workerActiveClaims(worker), 1, "Submitted expiry does not double-decrement");
         esc.expireTask(id2);
         assertEq(esc.workerActiveClaims(worker), 0, "all claims cleanly released");
+    }
+
+    // ----- Blind Audit #4 hardening: SE-AUD-1 .. SE-AUD-4 -------------------
+
+    function test_SE_AUD_1_maxTaskDeadlineHorizonEnforced() public {
+        uint64 exactMax = uint64(block.timestamp + esc.MAX_TASK_DEADLINE_SECS());
+        vm.prank(client);
+        uint64 id = esc.createTask{value: ESCROW}(STATEMENT, POLICY, 1, exactMax, false);
+        assertEq(esc.getTask(id).deadline, exactMax, "exact 365-day horizon admitted");
+
+        vm.prank(client);
+        vm.expectRevert(ShillbotEscrow.BadConfig.selector);
+        esc.createTask{value: ESCROW}(STATEMENT, POLICY, 1, exactMax + 1, false);
+    }
+
+    function test_SE_AUD_1_cancelTask_refundsClientAndEnforcesGuards() public {
+        uint64 id = _create(1, false);
+
+        // Non-client cannot cancel.
+        vm.prank(worker);
+        vm.expectRevert(ShillbotEscrow.NotParticipant.selector);
+        esc.cancelTask(id);
+        vm.prank(owner);
+        vm.expectRevert(ShillbotEscrow.NotParticipant.selector);
+        esc.cancelTask(id);
+
+        // Nonexistent task reverts InvalidStatus.
+        vm.prank(client);
+        vm.expectRevert(ShillbotEscrow.InvalidStatus.selector);
+        esc.cancelTask(id + 99);
+
+        // Client cancels Open task -> full escrow credited immediately, terminal Resolved.
+        vm.expectEmit(true, true, false, true, address(esc));
+        emit ShillbotEscrow.TaskCancelled(id, client, ESCROW);
+        vm.prank(client);
+        esc.cancelTask(id);
+
+        assertEq(uint8(_state(id)), uint8(ShillbotEscrow.TaskState.Resolved));
+        assertEq(esc.withdrawable(client), ESCROW);
+        uint256 balBefore = client.balance;
+        vm.prank(client);
+        esc.withdraw();
+        assertEq(client.balance, balBefore + ESCROW);
+        assertEq(address(esc).balance, 0);
+
+        // Double cancel and post-cancel expiry/commit revert InvalidStatus.
+        vm.prank(client);
+        vm.expectRevert(ShillbotEscrow.InvalidStatus.selector);
+        esc.cancelTask(id);
+        vm.prank(worker);
+        vm.expectRevert(ShillbotEscrow.InvalidStatus.selector);
+        esc.commitWork(id, _commitHashOn(esc, id, worker, CONTENT, ARTIFACT, SALT));
+
+        // Cannot cancel a Claimed, Submitted, or Verified task.
+        uint64 claimed = _create(0, false);
+        _claim(claimed);
+        vm.prank(client);
+        vm.expectRevert(ShillbotEscrow.InvalidStatus.selector);
+        esc.cancelTask(claimed);
+
+        _submit(claimed);
+        vm.prank(client);
+        vm.expectRevert(ShillbotEscrow.InvalidStatus.selector);
+        esc.cancelTask(claimed);
+    }
+
+    function test_SE_AUD_1_reclaimExpiredClaim_evictsSquatterAndImposesCooldown() public {
+        uint64 deadline = uint64(block.timestamp + 3 days);
+        vm.prank(client);
+        uint64 id = esc.createTask{value: ESCROW}(bytes32(0), bytes32(0), 0, deadline, false);
+
+        // Cannot reclaim while Open.
+        vm.expectRevert(ShillbotEscrow.InvalidStatus.selector);
+        esc.reclaimExpiredClaim(id);
+
+        uint64 claimedAt = uint64(block.timestamp);
+        _claim(id);
+        assertEq(esc.taskClaimedAt(id), claimedAt);
+        assertEq(esc.workerActiveClaims(worker), 1);
+
+        // At exact boundary (`claimedAt + CLAIM_TIMEOUT_SECS`), reclaim reverts DeadlineNotReached.
+        vm.warp(uint256(claimedAt) + esc.CLAIM_TIMEOUT_SECS());
+        vm.expectRevert(ShillbotEscrow.DeadlineNotReached.selector);
+        esc.reclaimExpiredClaim(id);
+
+        // Strictly after CLAIM_TIMEOUT_SECS (and <= deadline), anyone can reclaim.
+        uint64 reclaimTs = uint64(uint256(claimedAt) + esc.CLAIM_TIMEOUT_SECS() + 1);
+        vm.warp(reclaimTs);
+        vm.expectEmit(true, true, false, true, address(esc));
+        emit ShillbotEscrow.TaskReopened(id, worker, bytes32(0));
+        vm.prank(makeAddr("keeper"));
+        esc.reclaimExpiredClaim(id);
+
+        ShillbotEscrow.Task memory reopened = esc.getTask(id);
+        assertEq(uint8(reopened.state), uint8(ShillbotEscrow.TaskState.Open));
+        assertEq(reopened.worker, address(0));
+        assertEq(esc.taskClaimedAt(id), 0);
+        assertEq(esc.workerActiveClaims(worker), 0);
+        assertEq(esc.reopenCooldownUntil(id, worker), reclaimTs + esc.REOPEN_COOLDOWN_SECS());
+
+        // Evicted squatter CANNOT immediately re-claim during REOPEN_COOLDOWN_SECS.
+        vm.prank(worker);
+        vm.expectRevert(ShillbotEscrow.StrikeCooldownActive.selector);
+        esc.claimTask(id);
+
+        // Honest worker2 CAN claim immediately, and client CAN cancel immediately!
+        uint256 snap = vm.snapshotState();
+        address worker2 = makeAddr("honestWorker2");
+        vm.prank(worker2);
+        esc.claimTask(id);
+        assertEq(esc.getTask(id).worker, worker2);
+        vm.revertToState(snap);
+
+        uint256 snap2 = vm.snapshotState();
+        vm.prank(client);
+        esc.cancelTask(id);
+        assertEq(esc.withdrawable(client), ESCROW);
+        vm.revertToState(snap2);
+
+        // After REOPEN_COOLDOWN_SECS elapses, original worker can claim again.
+        vm.warp(uint256(reclaimTs) + esc.REOPEN_COOLDOWN_SECS());
+        _claim(id);
+        assertEq(esc.workerActiveClaims(worker), 1);
+
+        // Strictly past task deadline, reclaimExpiredClaim reverts DeadlinePassed (handoff to expireTask).
+        vm.warp(uint256(deadline) + 1);
+        vm.expectRevert(ShillbotEscrow.DeadlinePassed.selector);
+        esc.reclaimExpiredClaim(id);
+        esc.expireTask(id);
+        assertEq(esc.workerActiveClaims(worker), 0);
+        assertEq(esc.withdrawable(client), ESCROW);
+    }
+
+    function test_SE_AUD_1_reclaimExpiredClaim_worksWhilePaused() public {
+        uint64 deadline = uint64(block.timestamp + 3 days);
+        vm.prank(client);
+        uint64 id = esc.createTask{value: ESCROW}(bytes32(0), bytes32(0), 0, deadline, false);
+        uint64 claimedAt = uint64(block.timestamp);
+        _claim(id);
+
+        vm.prank(owner);
+        esc.pause();
+        vm.warp(uint256(claimedAt) + esc.CLAIM_TIMEOUT_SECS() + 1);
+        esc.reclaimExpiredClaim(id);
+        assertEq(uint8(_state(id)), uint8(ShillbotEscrow.TaskState.Open));
+        assertEq(esc.workerActiveClaims(worker), 0);
+
+        // Client can immediately cancel and withdraw while still paused.
+        vm.prank(client);
+        esc.cancelTask(id);
+        vm.prank(client);
+        esc.withdraw();
+        assertEq(address(esc).balance, 0);
+    }
+
+    function test_SE_AUD_1_and_2_commitReveal_happyPathAndFrontrunRejection() public {
+        uint64 id = _create(1, false);
+        uint64 kind0Id = _create(0, false);
+        uint64 approvalId = _create(1, true);
+
+        // commitWork rejected on non-(kind 1 && !requiresApproval) tasks and zero hash.
+        vm.startPrank(worker);
+        vm.expectRevert(ShillbotEscrow.InvalidStatus.selector);
+        esc.commitWork(kind0Id, keccak256("x"));
+        vm.expectRevert(ShillbotEscrow.InvalidStatus.selector);
+        esc.commitWork(approvalId, keccak256("x"));
+        vm.expectRevert(ShillbotEscrow.BadCommitment.selector);
+        esc.commitWork(id, bytes32(0));
+        vm.stopPrank();
+
+        // Client cannot commit on own task.
+        vm.prank(client);
+        vm.expectRevert(ShillbotEscrow.NotParticipant.selector);
+        esc.commitWork(id, _commitHashOn(esc, id, client, CONTENT, ARTIFACT, SALT));
+
+        // Step 1: Honest worker commits in block B.
+        uint64 commitBlock = uint64(block.number);
+        bytes32 commitHash = _commitHashOn(esc, id, worker, CONTENT, ARTIFACT, SALT);
+        vm.expectEmit(true, true, false, true, address(esc));
+        emit ShillbotEscrow.WorkCommitted(id, worker, commitHash, commitBlock);
+        vm.prank(worker);
+        esc.commitWork(id, commitHash);
+
+        (bytes32 storedHash, uint64 storedBlock) = esc.workCommits(id, worker);
+        assertEq(storedHash, commitHash);
+        assertEq(storedBlock, commitBlock);
+
+        bytes32 digest = _digestForArtifactOn(esc, id, ARTIFACT, VerifyLib.MAX_SCORE);
+        bytes memory sig = _sign(attesterPk, digest);
+
+        // Same-block reveal MUST revert CommitmentNotMature.
+        vm.prank(worker);
+        vm.expectRevert(ShillbotEscrow.CommitmentNotMature.selector);
+        esc.submitCommittedWork(id, CONTENT, ARTIFACT, SALT, VerifyLib.MAX_SCORE, sig);
+
+        // Advance to block B + 1.
+        vm.roll(commitBlock + 1);
+
+        // Frontrunner 1 (no prior commit) copying victim's mempool reveal MUST revert BadCommitment.
+        address frontrunner = makeAddr("mevSearcher");
+        vm.prank(frontrunner);
+        vm.expectRevert(ShillbotEscrow.BadCommitment.selector);
+        esc.submitCommittedWork(id, CONTENT, ARTIFACT, SALT, VerifyLib.MAX_SCORE, sig);
+
+        // Frontrunner 2 bundling commitWork + submitCommittedWork in block B + 1 MUST revert CommitmentNotMature.
+        bytes32 attackerCommit = _commitHashOn(esc, id, frontrunner, CONTENT, ARTIFACT, SALT);
+        vm.startPrank(frontrunner);
+        esc.commitWork(id, attackerCommit);
+        vm.expectRevert(ShillbotEscrow.CommitmentNotMature.selector);
+        esc.submitCommittedWork(id, CONTENT, ARTIFACT, SALT, VerifyLib.MAX_SCORE, sig);
+        vm.stopPrank();
+
+        // Wrong salt / wrong artifact / wrong score / wrong sig all revert.
+        vm.startPrank(worker);
+        vm.expectRevert(ShillbotEscrow.BadCommitment.selector);
+        esc.submitCommittedWork(id, CONTENT, ARTIFACT, keccak256("wrong-salt"), VerifyLib.MAX_SCORE, sig);
+        vm.expectRevert(ShillbotEscrow.BadScore.selector);
+        esc.submitCommittedWork(id, CONTENT, ARTIFACT, SALT, 500_000, sig);
+        vm.expectRevert(ShillbotEscrow.BadSignature.selector);
+        esc.submitCommittedWork(id, CONTENT, ARTIFACT, SALT, VerifyLib.MAX_SCORE, _sign(0xBEEF, digest));
+        vm.stopPrank();
+
+        // Cross-task commit replay: worker committed on `id`, cannot reveal on `id2`.
+        uint64 id2 = _create(1, false);
+        vm.prank(worker);
+        vm.expectRevert(ShillbotEscrow.BadCommitment.selector);
+        esc.submitCommittedWork(id2, CONTENT, ARTIFACT, SALT, VerifyLib.MAX_SCORE, sig);
+
+        // Step 2: Honest worker reveals in block B + 1 -> atomic Open -> Verified!
+        uint256 expectedFee = (uint256(ESCROW) * FEE_BPS) / 10_000;
+        uint128 expectedPay = uint128(ESCROW - expectedFee);
+        vm.expectEmit(true, true, false, true, address(esc));
+        emit ShillbotEscrow.TaskClaimed(id, worker);
+        vm.expectEmit(true, false, false, true, address(esc));
+        emit ShillbotEscrow.WorkSubmitted(id, CONTENT, ARTIFACT);
+        vm.expectEmit(true, false, false, true, address(esc));
+        emit ShillbotEscrow.TaskVerified(id, VerifyLib.MAX_SCORE, expectedPay, uint128(expectedFee), digest);
+        vm.prank(worker);
+        esc.submitCommittedWork(id, CONTENT, ARTIFACT, SALT, VerifyLib.MAX_SCORE, sig);
+
+        ShillbotEscrow.Task memory t = esc.getTask(id);
+        assertEq(uint8(t.state), uint8(ShillbotEscrow.TaskState.Verified));
+        assertEq(t.worker, worker);
+        assertEq(t.contentIdHash, CONTENT);
+        assertEq(t.artifactHash, ARTIFACT);
+        assertEq(t.paymentWei, expectedPay);
+        assertEq(t.feeWei, expectedFee);
+        assertEq(esc.workerActiveClaims(worker), 0, "atomic reveal holds no Claimed slot");
+        assertTrue(esc.usedAttestations(digest));
+
+        // Commit cleared after reveal.
+        (storedHash, storedBlock) = esc.workCommits(id, worker);
+        assertEq(storedHash, bytes32(0));
+        assertEq(storedBlock, 0);
+
+        // Finalize after challenge window -> exact ETH conservation.
+        vm.warp(uint256(t.challengeDeadline) + 1);
+        esc.finalizeTask(id);
+        assertEq(esc.withdrawable(worker), expectedPay);
+        assertEq(esc.withdrawable(treasury), expectedFee);
+        assertEq(esc.withdrawable(client), 0);
+    }
+
+    function test_SE_AUD_3_zeroPayoutImmediatelyFinalizesWithZeroLockup() public {
+        uint64 id = _create(0, false);
+        _claim(id);
+        _submit(id);
+
+        bytes32 digest = _digestOn(esc, id, THRESHOLD - 1);
+        bytes memory sig = _sign(attesterPk, digest);
+
+        vm.expectEmit(true, false, false, true, address(esc));
+        emit ShillbotEscrow.TaskVerified(id, THRESHOLD - 1, 0, 0, digest);
+        vm.expectEmit(true, true, false, true, address(esc));
+        emit ShillbotEscrow.TaskFinalized(id, worker, 0, 0);
+        esc.verifyTaskAttested(id, THRESHOLD - 1, sig);
+
+        ShillbotEscrow.Task memory t = esc.getTask(id);
+        assertEq(uint8(t.state), uint8(ShillbotEscrow.TaskState.Finalized));
+        assertEq(t.challengeDeadline, 0, "no challenge window lockup");
+        assertEq(esc.withdrawable(client), ESCROW, "full escrow immediately credited to client");
+        assertEq(esc.withdrawable(worker), 0);
+        assertEq(esc.withdrawable(treasury), 0);
+
+        // Client withdraws in the SAME block with zero delay.
+        uint256 before = client.balance;
+        vm.prank(client);
+        esc.withdraw();
+        assertEq(client.balance, before + ESCROW);
+        assertEq(address(esc).balance, 0);
+
+        // Neither challengeTask nor finalizeTask can touch the immediately finalized task.
+        vm.prank(challenger);
+        vm.expectRevert(ShillbotEscrow.InvalidStatus.selector);
+        esc.challengeTask{value: BOND}(id);
+        vm.expectRevert(ShillbotEscrow.InvalidStatus.selector);
+        esc.finalizeTask(id);
+    }
+
+    function test_SE_AUD_4_ownerArmsLengthExcludedAcrossAllEntryPoints() public {
+        vm.deal(owner, 100 ether);
+        vm.deal(attester, 100 ether);
+
+        // 1) owner cannot claimTask.
+        uint64 kind0 = _create(0, false);
+        vm.prank(owner);
+        vm.expectRevert(ShillbotEscrow.NotParticipant.selector);
+        esc.claimTask(kind0);
+
+        // 2) owner cannot commitWork or submitCommittedWork.
+        uint64 det = _create(1, false);
+        vm.prank(owner);
+        vm.expectRevert(ShillbotEscrow.NotParticipant.selector);
+        esc.commitWork(det, _commitHashOn(esc, det, owner, CONTENT, ARTIFACT, SALT));
+
+        // Even if a worker committed BEFORE becoming owner via 2-step handover,
+        // submitCommittedWork rejects them once they are owner().
+        address futureOwner = makeAddr("futureOwner");
+        vm.prank(futureOwner);
+        esc.commitWork(det, _commitHashOn(esc, det, futureOwner, CONTENT, ARTIFACT, SALT));
+        vm.roll(vm.getBlockNumber() + 1);
+        vm.prank(owner);
+        esc.transferOwnership(futureOwner);
+        vm.prank(futureOwner);
+        esc.acceptOwnership();
+
+        bytes memory detSig = _sign(attesterPk, _digestForArtifactOn(esc, det, ARTIFACT, VerifyLib.MAX_SCORE));
+        vm.prank(futureOwner);
+        vm.expectRevert(ShillbotEscrow.NotParticipant.selector);
+        esc.submitCommittedWork(det, CONTENT, ARTIFACT, SALT, VerifyLib.MAX_SCORE, detSig);
+
+        // Transfer ownership back to `owner`.
+        vm.prank(futureOwner);
+        esc.transferOwnership(owner);
+        vm.prank(owner);
+        esc.acceptOwnership();
+
+        // 3) owner (and attester) cannot challengeTask.
+        uint64 verifiedId = _toVerified();
+        vm.prank(owner);
+        vm.expectRevert(ShillbotEscrow.NotParticipant.selector);
+        esc.challengeTask{value: BOND}(verifiedId);
+        vm.prank(attester);
+        vm.expectRevert(ShillbotEscrow.NotParticipant.selector);
+        esc.challengeTask{value: BOND}(verifiedId);
+
+        // 4) Post-claim ownership handover to `t.worker` is rejected at verifyTaskAttested.
+        _claim(kind0);
+        _submit(kind0);
+        vm.prank(owner);
+        esc.transferOwnership(worker);
+        vm.prank(worker);
+        esc.acceptOwnership();
+        _verifyExpectRevert(kind0, 600_000, ShillbotEscrow.NotParticipant.selector);
+
+        // 5) Post-challenge ownership handover to `t.challenger` blocks self-adjudication
+        //    in resolveChallenge while defaultResolve preserves liveness.
+        vm.prank(worker);
+        esc.transferOwnership(owner);
+        vm.prank(owner);
+        esc.acceptOwnership();
+        uint64 disputedId = _toDisputed();
+        vm.prank(owner);
+        esc.transferOwnership(challenger);
+        vm.prank(challenger);
+        esc.acceptOwnership();
+        vm.prank(challenger);
+        vm.expectRevert(ShillbotEscrow.NotParticipant.selector);
+        esc.resolveChallenge(disputedId, true);
+        vm.warp(uint256(esc.getTask(disputedId).resolutionDeadline) + 1);
+        esc.defaultResolve(disputedId);
+        assertEq(uint8(_state(disputedId)), uint8(ShillbotEscrow.TaskState.DefaultResolved));
     }
 }

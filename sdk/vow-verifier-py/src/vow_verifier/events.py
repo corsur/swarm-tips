@@ -9,7 +9,7 @@ import base64
 import re
 import struct
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import base58
 
@@ -30,6 +30,7 @@ class ParsedProgramDataEvent:
     depth: int
     top_level_index: int
     data: bytes
+    cpi_ordinal: Optional[int] = None
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,8 @@ def parse_program_log_events(
         )
 
     stack: List[str] = []
+    frame_cpi_ordinal: List[int] = []
+    cpi_ordinal_by_program: Dict[str, int] = {}
     events: List[ParsedProgramDataEvent] = []
     top_level_index = -1
 
@@ -79,6 +82,12 @@ def parse_program_log_events(
             stack.append(prog_id)
             if len(stack) == 1:
                 top_level_index += 1
+                cpi_ordinal_by_program.clear()
+                frame_cpi_ordinal.append(-1)
+            else:
+                ord_val = cpi_ordinal_by_program.get(prog_id, 0)
+                cpi_ordinal_by_program[prog_id] = ord_val + 1
+                frame_cpi_ordinal.append(ord_val)
             continue
 
         m = _SUCCESS_LINE_RE.match(line)
@@ -91,6 +100,7 @@ def parse_program_log_events(
                     detail=f"Program {prog_id} success without matching invoke frame",
                 )
             stack.pop()
+            frame_cpi_ordinal.pop()
             continue
 
         m = _FAILED_LINE_RE.match(line)
@@ -103,6 +113,7 @@ def parse_program_log_events(
                     detail=f"Program {prog_id} failed without matching invoke frame",
                 )
             stack.pop()
+            frame_cpi_ordinal.pop()
             continue
 
         if line.startswith(_PROGRAM_DATA_PREFIX):
@@ -119,12 +130,14 @@ def parse_program_log_events(
                     raw = base64.b64decode(b64)
                 except Exception:
                     raw = b""
+                cpi_ord = frame_cpi_ordinal[-1]
                 events.append(
                     ParsedProgramDataEvent(
                         program_id=active_prog,
                         depth=len(stack),
                         top_level_index=top_level_index,
                         data=raw,
+                        cpi_ordinal=cpi_ord if cpi_ord >= 0 else None,
                     )
                 )
 
@@ -142,6 +155,7 @@ SHILLBOT_EVENT_DISCRIMINATORS = {
     "TaskCreated": anchor_event_discriminator("TaskCreated"),
     "WorkSubmitted": anchor_event_discriminator("WorkSubmitted"),
     "TaskVerified": anchor_event_discriminator("TaskVerified"),
+    "TaskReopened": anchor_event_discriminator("TaskReopened"),
     "TaskFinalized": anchor_event_discriminator("TaskFinalized"),
     "ChallengeResolved": anchor_event_discriminator("ChallengeResolved"),
     "ChallengeDefaultResolved": anchor_event_discriminator("ChallengeDefaultResolved"),
@@ -169,6 +183,13 @@ class TaskVerifiedEvent:
     composite_score: int
     payment_amount: int
     fee_amount: int
+    verification_hash: str
+
+
+@dataclass(frozen=True)
+class TaskReopenedEvent:
+    task_id: int
+    prev_agent: str
     verification_hash: str
 
 
@@ -262,6 +283,18 @@ def decode_task_verified_event(data: bytes) -> Optional[TaskVerifiedEvent]:
         payment_amount=payment,
         fee_amount=fee,
         verification_hash=data[40:72].hex(),
+    )
+
+
+def decode_task_reopened_event(data: bytes) -> Optional[TaskReopenedEvent]:
+    """Decode ``TaskReopened`` (``events.rs:163-168``): 8B disc + u64 + 32B pubkey + 32B hash = 80 bytes."""
+    if len(data) != 80 or not _has_disc(data, SHILLBOT_EVENT_DISCRIMINATORS["TaskReopened"]):
+        return None
+    task_id = struct.unpack_from("<Q", data, 8)[0]
+    return TaskReopenedEvent(
+        task_id=task_id,
+        prev_agent=base58.b58encode(data[16:48]).decode("ascii"),
+        verification_hash=data[48:80].hex(),
     )
 
 

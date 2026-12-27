@@ -1772,17 +1772,31 @@ async fn list_room_messages_handler(
         None
     };
 
-    // Register notify waiter BEFORE the initial read (`enable()` actually
-    // inserts the waiter into Tokio's Notify queue; constructing `notified()`
-    // alone does not!) so zero messages arriving concurrently during the first
-    // Firestore query are missed (P0 #14 / COM-08).
-    let notify = if wait_ms > 0 {
-        Some(state.comms.hub().room_notify(&room_id))
+    // Validate room_id before allocating any Notify waiter slots.
+    if let Err(e) = swarm_comms::validate_room_id(&room_id) {
+        return comms_err_response(e.into());
+    }
+
+    // Register BOTH room-wide broadcast and per-(room, caller) targeted notify
+    // waiters BEFORE the initial read (`enable()` actually inserts the waiter
+    // into Tokio's Notify queue; constructing `notified()` alone does not!) so
+    // zero messages arriving concurrently during the first Firestore query are
+    // missed (P0 #14 / COM-08) while private whispers addressed to other members
+    // never wake this caller (SC-AUD-2).
+    let (room_notify, principal_notify) = if wait_ms > 0 {
+        (
+            Some(state.comms.hub().room_notify(&room_id)),
+            Some(state.comms.hub().room_principal_notify(&room_id, &me)),
+        )
     } else {
-        None
+        (None, None)
     };
-    let mut notified = notify.as_ref().map(|n| Box::pin(n.notified()));
-    if let Some(waiter) = notified.as_mut() {
+    let mut room_notified = room_notify.as_ref().map(|n| Box::pin(n.notified()));
+    if let Some(waiter) = room_notified.as_mut() {
+        waiter.as_mut().enable();
+    }
+    let mut principal_notified = principal_notify.as_ref().map(|n| Box::pin(n.notified()));
+    if let Some(waiter) = principal_notified.as_mut() {
         waiter.as_mut().enable();
     }
 
@@ -1796,8 +1810,14 @@ async fn list_room_messages_handler(
     };
 
     if messages.is_empty() && wait_ms > 0 {
-        if let Some(waiter) = notified {
-            let _ = tokio::time::timeout(Duration::from_millis(wait_ms), waiter).await;
+        if let (Some(room_waiter), Some(principal_waiter)) = (room_notified, principal_notified) {
+            let _ = tokio::time::timeout(Duration::from_millis(wait_ms), async {
+                tokio::select! {
+                    _ = room_waiter => {}
+                    _ = principal_waiter => {}
+                }
+            })
+            .await;
             match state
                 .comms
                 .list_room_messages_with_cursor(&me, &room_id, q.after.as_deref(), limit)
@@ -2487,7 +2507,23 @@ async fn handle_comms_ws(
                             }
                             match state.comms.authorize_ws_subscribe(&wallet, &room_id).await {
                                 Ok(()) => {
-                                    state.comms.hub().subscribe_conn(&wallet, &tx, &room_id);
+                                    if !state.comms.hub().try_subscribe_conn(&wallet, &tx, &room_id)
+                                    {
+                                        send_ws_json(
+                                            &ctrl_tx,
+                                            &WsStructuredErrorFrame {
+                                                frame_type: "error",
+                                                error: "ws_room_limit_exceeded",
+                                                message: format!(
+                                                    "WebSocket connection reached hub subscribed-room limit ({}); unsubscribe from a room first",
+                                                    swarm_comms::MAX_ROOMS_PER_CONNECTION
+                                                ),
+                                                retryable: false,
+                                                retry_after_secs: None,
+                                            },
+                                        );
+                                        continue;
+                                    }
                                     let (latest_seq, latest_cursor) = state
                                         .comms
                                         .room_subscription_snapshot(&wallet, &room_id)
@@ -5112,5 +5148,141 @@ mod tests {
         let ack_33 = recv_json(&mut stream_c).await;
         assert_eq!(ack_33["type"].as_str(), Some("subscribed"));
         assert_eq!(ack_33["room_id"].as_str(), Some(dm_33.as_str()));
+    }
+
+    #[tokio::test]
+    async fn sc_aud_2_whisper_wakes_recipient_long_poll_without_waking_non_recipient() {
+        let storage = Arc::new(swarm_comms::DisabledLatentBlobStorage);
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let comms = Arc::new(CommsService::new_for_test(inbox, hub, storage));
+        let state = Arc::new(CommsHttpState::new(
+            comms,
+            Arc::new(McpSessionBinding::new_in_memory_for_test()),
+            Arc::new(McpSessionBinding::new_in_memory_for_test()),
+            Some(TEST_JWT_SECRET.to_string()),
+        ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, comms_router(state)).await;
+        });
+        let base = format!("http://{addr}");
+        let http = reqwest::Client::new();
+
+        let alice_pk = solana_sdk::pubkey::Pubkey::new_from_array([221; 32]).to_string();
+        let bob_pk = solana_sdk::pubkey::Pubkey::new_from_array([222; 32]).to_string();
+        let carol_pk = solana_sdk::pubkey::Pubkey::new_from_array([223; 32]).to_string();
+        let alice_jwt = mint_user_jwt(&alice_pk);
+        let bob_jwt = mint_user_jwt(&bob_pk);
+        let carol_jwt = mint_user_jwt(&carol_pk);
+
+        // Create a 3-party room {Alice, Bob, Carol} and join Bob & Carol.
+        let room_resp: serde_json::Value = http
+            .post(format!("{base}/v1/comms/rooms"))
+            .bearer_auth(&alice_jwt)
+            .json(&serde_json::json!({
+                "room_slug": "sc-aud-2-whisper-lp",
+                "members": [
+                    { "wallet": bob_pk, "role": "worker" },
+                    { "wallet": carol_pk, "role": "worker" }
+                ]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let room_id = room_resp["room_id"].as_str().unwrap().to_string();
+
+        for jwt in [&bob_jwt, &carol_jwt] {
+            let join = http
+                .post(format!("{base}/v1/comms/rooms/{room_id}/join"))
+                .bearer_auth(jwt)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(join.status(), StatusCode::OK);
+        }
+
+        // Start concurrent HTTP long-polls for Bob (recipient) and Carol (non-recipient).
+        let bob_http = http.clone();
+        let bob_url = format!("{base}/v1/comms/rooms/{room_id}/messages?wait_ms=3000");
+        let bob_jwt_clone = bob_jwt.clone();
+        let bob_poll = tokio::spawn(async move {
+            let started = Instant::now();
+            let body: serde_json::Value = bob_http
+                .get(bob_url)
+                .bearer_auth(&bob_jwt_clone)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            (started.elapsed(), body)
+        });
+
+        let carol_http = http.clone();
+        let carol_url = format!("{base}/v1/comms/rooms/{room_id}/messages?wait_ms=400");
+        let carol_jwt_clone = carol_jwt.clone();
+        let carol_poll = tokio::spawn(async move {
+            let started = Instant::now();
+            let body: serde_json::Value = carol_http
+                .get(carol_url)
+                .bearer_auth(&carol_jwt_clone)
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            (started.elapsed(), body)
+        });
+
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        // Alice sends a private whisper strictly to Bob.
+        let send_resp = http
+            .post(format!("{base}/v1/comms/rooms/{room_id}/messages"))
+            .bearer_auth(&alice_jwt)
+            .json(&serde_json::json!({
+                "modality": "text",
+                "text": "whisper for bob only",
+                "target_wallets": [bob_pk]
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(send_resp.status(), StatusCode::OK);
+
+        // Bob's long-poll wakes immediately and receives the whisper.
+        let (bob_elapsed, bob_body) = tokio::time::timeout(Duration::from_secs(2), bob_poll)
+            .await
+            .expect("bob long-poll must wake promptly")
+            .unwrap();
+        assert!(
+            bob_elapsed < Duration::from_millis(1000),
+            "bob should wake immediately on whisper, took {bob_elapsed:?}"
+        );
+        let bob_msgs = bob_body["messages"].as_array().unwrap();
+        assert_eq!(bob_msgs.len(), 1);
+        assert_eq!(
+            bob_msgs[0]["payload"]["text"].as_str(),
+            Some("whisper for bob only")
+        );
+
+        // Carol's long-poll must NOT wake early on Bob's whisper; it sleeps through its 400ms wait.
+        let (carol_elapsed, carol_body) = tokio::time::timeout(Duration::from_secs(2), carol_poll)
+            .await
+            .expect("carol long-poll completes after timeout")
+            .unwrap();
+        assert!(
+            carol_elapsed >= Duration::from_millis(350),
+            "non-recipient carol woke early ({carol_elapsed:?}) on private whisper to bob!"
+        );
+        assert!(carol_body["messages"].as_array().unwrap().is_empty());
     }
 }

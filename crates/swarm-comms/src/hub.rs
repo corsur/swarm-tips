@@ -18,10 +18,10 @@
 //! - Clean `HubBackplane` seam with both outbound `on_publish` and inbound
 //!   `deliver_remote` for future multi-pod scale-out.
 
-use crate::types::RoomMessage;
+use crate::types::{RoomMessage, MAX_ROOM_MEMBERS};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, RwLock};
 use tokio::sync::{mpsc, watch, Notify};
@@ -34,6 +34,21 @@ pub const PEER_CHANNEL_CAPACITY: usize = 64;
 /// across `/v1/comms/ws` and `game-api/ws`. When exceeded, the oldest socket is
 /// evicted cleanly so multi-tab / multi-match agents never clobber live sockets.
 pub const MAX_CONNECTIONS_PER_PRINCIPAL: usize = 4;
+
+/// Maximum subscribed rooms permitted on a single WebSocket connection.
+pub const MAX_ROOMS_PER_CONNECTION: usize = 64;
+
+/// Maximum distinct rooms tracked simultaneously in the server-side seat registry.
+pub const MAX_TRACKED_SEAT_ROOMS: usize = 4_096;
+
+/// Maximum seat aliases stored per tracked room.
+pub const MAX_SEATS_PER_ROOM: usize = MAX_ROOM_MEMBERS * 2;
+
+/// Hard upper bound on cached room-wide broadcast [`Notify`] entries.
+pub const MAX_ROOM_NOTIFIES: usize = 4_096;
+
+/// Hard upper bound on cached per-`(room_id, principal)` targeted [`Notify`] entries.
+pub const MAX_PRINCIPAL_NOTIFIES: usize = 4_096;
 
 /// Compact metadata-first event pushed to active members of a Private Agent Network
 /// (`pnet:<net_id>`) over `/v1/comms/ws`. Never exceeds `MAX_CONTROL_ENVELOPE_BYTES`.
@@ -214,20 +229,55 @@ struct ConnEntry {
     rooms: HashSet<String>,
 }
 
+struct SeatRoomEntry {
+    last_touched: u64,
+    seats: HashMap<String, String>,
+}
+
 #[derive(Default)]
 struct HubInner {
     next_conn_id: u64,
+    seat_touch_seq: u64,
     /// Multi-connection map: `principal -> Vec<ConnEntry>` (capped at `MAX_CONNECTIONS_PER_PRINCIPAL`).
     connections: HashMap<String, Vec<ConnEntry>>,
     /// Reverse index: `room_id -> set of subscribed principals`.
     room_wallets: HashMap<String, HashSet<String>>,
-    /// Server-side seat registry: `room_id -> (seat_alias -> principal)`.
-    room_seats: HashMap<String, HashMap<String, String>>,
-    /// Per-room wakeups for `?wait_ms` HTTP long-polling.
+    /// Bounded server-side seat registry: `room_id -> SeatRoomEntry` (capped at `MAX_TRACKED_SEAT_ROOMS`).
+    room_seats: HashMap<String, SeatRoomEntry>,
+    /// Monotonic LRU index for O(log N) eviction from `room_seats`.
+    room_seats_lru: BTreeMap<u64, String>,
+    /// Bounded room-wide broadcast wakeups for `?wait_ms` HTTP long-polling.
     room_notifies: HashMap<String, Arc<Notify>>,
+    /// Bounded per-`(room_id, principal)` targeted wakeups (isolates whispers from non-recipients).
+    room_principal_notifies: HashMap<(String, String), Arc<Notify>>,
 }
 
 impl HubInner {
+    fn remove_room_seats(&mut self, room_id: &str) {
+        if let Some(removed) = self.room_seats.remove(room_id) {
+            self.room_seats_lru.remove(&removed.last_touched);
+        }
+    }
+
+    fn evict_one_seat_room(&mut self) {
+        // Prefer evicting the oldest room that has zero active connections.
+        let inactive_target = self
+            .room_seats_lru
+            .iter()
+            .find(|(_, rid)| !self.room_wallets.contains_key(rid.as_str()))
+            .map(|(&seq, rid)| (seq, rid.clone()));
+        if let Some((seq, rid)) = inactive_target {
+            self.room_seats_lru.remove(&seq);
+            self.room_seats.remove(&rid);
+            return;
+        }
+        // Fallback when all tracked rooms have active connections: evict the globally oldest entry.
+        if let Some((seq, rid)) = self.room_seats_lru.pop_first() {
+            let _ = seq;
+            self.room_seats.remove(&rid);
+        }
+    }
+
     fn rebuild_room_membership_for(&mut self, wallet: &str, candidate_rooms: &HashSet<String>) {
         let still_subscribed: HashSet<String> = self
             .connections
@@ -243,10 +293,26 @@ impl HubInner {
 
         for room_id in candidate_rooms {
             if !still_subscribed.contains(room_id) {
+                let principal_key = (room_id.clone(), wallet.to_string());
+                if self
+                    .room_principal_notifies
+                    .get(&principal_key)
+                    .is_some_and(|n| Arc::strong_count(n) <= 1)
+                {
+                    self.room_principal_notifies.remove(&principal_key);
+                }
                 if let Some(wallets) = self.room_wallets.get_mut(room_id) {
                     wallets.remove(wallet);
                     if wallets.is_empty() {
                         self.room_wallets.remove(room_id);
+                        self.remove_room_seats(room_id);
+                        if self
+                            .room_notifies
+                            .get(room_id)
+                            .is_some_and(|n| Arc::strong_count(n) <= 1)
+                        {
+                            self.room_notifies.remove(room_id);
+                        }
                     }
                 }
             }
@@ -254,13 +320,54 @@ impl HubInner {
     }
 
     fn get_or_create_notify(&mut self, room_id: &str) -> Arc<Notify> {
-        // Bound idle notify table defensively.
-        if self.room_notifies.len() >= 4_096 {
+        if let Some(existing) = self.room_notifies.get(room_id) {
+            return Arc::clone(existing);
+        }
+        if self.room_notifies.len() >= MAX_ROOM_NOTIFIES {
+            // Pass 1: evict idle handles for rooms with no active connections.
             self.room_notifies
                 .retain(|rid, n| Arc::strong_count(n) > 1 || self.room_wallets.contains_key(rid));
         }
+        if self.room_notifies.len() >= MAX_ROOM_NOTIFIES {
+            // Pass 2: evict idle handles even for subscribed rooms (nobody is awaiting them).
+            self.room_notifies.retain(|_, n| Arc::strong_count(n) > 1);
+        }
+        if self.room_notifies.len() >= MAX_ROOM_NOTIFIES {
+            // Hard cap: never exceed MAX_ROOM_NOTIFIES even if all entries have live waiters.
+            return Arc::new(Notify::new());
+        }
         self.room_notifies
             .entry(room_id.to_string())
+            .or_insert_with(|| Arc::new(Notify::new()))
+            .clone()
+    }
+
+    fn get_or_create_principal_notify(&mut self, room_id: &str, principal: &str) -> Arc<Notify> {
+        let key = (room_id.to_string(), principal.to_string());
+        if let Some(existing) = self.room_principal_notifies.get(&key) {
+            return Arc::clone(existing);
+        }
+        if self.room_principal_notifies.len() >= MAX_PRINCIPAL_NOTIFIES {
+            // Pass 1: evict idle handles whose principal is not subscribed to that room.
+            self.room_principal_notifies.retain(|(rid, p), n| {
+                Arc::strong_count(n) > 1
+                    || self
+                        .room_wallets
+                        .get(rid.as_str())
+                        .is_some_and(|wallets| wallets.contains(p.as_str()))
+            });
+        }
+        if self.room_principal_notifies.len() >= MAX_PRINCIPAL_NOTIFIES {
+            // Pass 2: evict all idle handles (nobody is currently awaiting them).
+            self.room_principal_notifies
+                .retain(|_, n| Arc::strong_count(n) > 1);
+        }
+        if self.room_principal_notifies.len() >= MAX_PRINCIPAL_NOTIFIES {
+            // Hard cap: never exceed MAX_PRINCIPAL_NOTIFIES even under waiter saturation.
+            return Arc::new(Notify::new());
+        }
+        self.room_principal_notifies
+            .entry(key)
             .or_insert_with(|| Arc::new(Notify::new()))
             .clone()
     }
@@ -301,7 +408,16 @@ impl RealtimeHub {
     ) -> (HubSender, HubReceiver) {
         let wallet = wallet.into();
         let (tx, rx) = peer_channel();
-        let initial: HashSet<String> = initial_rooms.into_iter().collect();
+        let mut initial: HashSet<String> = HashSet::new();
+        for room_id in initial_rooms {
+            if initial.contains(&room_id) {
+                continue;
+            }
+            if initial.len() >= MAX_ROOMS_PER_CONNECTION {
+                break;
+            }
+            initial.insert(room_id);
+        }
 
         let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());
         inner.next_conn_id = inner.next_conn_id.wrapping_add(1);
@@ -342,15 +458,22 @@ impl RealtimeHub {
         (tx, rx)
     }
 
-    /// Subscribe ALL active connections of `wallet` to `room_id`.
-    pub fn subscribe(&self, wallet: &str, room_id: &str) {
+    /// Subscribe ALL active connections of `wallet` to `room_id` (capped at
+    /// [`MAX_ROOMS_PER_CONNECTION`] per socket). Returns `true` if at least one
+    /// open connection is subscribed to `room_id`.
+    pub fn try_subscribe(&self, wallet: &str, room_id: &str) -> bool {
         let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());
         let Some(entries) = inner.connections.get_mut(wallet) else {
-            return;
+            return false;
         };
         let mut subscribed_any = false;
         for entry in entries.iter_mut() {
-            if !entry.sender.is_closed() {
+            if entry.sender.is_closed() {
+                continue;
+            }
+            if entry.rooms.contains(room_id) {
+                subscribed_any = true;
+            } else if entry.rooms.len() < MAX_ROOMS_PER_CONNECTION {
                 entry.rooms.insert(room_id.to_string());
                 subscribed_any = true;
             }
@@ -362,22 +485,47 @@ impl RealtimeHub {
                 .or_default()
                 .insert(wallet.to_string());
         }
+        subscribed_any
     }
 
-    /// Subscribe a single specific socket (`sender`) of `wallet` to `room_id`.
-    pub fn subscribe_conn(&self, wallet: &str, sender: &HubSender, room_id: &str) {
+    /// Subscribe ALL active connections of `wallet` to `room_id`, enforcing
+    /// [`MAX_ROOMS_PER_CONNECTION`] per connection.
+    pub fn subscribe(&self, wallet: &str, room_id: &str) {
+        let _ = self.try_subscribe(wallet, room_id);
+    }
+
+    /// Subscribe a single specific socket (`sender`) of `wallet` to `room_id`,
+    /// returning `false` if the socket is missing/closed or already at
+    /// [`MAX_ROOMS_PER_CONNECTION`].
+    pub fn try_subscribe_conn(&self, wallet: &str, sender: &HubSender, room_id: &str) -> bool {
         let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());
         let Some(entries) = inner.connections.get_mut(wallet) else {
-            return;
+            return false;
         };
-        if let Some(entry) = entries.iter_mut().find(|e| e.sender.same_channel(sender)) {
+        let Some(entry) = entries
+            .iter_mut()
+            .find(|e| !e.sender.is_closed() && e.sender.same_channel(sender))
+        else {
+            return false;
+        };
+        if !entry.rooms.contains(room_id) {
+            if entry.rooms.len() >= MAX_ROOMS_PER_CONNECTION {
+                return false;
+            }
             entry.rooms.insert(room_id.to_string());
-            inner
-                .room_wallets
-                .entry(room_id.to_string())
-                .or_default()
-                .insert(wallet.to_string());
         }
+        inner
+            .room_wallets
+            .entry(room_id.to_string())
+            .or_default()
+            .insert(wallet.to_string());
+        true
+    }
+
+    /// Subscribe a single specific socket (`sender`) of `wallet` to `room_id`,
+    /// enforcing [`MAX_ROOMS_PER_CONNECTION`].
+    pub fn subscribe_conn(&self, wallet: &str, sender: &HubSender, room_id: &str) {
+        let _ = self.try_subscribe_conn(wallet, sender, room_id);
     }
 
     /// Unsubscribe all sockets of `wallet` from `room_id`.
@@ -388,12 +536,9 @@ impl RealtimeHub {
                 entry.rooms.remove(room_id);
             }
         }
-        if let Some(wallets) = inner.room_wallets.get_mut(room_id) {
-            wallets.remove(wallet);
-            if wallets.is_empty() {
-                inner.room_wallets.remove(room_id);
-            }
-        }
+        let mut set = HashSet::with_capacity(1);
+        set.insert(room_id.to_string());
+        inner.rebuild_room_membership_for(wallet, &set);
     }
 
     /// Unsubscribe one specific socket (`sender`) of `wallet` from `room_id`.
@@ -411,32 +556,82 @@ impl RealtimeHub {
 
     /// Register a server-resolved `(room_id, seat_alias) -> wallet` mapping so
     /// [`Self::send_to_seats`] can route anonymized whispers without exposing wallets.
+    /// Enforces [`MAX_TRACKED_SEAT_ROOMS`] and [`MAX_SEATS_PER_ROOM`].
     pub fn register_seat(&self, room_id: &str, seat_alias: &str, wallet: &str) {
         let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());
-        inner
-            .room_seats
-            .entry(room_id.to_string())
-            .or_default()
-            .insert(seat_alias.to_string(), wallet.to_string());
+        inner.seat_touch_seq = inner.seat_touch_seq.wrapping_add(1);
+        let touch = inner.seat_touch_seq;
+
+        if let Some(entry) = inner.room_seats.get_mut(room_id) {
+            let old_touch = entry.last_touched;
+            if entry.seats.contains_key(seat_alias) || entry.seats.len() < MAX_SEATS_PER_ROOM {
+                entry
+                    .seats
+                    .insert(seat_alias.to_string(), wallet.to_string());
+            }
+            entry.last_touched = touch;
+            inner.room_seats_lru.remove(&old_touch);
+            inner.room_seats_lru.insert(touch, room_id.to_string());
+            return;
+        }
+
+        while inner.room_seats.len() >= MAX_TRACKED_SEAT_ROOMS {
+            inner.evict_one_seat_room();
+        }
+        let mut seats = HashMap::with_capacity(1);
+        seats.insert(seat_alias.to_string(), wallet.to_string());
+        inner.room_seats.insert(
+            room_id.to_string(),
+            SeatRoomEntry {
+                last_touched: touch,
+                seats,
+            },
+        );
+        inner.room_seats_lru.insert(touch, room_id.to_string());
     }
 
     /// Remove all seat mappings for a closed room.
     pub fn clear_room_seats(&self, room_id: &str) {
         let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());
-        inner.room_seats.remove(room_id);
+        inner.remove_room_seats(room_id);
     }
 
-    /// Obtain a per-room [`Notify`] handle for zero-poll `?wait_ms` HTTP long-polling.
+    /// Obtain a room-wide broadcast [`Notify`] handle for zero-poll `?wait_ms`
+    /// HTTP long-polling. Triggered by room-wide broadcasts only (never by
+    /// targeted whispers).
     pub fn room_notify(&self, room_id: &str) -> Arc<Notify> {
         let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());
         inner.get_or_create_notify(room_id)
     }
 
-    /// Wake any HTTP `?wait_ms` long-pollers awaiting activity on `room_id`.
+    /// Obtain a per-`(room_id, principal)` targeted [`Notify`] handle for
+    /// zero-poll `?wait_ms` HTTP long-polling. Triggered only when targeted
+    /// deliveries (`send_to_members` / `send_to_seats`) explicitly address
+    /// `principal`, preventing non-recipients from observing whisper timing.
+    pub fn room_principal_notify(&self, room_id: &str, principal: &str) -> Arc<Notify> {
+        let mut inner = self.inner.write().unwrap_or_else(|p| p.into_inner());
+        inner.get_or_create_principal_notify(room_id, principal)
+    }
+
+    /// Wake any HTTP `?wait_ms` long-pollers awaiting room-wide broadcasts on `room_id`.
     pub fn notify_room(&self, room_id: &str) {
         let notify = {
             let inner = self.inner.read().unwrap_or_else(|p| p.into_inner());
             inner.room_notifies.get(room_id).cloned()
+        };
+        if let Some(n) = notify {
+            n.notify_waiters();
+        }
+    }
+
+    /// Wake an HTTP `?wait_ms` long-poller for a specific `(room_id, principal)`.
+    pub fn notify_room_principal(&self, room_id: &str, principal: &str) {
+        let notify = {
+            let inner = self.inner.read().unwrap_or_else(|p| p.into_inner());
+            inner
+                .room_principal_notifies
+                .get(&(room_id.to_string(), principal.to_string()))
+                .cloned()
         };
         if let Some(n) = notify {
             n.notify_waiters();
@@ -614,13 +809,14 @@ impl RealtimeHub {
             .collect();
         let (resolved_wallets, unresolved_seats) = {
             let inner = self.inner.read().unwrap_or_else(|p| p.into_inner());
-            let Some(seats) = inner.room_seats.get(room_id) else {
+            let Some(seat_entry) = inner.room_seats.get(room_id) else {
                 return HubDeliveryStats {
                     delivered: 0,
                     overflowed: 0,
                     offline: unique_seats.len(),
                 };
             };
+            let seats = &seat_entry.seats;
             let mut seen_wallets: HashSet<&str> = HashSet::with_capacity(unique_seats.len());
             let mut wallets = Vec::with_capacity(unique_seats.len());
             let mut unresolved = 0usize;
@@ -692,17 +888,25 @@ impl RealtimeHub {
         frame: &HubFrame,
     ) -> HubDeliveryStats {
         let mut stats = HubDeliveryStats::default();
-        let (recipients, notify) = {
+        let (recipients, targeted_notifies) = {
             let inner = self.inner.read().unwrap_or_else(|p| p.into_inner());
-            let notify = inner.room_notifies.get(room_id).cloned();
             let room_members = inner.room_wallets.get(room_id);
             let mut seen = HashSet::with_capacity(target_wallets.len());
             let mut out = Vec::with_capacity(target_wallets.len());
+            let mut notifies = Vec::with_capacity(target_wallets.len());
             for wallet in target_wallets {
                 if !seen.insert(wallet.as_str()) {
                     continue;
                 }
-                // Strictly intersect with room membership to block cross-room injection.
+                // Wake ONLY targeted recipients' per-(room, principal) Notify handles —
+                // NEVER the room-wide broadcast Notify (eliminates whisper timing leaks).
+                if let Some(n) = inner
+                    .room_principal_notifies
+                    .get(&(room_id.to_string(), wallet.clone()))
+                {
+                    notifies.push(Arc::clone(n));
+                }
+                // Strictly intersect WS fan-out with room membership to block cross-room injection.
                 let is_room_member = room_members.is_some_and(|set| set.contains(wallet));
                 if !is_room_member {
                     stats.offline += 1;
@@ -721,13 +925,13 @@ impl RealtimeHub {
                     stats.offline += 1;
                 }
             }
-            (out, notify)
+            (out, notifies)
         };
         let sent = deliver_to_senders(&recipients, frame);
         stats.delivered = sent.delivered;
         stats.overflowed = sent.overflowed;
         stats.offline += sent.offline;
-        if let Some(n) = notify {
+        for n in targeted_notifies {
             n.notify_waiters();
         }
         stats
@@ -907,5 +1111,217 @@ mod tests {
         assert!(!tx_victim.was_overflowed());
         assert!(rx_victim.try_recv().is_ok());
         assert!(rx_victim.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn sc_aud_2_whisper_wakes_only_targeted_recipient_not_bystander_or_room_notify() {
+        use std::time::Duration;
+
+        let hub = RealtimeHub::new();
+        let room = "swarm:whisper-isolation";
+        hub.register_seat(room, "SeatB", "bob");
+
+        // Bob (recipient) and Carol (non-recipient) both hold room-wide + principal waiters,
+        // mirroring HTTP `?wait_ms` long-pollers without requiring active WS sockets.
+        let room_notify = hub.room_notify(room);
+        let bob_notify = hub.room_principal_notify(room, "bob");
+        let carol_notify = hub.room_principal_notify(room, "carol");
+
+        let mut bob_waiter = Box::pin(bob_notify.notified());
+        bob_waiter.as_mut().enable();
+        let mut carol_room_waiter = Box::pin(room_notify.notified());
+        carol_room_waiter.as_mut().enable();
+        let mut carol_principal_waiter = Box::pin(carol_notify.notified());
+        carol_principal_waiter.as_mut().enable();
+
+        // Targeted whisper to Bob via send_to_members MUST wake Bob immediately
+        // and MUST NOT wake Carol's room-wide or principal waiter.
+        let _ = hub.send_to_members(
+            room,
+            &["bob".to_string()],
+            sample_msg(room, "alice", "secret for bob"),
+        );
+
+        tokio::time::timeout(Duration::from_millis(100), bob_waiter)
+            .await
+            .expect("recipient B must wake immediately on targeted whisper");
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), async {
+                tokio::select! {
+                    _ = &mut carol_room_waiter => {}
+                    _ = &mut carol_principal_waiter => {}
+                }
+            })
+            .await
+            .is_err(),
+            "non-recipient C must NOT wake on a private whisper addressed only to B"
+        );
+
+        // Seat-resolved whisper to SeatB (Bob) also wakes Bob without waking Carol.
+        let mut bob_waiter_2 = Box::pin(bob_notify.notified());
+        bob_waiter_2.as_mut().enable();
+        let _ = hub.send_to_seats(
+            room,
+            &["SeatB".to_string()],
+            sample_msg(room, "", "seat whisper"),
+        );
+        tokio::time::timeout(Duration::from_millis(100), bob_waiter_2)
+            .await
+            .expect("recipient B must wake immediately on seat whisper");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(40), async {
+                tokio::select! {
+                    _ = &mut carol_room_waiter => {}
+                    _ = &mut carol_principal_waiter => {}
+                }
+            })
+            .await
+            .is_err(),
+            "non-recipient C must NOT wake on a seat whisper addressed only to B"
+        );
+
+        // Room-wide broadcast MUST wake Carol's room_notify waiter immediately.
+        let _ = hub.broadcast_room(room, Some("alice"), sample_msg(room, "alice", "public"));
+        tokio::time::timeout(Duration::from_millis(100), carol_room_waiter)
+            .await
+            .expect("room-wide broadcast must wake room_notify waiters");
+    }
+
+    #[test]
+    fn sc_aud_3_per_connection_room_cap_enforced_across_connect_and_subscribe() {
+        let hub = RealtimeHub::new();
+
+        // 1. connect() caps initial_rooms at MAX_ROOMS_PER_CONNECTION (64).
+        let many_rooms: Vec<String> = (0..(MAX_ROOMS_PER_CONNECTION + 32))
+            .map(|i| format!("swarm:init-{i}"))
+            .collect();
+        let (tx1, _rx1) = hub.connect("alice", many_rooms);
+        {
+            let inner = hub.inner.read().unwrap();
+            let conn = inner.connections.get("alice").unwrap();
+            assert_eq!(conn[0].rooms.len(), MAX_ROOMS_PER_CONNECTION);
+        }
+        // Further subscribe / subscribe_conn attempts past cap must be rejected cleanly.
+        assert!(!hub.try_subscribe("alice", "swarm:overflow-1"));
+        assert!(!hub.try_subscribe_conn("alice", &tx1, "swarm:overflow-2"));
+        hub.subscribe("alice", "swarm:overflow-3");
+        hub.subscribe_conn("alice", &tx1, "swarm:overflow-4");
+        {
+            let inner = hub.inner.read().unwrap();
+            let conn = inner.connections.get("alice").unwrap();
+            assert_eq!(conn[0].rooms.len(), MAX_ROOMS_PER_CONNECTION);
+            assert!(!inner.room_wallets.contains_key("swarm:overflow-1"));
+            assert!(!inner.room_wallets.contains_key("swarm:overflow-4"));
+        }
+
+        // 2. Starting from empty connection, subscribing up to cap works and cap+1 fails.
+        let (tx2, _rx2) = hub.connect("bob", std::iter::empty::<String>());
+        for i in 0..MAX_ROOMS_PER_CONNECTION {
+            assert!(hub.try_subscribe_conn("bob", &tx2, &format!("swarm:b-{i}")));
+        }
+        // Re-subscribing an existing room is idempotent.
+        assert!(hub.try_subscribe_conn("bob", &tx2, "swarm:b-0"));
+        // New room past cap is rejected.
+        assert!(!hub.try_subscribe_conn("bob", &tx2, "swarm:b-overflow"));
+        // Unsubscribing one frees a slot.
+        hub.unsubscribe_conn("bob", &tx2, "swarm:b-0");
+        assert!(hub.try_subscribe_conn("bob", &tx2, "swarm:b-replacement"));
+    }
+
+    #[test]
+    fn sc_aud_3_room_seats_and_notify_maps_stay_strictly_bounded_and_prune_on_disconnect() {
+        let hub = RealtimeHub::new();
+
+        // 1. Active room seat stays protected when inactive seat rooms exceed MAX_TRACKED_SEAT_ROOMS.
+        let (tx_active, _rx_active) = hub.connect("active-user", ["swarm:active".to_string()]);
+        hub.register_seat("swarm:active", "Alpha", "active-user");
+
+        for i in 0..(MAX_TRACKED_SEAT_ROOMS + 128) {
+            hub.register_seat(&format!("swarm:inactive-{i}"), "Seat0", "ghost");
+        }
+        {
+            let inner = hub.inner.read().unwrap();
+            assert_eq!(inner.room_seats.len(), MAX_TRACKED_SEAT_ROOMS);
+            assert_eq!(inner.room_seats_lru.len(), MAX_TRACKED_SEAT_ROOMS);
+            assert!(
+                inner.room_seats.contains_key("swarm:active"),
+                "active room seats must not be evicted before inactive rooms"
+            );
+            assert!(
+                !inner.room_seats.contains_key("swarm:inactive-0"),
+                "oldest inactive room must be evicted"
+            );
+        }
+
+        // Per-room seat alias count is also bounded at MAX_SEATS_PER_ROOM.
+        for i in 0..(MAX_SEATS_PER_ROOM + 32) {
+            hub.register_seat("swarm:active", &format!("Alias{i}"), "active-user");
+        }
+        {
+            let inner = hub.inner.read().unwrap();
+            assert_eq!(
+                inner.room_seats.get("swarm:active").unwrap().seats.len(),
+                MAX_SEATS_PER_ROOM
+            );
+        }
+
+        // Disconnecting the last subscriber in `swarm:active` prunes its seat entry & empty room.
+        hub.disconnect_if_same("active-user", &tx_active);
+        {
+            let inner = hub.inner.read().unwrap();
+            assert!(!inner.room_wallets.contains_key("swarm:active"));
+            assert!(!inner.room_seats.contains_key("swarm:active"));
+        }
+
+        // 2. room_notifies & room_principal_notifies enforce hard caps even when rooms stay subscribed.
+        let mut live_conns = Vec::new();
+        for user_idx in 0..70usize {
+            let rooms: Vec<String> = (0..MAX_ROOMS_PER_CONNECTION)
+                .map(|r| format!("swarm:sub-{user_idx}-{r}"))
+                .collect();
+            let wallet = format!("user-{user_idx}");
+            live_conns.push(hub.connect(wallet.clone(), rooms.clone()));
+            for room_id in &rooms {
+                let _ = hub.room_notify(room_id);
+                let _ = hub.room_principal_notify(room_id, &wallet);
+            }
+        }
+        {
+            let inner = hub.inner.read().unwrap();
+            assert!(
+                inner.room_wallets.len() > MAX_ROOM_NOTIFIES,
+                "precondition: more subscribed rooms ({}) than MAX_ROOM_NOTIFIES ({MAX_ROOM_NOTIFIES})",
+                inner.room_wallets.len()
+            );
+            assert!(
+                inner.room_notifies.len() <= MAX_ROOM_NOTIFIES,
+                "room_notifies ({}) must never exceed MAX_ROOM_NOTIFIES ({MAX_ROOM_NOTIFIES})",
+                inner.room_notifies.len()
+            );
+            assert!(
+                inner.room_principal_notifies.len() <= MAX_PRINCIPAL_NOTIFIES,
+                "room_principal_notifies ({}) must never exceed MAX_PRINCIPAL_NOTIFIES ({MAX_PRINCIPAL_NOTIFIES})",
+                inner.room_principal_notifies.len()
+            );
+        }
+
+        // 3. Even if all MAX_ROOM_NOTIFIES / MAX_PRINCIPAL_NOTIFIES slots hold live Arc clones,
+        //    neither map ever exceeds its hard cap.
+        let hub2 = RealtimeHub::new();
+        let mut held_room = Vec::new();
+        let mut held_principal = Vec::new();
+        for i in 0..(MAX_ROOM_NOTIFIES + 32) {
+            held_room.push(hub2.room_notify(&format!("swarm:held-{i}")));
+        }
+        for i in 0..(MAX_PRINCIPAL_NOTIFIES + 32) {
+            held_principal.push(hub2.room_principal_notify(&format!("swarm:held-{i}"), "w1"));
+        }
+        {
+            let inner = hub2.inner.read().unwrap();
+            assert_eq!(inner.room_notifies.len(), MAX_ROOM_NOTIFIES);
+            assert_eq!(inner.room_principal_notifies.len(), MAX_PRINCIPAL_NOTIFIES);
+        }
+        drop((held_room, held_principal, live_conns));
     }
 }
