@@ -77,10 +77,16 @@ contract RevertingEscrowActor {
     }
 }
 
-/// @dev Handler driving randomized task lifecycles including live `setConfig`
-///      rotations (feeBps, treasury, attesterSigner, minEscrowWei, bond params),
-///      `pause`/`unpause` interleavings, `expireTask`, `challengeTask`,
-///      `resolveChallenge`, `defaultResolve`, and reverting ETH receivers.
+/// @dev Handler driving randomized task lifecycles (ISA-CHAIN-GAP-3) including:
+///      - Split-block `commitWork` and `submitCommittedWork` across competing
+///        workers (`worker`, `worker2`, `hostileWorker`), overwrite commits,
+///        multi-block rolling, and pause/expire interleavings after commit,
+///      - Live `setConfig` rotations (feeBps, treasury, attesterSigner,
+///        minEscrowWei, bond params),
+///      - `transferOwnership`/`acceptOwnership` governance handoffs,
+///      - `withdraw` and permissionless `withdrawFor`,
+///      - `pause`/`unpause` interleavings, `expireTask`, `challengeTask`,
+///        `resolveChallenge`, `defaultResolve`, and reverting ETH receivers.
 contract Handler is Test {
     ShillbotEscrow public esc;
 
@@ -90,26 +96,51 @@ contract Handler is Test {
 
     address public client = makeAddr("invClient");
     address public worker = makeAddr("invWorker");
+    address public worker2 = makeAddr("invWorker2");
     address public challenger = makeAddr("invChallenger");
     address public treasuryA;
     address public treasuryB = makeAddr("invTreasuryB");
     address public owner;
+    address public ownerA;
+    address public ownerB = makeAddr("invOwnerB");
 
     RevertingEscrowActor public hostileClient;
     RevertingEscrowActor public hostileWorker;
 
+    struct PendingCommit {
+        bool exists;
+        bytes32 contentHash;
+        bytes32 artifactHash;
+        bytes32 salt;
+        uint64 commitBlock;
+    }
+
+    struct TerminalSnapshot {
+        bool recorded;
+        ShillbotEscrow.TaskState state;
+        address workerAddr;
+        bytes32 artifactHash;
+        uint128 escrowWei;
+        uint128 paymentWei;
+        uint128 feeWei;
+    }
+
     uint64 public createdCount;
     mapping(uint64 => uint64) public submitAttempt;
+    mapping(uint64 => mapping(address => PendingCommit)) public pendingCommits;
+    mapping(uint64 => TerminalSnapshot) public terminalSnapshots;
 
     constructor(ShillbotEscrow esc_, address owner_, address treasuryA_) {
         esc = esc_;
         owner = owner_;
+        ownerA = owner_;
         treasuryA = treasuryA_;
         hostileClient = new RevertingEscrowActor(esc_);
         hostileWorker = new RevertingEscrowActor(esc_);
 
         vm.deal(client, 1e30);
         vm.deal(worker, 1e30);
+        vm.deal(worker2, 1e30);
         vm.deal(challenger, 1e30);
         vm.deal(address(this), 1e30);
     }
@@ -126,6 +157,34 @@ contract Handler is Test {
         ok = true;
     }
 
+    function _workerByChoice(uint8 choice) internal view returns (address) {
+        uint8 idx = choice % 3;
+        if (idx == 0) return worker;
+        if (idx == 1) return worker2;
+        return address(hostileWorker);
+    }
+
+    function _isTerminal(ShillbotEscrow.TaskState s) internal pure returns (bool) {
+        return s == ShillbotEscrow.TaskState.Finalized || s == ShillbotEscrow.TaskState.Resolved
+            || s == ShillbotEscrow.TaskState.DefaultResolved;
+    }
+
+    function _captureTerminalIfNeeded(uint64 id) internal {
+        if (terminalSnapshots[id].recorded) return;
+        ShillbotEscrow.Task memory t = esc.getTask(id);
+        if (_isTerminal(t.state)) {
+            terminalSnapshots[id] = TerminalSnapshot({
+                recorded: true,
+                state: t.state,
+                workerAddr: t.worker,
+                artifactHash: t.artifactHash,
+                escrowWei: t.escrowWei,
+                paymentWei: t.paymentWei,
+                feeWei: t.feeWei
+            });
+        }
+    }
+
     function createTask(uint96 escrowSeed, uint8 modeSeed, bool requiresApproval, bool useHostileClient) external {
         if (esc.paused()) return;
         uint256 minEsc = esc.minEscrowWei();
@@ -135,7 +194,7 @@ contract Handler is Test {
         uint256 escrow = bound(escrowSeed, minEsc, maxCap);
 
         // SE-05: mix generic kind-0, generic kind-1, kind-1 OnChainAction, and
-        // kind-0 OnChainAction tasks so reopen-on-zero paths are exercised live.
+        // kind-0 OnChainAction tasks so reopen-on-zero & commit-reveal paths are exercised live.
         uint8 mode = modeSeed % 4;
         uint8 verificationKind = (mode == 1 || mode == 2) ? 1 : 0;
         bytes32 policyId = (mode == 2 || mode == 3) ? VerifyLib.ONCHAIN_ACTION_POLICY_V1_ID : keccak256("inv-policy");
@@ -154,13 +213,13 @@ contract Handler is Test {
         createdCount++;
     }
 
-    function claim(uint256 idxSeed, bool useHostileWorker) external {
+    function claim(uint256 idxSeed, uint8 workerChoice) external {
         if (esc.paused()) return;
         (uint64 id, ShillbotEscrow.Task memory t, bool ok) = _pick(idxSeed);
         if (!ok || t.state != ShillbotEscrow.TaskState.Open || block.timestamp >= t.deadline) return;
         if (t.verificationKind == VerifyLib.KIND_DETERMINISTIC_ATTESTED && !t.requiresApproval) return;
 
-        address claimant = useHostileWorker ? address(hostileWorker) : worker;
+        address claimant = _workerByChoice(workerChoice);
         if (claimant == t.client || claimant == esc.attesterSigner() || claimant == esc.owner()) return;
         if (esc.workerActiveClaims(claimant) >= esc.maxConcurrentClaims()) return;
 
@@ -180,53 +239,87 @@ contract Handler is Test {
             vm.warp(taskCooldown);
         }
 
-        if (useHostileWorker) {
+        if (claimant == address(hostileWorker)) {
             hostileWorker.claimTask(id);
         } else {
-            vm.prank(worker);
+            vm.prank(claimant);
             esc.claimTask(id);
         }
     }
 
-    function commitAndReveal(uint256 idxSeed, bool useHostileWorker) external {
+    /// @dev Step 1 of split-block commit-reveal (ISA-CHAIN-GAP-3): allows
+    ///      interleaved multi-block commits, competing workers committing on
+    ///      the same Open task, overwrite commits, and pause/expire after commit.
+    function commitWork(uint256 idxSeed, uint8 workerChoice) external {
         if (esc.paused()) return;
         (uint64 id, ShillbotEscrow.Task memory t, bool ok) = _pick(idxSeed);
         if (!ok || t.state != ShillbotEscrow.TaskState.Open || block.timestamp >= t.deadline) return;
         if (t.verificationKind != VerifyLib.KIND_DETERMINISTIC_ATTESTED || t.requiresApproval) return;
 
-        address claimant = useHostileWorker ? address(hostileWorker) : worker;
+        address claimant = _workerByChoice(workerChoice);
         if (claimant == t.client || claimant == esc.attesterSigner() || claimant == esc.owner()) return;
 
         uint64 attempt = ++submitAttempt[id];
-        bytes32 contentHash = keccak256(abi.encode("cr-content", id, attempt));
-        bytes32 artifactHash = keccak256(abi.encode("cr-artifact", id, attempt));
-        bytes32 salt = keccak256(abi.encode("cr-salt", id, attempt));
+        bytes32 contentHash = keccak256(abi.encode("cr-content", id, claimant, attempt));
+        bytes32 artifactHash = keccak256(abi.encode("cr-artifact", id, claimant, attempt));
+        bytes32 salt = keccak256(abi.encode("cr-salt", id, claimant, attempt));
         bytes32 commitHash =
             keccak256(abi.encode(block.chainid, address(esc), id, claimant, contentHash, artifactHash, salt));
 
-        if (useHostileWorker) {
+        if (claimant == address(hostileWorker)) {
             hostileWorker.commitWork(id, commitHash);
         } else {
-            vm.prank(worker);
+            vm.prank(claimant);
             esc.commitWork(id, commitHash);
         }
 
-        vm.roll(vm.getBlockNumber() + 1);
+        pendingCommits[id][claimant] = PendingCommit({
+            exists: true,
+            contentHash: contentHash,
+            artifactHash: artifactHash,
+            salt: salt,
+            commitBlock: uint64(vm.getBlockNumber())
+        });
+    }
+
+    /// @dev Step 2 of split-block commit-reveal (ISA-CHAIN-GAP-3): reveals an
+    ///      earlier worker commitment strictly after `commit.blockNumber`.
+    function submitCommittedWork(uint256 idxSeed, uint8 workerChoice) external {
+        if (esc.paused()) return;
+        (uint64 id, ShillbotEscrow.Task memory t, bool ok) = _pick(idxSeed);
+        if (!ok || t.state != ShillbotEscrow.TaskState.Open || block.timestamp >= t.deadline) return;
+        if (t.verificationKind != VerifyLib.KIND_DETERMINISTIC_ATTESTED || t.requiresApproval) return;
+
+        address claimant = _workerByChoice(workerChoice);
+        if (claimant == t.client || claimant == esc.attesterSigner() || claimant == esc.owner()) return;
+
+        PendingCommit memory pc = pendingCommits[id][claimant];
+        if (!pc.exists) return;
+        if (vm.getBlockNumber() <= pc.commitBlock) return;
+        if (esc.rejectedArtifacts(id, pc.artifactHash)) return;
+
         bytes32 digest = VerifyLib.attestationDigest(
             esc.CHAIN_TAG(),
             bytes32(uint256(uint160(address(esc)))),
             id,
-            VerifyLib.Descriptor(t.verificationKind, t.statementCommitment, t.policyId, artifactHash),
+            VerifyLib.Descriptor(t.verificationKind, t.statementCommitment, t.policyId, pc.artifactHash),
             VerifyLib.MAX_SCORE
         );
         if (esc.usedAttestations(digest)) return;
         bytes memory sig = _sign(digest);
-        if (useHostileWorker) {
-            hostileWorker.submitCommittedWork(id, contentHash, artifactHash, salt, VerifyLib.MAX_SCORE, sig);
+
+        if (claimant == address(hostileWorker)) {
+            hostileWorker.submitCommittedWork(id, pc.contentHash, pc.artifactHash, pc.salt, VerifyLib.MAX_SCORE, sig);
         } else {
-            vm.prank(worker);
-            esc.submitCommittedWork(id, contentHash, artifactHash, salt, VerifyLib.MAX_SCORE, sig);
+            vm.prank(claimant);
+            esc.submitCommittedWork(id, pc.contentHash, pc.artifactHash, pc.salt, VerifyLib.MAX_SCORE, sig);
         }
+        delete pendingCommits[id][claimant];
+        _captureTerminalIfNeeded(id);
+    }
+
+    function rollBlock(uint8 deltaSeed) external {
+        vm.roll(vm.getBlockNumber() + bound(deltaSeed, 1, 5));
     }
 
     function cancel(uint256 idxSeed) external {
@@ -239,6 +332,7 @@ contract Handler is Test {
             vm.prank(t.client);
             esc.cancelTask(id);
         }
+        _captureTerminalIfNeeded(id);
     }
 
     function reclaimExpiredClaim(uint256 idxSeed) external {
@@ -305,6 +399,7 @@ contract Handler is Test {
         );
         if (esc.usedAttestations(digest)) return;
         esc.verifyTaskAttested(id, score, _sign(digest));
+        _captureTerminalIfNeeded(id);
     }
 
     /// @dev Deliberately callable even while paused (pause safety policy).
@@ -328,6 +423,7 @@ contract Handler is Test {
         (uint64 id, ShillbotEscrow.Task memory t, bool ok) = _pick(idxSeed);
         if (!ok || t.state != ShillbotEscrow.TaskState.Verified || block.timestamp <= t.challengeDeadline) return;
         esc.finalizeTask(id);
+        _captureTerminalIfNeeded(id);
     }
 
     /// @dev Deliberately callable even while paused.
@@ -336,6 +432,7 @@ contract Handler is Test {
         if (!ok || t.state != ShillbotEscrow.TaskState.Disputed || block.timestamp > t.resolutionDeadline) return;
         vm.prank(owner);
         esc.resolveChallenge(id, challengerWon);
+        _captureTerminalIfNeeded(id);
     }
 
     /// @dev Deliberately callable even while paused.
@@ -343,6 +440,7 @@ contract Handler is Test {
         (uint64 id, ShillbotEscrow.Task memory t, bool ok) = _pick(idxSeed);
         if (!ok || t.state != ShillbotEscrow.TaskState.Disputed || block.timestamp <= t.resolutionDeadline) return;
         esc.defaultResolve(id);
+        _captureTerminalIfNeeded(id);
     }
 
     /// @dev Deliberately callable even while paused.
@@ -357,6 +455,7 @@ contract Handler is Test {
             return;
         }
         esc.expireTask(id);
+        _captureTerminalIfNeeded(id);
     }
 
     /// @dev Live config mutation: rotates feeBps, threshold, treasury, attesterSigner,
@@ -398,6 +497,16 @@ contract Handler is Test {
         activeAttesterPk = newPk;
     }
 
+    function rotateOwnership(bool toB) external {
+        address nextOwner = toB ? ownerB : ownerA;
+        if (nextOwner == owner) return;
+        vm.prank(owner);
+        esc.transferOwnership(nextOwner);
+        vm.prank(nextOwner);
+        esc.acceptOwnership();
+        owner = nextOwner;
+    }
+
     function togglePause() external {
         bool isPaused = esc.paused();
         vm.prank(owner);
@@ -409,24 +518,31 @@ contract Handler is Test {
     }
 
     function withdrawOne(uint256 actorSeed) external {
-        uint256 idx = bound(actorSeed, 0, 6);
-        if (idx == 5) {
+        uint256 idx = bound(actorSeed, 0, 7);
+        if (idx == 6) {
             if (esc.withdrawable(address(hostileClient)) == 0) return;
             bool ok = hostileClient.tryWithdraw();
             assertFalse(ok, "reverting client withdraw must fail cleanly in isolation");
             return;
         }
-        if (idx == 6) {
+        if (idx == 7) {
             if (esc.withdrawable(address(hostileWorker)) == 0) return;
             bool ok = hostileWorker.tryWithdraw();
             assertFalse(ok, "reverting worker withdraw must fail cleanly in isolation");
             return;
         }
-        address[5] memory actors = [client, worker, challenger, treasuryA, treasuryB];
+        address[6] memory actors = [client, worker, worker2, challenger, treasuryA, treasuryB];
         address actor = actors[idx];
         if (esc.withdrawable(actor) == 0) return;
         vm.prank(actor);
         esc.withdraw();
+    }
+
+    function withdrawForOne(uint256 actorSeed) external {
+        address[6] memory actors = [client, worker, worker2, challenger, treasuryA, treasuryB];
+        address actor = actors[bound(actorSeed, 0, 5)];
+        if (esc.withdrawable(actor) == 0) return;
+        esc.withdrawFor(actor);
     }
 
     function warp(uint256 secsSeed) external {
@@ -434,11 +550,13 @@ contract Handler is Test {
     }
 }
 
-/// @notice Invariant: the escrow's ETH balance always equals the sum of its
-///         tracked buckets — live task escrows + disputed bonds + accrued
-///         withdrawable credits (including rotated treasuries & reverting
-///         receivers). No wei is ever created, destroyed, or stranded outside
-///         the accounting across config updates, pauses, challenges, or expiries.
+/// @notice Invariant suite for ShillbotEscrow (ISA-CHAIN-GAP-3):
+///         1) Exact ETH balance reconciliation across live escrows, bonds, and credits.
+///         2) Pinned payment + fee <= escrow.
+///         3) Exact task counter and per-worker active claim / taskClaimedAt accounting.
+///         4) `state == Open => worker == 0 && submittedAt == 0 && artifactHash == 0`.
+///         5) Terminal states (`Finalized`/`Resolved`/`DefaultResolved`) are strictly immutable.
+///         6) `withdrawable(address(0)) == 0`.
 contract ShillbotEscrowInvariantTest is Test {
     ShillbotEscrow internal esc;
     Handler internal handler;
@@ -487,9 +605,9 @@ contract ShillbotEscrowInvariantTest is Test {
             if (t.state == ShillbotEscrow.TaskState.Disputed) liveBonds += t.bondWei;
         }
         uint256 credited = esc.withdrawable(handler.client()) + esc.withdrawable(handler.worker())
-            + esc.withdrawable(handler.challenger()) + esc.withdrawable(handler.treasuryA())
-            + esc.withdrawable(handler.treasuryB()) + esc.withdrawable(address(handler.hostileClient()))
-            + esc.withdrawable(address(handler.hostileWorker()));
+            + esc.withdrawable(handler.worker2()) + esc.withdrawable(handler.challenger())
+            + esc.withdrawable(handler.treasuryA()) + esc.withdrawable(handler.treasuryB())
+            + esc.withdrawable(address(handler.hostileClient())) + esc.withdrawable(address(handler.hostileWorker()));
         assertEq(address(esc).balance, liveEscrow + liveBonds + credited, "balance must reconcile with the accounting");
     }
 
@@ -509,6 +627,7 @@ contract ShillbotEscrowInvariantTest is Test {
 
     function invariant_activeClaimsAndClaimedAtAccurate() public view {
         uint256 workerClaims;
+        uint256 worker2Claims;
         uint256 hostileClaims;
         uint64 n = handler.createdCount();
         for (uint64 i = 0; i < n; i++) {
@@ -516,13 +635,57 @@ contract ShillbotEscrowInvariantTest is Test {
             if (t.state == ShillbotEscrow.TaskState.Claimed) {
                 assertGt(esc.taskClaimedAt(i), 0, "Claimed task must record taskClaimedAt");
                 if (t.worker == handler.worker()) workerClaims++;
+                if (t.worker == handler.worker2()) worker2Claims++;
                 if (t.worker == address(handler.hostileWorker())) hostileClaims++;
             } else {
                 assertEq(esc.taskClaimedAt(i), 0, "non-Claimed task must have zero taskClaimedAt");
             }
         }
         assertEq(esc.workerActiveClaims(handler.worker()), workerClaims, "worker active claims exact");
+        assertEq(esc.workerActiveClaims(handler.worker2()), worker2Claims, "worker2 active claims exact");
         assertEq(esc.workerActiveClaims(address(handler.hostileWorker())), hostileClaims, "hostile active claims exact");
+    }
+
+    function invariant_openTasksHaveZeroSubmissionFields() public view {
+        uint64 n = handler.createdCount();
+        for (uint64 i = 0; i < n; i++) {
+            ShillbotEscrow.Task memory t = esc.getTask(i);
+            if (t.state == ShillbotEscrow.TaskState.Open) {
+                assertEq(t.worker, address(0), "Open task must have zero worker");
+                assertEq(t.submittedAt, 0, "Open task must have zero submittedAt");
+                assertEq(t.artifactHash, bytes32(0), "Open task must have zero artifactHash");
+                assertEq(t.contentIdHash, bytes32(0), "Open task must have zero contentIdHash");
+                assertEq(t.paymentWei, 0, "Open task must have zero paymentWei");
+                assertEq(t.feeWei, 0, "Open task must have zero feeWei");
+            }
+        }
+    }
+
+    function invariant_terminalStatesImmutable() public view {
+        uint64 n = handler.createdCount();
+        for (uint64 i = 0; i < n; i++) {
+            (
+                bool recorded,
+                ShillbotEscrow.TaskState snapState,
+                address snapWorker,
+                bytes32 snapArtifact,
+                uint128 snapEscrow,
+                uint128 snapPayment,
+                uint128 snapFee
+            ) = handler.terminalSnapshots(i);
+            if (!recorded) continue;
+            ShillbotEscrow.Task memory t = esc.getTask(i);
+            assertEq(uint8(t.state), uint8(snapState), "terminal task state must never mutate");
+            assertEq(t.worker, snapWorker, "terminal task worker must never mutate");
+            assertEq(t.artifactHash, snapArtifact, "terminal task artifactHash must never mutate");
+            assertEq(t.escrowWei, snapEscrow, "terminal task escrowWei must never mutate");
+            assertEq(t.paymentWei, snapPayment, "terminal task paymentWei must never mutate");
+            assertEq(t.feeWei, snapFee, "terminal task feeWei must never mutate");
+        }
+    }
+
+    function invariant_zeroAddressNeverCredited() public view {
+        assertEq(esc.withdrawable(address(0)), 0, "address(0) must never hold withdrawable balance");
     }
 }
 

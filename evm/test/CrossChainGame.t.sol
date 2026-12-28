@@ -1414,9 +1414,9 @@ contract CrossChainGameTest is Test {
     ///    SUCCEEDS up to `min(D + (k+2)*W, D + 6*W)`, marks `lateMirrorClaim[id] = true`,
     ///    blocks `refundTimeout` flat-refund, and reimburses 100% of stake to the pool.
     /// 2) If a stale `LoseAll` `cp1` is filed in the late mirror window (`D + 3*W`),
-    ///    an honest player superseding with a higher-step `WinAll` `cp3` within its
-    ///    fixed global deadline (`<= D + 4*W`) gets capped to `HOMOG_BOTH_CORRECT`
-    ///    (`KeepStake`: 100% stake back, 0 tranche drawn).
+    ///    an honest player superseding with a higher-step `WinAll` `cp3` in Branch C
+    ///    (past `stepEnd(3) = D + 4*W`, up to `D + 6*W`) gets capped to
+    ///    `HOMOG_BOTH_CORRECT` (`KeepStake`: 100% stake back, 0 tranche drawn).
     /// 3) Strictly past the late-mirror deadline, even `LoseAll` reverts `DeadlinePassed`.
     function test_clockSkew_lateMirrorOpenClaim_blocksFloatDrain_and_capsWinAllSupersede() public {
         uint256 baseSnap = vm.snapshotState();
@@ -1454,9 +1454,9 @@ contract CrossChainGameTest is Test {
         // Operator pool recovers both locked tranche AND full loser stake (0-net float drift).
         assertEq(game.poolFree(), poolFreeBefore + 2 * STAKE, "pool reimbursed stake + released tranche");
 
-        // Case 2: Honest player challenging a stale late-mirror LoseAll (`cp1` at `D + 3*W`)
-        // with a higher-step WinAll `cp3` within its global deadline (`<= D + 4*W`) recovers
-        // 100% of stake (`KeepStake`) with 0 operator float drawn!
+        // Case 2: Honest player rebutting a stale late-mirror LoseAll (`cp1` at `D + 3*W`)
+        // with a higher-step WinAll `cp3` in Branch C (past `stepEnd(3) = D + 4*W`,
+        // `<= D + 6*W`) recovers 100% of stake (`KeepStake`) with 0 operator float drawn!
         vm.revertToState(baseSnap);
         bytes32 idCap = keccak256("clock-skew-late-mirror-supersede-cap");
         _fund(idCap, false); // local player is P2
@@ -1465,17 +1465,20 @@ contract CrossChainGameTest is Test {
         bytes32 ldC = CertLib.matchLiveDigest(certC);
         (,,,,,,,,,, uint64 matchDeadlineC,, uint64 settleOpenC,,,,) = game.matches(idCap);
 
-        vm.warp(matchDeadlineC + 3 * CLAIM_WINDOW); // late mirror window for step 1 (> D + 2*W, <= D + 3*W), still <= D + 4*W for step 3
+        vm.warp(matchDeadlineC + 3 * CLAIM_WINDOW); // late mirror window for step 1 (> D + 2*W, <= D + 3*W)
         CertLib.Checkpoint memory cpStaleLose = _checkpoint(ldC, 1, 255, 255, 1); // TIMEOUT_P1_WINS = LoseAll for P2
         game.openClaim(certC, cpStaleLose, _liveSigs(certC), _cpSigs(cpStaleLose));
         assertTrue(game.lateMirrorClaim(idCap));
 
-        // Local P2 supersedes with step-3 TIMEOUT_P2_WINS (WinAll for P2) -> capped to HOMOG_BOTH_CORRECT!
+        // Warp strictly past step-3 deadline (`D + 4*W + 1`, inside Branch C <= D + 6*W):
+        // local P2 supersedes with step-3 TIMEOUT_P2_WINS (WinAll for P2) -> capped to HOMOG_BOTH_CORRECT!
+        vm.warp(matchDeadlineC + 4 * CLAIM_WINDOW + 1);
         CertLib.Checkpoint memory cpHigherWin = _checkpoint(ldC, 3, 255, 1, 2);
         game.supersedeClaim(certC, cpHigherWin, _cpSigs(cpHigherWin));
         (,,,,,,,,,,,, uint64 afterSupersedeEnd,,, uint8 cappedOutcome,) = game.matches(idCap);
         assertEq(afterSupersedeEnd, settleOpenC, "claimWindowEnd stays fixed at D + 8*W");
-        assertEq(cappedOutcome, CertLib.HOMOG_BOTH_CORRECT, "WinAll supersede on late mirror capped to KeepStake");
+        assertEq(cappedOutcome, CertLib.HOMOG_BOTH_CORRECT, "Branch C WinAll supersede on late mirror capped to KeepStake");
+        assertTrue(game.lateMirrorClaim(idCap), "Branch C keeps lateMirrorClaim set");
 
         uint256 playerBefore = player.balance + game.withdrawable(player);
         uint256 poolFreeBeforeCap = game.poolFree();
@@ -3359,6 +3362,204 @@ contract CrossChainGameTest is Test {
         vm.prank(owner);
         game.upgradeToAndCall(address(newImpl2), "");
         assertEq(game.lockOperator(), watchtower, "empty-calldata upgrade preserves lockOperator");
+    }
+
+    // --- ISA-CHAIN-1 Regressions: sticky lateMirrorClaim poisoning -----------
+
+    /// ISA-CHAIN-1 (HIGH): A lower-step late-mirror `LoseAll` claim (`cp1` past
+    /// `D + 2*W` or `cp2 -> Branch B cp3` past `D + 4*W`) MUST NOT poison a
+    /// timely in-window `cp4` `WinAll` supersede (`<= D + 5*W`): the honest
+    /// winner clears `lateMirrorClaim` and collects full `stake + tranche`,
+    /// while a late Branch C `cp4` (`> D + 5*W, <= D + 6*W`) STILL caps to
+    /// `HOMOG_BOTH_CORRECT` (`KeepStake`) and preserves `lateMirrorClaim == true`.
+    function test_ISA_CHAIN_1_lateMirrorLowerStepDoesNotStripInWindowCp4WinAll() public {
+        uint256 baseSnap = vm.snapshotState();
+
+        // Sub-case A: Adversary poisons with late-mirror openClaim(cp1) at D + 2*W + 1,
+        // honest P2 supersedes with terminal cp4 (HETERO_P2_WINS = WinAll) inside <= D + 5*W.
+        bytes32 idCp1 = keccak256("isa-chain-1-cp1-to-cp4");
+        _fund(idCp1, false); // local player is P2
+        _lock(idCp1, MAX_TRANCHE);
+        CertLib.MatchLiveCert memory cert1 = _cert(idCp1, false, MAX_TRANCHE);
+        bytes32 ld1 = CertLib.matchLiveDigest(cert1);
+        (,,,,,,,,,, uint64 md1,, uint64 settleOpen1,,,,) = game.matches(idCp1);
+
+        vm.warp(md1 + 2 * CLAIM_WINDOW + 1);
+        CertLib.Checkpoint memory cp1Poison = _checkpoint(ld1, 1, 255, 255, 1); // TIMEOUT_P1_WINS = LoseAll for P2
+        game.openClaim(cert1, cp1Poison, _liveSigs(cert1), _cpSigs(cp1Poison));
+        assertTrue(game.lateMirrorClaim(idCp1), "late-mirror cp1 sets lateMirrorClaim");
+
+        // Honest P2 submits cp4 at D + 2*W + 2 (well inside stepEnd(4) = D + 5*W).
+        vm.warp(md1 + 2 * CLAIM_WINDOW + 2);
+        CertLib.Checkpoint memory cp4Win1 = _checkpoint(ld1, 4, 0, 1, 1); // HETERO_P2_WINS = WinAll for P2
+        game.supersedeClaim(cert1, cp4Win1, _cpSigs(cp4Win1));
+        assertFalse(game.lateMirrorClaim(idCp1), "timely cp4 clears lateMirrorClaim");
+        (,,,,,,,,,,,,,,, uint8 out1,) = game.matches(idCp1);
+        assertEq(out1, CertLib.HETERO_P2_WINS, "timely cp4 retains uncapped WinAll");
+
+        uint256 playerBefore1 = player.balance + game.withdrawable(player);
+        vm.warp(settleOpen1 + 1);
+        game.settleClaim(idCp1);
+        assertEq(
+            player.balance + game.withdrawable(player),
+            playerBefore1 + STAKE + MAX_TRANCHE,
+            "honest winner paid full stake + tranche"
+        );
+
+        // Sub-case B: cp2 opened in-window (D + 3*W) -> adversary submits Branch B
+        // late-mirror supersedeClaim(cp3 = LoseAll) at D + 4*W + 1 -> sets lateMirrorClaim.
+        // (1) Timely cp4 at exact boundary D + 5*W clears lateMirrorClaim and pays full stake + tranche.
+        // (2) Late Branch C cp4 at D + 5*W + 1 STILL caps WinAll -> KeepStake and keeps lateMirrorClaim.
+        vm.revertToState(baseSnap);
+        bytes32 idCp2 = keccak256("isa-chain-1-cp2-cp3-to-cp4");
+        _fund(idCp2, false); // local player is P2
+        _lock(idCp2, MAX_TRANCHE);
+        CertLib.MatchLiveCert memory cert2 = _cert(idCp2, false, MAX_TRANCHE);
+        bytes32 ld2 = CertLib.matchLiveDigest(cert2);
+        (,,,,,,,,,, uint64 md2,, uint64 settleOpen2,,,,) = game.matches(idCp2);
+
+        vm.warp(md2 + 3 * CLAIM_WINDOW);
+        CertLib.Checkpoint memory cp2 = _checkpoint(ld2, 2, 255, 255, 1);
+        game.openClaim(cert2, cp2, _liveSigs(cert2), _cpSigs(cp2));
+        assertFalse(game.lateMirrorClaim(idCp2));
+
+        vm.warp(md2 + 4 * CLAIM_WINDOW + 1);
+        CertLib.Checkpoint memory cp3Poison = _checkpoint(ld2, 3, 1, 255, 1); // TIMEOUT_P1_WINS = LoseAll for P2
+        game.supersedeClaim(cert2, cp3Poison, _cpSigs(cp3Poison));
+        assertTrue(game.lateMirrorClaim(idCp2), "Branch B cp3 sets lateMirrorClaim");
+
+        uint256 poisonedSnap = vm.snapshotState();
+        CertLib.Checkpoint memory cp4Win2 = _checkpoint(ld2, 4, 0, 1, 1); // HETERO_P2_WINS = WinAll for P2
+
+        // (1) Exact stepEnd(4) boundary D + 5*W -> uncapped WinAll + clears lateMirrorClaim.
+        vm.warp(md2 + 5 * CLAIM_WINDOW);
+        game.supersedeClaim(cert2, cp4Win2, _cpSigs(cp4Win2));
+        assertFalse(game.lateMirrorClaim(idCp2), "exact-boundary cp4 clears lateMirrorClaim");
+        (,,,,,,,,,,,,,,, uint8 out2Timely,) = game.matches(idCp2);
+        assertEq(out2Timely, CertLib.HETERO_P2_WINS, "exact-boundary cp4 retains uncapped WinAll");
+
+        uint256 playerBefore2 = player.balance + game.withdrawable(player);
+        vm.warp(settleOpen2 + 1);
+        game.settleClaim(idCp2);
+        assertEq(
+            player.balance + game.withdrawable(player),
+            playerBefore2 + STAKE + MAX_TRANCHE,
+            "honest winner paid full stake + tranche after cp2->cp3 poison"
+        );
+
+        // (2) Strictly past stepEnd(4) at D + 5*W + 1 (Branch C) -> STILL capped to KeepStake!
+        vm.revertToState(poisonedSnap);
+        vm.warp(md2 + 5 * CLAIM_WINDOW + 1);
+        game.supersedeClaim(cert2, cp4Win2, _cpSigs(cp4Win2));
+        assertTrue(game.lateMirrorClaim(idCp2), "Branch C keeps lateMirrorClaim set");
+        (,,,,,,,,,,,,,,, uint8 out2Late,) = game.matches(idCp2);
+        assertEq(out2Late, CertLib.HOMOG_BOTH_CORRECT, "Branch C past D+5W still caps WinAll -> KeepStake");
+
+        uint256 playerBeforeLate = player.balance + game.withdrawable(player);
+        uint256 poolBeforeLate = game.poolFree();
+        vm.warp(settleOpen2 + 1);
+        game.settleClaim(idCp2);
+        assertEq(player.balance + game.withdrawable(player), playerBeforeLate + STAKE, "Branch C returns stake only");
+        assertEq(game.poolFree(), poolBeforeLate + MAX_TRANCHE, "Branch C releases 100% of tranche");
+    }
+
+    /// ISA-CHAIN-1 (HIGH): A prior late-mirror claim MUST NOT strip an honest
+    /// player's `submitEquivocationProof` `WinAll` payout (up to `D + 7*W`):
+    /// counter-equivocation clears `lateMirrorClaim` and pays full `stake + tranche`,
+    /// while dual equivocation still settles as `TIMEOUT_BOTH_FORFEIT`.
+    function test_ISA_CHAIN_1_lateMirrorDoesNotStripEquivocationWinAll() public {
+        uint256 baseSnap = vm.snapshotState();
+
+        // Case 1: Late-mirror cp2 -> Branch B cp3 poison, then counter-equivocation at D + 7*W.
+        bytes32 idEq = keccak256("isa-chain-1-late-mirror-to-equivocation");
+        _fund(idEq, false); // local player is P2
+        _lock(idEq, MAX_TRANCHE);
+        CertLib.MatchLiveCert memory cert = _cert(idEq, false, MAX_TRANCHE);
+        bytes32 ld = CertLib.matchLiveDigest(cert);
+        (,,,,,,,,,, uint64 md,, uint64 settleOpen,,,,) = game.matches(idEq);
+
+        vm.warp(md + 3 * CLAIM_WINDOW);
+        CertLib.Checkpoint memory cp2 = _checkpoint(ld, 2, 255, 255, 1);
+        game.openClaim(cert, cp2, _liveSigs(cert), _cpSigs(cp2));
+
+        vm.warp(md + 4 * CLAIM_WINDOW + 1);
+        CertLib.Checkpoint memory cp3Poison = _checkpoint(ld, 3, 1, 255, 1); // LoseAll for P2
+        game.supersedeClaim(cert, cp3Poison, _cpSigs(cp3Poison));
+        assertTrue(game.lateMirrorClaim(idEq), "Branch B cp3 sets lateMirrorClaim");
+
+        uint256 afterPoison = vm.snapshotState();
+
+        CertLib.Checkpoint memory eqA = _checkpoint(ld, 2, 255, 255, 1);
+        eqA.transcriptHash = keccak256("isa1-eq-a");
+        CertLib.Checkpoint memory eqB = _checkpoint(ld, 2, 255, 255, 1);
+        eqB.transcriptHash = keccak256("isa1-eq-b");
+        bytes memory sigA = _sign(counterSessionPk, CertLib.checkpointDigest(eqA));
+        bytes memory sigB = _sign(counterSessionPk, CertLib.checkpointDigest(eqB));
+
+        // Submit at exact dispute-close boundary D + 7*W.
+        vm.warp(md + 7 * CLAIM_WINDOW);
+        game.submitEquivocationProof(cert, eqA, eqB, sigA, sigB);
+        assertFalse(game.lateMirrorClaim(idEq), "submitEquivocationProof clears lateMirrorClaim");
+        (,,,,,,,,,,,,,,, uint8 eqOut,) = game.matches(idEq);
+        assertEq(eqOut, CertLib.TIMEOUT_P2_WINS, "counter-equivocation awards uncapped WinAll");
+
+        uint256 playerBefore = player.balance + game.withdrawable(player);
+        vm.warp(settleOpen + 1);
+        game.settleClaim(idEq);
+        assertEq(
+            player.balance + game.withdrawable(player),
+            playerBefore + STAKE + MAX_TRANCHE,
+            "honest player receives full stake + tranche on counter-equivocation"
+        );
+
+        // Case 2: Dual equivocation after late-mirror poison still forfeits both (`TIMEOUT_BOTH_FORFEIT`).
+        vm.revertToState(afterPoison);
+        vm.warp(md + 6 * CLAIM_WINDOW);
+        game.submitEquivocationProof(cert, eqA, eqB, sigA, sigB);
+        game.proveLocalEquivocation(
+            idEq,
+            eqA,
+            eqB,
+            _sign(localSessionPk, CertLib.checkpointDigest(eqA)),
+            _sign(localSessionPk, CertLib.checkpointDigest(eqB))
+        );
+        (,,,,,,,,,,,,,,, uint8 dualOut,) = game.matches(idEq);
+        assertEq(dualOut, CertLib.TIMEOUT_BOTH_FORFEIT, "dual equivocation still forfeits both");
+
+        // Case 3: Late-mirror openClaim(cp1) at D + 2*W + 1 -> counter-equivocation at D + 5*W + 1.
+        vm.revertToState(baseSnap);
+        bytes32 idEq1 = keccak256("isa-chain-1-cp1-late-mirror-to-equivocation");
+        _fund(idEq1, false);
+        _lock(idEq1, MAX_TRANCHE);
+        CertLib.MatchLiveCert memory cert1 = _cert(idEq1, false, MAX_TRANCHE);
+        bytes32 ld1 = CertLib.matchLiveDigest(cert1);
+        (,,,,,,,,,, uint64 md1,, uint64 settleOpen1,,,,) = game.matches(idEq1);
+
+        vm.warp(md1 + 2 * CLAIM_WINDOW + 1);
+        CertLib.Checkpoint memory cp1 = _checkpoint(ld1, 1, 255, 255, 1); // LoseAll for P2
+        game.openClaim(cert1, cp1, _liveSigs(cert1), _cpSigs(cp1));
+        assertTrue(game.lateMirrorClaim(idEq1));
+
+        CertLib.Checkpoint memory eq1A = _checkpoint(ld1, 1, 255, 255, 1);
+        eq1A.transcriptHash = keccak256("isa1-cp1-eq-a");
+        CertLib.Checkpoint memory eq1B = _checkpoint(ld1, 1, 255, 255, 1);
+        eq1B.transcriptHash = keccak256("isa1-cp1-eq-b");
+        vm.warp(md1 + 5 * CLAIM_WINDOW + 1);
+        game.submitEquivocationProof(
+            cert1,
+            eq1A,
+            eq1B,
+            _sign(counterSessionPk, CertLib.checkpointDigest(eq1A)),
+            _sign(counterSessionPk, CertLib.checkpointDigest(eq1B))
+        );
+        assertFalse(game.lateMirrorClaim(idEq1));
+        (,,,,,,,,,,,,,,, uint8 eq1Out,) = game.matches(idEq1);
+        assertEq(eq1Out, CertLib.TIMEOUT_P2_WINS, "uncapped WinAll after cp1 late mirror");
+
+        uint256 playerBefore1 = player.balance + game.withdrawable(player);
+        vm.warp(settleOpen1 + 1);
+        game.settleClaim(idEq1);
+        assertEq(player.balance + game.withdrawable(player), playerBefore1 + STAKE + MAX_TRANCHE);
     }
 }
 

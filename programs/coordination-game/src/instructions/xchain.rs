@@ -23,7 +23,7 @@ use crate::instructions::utils::{
 };
 use crate::state::{
     GlobalConfig, PlayerProfile, Tournament, XChainMatch, XChainStatus, XLockOperator,
-    XMatchShortfall, XPayoutPool, XPoolDailyWindow, XPoolShortfall,
+    XMatchShortfall, XPayoutPool, XPoolDailyWindow, XPoolFundedCount, XPoolShortfall,
 };
 use anchor_lang::prelude::*;
 
@@ -112,15 +112,18 @@ pub fn initialize_xpool(
 }
 
 /// Authority-gated rotation of `XPayoutPool` operator, secp256k1 `operator_signer`,
-/// and `max_tranche_lamports` (`CHAIN-6`). Preserves live `free_lamports` and
-/// `locked_lamports` accounting untouched, keeps `max_claim_window_secs` and
+/// and `max_tranche_lamports` (`CHAIN-6` / `ISA-CHAIN-5`). Preserves live `free_lamports`
+/// and `locked_lamports` accounting untouched, keeps `max_claim_window_secs` and
 /// `skew_margin_secs` immutable so live match deadlines (`CRIT-2`/`CHAIN-4`/`SF1`)
-/// cannot shift retroactively, requires quiescence (`locked_lamports == 0 &&
-/// total_pending_shortfall_lamports == 0`) for `operator_signer` rotation or
+/// cannot shift retroactively, enforces `max_tranche_lamports <= daily_tranche_cap`
+/// against `XPoolDailyWindow` in `remaining_accounts` (required whenever raising
+/// `max_tranche_lamports`), requires full quiescence (`locked_lamports == 0 &&
+/// total_pending_shortfall_lamports == 0 && funded_match_count == 0`, checking
+/// `XPoolFundedCount` in `remaining_accounts`) for `operator_signer` rotation or
 /// `max_tranche_lamports` reduction, enforces key separation from
-/// `global_config.{authority, treasury, matchmaker}`, and atomically revokes any
-/// active `XLockOperator` companion PDA passed in `remaining_accounts` when
-/// `pool.operator` rotates (`L-01`).
+/// `global_config.{authority, treasury, matchmaker}`, and requires the canonical
+/// `XLockOperator` companion PDA in `remaining_accounts` when `pool.operator`
+/// rotates so any active hot delegation is atomically revoked (`L-01` / `ISA-CHAIN-5`).
 pub fn update_xpool_config(
     ctx: Context<UpdateXPoolConfig>,
     operator: Pubkey,
@@ -137,9 +140,20 @@ pub fn update_xpool_config(
     )?;
     let operator_changed = operator != ctx.accounts.pool.operator;
     let operator_signer_changed = operator_signer != ctx.accounts.pool.operator_signer;
+    let max_tranche_raised = max_tranche_lamports > ctx.accounts.pool.max_tranche_lamports;
+    let requires_quiescence =
+        operator_signer_changed || max_tranche_lamports < ctx.accounts.pool.max_tranche_lamports;
+
+    let daily_window =
+        resolve_xpool_daily_window_for_update(ctx.remaining_accounts, max_tranche_raised)?;
+    let funded_match_count =
+        resolve_xpool_funded_count_for_update(ctx.remaining_accounts, requires_quiescence)?;
+
     let next_pool = xchain_core::plan_update_xpool_config(
         ctx.accounts.pool.to_core(),
         ctx.accounts.pool_shortfall.to_core(),
+        daily_window,
+        funded_match_count,
         operator_signer_changed,
         max_tranche_lamports,
         max_claim_window_secs,
@@ -172,22 +186,88 @@ pub fn update_xpool_config(
     Ok(())
 }
 
+/// Inspects the canonical `XPoolDailyWindow` companion PDA (`[b"xpool_daily"]`)
+/// in `remaining_accounts` during `update_xpool_config` (`ISA-CHAIN-5`).
+///
+/// - When present and program-owned: deserializes and returns `Ok(Some(window))`
+///   so `plan_update_xpool_config` enforces `max_tranche_lamports <= daily_tranche_cap`.
+/// - When present and System-owned with empty data (pool not yet initialized daily
+///   window): returns `Ok(None)`.
+/// - When omitted: returns `Err(XBadConfig)` if `required` (i.e. raising
+///   `max_tranche_lamports`), else `Ok(None)`.
+pub(crate) fn resolve_xpool_daily_window_for_update(
+    remaining_accounts: &[AccountInfo],
+    required: bool,
+) -> Result<Option<xchain_core::DailyTrancheWindow>> {
+    let (expected_pda, _) = Pubkey::find_program_address(&[b"xpool_daily"], &crate::ID);
+    let Some(info) = remaining_accounts
+        .iter()
+        .take(MAX_XMATCH_FALLBACK_ACCOUNTS)
+        .find(|acc| acc.key() == expected_pda)
+    else {
+        if required {
+            return err!(CoordinationError::XBadConfig);
+        }
+        return Ok(None);
+    };
+    if info.owner == &anchor_lang::system_program::ID && info.data_is_empty() {
+        return Ok(None);
+    }
+    require!(info.owner == &crate::ID, CoordinationError::XBadConfig);
+    let data = info.try_borrow_data()?;
+    let dw = XPoolDailyWindow::try_deserialize(&mut &data[..])
+        .map_err(|_| error!(CoordinationError::XBadConfig))?;
+    Ok(Some(dw.to_core()))
+}
+
+/// Inspects the canonical `XPoolFundedCount` companion PDA (`[b"xpool_funded_count"]`)
+/// in `remaining_accounts` during `update_xpool_config` (`ISA-CHAIN-5`).
+///
+/// - When present and program-owned: deserializes and returns `Ok(funded_match_count)`.
+/// - When present and System-owned with empty data (uninitialized): returns `Ok(0)`.
+/// - When omitted: returns `Err(XBadConfig)` if `required` (i.e. `requires_quiescence`),
+///   else `Ok(0)`.
+pub(crate) fn resolve_xpool_funded_count_for_update(
+    remaining_accounts: &[AccountInfo],
+    required: bool,
+) -> Result<u64> {
+    let (expected_pda, _) = Pubkey::find_program_address(&[b"xpool_funded_count"], &crate::ID);
+    let Some(info) = remaining_accounts
+        .iter()
+        .take(MAX_XMATCH_FALLBACK_ACCOUNTS)
+        .find(|acc| acc.key() == expected_pda)
+    else {
+        if required {
+            return err!(CoordinationError::XBadConfig);
+        }
+        return Ok(0);
+    };
+    if info.owner == &anchor_lang::system_program::ID && info.data_is_empty() {
+        return Ok(0);
+    }
+    require!(info.owner == &crate::ID, CoordinationError::XBadConfig);
+    let data = info.try_borrow_data()?;
+    let fc = XPoolFundedCount::try_deserialize(&mut &data[..])
+        .map_err(|_| error!(CoordinationError::XBadConfig))?;
+    Ok(fc.funded_match_count)
+}
+
 /// Revokes an active canonical `XLockOperator` companion PDA
 /// (`[b"xlock_operator", pool_key]`) passed in `remaining_accounts` when
-/// `pool.operator` rotates via `update_xpool_config` (`L-01`), without altering
-/// the 4-account `UpdateXPoolConfig` ABI or 41-byte `XLockOperator` layout.
+/// `pool.operator` rotates via `update_xpool_config` (`L-01` / `ISA-CHAIN-5`),
+/// without altering the 4-account `UpdateXPoolConfig` ABI or 41-byte
+/// `XLockOperator` layout.
 ///
-/// Returns `Ok(true)` if an active delegation was revoked, `Ok(false)` if no
-/// `XLockOperator` account was passed, if it is uninitialized, or if it is
-/// already revoked (`Pubkey::default()`). Rejects with `XBadConfig` if an active
-/// `XLockOperator` PDA is passed read-only or with an unexpected owner.
+/// Requires the canonical `XLockOperator` PDA to be present in `remaining_accounts`
+/// so callers cannot silently skip revocation when rotating `pool.operator`:
+/// - Omitted from `remaining_accounts` -> `Err(XBadConfig)`.
+/// - Present and uninitialized (System-owned, empty data) -> `Ok(false)`.
+/// - Present and already revoked (`Pubkey::default()`) -> `Ok(false)`.
+/// - Present and active -> requires writable, clears to `Pubkey::default()`, returns `Ok(true)`.
 pub(crate) fn revoke_stale_xlock_operator(
     pool_key: &Pubkey,
     remaining_accounts: &[AccountInfo],
 ) -> Result<bool> {
-    if remaining_accounts.is_empty() {
-        return Ok(false);
-    }
     let (expected_pda, _) =
         Pubkey::find_program_address(&[b"xlock_operator", pool_key.as_ref()], &crate::ID);
     let Some(info) = remaining_accounts
@@ -195,7 +275,7 @@ pub(crate) fn revoke_stale_xlock_operator(
         .take(MAX_XMATCH_FALLBACK_ACCOUNTS)
         .find(|acc| acc.key() == expected_pda)
     else {
-        return Ok(false);
+        return err!(CoordinationError::XBadConfig);
     };
     if info.owner == &anchor_lang::system_program::ID && info.data_is_empty() {
         return Ok(false);
@@ -214,6 +294,114 @@ pub(crate) fn revoke_stale_xlock_operator(
     let mut data = info.try_borrow_mut_data()?;
     delegate.try_serialize(&mut &mut data[..])?;
     Ok(true)
+}
+
+/// Lazily initializes (via System CPI if uninitialized) or increments the canonical
+/// `XPoolFundedCount` companion PDA (`[b"xpool_funded_count"]`) when passed in
+/// `create_xmatch`'s `remaining_accounts` (`ISA-CHAIN-5`).
+///
+/// Returns `Ok(true)` iff the counter was incremented (in which case the caller MUST
+/// set `FUNDED_COUNT_TRACKED_FLAG` on `xmatch` so `lock_xtranche` and
+/// `refund_xmatch_nocert` require and atomically decrement it), or `Ok(false)` when
+/// omitted (preserving legacy 5-account `CreateXMatch` callers).
+pub(crate) fn increment_xpool_funded_count<'info>(
+    remaining_accounts: &[AccountInfo<'info>],
+    payer: &AccountInfo<'info>,
+    system_program: &AccountInfo<'info>,
+) -> Result<bool> {
+    let (expected_pda, fc_bump) =
+        Pubkey::find_program_address(&[b"xpool_funded_count"], &crate::ID);
+    let Some(fc_ai) = remaining_accounts
+        .iter()
+        .take(MAX_XMATCH_FALLBACK_ACCOUNTS)
+        .find(|acc| acc.key() == expected_pda)
+    else {
+        return Ok(false);
+    };
+    require!(fc_ai.is_writable, CoordinationError::XBadConfig);
+
+    let next_count = if fc_ai.owner == &anchor_lang::system_program::ID && fc_ai.data_is_empty() {
+        let rent_lamports = Rent::get()?.minimum_balance(XPoolFundedCount::SPACE);
+        let needed = rent_lamports.saturating_sub(fc_ai.lamports());
+        if needed > 0 {
+            anchor_lang::system_program::transfer(
+                CpiContext::new(
+                    system_program.clone(),
+                    anchor_lang::system_program::Transfer {
+                        from: payer.clone(),
+                        to: fc_ai.clone(),
+                    },
+                ),
+                needed,
+            )?;
+        }
+        let signer_seeds: &[&[&[u8]]] = &[&[b"xpool_funded_count", &[fc_bump]]];
+        anchor_lang::system_program::allocate(
+            CpiContext::new_with_signer(
+                system_program.clone(),
+                anchor_lang::system_program::Allocate {
+                    account_to_allocate: fc_ai.clone(),
+                },
+                signer_seeds,
+            ),
+            u64::try_from(XPoolFundedCount::SPACE)
+                .map_err(|_| error!(CoordinationError::ArithmeticOverflow))?,
+        )?;
+        anchor_lang::system_program::assign(
+            CpiContext::new_with_signer(
+                system_program.clone(),
+                anchor_lang::system_program::Assign {
+                    account_to_assign: fc_ai.clone(),
+                },
+                signer_seeds,
+            ),
+            &crate::ID,
+        )?;
+        1u64
+    } else if fc_ai.owner == &crate::ID {
+        let existing = XPoolFundedCount::try_deserialize(&mut &fc_ai.try_borrow_data()?[..])
+            .map_err(|_| error!(CoordinationError::XBadConfig))?;
+        existing
+            .funded_match_count
+            .checked_add(1)
+            .ok_or(CoordinationError::ArithmeticOverflow)?
+    } else {
+        return err!(CoordinationError::XBadConfig);
+    };
+
+    let state = XPoolFundedCount {
+        funded_match_count: next_count,
+        bump: fc_bump,
+    };
+    let mut data = fc_ai.try_borrow_mut_data()?;
+    state.try_serialize(&mut &mut data[..])?;
+    Ok(true)
+}
+
+/// Atomically decrements the canonical `XPoolFundedCount` companion PDA
+/// (`[b"xpool_funded_count"]`) when a tracked `Funded` match leaves `Funded` via
+/// `lock_xtranche` or `refund_xmatch_nocert` (`ISA-CHAIN-5`). Fails closed with
+/// `XBadConfig` if the canonical writable PDA is omitted so tracked counts can
+/// never stick above zero.
+pub(crate) fn decrement_xpool_funded_count(remaining_accounts: &[AccountInfo]) -> Result<()> {
+    let (expected_pda, _) = Pubkey::find_program_address(&[b"xpool_funded_count"], &crate::ID);
+    let fc_ai = remaining_accounts
+        .iter()
+        .take(MAX_XMATCH_FALLBACK_ACCOUNTS)
+        .find(|info| info.key() == expected_pda && info.owner == &crate::ID && info.is_writable)
+        .ok_or_else(|| error!(CoordinationError::XBadConfig))?;
+    let mut fc = {
+        let data = fc_ai.try_borrow_data()?;
+        XPoolFundedCount::try_deserialize(&mut &data[..])
+            .map_err(|_| error!(CoordinationError::XBadConfig))?
+    };
+    fc.funded_match_count = fc
+        .funded_match_count
+        .checked_sub(1)
+        .ok_or(CoordinationError::ArithmeticOverflow)?;
+    let mut data = fc_ai.try_borrow_mut_data()?;
+    fc.try_serialize(&mut &mut data[..])?;
+    Ok(())
 }
 
 pub(crate) fn validate_update_xpool_config_keys(
@@ -519,8 +707,8 @@ pub struct CreateXMatchArgs {
     pub match_deadline: i64,
 }
 
-pub fn create_xmatch(
-    ctx: Context<CreateXMatch>,
+pub fn create_xmatch<'info>(
+    ctx: Context<'_, '_, '_, 'info, CreateXMatch<'info>>,
     match_id: [u8; 32],
     args: CreateXMatchArgs,
 ) -> Result<()> {
@@ -548,11 +736,14 @@ pub fn create_xmatch(
     )
     .map_err(map_xchain_core_err)?;
 
+    let (expected_funded_count, _) =
+        Pubkey::find_program_address(&[b"xpool_funded_count"], &crate::ID);
     // Optional trailing `Tournament` PDA validation (HIGH-15): when provided
-    // (non-program-ID), require program ownership, canonical PDA derivation,
-    // valid `Tournament` discriminator/deserialization, and active window.
+    // (non-program-ID and distinct from `XPoolFundedCount`), require program
+    // ownership, canonical PDA derivation, valid `Tournament` deserialization,
+    // and active window.
     if let Some(t_info) = ctx.remaining_accounts.first() {
-        if t_info.key() != crate::ID {
+        if t_info.key() != crate::ID && t_info.key() != expected_funded_count {
             require!(t_info.owner == &crate::ID, CoordinationError::XBadConfig);
             let (expected_pda, _) = Pubkey::find_program_address(
                 &[b"tournament", &args.tournament_id.to_le_bytes()],
@@ -572,6 +763,12 @@ pub fn create_xmatch(
         }
     }
 
+    let tracked_funded = increment_xpool_funded_count(
+        ctx.remaining_accounts,
+        &ctx.accounts.player.to_account_info(),
+        &ctx.accounts.system_program.to_account_info(),
+    )?;
+
     let player_key = ctx.accounts.player.key();
     let m = &mut ctx.accounts.xmatch;
     m.match_id = match_id;
@@ -580,6 +777,9 @@ pub fn create_xmatch(
     m.session_key = args.session_key;
     m.counter_session_key = args.counter_session_key;
     m.apply_core(core_match);
+    if tracked_funded {
+        m.set_funded_count_tracked();
+    }
     m.bump = ctx.bumps.xmatch;
 
     // Player is a System-owned wallet: credit the match PDA via a System CPI.
@@ -689,12 +889,20 @@ pub fn lock_xtranche<'info>(
         ctx.accounts.pool_shortfall.apply_core(next_pool_sf);
     }
 
+    let was_funded_tracked = ctx.accounts.xmatch.is_funded_count_tracked();
+    if was_funded_tracked {
+        decrement_xpool_funded_count(ctx.remaining_accounts)?;
+    }
+
     ctx.accounts.pool.apply_core(plan.pool);
     if let Some(next_daily_window) = plan.daily_window {
         ctx.accounts.daily_window.apply_core(next_daily_window);
     }
     let m = &mut ctx.accounts.xmatch;
     m.apply_core(plan.xmatch);
+    if was_funded_tracked {
+        m.clear_funded_count_tracked();
+    }
     m.match_live_digest = live_digest;
     if m.is_mirror_lock_clamped() {
         emit!(XMirrorLockClamped {
@@ -1562,6 +1770,10 @@ pub fn refund_xmatch_nocert(ctx: Context<RefundXMatch>) -> Result<()> {
         plan.to_player,
         rent.minimum_balance(0),
     )?;
+    let was_funded_tracked = ctx.accounts.xmatch.is_funded_count_tracked();
+    if was_funded_tracked {
+        decrement_xpool_funded_count(ctx.remaining_accounts)?;
+    }
     if ctx.accounts.xmatch.is_mirror_lock_clamped() {
         clear_clamped_match_shortfall(
             ctx.remaining_accounts,
@@ -1570,6 +1782,9 @@ pub fn refund_xmatch_nocert(ctx: Context<RefundXMatch>) -> Result<()> {
         )?;
     }
     ctx.accounts.xmatch.apply_core(plan.xmatch);
+    if was_funded_tracked {
+        ctx.accounts.xmatch.clear_funded_count_tracked();
+    }
     match dest {
         XMatchPlayerDest::Player => transfer_lamports(&xmatch_ai, &player_ai, plan.to_player)?,
         XMatchPlayerDest::RemainingTreasury(idx) => {
@@ -3916,8 +4131,12 @@ mod chain_tag_tests {
         assert!(validate_set_xlock_operator(&cold_operator, &crate::ID).is_err());
         assert!(validate_set_xlock_operator(&cold_operator, &Pubkey::default()).is_ok());
 
-        // Empty remaining_accounts is a clean no-op (preserves 4-account UpdateXPoolConfig ABI).
-        assert!(!revoke_stale_xlock_operator(&pool_pda, &[]).unwrap());
+        // ISA-CHAIN-5: omitting XLockOperator from remaining_accounts MUST fail closed
+        // with XBadConfig so callers cannot skip revoking a stale hot lock_operator.
+        assert_eq!(
+            revoke_stale_xlock_operator(&pool_pda, &[]).unwrap_err(),
+            CoordinationError::XBadConfig.into()
+        );
 
         // Uninitialized System-owned PDA is a clean no-op.
         let sys_owner = anchor_lang::system_program::ID;
@@ -3994,5 +4213,274 @@ mod chain_tag_tests {
             0,
         );
         assert!(!revoke_stale_xlock_operator(&pool_pda, &[revoked_ro_ai]).unwrap());
+    }
+
+    #[test]
+    fn isa_chain_5_update_xpool_config_daily_cap_xlock_and_funded_count_guards() {
+        use super::{
+            decrement_xpool_funded_count, increment_xpool_funded_count,
+            resolve_xpool_daily_window_for_update, resolve_xpool_funded_count_for_update,
+            revoke_stale_xlock_operator, XLockOperator, XPoolDailyWindow, XPoolFundedCount,
+            XPoolShortfall,
+        };
+        use anchor_lang::{prelude::AccountInfo, AccountDeserialize, AccountSerialize};
+
+        // Pin live Mainnet PDA layouts (zero byte-size drift) + new companion PDA.
+        assert_eq!(XPayoutPool::SPACE, 93);
+        assert_eq!(XChainMatch::SPACE, 211);
+        assert_eq!(XPoolDailyWindow::SPACE, 33);
+        assert_eq!(XLockOperator::SPACE, 41);
+        assert_eq!(XPoolShortfall::SPACE, 25);
+        assert_eq!(XPoolFundedCount::SPACE, 17);
+
+        let prog_owner = crate::ID;
+        let sys_owner = anchor_lang::system_program::ID;
+        let (pool_pda, _) = Pubkey::find_program_address(&[b"xpool"], &crate::ID);
+        let (daily_pda, daily_bump) = Pubkey::find_program_address(&[b"xpool_daily"], &crate::ID);
+        let (fc_pda, fc_bump) = Pubkey::find_program_address(&[b"xpool_funded_count"], &crate::ID);
+        let (xlock_pda, xlock_bump) =
+            Pubkey::find_program_address(&[b"xlock_operator", pool_pda.as_ref()], &crate::ID);
+
+        // (a) Daily window cap check: required when raising max_tranche_lamports,
+        //     optional when keeping/lowering (but still deserialized if provided).
+        assert_eq!(
+            resolve_xpool_daily_window_for_update(&[], true).unwrap_err(),
+            CoordinationError::XBadConfig.into()
+        );
+        assert!(resolve_xpool_daily_window_for_update(&[], false)
+            .unwrap()
+            .is_none());
+
+        // Uninitialized System-owned daily window PDA returns Ok(None) even when required.
+        let mut uninit_dw_l = 0u64;
+        let mut uninit_dw_d = vec![];
+        let uninit_dw_ai = AccountInfo::new(
+            &daily_pda,
+            false,
+            false,
+            &mut uninit_dw_l,
+            &mut uninit_dw_d,
+            &sys_owner,
+            false,
+            0,
+        );
+        assert!(resolve_xpool_daily_window_for_update(&[uninit_dw_ai], true)
+            .unwrap()
+            .is_none());
+
+        // Initialized daily window returns Some(dw) and rejects raising max_tranche past daily_tranche_cap.
+        let dw_state = XPoolDailyWindow {
+            daily_tranche_cap: 150_000_000,
+            window_start: 1_000,
+            locked_in_window: 0,
+            bump: daily_bump,
+        };
+        let mut dw_buf = vec![0u8; XPoolDailyWindow::SPACE];
+        dw_state.try_serialize(&mut &mut dw_buf[..]).unwrap();
+        let mut dw_l = 2_000_000u64;
+        let dw_ai = AccountInfo::new(
+            &daily_pda,
+            false,
+            false,
+            &mut dw_l,
+            &mut dw_buf,
+            &prog_owner,
+            false,
+            0,
+        );
+        let dw_core = resolve_xpool_daily_window_for_update(&[dw_ai], true)
+            .unwrap()
+            .unwrap();
+        assert_eq!(dw_core.daily_tranche_cap, 150_000_000);
+        let pool_core = xchain_core::plan_initialize_xpool(100_000_000, 3_600, 900).unwrap();
+        let sf_clear = xchain_core::CoreXPoolShortfall {
+            total_shortfall_lamports: 0,
+            total_pending_shortfall_lamports: 0,
+        };
+        assert_eq!(
+            xchain_core::plan_update_xpool_config(
+                pool_core,
+                sf_clear,
+                Some(dw_core),
+                0,
+                false,
+                150_000_001,
+                3_600,
+                900,
+            ),
+            Err(xchain_core::XChainCoreError::BadConfig)
+        );
+        assert!(xchain_core::plan_update_xpool_config(
+            pool_core,
+            sf_clear,
+            Some(dw_core),
+            0,
+            false,
+            150_000_000,
+            3_600,
+            900,
+        )
+        .is_ok());
+
+        // (b) Stale XLockOperator revocation MUST reject omitted PDA when operator rotates,
+        //     allow uninitialized empty PDA cleanly, and revoke active writable PDA.
+        assert_eq!(
+            revoke_stale_xlock_operator(&pool_pda, &[]).unwrap_err(),
+            CoordinationError::XBadConfig.into()
+        );
+        let xlock_state = XLockOperator {
+            lock_operator: Pubkey::new_unique(),
+            bump: xlock_bump,
+        };
+        let mut xl_buf = vec![0u8; XLockOperator::SPACE];
+        xlock_state.try_serialize(&mut &mut xl_buf[..]).unwrap();
+        let mut xl_l = 2_000_000u64;
+        let revoked = {
+            let xl_ai = AccountInfo::new(
+                &xlock_pda,
+                false,
+                true,
+                &mut xl_l,
+                &mut xl_buf,
+                &prog_owner,
+                false,
+                0,
+            );
+            revoke_stale_xlock_operator(&pool_pda, &[xl_ai]).unwrap()
+        };
+        assert!(revoked);
+        assert_eq!(
+            XLockOperator::try_deserialize(&mut &xl_buf[..])
+                .unwrap()
+                .lock_operator,
+            Pubkey::default()
+        );
+
+        // (c) Funded match quiescence: omitting XPoolFundedCount when requires_quiescence
+        //     MUST reject XBadConfig; active funded_match_count > 0 blocks signer rotation &
+        //     max_tranche reduction; increment/decrement roundtrips cleanly to 0.
+        assert_eq!(
+            resolve_xpool_funded_count_for_update(&[], true).unwrap_err(),
+            CoordinationError::XBadConfig.into()
+        );
+        assert_eq!(
+            resolve_xpool_funded_count_for_update(&[], false).unwrap(),
+            0
+        );
+
+        let fc_init = XPoolFundedCount {
+            funded_match_count: 0,
+            bump: fc_bump,
+        };
+        let mut fc_buf = vec![0u8; XPoolFundedCount::SPACE];
+        fc_init.try_serialize(&mut &mut fc_buf[..]).unwrap();
+        let mut fc_l = 2_000_000u64;
+
+        let payer_key = Pubkey::new_unique();
+        let mut payer_l = 10_000_000u64;
+        let mut payer_d = vec![];
+        let sys_key = anchor_lang::system_program::ID;
+        let mut sys_l = 0u64;
+        let mut sys_d = vec![];
+        {
+            let payer_ai = AccountInfo::new(
+                &payer_key,
+                true,
+                true,
+                &mut payer_l,
+                &mut payer_d,
+                &sys_owner,
+                false,
+                0,
+            );
+            let sys_ai = AccountInfo::new(
+                &sys_key, false, false, &mut sys_l, &mut sys_d, &sys_owner, true, 0,
+            );
+            // Omitting XPoolFundedCount on create_xmatch returns Ok(false) (legacy compatible).
+            assert!(!increment_xpool_funded_count(&[], &payer_ai, &sys_ai).unwrap());
+            let fc_ai = AccountInfo::new(
+                &fc_pda,
+                false,
+                true,
+                &mut fc_l,
+                &mut fc_buf,
+                &prog_owner,
+                false,
+                0,
+            );
+            assert!(increment_xpool_funded_count(&[fc_ai], &payer_ai, &sys_ai).unwrap());
+        }
+        // After 1 tracked Funded match, funded_match_count == 1 blocks quiescence-requiring config update!
+        {
+            let fc_ro_ai = AccountInfo::new(
+                &fc_pda,
+                false,
+                false,
+                &mut fc_l,
+                &mut fc_buf,
+                &prog_owner,
+                false,
+                0,
+            );
+            let count = resolve_xpool_funded_count_for_update(&[fc_ro_ai], true).unwrap();
+            assert_eq!(count, 1);
+            assert_eq!(
+                xchain_core::plan_update_xpool_config(
+                    pool_core,
+                    sf_clear,
+                    None,
+                    count,
+                    true,
+                    100_000_000,
+                    3_600,
+                    900,
+                ),
+                Err(xchain_core::XChainCoreError::BadConfig)
+            );
+            assert_eq!(
+                xchain_core::plan_update_xpool_config(
+                    pool_core, sf_clear, None, count, false, 50_000_000, 3_600, 900,
+                ),
+                Err(xchain_core::XChainCoreError::BadConfig)
+            );
+        }
+
+        // Omitting XPoolFundedCount on decrement fails closed (anti-DoS for tracked matches).
+        assert_eq!(
+            decrement_xpool_funded_count(&[]).unwrap_err(),
+            CoordinationError::XBadConfig.into()
+        );
+        // Decrementing on lock_xtranche / refund_xmatch_nocert restores funded_match_count == 0.
+        {
+            let fc_ai = AccountInfo::new(
+                &fc_pda,
+                false,
+                true,
+                &mut fc_l,
+                &mut fc_buf,
+                &prog_owner,
+                false,
+                0,
+            );
+            decrement_xpool_funded_count(&[fc_ai]).unwrap();
+        }
+        {
+            let fc_ro_ai = AccountInfo::new(
+                &fc_pda,
+                false,
+                false,
+                &mut fc_l,
+                &mut fc_buf,
+                &prog_owner,
+                false,
+                0,
+            );
+            let count = resolve_xpool_funded_count_for_update(&[fc_ro_ai], true).unwrap();
+            assert_eq!(count, 0);
+            assert!(xchain_core::plan_update_xpool_config(
+                pool_core, sf_clear, None, count, true, 50_000_000, 3_600, 900,
+            )
+            .is_ok());
+        }
     }
 }
