@@ -1904,15 +1904,238 @@ async function runUnitTests(): Promise<void> {
         parent_link_visibility: "public",
       });
     }
+
+    // 11b. Multi-level topological ordering + Open Coalition Sublemma DAG manifest integrity
+    {
+      const ymRoot = openByName.get("open-ym-su2-uniform-mass-gap");
+      const ymMid = openByName.get("open-ym-sub-su2-weak-coupling-gap");
+      const ymLeaf = openByName.get("open-ym-sub-su2-beta10-uniform-gap");
+      assert.ok(
+        ymRoot && ymMid && ymLeaf,
+        "missing Yang-Mills 3-level DAG entries"
+      );
+      const ymOrdered = orderCatalogParentsFirst([ymLeaf, ymMid, ymRoot]);
+      assert.deepEqual(
+        ymOrdered.map((e) => e.name),
+        [
+          "open-ym-su2-uniform-mass-gap",
+          "open-ym-sub-su2-weak-coupling-gap",
+          "open-ym-sub-su2-beta10-uniform-gap",
+        ],
+        "orderCatalogParentsFirst must topologically sort 3-level parentSlug chains"
+      );
+
+      const dagPath = path.join(CATALOG_DIR, "sublemma-dag.json");
+      assert.ok(fs.existsSync(dagPath), "missing canonical sublemma-dag.json");
+      const dag = JSON.parse(fs.readFileSync(dagPath, "utf8")) as {
+        schema: string;
+        stats: {
+          tracks: number;
+          total_nodes: number;
+          open_frontier_nodes: number;
+          foundation_rung_nodes: number;
+          verified_edges: number;
+          conjunctive_equivalences: number;
+        };
+        tracks: Array<{ id: string; reduction_files: string[] }>;
+        nodes: Array<{
+          slug: string;
+          track_id: string;
+          role: "open-apex" | "open-sublemma" | "foundation-rung";
+          status: string;
+          statement_path: string;
+          nonvacuous_path: string | null;
+          statement_sha256: string;
+          statement_lean: string;
+        }>;
+        edges: Array<{
+          id: string;
+          track_id: string;
+          from: string;
+          to: string;
+          proof_file: string;
+          proof_theorem: string;
+        }>;
+        conjunctive_groups: Array<{
+          id: string;
+          parent: string;
+          children: string[];
+          proof_file: string;
+          proof_theorem: string;
+        }>;
+      };
+      assert.equal(dag.schema, "swarm.coalition-sublemma-dag/v1");
+      assert.equal(dag.stats.tracks, dag.tracks.length);
+      assert.equal(dag.stats.total_nodes, dag.nodes.length);
+      assert.equal(dag.stats.verified_edges, dag.edges.length);
+      assert.equal(
+        dag.stats.conjunctive_equivalences,
+        dag.conjunctive_groups.length
+      );
+      assert.ok(
+        dag.tracks.length >= 7,
+        "expected at least 7 tracks in sublemma-dag.json"
+      );
+      assert.ok(
+        dag.stats.open_frontier_nodes >= 40,
+        `expected >= 40 open frontier nodes, got ${dag.stats.open_frontier_nodes}`
+      );
+      assert.ok(
+        dag.stats.verified_edges >= 30,
+        `expected >= 30 verified edges, got ${dag.stats.verified_edges}`
+      );
+
+      const policyForDag = loadMainnetPolicy();
+      const trackIds = new Set(dag.tracks.map((t) => t.id));
+      const reductionSet = new Set(catalogModule.REDUCTION_CHAIN_FILES);
+      const nodeMap = new Map<string, (typeof dag.nodes)[number]>();
+      const retiredDisallowed = new Set([
+        "millennium-rh-lagarias-divisor",
+        "chain-bool-fourier-4-aaronson-ambainis-conjecture",
+        "chain-navier-stokes-4-leray-3d-uniform-enstrophy-millennium",
+        "bidir-brocard-factorial-squares",
+      ]);
+
+      for (const node of dag.nodes) {
+        assert.ok(!nodeMap.has(node.slug), `duplicate DAG node ${node.slug}`);
+        assert.ok(
+          trackIds.has(node.track_id),
+          `DAG node ${node.slug} unknown track ${node.track_id}`
+        );
+        nodeMap.set(node.slug, node);
+        const entry = openByName.get(node.slug);
+        assert.ok(entry, `DAG node ${node.slug} missing from catalog/open/`);
+        assert.equal(
+          node.statement_sha256,
+          sha256Hex(entry.statement),
+          `DAG node ${node.slug} statement_sha256 drifted from disk`
+        );
+        assert.equal(
+          node.statement_lean,
+          entry.statement,
+          `DAG node ${node.slug} statement_lean drifted from disk`
+        );
+        const pol = policyForDag.entries[node.slug];
+        assert.ok(
+          pol,
+          `DAG node ${node.slug} missing from mainnet-policy.json`
+        );
+        assert.equal(
+          node.status,
+          pol.status,
+          `DAG node ${node.slug} status drifted`
+        );
+        if (node.role !== "foundation-rung") {
+          assert.equal(
+            pol.status,
+            "open-problem",
+            `open DAG node ${node.slug} must have status open-problem`
+          );
+          assert.ok(
+            !retiredDisallowed.has(node.slug),
+            `retired/paused node ${node.slug} must not appear as open frontier in sublemma-dag.json`
+          );
+          assert.ok(
+            node.nonvacuous_path &&
+              fs.existsSync(path.join(REPO_ROOT, node.nonvacuous_path)),
+            `open DAG node ${node.slug} missing nonvacuous witness`
+          );
+          if (entry.declaredLeanPolicy === 4) {
+            assertRegistryComposableStatement(entry);
+          }
+        }
+      }
+
+      // Acyclicity (DFS) + verified reduction proof backing on every edge
+      const adj = new Map<string, string[]>();
+      const proofTextCache = new Map<string, string>();
+      const readProof = (relPath: string): string => {
+        const cached = proofTextCache.get(relPath);
+        if (cached !== undefined) return cached;
+        const base = path.basename(relPath);
+        assert.ok(
+          relPath.startsWith("proofs/millennium-chains/") &&
+            reductionSet.has(base),
+          `DAG proof_file ${relPath} must be registered in REDUCTION_CHAIN_FILES`
+        );
+        const txt = fs.readFileSync(path.join(REPO_ROOT, relPath), "utf8");
+        proofTextCache.set(relPath, txt);
+        return txt;
+      };
+      for (const edge of dag.edges) {
+        assert.ok(
+          nodeMap.has(edge.from),
+          `edge ${edge.id} unknown from=${edge.from}`
+        );
+        assert.ok(
+          nodeMap.has(edge.to),
+          `edge ${edge.id} unknown to=${edge.to}`
+        );
+        assert.ok(
+          trackIds.has(edge.track_id),
+          `edge ${edge.id} unknown track=${edge.track_id}`
+        );
+        const proofSrc = readProof(edge.proof_file);
+        assert.ok(
+          new RegExp(`\\btheorem\\s+${edge.proof_theorem}\\b`).test(proofSrc),
+          `edge ${edge.id} theorem '${edge.proof_theorem}' not found in ${edge.proof_file}`
+        );
+        const list = adj.get(edge.from) ?? [];
+        list.push(edge.to);
+        adj.set(edge.from, list);
+      }
+      for (const grp of dag.conjunctive_groups) {
+        assert.ok(
+          nodeMap.has(grp.parent),
+          `conjunctive group ${grp.id} unknown parent`
+        );
+        for (const c of grp.children) {
+          assert.ok(
+            nodeMap.has(c),
+            `conjunctive group ${grp.id} unknown child ${c}`
+          );
+        }
+        const proofSrc = readProof(grp.proof_file);
+        assert.ok(
+          new RegExp(`\\btheorem\\s+${grp.proof_theorem}\\b`).test(proofSrc),
+          `conjunctive group ${grp.id} theorem '${grp.proof_theorem}' not found in ${grp.proof_file}`
+        );
+      }
+      const color = new Map<string, 0 | 1 | 2>();
+      const dfs = (u: string): void => {
+        color.set(u, 1);
+        for (const v of adj.get(u) ?? []) {
+          const cv = color.get(v) ?? 0;
+          assert.notEqual(
+            cv,
+            1,
+            `Cycle detected in sublemma-dag.json at edge ${u} -> ${v}`
+          );
+          if (cv === 0) dfs(v);
+        }
+        color.set(u, 2);
+      };
+      for (const slug of nodeMap.keys()) {
+        if ((color.get(slug) ?? 0) === 0) dfs(slug);
+      }
+    }
   }
   console.log(
-    "  [PASS] Accord v2 frontier sub-bounty ordering, parentSlug resolution, CLI overrides & fail-closed missing-parent guard"
+    "  [PASS] Accord v2 frontier sub-bounty ordering, parentSlug resolution, CLI overrides, fail-closed guard & Coalition sublemma-dag.json integrity"
   );
   // 16. Policy v7 (Aeneas) & Policy v8 (Verity) smart-contract FV bounties + @disproof-embargo-hours
   {
     const openByName = new Map(openEntries.map((e) => [e.name, e]));
     const mainnetPolicy = loadMainnetPolicy();
     const liveBountyScope = loadBountyScope();
+    const preAuditBountyScope: BountyScopeManifest = {
+      ...liveBountyScope,
+      components: liveBountyScope.components.map((c) =>
+        c.id === "extension-programs-solana" || c.id === "shillbot-escrow-evm"
+          ? { ...c, status: "pre_audit", cash_bounty_eligible: false }
+          : c
+      ),
+    };
     const promotedBountyScope: BountyScopeManifest = {
       ...liveBountyScope,
       components: liveBountyScope.components.map((c) =>
@@ -1965,6 +2188,7 @@ async function runUnitTests(): Promise<void> {
             assertMainnetEntryAllowed(entry, mainnetPolicy, {
               requireRedteam: true,
               requireSignedAttestation: false,
+              bountyScope: preAuditBountyScope,
             }),
           new RegExp(
             `\\[BOUNTY-SCOPE GUARD\\].*${spec.expectedPreAuditComponent}.*status='pre_audit'.*roles/pre-bounty-audit\\.md`
@@ -2618,17 +2842,35 @@ async function runUnitTests(): Promise<void> {
   {
     const openByName = new Map(openEntries.map((e) => [e.name, e]));
     const liveScope = loadBountyScope();
+    const syntheticPreAuditIds = new Set([
+      "aeneas-cert",
+      "extension-programs-solana",
+      "shillbot-escrow-evm",
+      "swarm-comms-neuralese",
+    ]);
     const scopeWithAeneasCert: BountyScopeManifest = {
       ...liveScope,
       components: [
-        ...liveScope.components,
-        {
-          id: "aeneas-cert",
-          name: "AeneasCert Pre-Audit Crate",
-          status: "pre_audit",
-          cash_bounty_eligible: false,
-          paths: ["crates/aeneas-cert"],
-        },
+        ...liveScope.components.map((c) =>
+          syntheticPreAuditIds.has(c.id)
+            ? {
+                ...c,
+                status: "pre_audit" as const,
+                cash_bounty_eligible: false,
+              }
+            : c
+        ),
+        ...(liveScope.components.some((c) => c.id === "aeneas-cert")
+          ? []
+          : [
+              {
+                id: "aeneas-cert",
+                name: "AeneasCert Pre-Audit Crate",
+                status: "pre_audit" as const,
+                cash_bounty_eligible: false,
+                paths: ["crates/aeneas-cert"],
+              },
+            ]),
         {
           id: "tampered-ineligible-in-scope",
           name: "Inconsistent in_scope with cash_bounty_eligible=false",
@@ -2783,6 +3025,7 @@ async function runUnitTests(): Promise<void> {
           statement:
             "-- @lean-policy: 7\nimport Aeneas\nnamespace extension_credit_core\ndef statementProp : Prop := True\nend extension_credit_core\n",
         },
+        scope: scopeWithAeneasCert,
         expectedComponent: "extension-programs-solana",
         expectedStatus: "pre_audit",
       },
@@ -2797,6 +3040,7 @@ async function runUnitTests(): Promise<void> {
           statement:
             '-- @lean-policy: 8\nimport Compiler.CompilationModel\ndef m := { name := "ShillbotEscrow" }\ndef statementProp : Prop := True\n',
         },
+        scope: scopeWithAeneasCert,
         expectedComponent: "shillbot-escrow-evm",
         expectedStatus: "pre_audit",
       },
@@ -2835,6 +3079,7 @@ async function runUnitTests(): Promise<void> {
           statement:
             "-- @scope-component: swarm-comms-neuralese\ndef statementProp : Prop := True\n",
         },
+        scope: scopeWithAeneasCert,
         expectedComponent: "swarm-comms-neuralese",
         expectedStatus: "pre_audit",
       },
@@ -2877,18 +3122,13 @@ async function runUnitTests(): Promise<void> {
       );
     }
 
-    // 18c. CLI --check-only --network=mainnet hard-rejects pre_audit tasks and allows in_scope tasks
-    for (const [slug, expectedComp] of [
-      [
-        "bidir-verity-shillbot-escrow-multitask-solvency",
-        "shillbot-escrow-evm",
-      ],
-      [
-        "bidir-aeneas-shillbot-extension-credit-multitx-solvency",
-        "extension-programs-solana",
-      ],
-    ] as const) {
-      const preAuditCli = spawnSync(
+    // 18c. CLI --check-only --network=mainnet allows promoted in_scope FV tasks (pre_audit rejection verified in 18b)
+    for (const slug of [
+      "bidir-aeneas-xchain-byzantine-pool-solvency",
+      "bidir-aeneas-shillbot-extension-credit-multitx-solvency",
+      "bidir-verity-shillbot-escrow-multitask-solvency",
+    ]) {
+      const inScopeCli = spawnSync(
         "npx",
         [
           "tsx",
@@ -2898,46 +3138,23 @@ async function runUnitTests(): Promise<void> {
           "--network=mainnet",
           `--tasks=${slug}`,
         ],
-        { cwd: REPO_ROOT, env: process.env, encoding: "utf8" }
+        {
+          cwd: REPO_ROOT,
+          env: {
+            ...process.env,
+            SWARM_AENEAS_LAKE_ROOT: "",
+            SWARM_VERITY_LAKE_ROOT: "",
+            SWARM_STRICT_FV_ENV: "",
+          },
+          encoding: "utf8",
+        }
       );
-      assert.notEqual(
-        preAuditCli.status,
+      assert.equal(
+        inScopeCli.status,
         0,
-        `seed-lean-catalog.ts --check-only --network=mainnet must reject pre_audit task ${slug}`
-      );
-      assert.match(
-        preAuditCli.stderr,
-        new RegExp(
-          `\\[BOUNTY-SCOPE GUARD\\].*${expectedComp}.*status='pre_audit'.*roles/pre-bounty-audit\\.md`
-        )
+        `in_scope FV task ${slug} must pass --check-only --network=mainnet:\n${inScopeCli.stderr}`
       );
     }
-
-    const inScopeCli = spawnSync(
-      "npx",
-      [
-        "tsx",
-        path.join(REPO_ROOT, "scripts/e2e/seed-lean-catalog.ts"),
-        "--check-only",
-        "--mathlib-only",
-        "--network=mainnet",
-        "--tasks=bidir-aeneas-xchain-byzantine-pool-solvency",
-      ],
-      {
-        cwd: REPO_ROOT,
-        env: {
-          ...process.env,
-          SWARM_AENEAS_LAKE_ROOT: "",
-          SWARM_STRICT_FV_ENV: "",
-        },
-        encoding: "utf8",
-      }
-    );
-    assert.equal(
-      inScopeCli.status,
-      0,
-      `in_scope xchain task must pass --check-only --network=mainnet:\n${inScopeCli.stderr}`
-    );
   }
   console.log(
     "  [PASS] policies/bounty-scope.json Mainnet governance guard (assertBountyScopeEligibleForMainnet + CLI --check-only --network=mainnet)"

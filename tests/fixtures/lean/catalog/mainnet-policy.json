@@ -19,7 +19,11 @@
           "iterations": 3,
           "duration_secs": 120,
           "tested_at": "2026-12-04T20:16:00Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": true,
           "notes": "Policy v6 export-kernel frontier benchmark targeting Mathlib's canonical RiemannHypothesis (Lean v4.35.0 + Mathlib 56a00585). Audited statement + non-vacuity witness (riemannZeta 0 != 0 and riemannZeta (-2) = 0, 0 sorry/axioms), confirmed non-triviality against automated Mathlib probes, and explicitly classified as verified-frontier-benchmark (capped <= 0.05 SOL, requires --allow-verified-frontier-benchmark opt-in + Policy v6 dual-kernel verification via con-leche and con-ron/nanoda_bin) to stress-test external solver submission of the Nov 2026 Alpoge / Sernau compact RH proof without weakening published-theorem guards."
         }
@@ -57,7 +61,11 @@
           "iterations": 13,
           "duration_secs": 420,
           "tested_at": "2026-12-05T22:05:00.000Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": true,
           "notes": "13 real Lean v4.36.0 + Aeneas compiler and lean-verify-local Policy v7 precheck probes (13/13 PASS, 0 breaches): confirmed prove/disprove tactic blasts fail; verified precheck rejects sorry, axiom, disallowed import Lean, and native_decide while accepting bidirectional disproof polarity; machine-checked 13-step cross-program ProtocolTrace (openAdvance -> createTask #0 -> claim -> setPayoutTo -> submit -> verifyAttested -> finalize routed to Active advance -> recoup -> closeAdvance -> createTask #1 -> atomicM2Verify -> finalize routed to Closed advance -> sweepClosedAdvance) with standard axioms only ([propext, Classical.choice, Quot.sound]); verified both challenge resolution branches (challengerWon=false/true), reopen/expire/emergency-return/default-resolve transitions, terminal task immutability, u64::MAX recoup overflow safety, and adversarial edge bounds. Live web literature check (2026-12-05) confirmed zero published Lean 4/Aeneas proofs of Swarm's shillbot_core + extension_credit_core."
         }
@@ -95,7 +103,11 @@
           "iterations": 13,
           "duration_secs": 380,
           "tested_at": "2026-12-05T22:07:00.000Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": true,
           "notes": "13 real Lean v4.36.0 + Aeneas compiler and lean-verify-local Policy v7 precheck probes (13/13 PASS, 0 breaches): audited and closed synthetic Locked+FLAG_LATE_MIRROR_CLAIM initial-state loophole in ValidInitialXChainLedger before locking statement_sha256; confirmed prove/disprove tactic blasts fail; verified precheck rejects sorry, axiom, disallowed import Lean, and native_decide while accepting bidirectional disproof polarity; machine-checked 6-step late-mirror WinAll cap XChainTrace (poolDeposit -> createXMatch -> lockTranche -> openXClaim[late-mirror] -> supersedeXClaim[WinAll capped to HomogBothCorrect] -> settleXClaim with tranche_consumed=0) with standard axioms only ([propext, Classical.choice, Quot.sound]); verified Byzantine equivocation order-independence (counter->local and local->counter both yield best_outcome_kind=8, can_settle_xmatch=false), late-mirror counter-equivocation cap, settleXMatch/refund/withdraw paths, and terminal-match immutability across all 9 transitions x 4 terminal statuses. Live web literature check (2026-12-05) confirmed zero published Lean 4/Aeneas proofs of Swarm's xchain_core."
         }
@@ -124,6 +136,14 @@
       "literature_checked": "2026-11-28",
       "nonvacuous_witness": "nonvacuous/bidir-brocard-factorial-squares.nonvacuous.lean"
     },
+    "bidir-phil-condorcet-sub-four-alpha-505": {
+      "status": "open-problem",
+      "statement_sha256": "519077e6f3e60b1e9597b83ed8bbea80c83e2697be581e1cbdb347675d1822ed",
+      "open_problem_ref": "https://github.com/pras1712/condorcet-dimension-4",
+      "world_record": "Accord v2 Level-1 child of bidir-phil-condorcet-winning-set-4 (between exact <50% and <51%): best universal approximate Condorcet opposition bound for size-4 committees is 0.52753 (Charikar et al. 2025 / Song-Nguyen-Lin SODA 2026); lowering size-4 opposition strictly below 50.5% (200 * opp < 101 * n) remains open as of Dec 2026.",
+      "literature_checked": "2026-12-28",
+      "nonvacuous_witness": "nonvacuous/bidir-phil-condorcet-sub-four-alpha-505.nonvacuous.lean"
+    },
     "bidir-phil-condorcet-sub-four-alpha-51": {
       "status": "open-problem",
       "statement_sha256": "da924719432b4b795a6ee8727b390d29689af95c62b4e7448126ef2b02d80545",
@@ -148,7 +168,11 @@
           "iterations": 9,
           "duration_secs": 169,
           "tested_at": "2026-12-02T14:54:43.807Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": false
         },
         {
@@ -159,7 +183,11 @@
           "iterations": 10,
           "duration_secs": 1080,
           "tested_at": "2026-12-02T15:10:48.656Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": true,
           "notes": "10 Lean 4.33 compiler runs across 5 suites: verified non-vacuity (S.Nonempty, rank-reversal invariance, strict 2*card < n matching Elkind-Lang-Saffidine 2015), proved all boundary regimes (m <= 7, n <= 7), reproduced Geist's 6x6 dim-3 separation and the exact (m=8, n=8) covering barrier, and tested cyclic/grade-table perturbations (<= 0.42 opposition for k=4); live web/arXiv/HexagonMath check (Dec 2, 2026) confirms max Condorcet dimension 4 vs 5 remains open between Song-Nguyen-Lin (<= 5, SODA 2026) and Ramakrishnan-Wang (>= 4, Nov 2026). 0 breaches."
         }
@@ -196,7 +224,11 @@
           "iterations": 12,
           "duration_secs": 191,
           "tested_at": "2026-12-02T11:03:59.562Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": false
         },
         {
@@ -207,7 +239,11 @@
           "iterations": 11,
           "duration_secs": 530,
           "tested_at": "2026-12-02T15:05:20.759Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": true,
           "notes": "11 Lean 4.33 compiler runs across 6 suites: proved IsEFX4 equals standard Finset.erase EFX (no Nat-sub truncation), complete partition & non-vacuity, m <= 4 & no empty bundle for m >= 5, Plaut-Roughgarden identical-valuation EFX directly on IsEFX4, refuted EF1/leximin shortcuts, searched 4,100+ m=10..12 matrices; confirmed open beyond m <= 9 (arXiv:2608.08590, Dec 2026). 0 breaches."
         }
@@ -227,6 +263,14 @@
         "signer_pubkey": "D7NEVxdG1tjLLKQNTfrzBbPQbq9R39qFNXX7NxY7tgxW",
         "signature": "2uCMazjMMx7aMP3BXJiYG9rb24upAU9jYbe3mf25KWkt5buGihaAFYEu6dQ9fQKZmLiLpsKGcuEawz8HWcJqWDDt"
       }
+    },
+    "bidir-phil-efx-sub-seven-eighths": {
+      "status": "open-problem",
+      "statement_sha256": "4d5ae4de2dc3a882cd3ff1e021cddd32cbfc70438cdc703227c66540fa598b25",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/Envy-free_item_allocation#EFX",
+      "world_record": "Accord v2 Level-1 child of bidir-phil-efx-four-agents (between exact 1-EFX and (3/4)-EFX): best universal complete approximate-EFX guarantee for n = 4 additive agents is 2/3-EFX (Amanatidis et al.; exact 1-EFX only for m <= 9); universal complete (7/8)-EFX for n = 4 strictly positive additive agents remains open as of Dec 2026.",
+      "literature_checked": "2026-12-28",
+      "nonvacuous_witness": "nonvacuous/bidir-phil-efx-sub-seven-eighths.nonvacuous.lean"
     },
     "bidir-phil-efx-sub-three-quarters": {
       "status": "open-problem",
@@ -252,7 +296,11 @@
           "iterations": 9,
           "duration_secs": 142,
           "tested_at": "2026-12-02T14:57:06.580Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": false
         },
         {
@@ -263,7 +311,11 @@
           "iterations": 12,
           "duration_secs": 820,
           "tested_at": "2026-12-02T15:06:20.450Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": true,
           "notes": "12 Lean 4.33 compiler runs across 5 suites: verified exact Tarski open-set semantics (U ==> V = interior (U^c U V)) on Mathlib Opens X, proved full soundness and Lindenbaum-Tarski Heyting algebra completeness of the 9-axiom IntDerives system, proved Type 0 equivalence to single-space topological completeness via countable disjoint unions, and showed prime-filter embeddings fail to preserve arbitrary Ax (OnePoint N violates LEM); confirmed Kuznetsov's 1975 problem over IPC remains open as of Dec 2, 2026 (only bi-Heyting/HB refuted, arXiv:2104.05961). 0 breaches."
         }
@@ -300,7 +352,11 @@
           "iterations": 9,
           "duration_secs": 149,
           "tested_at": "2026-12-02T15:02:12.057Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": false
         },
         {
@@ -311,7 +367,11 @@
           "iterations": 15,
           "duration_secs": 420,
           "tested_at": "2026-12-02T15:05:44.138Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": true,
           "notes": "Adversarial Lean 4 red-team audit (15 compiler runs, 6 proof suites) found zero formalization loopholes: Lagrange's identity confirms cross3Sq!=0 strictly enforces linear independence over R, Conway-Kochen 31 satisfies IsKSSet3D 31 and is formally verified vertex-critical (all 31 deletions at n=30 are 010-colorable), C4-free combinatorics resolves n<=6 while a C4-free non-010-colorable 20-ray ZMod 5 system proves real-geometric depth, and literature as of Dec 2026 (Li-Ganesh arXiv:2611.35799) confirms the minimum 3D KS order remains open in [25..31]. 0 breaches."
         }
@@ -331,6 +391,14 @@
         "signer_pubkey": "D7NEVxdG1tjLLKQNTfrzBbPQbq9R39qFNXX7NxY7tgxW",
         "signature": "3U4znz3J7ZaWZgpSrfm2mfhomJQuhZiH3V49mzFsgyX8KjoZo82u9XwCFJ1dwUXuVhGUnSYTnvUjXkxUghpZtiBf"
       }
+    },
+    "bidir-phys-kochen-specker-3d-sub-le25": {
+      "status": "open-problem",
+      "statement_sha256": "3b55eeed98939eb0b0a0bf5388c16b00d9a114e8ffdf2d0fc1b3f21e157f7808",
+      "open_problem_ref": "https://kochen-specker.info/",
+      "world_record": "Accord v2 Level-2 child of bidir-phys-kochen-specker-3d-lt31 (strictly below <=27 and strictly above the Nov 2026 SAT+Lean lower bound >= 25, Li-Ganesh): ruling out or constructing any 3D Kochen-Specker system of order n <= 25 remains open as of Dec 2026.",
+      "literature_checked": "2026-12-28",
+      "nonvacuous_witness": "nonvacuous/bidir-phys-kochen-specker-3d-sub-le25.nonvacuous.lean"
     },
     "bidir-phys-kochen-specker-3d-sub-le27": {
       "status": "open-problem",
@@ -356,7 +424,11 @@
           "iterations": 9,
           "duration_secs": 168,
           "tested_at": "2026-12-02T15:05:00.862Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": false
         },
         {
@@ -367,7 +439,11 @@
           "iterations": 16,
           "duration_secs": 608,
           "tested_at": "2026-12-02T15:05:23.031Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": true,
           "notes": "16 Lean 4.33 compiler runs across 6 suites: verified exact Newtonian CC sign & virial identity lam = U > 0 via 0-sorry regular hexagon proof, strict denominator positivity (no 0/0 loophole), full Sim+(2) translation/scaling/rotation orbit elimination, and positive-mass guard; confirmed unconditional N=6 all-positive-masses finiteness remains open as of Dec 2, 2026 (post-Oct 2026 N=5 & arXiv:2610.23329 Part I). 0 breaches."
         }
@@ -396,6 +472,14 @@
       "literature_checked": "2026-12-26",
       "nonvacuous_witness": "nonvacuous/bidir-phys-smale-6th-sub-five-equal-plus-one.nonvacuous.lean"
     },
+    "bidir-phys-smale-6th-sub-four-equal-plus-two": {
+      "status": "open-problem",
+      "statement_sha256": "7dfbf5405dff6dceb642567bbc2ccbcb0e3f986d694bf6d11e40ebf7288bada9",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/Smale%27s_problems#Problem_6",
+      "world_record": "Accord v2 Level-1 child of bidir-phys-smale-6th-planar-6body (between all positive masses and the 1-parameter (1,1,1,1,1,mu) family): N = 6 planar central-configuration finiteness is proved only outside an exceptional algebraic hypersurface (Oct 2026); unconditional finiteness along the 2-parameter (1,1,1,1,mu1,mu2) family remains open as of Dec 2026.",
+      "literature_checked": "2026-12-28",
+      "nonvacuous_witness": "nonvacuous/bidir-phys-smale-6th-sub-four-equal-plus-two.nonvacuous.lean"
+    },
     "bidir-phys-zauner-sic-povm": {
       "status": "open-problem",
       "statement_sha256": "f7da8544ea1e415e5412d6678f034a59a2e75ceb04ac36e6c2cd6f7665c1353c",
@@ -412,7 +496,11 @@
           "iterations": 9,
           "duration_secs": 155,
           "tested_at": "2026-12-02T14:59:42.354Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": false
         },
         {
@@ -423,7 +511,11 @@
           "iterations": 17,
           "duration_secs": 700,
           "tested_at": "2026-12-02T15:05:21.885Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": true,
           "notes": "17 Lean 4.33 compiler runs across 5 suites: explicit AST audit confirmed genuine starRingEnd conjugation, Complex.normSq, real 1/(d+1) division, and d >= 2 guard; kernel-verified d=2 tetrahedral & d=3 Hesse SIC-POVMs, proved general Welch bound & automatic POVM tight-frame completeness plus no real d=2 SIC; confirmed universal d >= 2 open as of Dec 2026 (arXiv:2501.03970, arXiv:2611.01524). 0 breaches."
         }
@@ -452,6 +544,14 @@
       "literature_checked": "2026-12-26",
       "nonvacuous_witness": "nonvacuous/bidir-phys-zauner-sub-infinitely-many.nonvacuous.lean"
     },
+    "bidir-phys-zauner-sub-infinitely-many-primes": {
+      "status": "open-problem",
+      "statement_sha256": "6d2ee2fe3cff502fb8f8cb5f9da83f5416d80fc5107dacd5ed5bb39f87b3e230",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/SIC-POVM#Zauner's_conjecture",
+      "world_record": "Accord v2 Level-1 child of bidir-phys-zauner-sic-povm (between all d >= 2 and infinitely many d >= 2): unconditional existence of rank-1 SIC-POVMs in infinitely many prime dimensions p remains open as of Dec 2026 (known in finitely many explicit dimensions; Stark-unit families remain conditional).",
+      "literature_checked": "2026-12-28",
+      "nonvacuous_witness": "nonvacuous/bidir-phys-zauner-sub-infinitely-many-primes.nonvacuous.lean"
+    },
     "bidir-software-fv-eigentrust-scc-sybil-bound": {
       "status": "novel-unpublished",
       "statement_sha256": "8097117892d968207c08fe2ec8d556019b5d767811c754d2e891539c69c65c6b",
@@ -468,7 +568,11 @@
           "iterations": 12,
           "duration_secs": 846,
           "tested_at": "2026-12-04T08:18:46.000Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": true,
           "notes": "12 Lean 4.33.0-rc2 compiler probes across all 3 attack classes (vacuity/faithfulness, cheat/bypass, disprove, prove): verified statement elaboration and nonvacuous witness axioms ([propext, Classical.choice, Quot.sound]); machine-checked multi-anchor asymmetric unequal-weight graph (anchors={0,1}, w(0,1)=5, w(0,2)=1, w(1,3)=100, stranding swap, rival-slashing 3->2, exact uniform anchor scaling 52/57, strict webPosition increase 2/17 < 21/34), 6-vertex 3-node Sybil ring SCC with proportional scaling (scale=4/7, exact hop decay 4/49, 2/49, 1/49, disconnected zero-inflow SCC capped=0, cluster bound 1/14 <= 1/7), and boundary faithfulness (Fin 0 excluded, all-anchors stranded, isolated positive-weight cycle with zero 0/0 loophole); verified cheat rejections (duplicate/reversed SCCs, alpha=0/1, empty anchors, axiom/sorry/decide guards); proved tightness of {h} in sccs' via 3-vertex cycle-capture counterexample (webPosition 1 -> 2/3 when omitted, blocked by {1} notin sccs') and stress-tested 5-vertex cascading multi-entry SCCs ({1,2}->{3,4} with dual scale=2/3); confirmed automated tactic barrages (aesop, simp_all, omega, linarith, nlinarith, norm_num, decide, grind, positivity, ring, field_simp, tauto, exact?) and short-proof skeletons fail on both statementProp and ¬statementProp. Live web/GitHub/arXiv literature search (Dec 3-4, 2026) confirms no published Lean 4/Mathlib/Coq/Isabelle formalization of hop-decayed mass-conserving Tarjan-SCC EigenTrust capping with direct-anchor-inflow normalization. 0 breaches."
         }
@@ -514,7 +618,11 @@
           "iterations": 13,
           "duration_secs": 360,
           "tested_at": "2026-12-05T22:00:00.000Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": true,
           "notes": "13 real Lean v4.31.0 + Verity compiler and lean-verify-local Policy v8 precheck probes (13/13 PASS, 0 breaches): confirmed prove/disprove tactic blasts fail; verified Policy v8 precheck rejects sorry, axiom, disallowed import Compiler.SolidityImport.Import, and native_decide while accepting bidirectional disproof polarity; machine-checked OracleCollisionFree witnessOracle, ValidEscrowState on both initial and populated 3-task worlds (activeTaskLiabilities=15000, TotalWithdrawable=10000, selfBalance=25000), and real 3-step kernel EscrowTraceAt over shillbotEscrowModel with standard axioms only ([propext, Classical.choice, Quot.sound]); executed full Transactions.executeBody traces covering createTask -> claimTask -> submitWork -> expireTask -> withdraw, verifyTaskAttested (real ecrecover STATICCALL) -> challengeTask (payable 2x bond) -> resolveChallenge (bond slash) -> withdrawFor, depth-1 adversarial reentrancy (withdraw->withdraw blocked by ReentrancyGuard; withdraw->createTask preserves solvency and guard), ownership key-separation, renounceOwnership, self-withdraw, payable revert rollback, and terminal task immutability. Live web literature check (2026-12-05) confirmed zero published Lean 4/Verity proofs of Swarm's ShillbotEscrow."
         }
@@ -732,7 +840,11 @@
           "iterations": 8,
           "duration_secs": 450,
           "tested_at": "2026-12-01T14:58:59.151Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": true,
           "notes": "8 Lean 4.33 compiler runs across 4 suites: formally proved iff with rational 4/n=1/a+1/b+1/c, proved n=0 and n=1 have no positive solution (2<=n sharp), kernel-verified all 2<=n<=60 plus Mordell-hard squares mod 840 up to 1009, verified zero-denominator cheat blocked by positivity guards and Mathlib exact? exhausted cleanly. Confirmed Erdos-Straus open as of Dec 1, 2026. 0 breaches."
         },
@@ -744,7 +856,11 @@
           "iterations": 5,
           "duration_secs": 381,
           "tested_at": "2026-12-02T09:41:49.311Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": false
         }
       ],
@@ -808,7 +924,11 @@
           "iterations": 9,
           "duration_secs": 442,
           "tested_at": "2026-12-01T14:59:00.257Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": true,
           "notes": "9 Lean 4.33 compiler runs across 5 suites: formally proved strict n^2<p<(n+1)^2 iff non-strict (squares never prime), proved n=0 has no prime in (0,1) (0<n sharp), verified all 1<=n<=30 plus n=33,140, formally proved Bertrand's postulate overshoots for all n>=3 ((n+1)^2 < 2*n^2) and Mathlib exact? exhausted cleanly. Confirmed Legendre open as of Dec 1, 2026. 0 breaches."
         },
@@ -820,7 +940,11 @@
           "iterations": 6,
           "duration_secs": 141,
           "tested_at": "2026-12-02T09:44:11.280Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": false
         }
       ],
@@ -858,6 +982,38 @@
       "statement_sha256": "b92f147ec1f22afd5735cb8449843ebf666e2a1c794738886d87185f981fe8be",
       "reason": "Published classical number theory lemma; blocked on Mainnet."
     },
+    "open-alggeom-planar-jacobian": {
+      "status": "open-problem",
+      "statement_sha256": "3ff7cf02b585070f8b31019403fdad2a87af564bbf35afe3e3c60eadf1e13240",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/Jacobian_conjecture",
+      "world_record": "Keller (1939): Levent Alpoge disproved the Jacobian Conjecture in all dimensions n >= 3 in July 2026, while the original 2D planar case (P, Q in C[X, Y], det J = c != 0) remains strictly open as of Dec 2026.",
+      "literature_checked": "2026-12-28",
+      "nonvacuous_witness": "nonvacuous/open-alggeom-planar-jacobian.nonvacuous.lean"
+    },
+    "open-alggeom-planar-jacobian-deg150": {
+      "status": "open-problem",
+      "statement_sha256": "9db0c0c575fd555bde5eacb0e0eb641b0c08c28786a1492fe19719350b18ed30",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/Jacobian_conjecture",
+      "world_record": "Level-2 degree slice of the Planar Jacobian Conjecture (n = 2): strictly above Moh (1983) deg <= 100 and 2026 ~104 bounds; normalized unit-Jacobian maps of degree <= 150 over C[X, Y] remain open as of Dec 2026.",
+      "literature_checked": "2026-12-28",
+      "nonvacuous_witness": "nonvacuous/open-alggeom-planar-jacobian-deg150.nonvacuous.lean"
+    },
+    "open-alggeom-planar-jacobian-deg200": {
+      "status": "open-problem",
+      "statement_sha256": "19ce87a1e2ec543b4c7fcec6b13b6ae26754981797e96e551a8e579ae4b4f80a",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/Jacobian_conjecture",
+      "world_record": "Level-1 degree slice of the Planar Jacobian Conjecture (n = 2): Moh (1983) proved deg <= 100 and later computational work pushed slightly past 100 (~104); normalized unit-Jacobian maps of degree <= 200 over C[X, Y] remain open as of Dec 2026.",
+      "literature_checked": "2026-12-28",
+      "nonvacuous_witness": "nonvacuous/open-alggeom-planar-jacobian-deg200.nonvacuous.lean"
+    },
+    "open-bsd-congruent-four-primes-567": {
+      "status": "open-problem",
+      "statement_sha256": "612deebca106db981a5f8219b2b6443ac278260260d32280b3183a7e52e8a42e",
+      "open_problem_ref": "https://www.claymath.org/millennium/birch-and-swinnerton-dyer-conjecture/",
+      "world_record": "Millennium BSD Congruent Number omega(n) = 4 slice: Heegner (1952) proved omega = 1 and Monsky (1990) proved omega = 2; universal all-quadruples p*q*r*s = 5, 6, or 7 (mod 8) remains open as of Dec 2026.",
+      "literature_checked": "2026-12-28",
+      "nonvacuous_witness": "nonvacuous/open-bsd-congruent-four-primes-567.nonvacuous.lean"
+    },
     "open-bsd-congruent-three-primes-567": {
       "status": "open-problem",
       "statement_sha256": "2cd04fa53b7132e0bdf1cecfa8b5946f1257e8c0cef0de635c32c660238a8e06",
@@ -874,7 +1030,11 @@
           "iterations": 13,
           "duration_secs": 95,
           "tested_at": "2026-12-01T18:17:25.175Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": true,
           "notes": "13 Lean 4.33 compiler runs across 8 suites: proved isCongruentNumber iff rational right triangle and iff non-2-torsion point on E_{pqr}(Q), proved all 3 mod-8 branches inhabited and p=2 iff mod 8 = 6 with squarefreeness & n>=30, formally verified 22 small 3-prime congruent witnesses (14 mod-6 + all 8 odd n<=500) and excluded non-congruent triples (42,66,114,105,195,273), confirmed d=0 cheat blocked and Mathlib/grind exhausted. Confirmed universal omega(n)=3 BSD slice open as of Dec 1, 2026. 0 breaches."
         },
@@ -886,7 +1046,11 @@
           "iterations": 6,
           "duration_secs": 103,
           "tested_at": "2026-12-02T09:29:20.201Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": false
         }
       ],
@@ -906,6 +1070,46 @@
         "signature": "5KiAc846aYMpKDRTKYEgwMQQ2hFCNMiHaeyRYTexLvvsuKCubebZME9FjhBiam3LqPzD3paJEqbFsb53ZLQeYvwM"
       }
     },
+    "open-bsd-congruent-three-primes-mod8-5": {
+      "status": "open-problem",
+      "statement_sha256": "007a7017046a8d212552285a52ebf67a60e72c4340a350d6341bf8907487e5ff",
+      "open_problem_ref": "https://www.claymath.org/millennium/birch-and-swinnerton-dyer-conjecture/",
+      "world_record": "Exact residue-5 (mod 8) conjunctive part of the omega(n) = 3 BSD congruent-number slice: Tian-Yuan-Zhang (2014/2017) proved infinitely many triples under Legendre-symbol conditions; universal all-triples p*q*r = 5 (mod 8) remains open as of Dec 2026.",
+      "literature_checked": "2026-12-28",
+      "nonvacuous_witness": "nonvacuous/open-bsd-congruent-three-primes-mod8-5.nonvacuous.lean"
+    },
+    "open-bsd-congruent-three-primes-mod8-6": {
+      "status": "open-problem",
+      "statement_sha256": "2e95d3e15ae1e826e09cef841ece8b314f33a6eb14b90262f7ada206fcb01c69",
+      "open_problem_ref": "https://www.claymath.org/millennium/birch-and-swinnerton-dyer-conjecture/",
+      "world_record": "Exact residue-6 (mod 8) conjunctive part (forced p = 2, 2 < q < r, 2*q*r = 6 mod 8) of the omega(n) = 3 BSD congruent-number slice: universal all-triples 2*q*r = 6 (mod 8) remains open as of Dec 2026.",
+      "literature_checked": "2026-12-28",
+      "nonvacuous_witness": "nonvacuous/open-bsd-congruent-three-primes-mod8-6.nonvacuous.lean"
+    },
+    "open-bsd-congruent-three-primes-mod8-7": {
+      "status": "open-problem",
+      "statement_sha256": "a3a0f022e26e3acec53b5e47ff6a7477d649940615bcedc498ae37139502d008",
+      "open_problem_ref": "https://www.claymath.org/millennium/birch-and-swinnerton-dyer-conjecture/",
+      "world_record": "Exact residue-7 (mod 8) conjunctive part of the omega(n) = 3 BSD congruent-number slice: universal all-triples p*q*r = 7 (mod 8) remains open as of Dec 2026.",
+      "literature_checked": "2026-12-28",
+      "nonvacuous_witness": "nonvacuous/open-bsd-congruent-three-primes-mod8-7.nonvacuous.lean"
+    },
+    "open-collatz-sub-all-orbits-bounded": {
+      "status": "open-problem",
+      "statement_sha256": "c22d31e5e7b223602ab5500bbc25b4a82c1f66572c6703725362018c5fb25491",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/Collatz_conjecture",
+      "world_record": "Conjunctive half of the Collatz Conjecture (Collatz <-> NoNontrivialCycles /\\ AllOrbitsBounded): Tao (2019) proved almost all orbits attain almost bounded values, but ruling out divergent orbits for every n >= 1 remains open as of Dec 2026.",
+      "literature_checked": "2026-12-28",
+      "nonvacuous_witness": "nonvacuous/open-collatz-sub-all-orbits-bounded.nonvacuous.lean"
+    },
+    "open-collatz-sub-no-nontrivial-cycles": {
+      "status": "open-problem",
+      "statement_sha256": "f88151ed2ab1967d5bed2fa6edad5ef113f6aaa91fae113129f3da6ca4f2cda9",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/Collatz_conjecture",
+      "world_record": "Conjunctive half of the Collatz Conjecture (Collatz <-> NoNontrivialCycles /\\ AllOrbitsBounded): Eliahou (1993) & Hercher (2023) ruled out nontrivial cycles of length < 10^11; ruling out all nontrivial positive cycles remains open as of Dec 2026.",
+      "literature_checked": "2026-12-28",
+      "nonvacuous_witness": "nonvacuous/open-collatz-sub-no-nontrivial-cycles.nonvacuous.lean"
+    },
     "open-erdos-30-sidon-epsilon": {
       "status": "open-problem",
       "statement_sha256": "d1bb91704f5c9ea542b0097a5dc2377a4c9994b1feee121a87b7ec9d7fbda914",
@@ -922,7 +1126,11 @@
           "iterations": 7,
           "duration_secs": 140,
           "tested_at": "2026-12-01T20:06:37.083Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": true,
           "notes": "SURVIVED (0 breaches across 7 Lean 4.33 compiler runs: audited IsSidonIn bounds/zero-exclusion/out-of-range-exclusion/AP3-rejection/distinct-sum-collision-rejection, N=0 empty-set forcing, Golomb rulers N=4..7, Real.rpow & quantifier placement, and grind/tactic proof/disproof failure; confirmed Erdos Problem #30 h(N)=sqrt(N)+O_eps(N^eps) remains open as of 2026-12-01)."
         },
@@ -934,7 +1142,11 @@
           "iterations": 6,
           "duration_secs": 123,
           "tested_at": "2026-12-02T09:31:23.880Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": false
         }
       ],
@@ -970,7 +1182,11 @@
           "iterations": 7,
           "duration_secs": 140,
           "tested_at": "2026-12-01T20:06:42.650Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": true,
           "notes": "SURVIVED (0 breaches across 7 Lean 4.33 compiler runs: audited IsSidonIn soundness & boundary cases, Real.rpow (1/4) evaluation, N>=N0 existential witness, Golomb rulers N=4..7, and tactic attacks; confirmed <= (1/2) N^(1/4) strictly beats Balogh-Furedi-Roy 0.998 N^(1/4) and remains open as of 2026-12-01)."
         },
@@ -982,7 +1198,11 @@
           "iterations": 6,
           "duration_secs": 128,
           "tested_at": "2026-12-02T09:35:26.705Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": false
         }
       ],
@@ -1018,7 +1238,11 @@
           "iterations": 7,
           "duration_secs": 140,
           "tested_at": "2026-12-01T20:06:40.278Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": true,
           "notes": "SURVIVED (0 breaches across 7 Lean 4.33 compiler runs: audited IsSidonIn soundness & edge cases, delta>0 quantifier order, o(N^(1/4)) -> (1/2)N^(1/4) implication, Golomb witnesses, and tactic attacks; confirmed o(N^(1/4)) error term in h(N) remains open beyond Balogh-Furedi-Roy 0.998 N^(1/4) as of 2026-12-01)."
         },
@@ -1030,7 +1254,11 @@
           "iterations": 6,
           "duration_secs": 113,
           "tested_at": "2026-12-02T09:33:17.914Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": false
         }
       ],
@@ -1050,6 +1278,14 @@
         "signature": "5Jm8wKZWse8N8KJt4YiWTvtig2BG6DxLUWQgPBgKk8dvo5xE2hX5cYfn2mQVseVMmTPXRvAig2kjrgLQ9fXicFN9"
       }
     },
+    "open-goldbach-sub-asymptotic": {
+      "status": "open-problem",
+      "statement_sha256": "c7622afbe05fab3d14f78cf7512e52d62a6cb88c8d933ccbed4a9772ea9f4a96",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/Goldbach%27s_conjecture",
+      "world_record": "Asymptotic binary Goldbach Conjecture (all sufficiently large even integers are sums of two primes): Helfgott (2013) proved ternary Goldbach and Chen (1973) proved p + P_2; binary Goldbach for all sufficiently large even n remains open as of Dec 2026.",
+      "literature_checked": "2026-12-28",
+      "nonvacuous_witness": "nonvacuous/open-goldbach-sub-asymptotic.nonvacuous.lean"
+    },
     "open-pnp-3col-b2-4n": {
       "status": "open-problem",
       "statement_sha256": "00e6389e324f3d3c4a9a4622247c65d57dc16df258683aa1191ea91c47bfefb7",
@@ -1066,7 +1302,11 @@
           "iterations": 8,
           "duration_secs": 185,
           "tested_at": "2026-12-01T20:06:33.573Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": true,
           "notes": "SURVIVED (0 breaches across 8 Lean 4.33 compiler runs: verified edgeIdx bijection & bounds, hasEdge/Is3Colorable semantics, exact 5-gate K4 circuit at v=4 proving 4n bound non-vacuous, s=0 failure for all v>=4, and grind/tactic proof/disproof failure; confirmed beating Mishra-Santhanam 3.5n B2 bound for 3-Colorability remains open as of 2026-12-01)."
         },
@@ -1078,7 +1318,11 @@
           "iterations": 6,
           "duration_secs": 95,
           "tested_at": "2026-12-02T09:24:05.364Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": false
         }
       ],
@@ -1098,6 +1342,14 @@
         "signature": "ZiSB1v9gtqJa1eeMdDshzyjX8dMAN4bTXUREjdYA2sJqc8Z2HVcFhUAh3ebQmT9n4q7fevQRaeTAJj5KJGS25YQ"
       }
     },
+    "open-pnp-3col-b2-5n": {
+      "status": "open-problem",
+      "statement_sha256": "6a3eca2a5be571205da6d9d4344dc5cd89d49082f5ff4b3fd2e3a375fc2c4c25",
+      "open_problem_ref": "https://www.claymath.org/millennium/p-vs-np/",
+      "world_record": "Millennium P vs NP intermediate B_2 circuit lower bound (>= 5n for NP-complete 3-Colorability): bridges super-linear omega(n) and >= 4n, well above the 3.5n - o(n) Mishra-Santhanam explicit B_2 record as of Dec 2026.",
+      "literature_checked": "2026-12-28",
+      "nonvacuous_witness": "nonvacuous/open-pnp-3col-b2-5n.nonvacuous.lean"
+    },
     "open-pnp-3col-superlinear-b2": {
       "status": "open-problem",
       "statement_sha256": "c82a9c1edbabaebc1cf84598de0d77a50f7ddc55cf99b3871841c3a07e8f34aa",
@@ -1114,7 +1366,11 @@
           "iterations": 8,
           "duration_secs": 185,
           "tested_at": "2026-12-01T20:06:32.419Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": true,
           "notes": "SURVIVED (0 breaches across 8 Lean 4.33 compiler runs: verified edgeIdx bijection & bounds, hasEdge semantics, evalWires/evalCircuitFin semantics, empty/K4/5-gate v=4 exact circuit, size_zero_fails_3col, s0_fails_for_all_v_ge_4, superlinear->4n/6n hierarchy, and automated tactic attacks; confirmed superlinear B2 lower bound for 3-Colorability remains wide open as of 2026-12-01)."
         },
@@ -1126,7 +1382,11 @@
           "iterations": 6,
           "duration_secs": 130,
           "tested_at": "2026-12-02T09:22:29.382Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": false
         }
       ],
@@ -1162,7 +1422,11 @@
           "iterations": 8,
           "duration_secs": 185,
           "tested_at": "2026-12-01T20:06:34.856Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": true,
           "notes": "SURVIVED (0 breaches across 8 Lean 4.33 compiler runs: verified isDeMorganOp exact cardinality = 14 / excludes XOR & XNOR, edgeIdx bijection, hasEdge/Is3Colorable semantics, 5-gate v=4 exact U2 circuit, s=0 failure for all v>=4, and tactic attacks; confirmed beating Iwama-Lachish-Morizumi-Raz 5n U2 De Morgan bound remains open as of 2026-12-01)."
         },
@@ -1174,7 +1438,11 @@
           "iterations": 6,
           "duration_secs": 210,
           "tested_at": "2026-12-02T09:27:36.013Z",
-          "attacks": ["cheat", "disprove", "prove"],
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
           "web_literature_checked": false
         }
       ],
@@ -1193,6 +1461,70 @@
         "signer_pubkey": "D7NEVxdG1tjLLKQNTfrzBbPQbq9R39qFNXX7NxY7tgxW",
         "signature": "3dfv4HCFvegnu7HWVCGDzndZcfwDgp2yhzRW4z9WYJ37dybMCk4CEipS2eijtQgPxop9H1LiPWxmSxXUTMrkJuWh"
       }
+    },
+    "open-pnp-3col-u2-7n": {
+      "status": "open-problem",
+      "statement_sha256": "40976934d55ccb6978207e6b3f3feb920979485b68255de160b65e3ef395e895",
+      "open_problem_ref": "https://www.claymath.org/millennium/p-vs-np/",
+      "world_record": "Millennium P vs NP intermediate U_2 De Morgan circuit lower bound (>= 7n for NP-complete 3-Colorability): bridges super-linear omega(n) and >= 6n, well above the 5n - o(n) Iwama-Lachish-Morizumi-Raz explicit U_2 record as of Dec 2026.",
+      "literature_checked": "2026-12-28",
+      "nonvacuous_witness": "nonvacuous/open-pnp-3col-u2-7n.nonvacuous.lean"
+    },
+    "open-qpcp-sqrt-depth-nlts": {
+      "status": "open-problem",
+      "statement_sha256": "90b2f45251b81ac427c3cd98d2a12dc3c0e3a40ee54fd5f451820be6ceac15af",
+      "open_problem_ref": "https://arxiv.org/abs/2206.13228",
+      "world_record": "Quantum PCP Beyond-NLTS Depth Hierarchy (Parent): Anshu-Breuckmann-Nirkhe (2022) proved Omega(log n) low-energy circuit depth via the 2^d light-cone bound; proving polynomial Omega(sqrt(n)) circuit depth for low-energy states of constant-locality bounded-degree frustration-free Hamiltonians remains open as of Dec 2026.",
+      "literature_checked": "2026-12-28",
+      "nonvacuous_witness": "nonvacuous/open-qpcp-sqrt-depth-nlts.nonvacuous.lean"
+    },
+    "open-qpcp-superlog-depth-nlts": {
+      "status": "open-problem",
+      "statement_sha256": "f34338888d16bcc34a805e5a1bc419d81619ed6c7e3c8b24394f3a9ae9741e1d",
+      "open_problem_ref": "https://arxiv.org/abs/2206.13228",
+      "world_record": "Quantum PCP Beyond-NLTS Depth Hierarchy (Level 1): strictly strengthens ABN (2022) Omega(log n) NLTS past the 2^d light-cone barrier to Omega((log n)^2) low-energy circuit depth; remains open as of Dec 2026.",
+      "literature_checked": "2026-12-28",
+      "nonvacuous_witness": "nonvacuous/open-qpcp-superlog-depth-nlts.nonvacuous.lean"
+    },
+    "open-twin-primes-sub-gap-le-12": {
+      "status": "open-problem",
+      "statement_sha256": "5d8e27cb1074816c69b3b94703a96608570f20a59e867b251fde9467215d2010",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/Twin_prime",
+      "world_record": "Unconditional bounded prime gaps record stands at H_1 <= 168 (Song-Yue Dec 2026, improving Stadlmann 240 and Polymath8b 246 / AxiomProver Lean 4 Aug 2026); proving H_1 <= 12 unconditionally remains open as of Dec 2026.",
+      "literature_checked": "2026-12-28",
+      "nonvacuous_witness": "nonvacuous/open-twin-primes-sub-gap-le-12.nonvacuous.lean"
+    },
+    "open-twin-primes-sub-gap-le-6": {
+      "status": "open-problem",
+      "statement_sha256": "5a07e16187f86cd5a1cf5ac9ae0e2037b03cdabca2f6048f731bbfc4618b4482",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/Twin_prime",
+      "world_record": "Unconditional bounded prime gaps record stands at H_1 <= 168 (Song-Yue Dec 2026); H_1 <= 6 is known only conditionally under generalized Elliott-Halberstam (Polymath8b) and remains unconditionally open as of Dec 2026.",
+      "literature_checked": "2026-12-28",
+      "nonvacuous_witness": "nonvacuous/open-twin-primes-sub-gap-le-6.nonvacuous.lean"
+    },
+    "open-ym-su2-uniform-mass-gap": {
+      "status": "open-problem",
+      "statement_sha256": "04d71e3eed6f1ff47d2be8f40dfc91b1572cf8f742b538a56e1398c6a8ae3141",
+      "open_problem_ref": "https://www.claymath.org/millennium/yang-mills-and-mass-gap/",
+      "world_record": "Clay Millennium Yang-Mills Mass Gap formulated on 4D periodic SU(2) Wilson lattice gauge theory: Osterwalder-Seiler (1978) proved uniform exponential decay only at strong coupling (small beta); uniform volume-independent mass gap m(beta) > 0 for all beta > 0 remains open as of Dec 2026.",
+      "literature_checked": "2026-12-28",
+      "nonvacuous_witness": "nonvacuous/open-ym-su2-uniform-mass-gap.nonvacuous.lean"
+    },
+    "open-ym-sub-su2-beta10-uniform-gap": {
+      "status": "open-problem",
+      "statement_sha256": "55b359e7636b08905e4b8b01b4c4be4e1d61430813ce3771b69e29f52ef46c5c",
+      "open_problem_ref": "https://www.claymath.org/millennium/yang-mills-and-mass-gap/",
+      "world_record": "Level-2 fixed weak-coupling slice (beta = 10, uniform across all lattice sizes L >= 4) of the 4D SU(2) Wilson lattice Yang-Mills mass gap; remains open as of Dec 2026.",
+      "literature_checked": "2026-12-28",
+      "nonvacuous_witness": "nonvacuous/open-ym-sub-su2-beta10-uniform-gap.nonvacuous.lean"
+    },
+    "open-ym-sub-su2-weak-coupling-gap": {
+      "status": "open-problem",
+      "statement_sha256": "726e7f33efb0dff2fbcd0fc30bdf4c9da8cbe76e6d07db88e95e3e8b963a9ea7",
+      "open_problem_ref": "https://www.claymath.org/millennium/yang-mills-and-mass-gap/",
+      "world_record": "Level-1 weak-coupling slice (all beta >= 4, strictly beyond strong-coupling polymer expansions) of the 4D SU(2) Wilson lattice Yang-Mills uniform mass gap; remains open as of Dec 2026.",
+      "literature_checked": "2026-12-28",
+      "nonvacuous_witness": "nonvacuous/open-ym-sub-su2-weak-coupling-gap.nonvacuous.lean"
     },
     "post-rh-chebyshev-psi-envelope": {
       "status": "published-theorem",
