@@ -18,6 +18,7 @@ mod proof_audit;
 mod python_guardrail_tests;
 #[cfg(test)]
 mod sdk_boundary_tests;
+mod select_e2e;
 
 use anyhow::{bail, ensure, Result};
 use fetch_promotion_candidates::FetchCandidatesArgs;
@@ -50,7 +51,8 @@ Subcommands:
   apply-verified-promotions --staged-dir <dir> --verdicts <json> [--registry <path>] [--package <dir>] [--rejected-file <json>] [--public-base-url <url>]
   promote-pipeline --network <net> --dry-run-registry <tmp-dir> [--api <url>] [--bucket <gcs-bucket>] [--project <gcp-project>] [--catalog-dir <dir>] [--allowed-poster <wallet>] [--tasks-file <json>] [--task-id <id>] [--skip-nanoda]
   mirror-proof-registry --project <gcp-project> --package <package-root>
-  inbox-eval <state-dir> <snapshot.json> <case> <request-json>";
+  inbox-eval <state-dir> <snapshot.json> <case> <request-json>
+  select-e2e [--base <sha>] [--head <sha>] [--files <path>...] [--all] [--check] [--github-output <path>] [--json]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -233,6 +235,10 @@ fn dispatch(args: &[String]) -> Result<()> {
             )?;
             println!("{out}");
             Ok(())
+        }
+        "select-e2e" => {
+            let root = workspace_root()?;
+            select_e2e::run_cli(&root, rest)
         }
         other => bail!("unknown xtask subcommand `{other}`\n\n{USAGE}"),
     }
