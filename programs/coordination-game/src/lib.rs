@@ -230,6 +230,10 @@ pub mod coordination_game {
         instructions::xchain::init_xpool_shortfall(ctx)
     }
 
+    pub fn init_xpool_funded_count(ctx: Context<InitXPoolFundedCount>) -> Result<()> {
+        instructions::xchain::init_xpool_funded_count(ctx)
+    }
+
     pub fn init_xmatch_shortfall(ctx: Context<InitXMatchShortfall>) -> Result<()> {
         instructions::xchain::init_xmatch_shortfall(ctx)
     }

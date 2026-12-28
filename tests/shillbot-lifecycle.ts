@@ -926,7 +926,10 @@ describe("shillbot-lifecycle (bankrun)", () => {
       } catch (err) {
         closeErr = err;
       }
-      assert.isNotNull(closeErr, "close_agent_state must reject once total_tasks_claimed > 0");
+      assert.isNotNull(
+        closeErr,
+        "close_agent_state must reject once total_tasks_claimed > 0"
+      );
       assert.include(
         String(closeErr),
         "InvalidTaskState",
@@ -934,7 +937,9 @@ describe("shillbot-lifecycle (bankrun)", () => {
       );
 
       // AgentState account remains live on-chain
-      const persistedAccount = await context.banksClient.getAccount(closeAgentPda);
+      const persistedAccount = await context.banksClient.getAccount(
+        closeAgentPda
+      );
       assert.isNotNull(persistedAccount, "AgentState account must remain open");
     });
   });

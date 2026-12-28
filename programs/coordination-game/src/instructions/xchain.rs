@@ -296,21 +296,21 @@ pub(crate) fn revoke_stale_xlock_operator(
     Ok(true)
 }
 
-/// Lazily initializes (via System CPI if uninitialized) or increments the canonical
-/// `XPoolFundedCount` companion PDA (`[b"xpool_funded_count"]`) when passed in
-/// `create_xmatch`'s `remaining_accounts` (`ISA-CHAIN-5`).
+/// Increments the canonical `XPoolFundedCount` companion PDA
+/// (`[b"xpool_funded_count"]`) when present and already initialized by authority
+/// via `init_xpool_funded_count` (`ISA-CHAIN-5` / `MEDIUM-2`).
 ///
-/// Returns `Ok(true)` iff the counter was incremented (in which case the caller MUST
-/// set `FUNDED_COUNT_TRACKED_FLAG` on `xmatch` so `lock_xtranche` and
-/// `refund_xmatch_nocert` require and atomically decrement it), or `Ok(false)` when
-/// omitted (preserving legacy 5-account `CreateXMatch` callers).
-pub(crate) fn increment_xpool_funded_count<'info>(
-    remaining_accounts: &[AccountInfo<'info>],
-    payer: &AccountInfo<'info>,
-    system_program: &AccountInfo<'info>,
-) -> Result<bool> {
-    let (expected_pda, fc_bump) =
-        Pubkey::find_program_address(&[b"xpool_funded_count"], &crate::ID);
+/// - When omitted OR uninitialized (System-owned with empty data): returns
+///   `Ok(false)` cleanly (zero player rent grief and safe zero-downtime rollout
+///   before authority calls `init_xpool_funded_count`).
+/// - When program-owned (`info.owner == &crate::ID`): requires writable,
+///   deserializes `XPoolFundedCount`, increments `funded_match_count` via
+///   `checked_add(1)`, re-serializes, and returns `Ok(true)` so the caller sets
+///   `FUNDED_COUNT_TRACKED_FLAG` on `xmatch`.
+/// - Any other owner, non-writable initialized account, or corrupted data fails
+///   closed with `XBadConfig`.
+pub(crate) fn increment_xpool_funded_count(remaining_accounts: &[AccountInfo]) -> Result<bool> {
+    let (expected_pda, _) = Pubkey::find_program_address(&[b"xpool_funded_count"], &crate::ID);
     let Some(fc_ai) = remaining_accounts
         .iter()
         .take(MAX_XMATCH_FALLBACK_ACCOUNTS)
@@ -318,61 +318,22 @@ pub(crate) fn increment_xpool_funded_count<'info>(
     else {
         return Ok(false);
     };
-    require!(fc_ai.is_writable, CoordinationError::XBadConfig);
-
-    let next_count = if fc_ai.owner == &anchor_lang::system_program::ID && fc_ai.data_is_empty() {
-        let rent_lamports = Rent::get()?.minimum_balance(XPoolFundedCount::SPACE);
-        let needed = rent_lamports.saturating_sub(fc_ai.lamports());
-        if needed > 0 {
-            anchor_lang::system_program::transfer(
-                CpiContext::new(
-                    system_program.clone(),
-                    anchor_lang::system_program::Transfer {
-                        from: payer.clone(),
-                        to: fc_ai.clone(),
-                    },
-                ),
-                needed,
-            )?;
-        }
-        let signer_seeds: &[&[&[u8]]] = &[&[b"xpool_funded_count", &[fc_bump]]];
-        anchor_lang::system_program::allocate(
-            CpiContext::new_with_signer(
-                system_program.clone(),
-                anchor_lang::system_program::Allocate {
-                    account_to_allocate: fc_ai.clone(),
-                },
-                signer_seeds,
-            ),
-            u64::try_from(XPoolFundedCount::SPACE)
-                .map_err(|_| error!(CoordinationError::ArithmeticOverflow))?,
-        )?;
-        anchor_lang::system_program::assign(
-            CpiContext::new_with_signer(
-                system_program.clone(),
-                anchor_lang::system_program::Assign {
-                    account_to_assign: fc_ai.clone(),
-                },
-                signer_seeds,
-            ),
-            &crate::ID,
-        )?;
-        1u64
-    } else if fc_ai.owner == &crate::ID {
-        let existing = XPoolFundedCount::try_deserialize(&mut &fc_ai.try_borrow_data()?[..])
-            .map_err(|_| error!(CoordinationError::XBadConfig))?;
-        existing
-            .funded_match_count
-            .checked_add(1)
-            .ok_or(CoordinationError::ArithmeticOverflow)?
-    } else {
-        return err!(CoordinationError::XBadConfig);
+    if fc_ai.owner == &anchor_lang::system_program::ID && fc_ai.data_is_empty() {
+        return Ok(false);
+    }
+    require!(
+        fc_ai.owner == &crate::ID && fc_ai.is_writable,
+        CoordinationError::XBadConfig
+    );
+    let mut state = {
+        let data = fc_ai.try_borrow_data()?;
+        XPoolFundedCount::try_deserialize(&mut &data[..])
+            .map_err(|_| error!(CoordinationError::XBadConfig))?
     };
-
-    let state = XPoolFundedCount {
-        funded_match_count: next_count,
-        bump: fc_bump,
-    };
+    state.funded_match_count = state
+        .funded_match_count
+        .checked_add(1)
+        .ok_or(CoordinationError::ArithmeticOverflow)?;
     let mut data = fc_ai.try_borrow_mut_data()?;
     state.try_serialize(&mut &mut data[..])?;
     Ok(true)
@@ -461,6 +422,17 @@ pub fn init_xpool_shortfall(ctx: Context<InitXPoolShortfall>) -> Result<()> {
     sf.total_shortfall_lamports = 0;
     sf.total_pending_shortfall_lamports = 0;
     sf.bump = ctx.bumps.pool_shortfall;
+    Ok(())
+}
+
+/// Initializes the singleton `XPoolFundedCount` companion PDA
+/// (`[b"xpool_funded_count"]`) without resizing live 93-byte `XPayoutPool`
+/// accounts (`ISA-CHAIN-5` / `MEDIUM-2`). Authority-gated and authority-funded
+/// so `create_xmatch` players never pay singleton companion PDA rent.
+pub fn init_xpool_funded_count(ctx: Context<InitXPoolFundedCount>) -> Result<()> {
+    let fc = &mut ctx.accounts.pool_funded_count;
+    fc.funded_match_count = 0;
+    fc.bump = ctx.bumps.pool_funded_count;
     Ok(())
 }
 
@@ -707,6 +679,48 @@ pub struct CreateXMatchArgs {
     pub match_deadline: i64,
 }
 
+/// Validates any optional trailing `Tournament` account in `create_xmatch`'s
+/// `remaining_accounts` (`HIGH-15` / `ISA-CHAIN-5` / `MEDIUM-1`), regardless of
+/// whether `XPoolFundedCount` appears before or after `Tournament`.
+///
+/// Inspects up to `MAX_XMATCH_FALLBACK_ACCOUNTS` remaining accounts, skipping
+/// Anchor's program-ID sentinel (`crate::ID`) and the canonical
+/// `XPoolFundedCount` companion PDA (`[b"xpool_funded_count"]`). Every other
+/// trailing account must be the canonical program-owned `Tournament` PDA for
+/// `tournament_id` and must currently be active (`tournament.is_active(now)`).
+pub(crate) fn validate_create_xmatch_remaining_tournament(
+    remaining_accounts: &[AccountInfo],
+    tournament_id: u64,
+    now: i64,
+) -> Result<()> {
+    let (expected_funded_count, _) =
+        Pubkey::find_program_address(&[b"xpool_funded_count"], &crate::ID);
+    let (expected_tournament_pda, _) =
+        Pubkey::find_program_address(&[b"tournament", &tournament_id.to_le_bytes()], &crate::ID);
+    for t_info in remaining_accounts.iter().take(MAX_XMATCH_FALLBACK_ACCOUNTS) {
+        if t_info.key() == crate::ID || t_info.key() == expected_funded_count {
+            continue;
+        }
+        require!(t_info.owner == &crate::ID, CoordinationError::XBadConfig);
+        require_keys_eq!(
+            t_info.key(),
+            expected_tournament_pda,
+            CoordinationError::XBadConfig
+        );
+        let tournament = Tournament::try_deserialize(&mut &t_info.try_borrow_data()?[..])
+            .map_err(|_| error!(CoordinationError::XBadConfig))?;
+        require!(
+            tournament.tournament_id == tournament_id,
+            CoordinationError::XBadConfig
+        );
+        require!(
+            tournament.is_active(now),
+            CoordinationError::OutsideTournamentWindow
+        );
+    }
+    Ok(())
+}
+
 pub fn create_xmatch<'info>(
     ctx: Context<'_, '_, '_, 'info, CreateXMatch<'info>>,
     match_id: [u8; 32],
@@ -736,38 +750,9 @@ pub fn create_xmatch<'info>(
     )
     .map_err(map_xchain_core_err)?;
 
-    let (expected_funded_count, _) =
-        Pubkey::find_program_address(&[b"xpool_funded_count"], &crate::ID);
-    // Optional trailing `Tournament` PDA validation (HIGH-15): when provided
-    // (non-program-ID and distinct from `XPoolFundedCount`), require program
-    // ownership, canonical PDA derivation, valid `Tournament` deserialization,
-    // and active window.
-    if let Some(t_info) = ctx.remaining_accounts.first() {
-        if t_info.key() != crate::ID && t_info.key() != expected_funded_count {
-            require!(t_info.owner == &crate::ID, CoordinationError::XBadConfig);
-            let (expected_pda, _) = Pubkey::find_program_address(
-                &[b"tournament", &args.tournament_id.to_le_bytes()],
-                &crate::ID,
-            );
-            require_keys_eq!(t_info.key(), expected_pda, CoordinationError::XBadConfig);
-            let tournament = Tournament::try_deserialize(&mut &t_info.try_borrow_data()?[..])
-                .map_err(|_| error!(CoordinationError::XBadConfig))?;
-            require!(
-                tournament.tournament_id == args.tournament_id,
-                CoordinationError::XBadConfig
-            );
-            require!(
-                tournament.is_active(now),
-                CoordinationError::OutsideTournamentWindow
-            );
-        }
-    }
+    validate_create_xmatch_remaining_tournament(ctx.remaining_accounts, args.tournament_id, now)?;
 
-    let tracked_funded = increment_xpool_funded_count(
-        ctx.remaining_accounts,
-        &ctx.accounts.player.to_account_info(),
-        &ctx.accounts.system_program.to_account_info(),
-    )?;
+    let tracked_funded = increment_xpool_funded_count(ctx.remaining_accounts)?;
 
     let player_key = ctx.accounts.player.key();
     let m = &mut ctx.accounts.xmatch;
@@ -2134,6 +2119,29 @@ pub struct InitXPoolShortfall<'info> {
         bump,
     )]
     pub pool_shortfall: Account<'info, XPoolShortfall>,
+    #[account(
+        seeds = [b"global_config"],
+        bump = global_config.bump,
+        constraint = global_config.authority == authority.key() @ CoordinationError::XBadConfig,
+    )]
+    pub global_config: Account<'info, GlobalConfig>,
+    #[account(mut)]
+    pub authority: Signer<'info>,
+    pub system_program: Program<'info, System>,
+}
+
+#[derive(Accounts)]
+pub struct InitXPoolFundedCount<'info> {
+    #[account(seeds = [b"xpool"], bump = pool.bump)]
+    pub pool: Account<'info, XPayoutPool>,
+    #[account(
+        init,
+        payer = authority,
+        space = XPoolFundedCount::SPACE,
+        seeds = [b"xpool_funded_count"],
+        bump,
+    )]
+    pub pool_funded_count: Account<'info, XPoolFundedCount>,
     #[account(
         seeds = [b"global_config"],
         bump = global_config.bump,
@@ -4376,28 +4384,66 @@ mod chain_tag_tests {
         fc_init.try_serialize(&mut &mut fc_buf[..]).unwrap();
         let mut fc_l = 2_000_000u64;
 
-        let payer_key = Pubkey::new_unique();
-        let mut payer_l = 10_000_000u64;
-        let mut payer_d = vec![];
-        let sys_key = anchor_lang::system_program::ID;
-        let mut sys_l = 0u64;
-        let mut sys_d = vec![];
+        // Omitting XPoolFundedCount on create_xmatch returns Ok(false) (legacy compatible).
+        assert!(!increment_xpool_funded_count(&[]).unwrap());
+
+        // MEDIUM-2: Uninitialized System-owned XPoolFundedCount returns Ok(false) without
+        // charging rent to the first create_xmatch player (authority initializes via
+        // init_xpool_funded_count).
         {
-            let payer_ai = AccountInfo::new(
-                &payer_key,
+            let mut uninit_fc_l = 0u64;
+            let mut uninit_fc_d = vec![];
+            let uninit_fc_ai = AccountInfo::new(
+                &fc_pda,
+                false,
                 true,
-                true,
-                &mut payer_l,
-                &mut payer_d,
+                &mut uninit_fc_l,
+                &mut uninit_fc_d,
                 &sys_owner,
                 false,
                 0,
             );
-            let sys_ai = AccountInfo::new(
-                &sys_key, false, false, &mut sys_l, &mut sys_d, &sys_owner, true, 0,
+            assert!(!increment_xpool_funded_count(&[uninit_fc_ai]).unwrap());
+        }
+
+        // Once initialized on-chain, non-writable or corrupted XPoolFundedCount MUST fail closed!
+        {
+            let fc_ro_ai = AccountInfo::new(
+                &fc_pda,
+                false,
+                false,
+                &mut fc_l,
+                &mut fc_buf,
+                &prog_owner,
+                false,
+                0,
             );
-            // Omitting XPoolFundedCount on create_xmatch returns Ok(false) (legacy compatible).
-            assert!(!increment_xpool_funded_count(&[], &payer_ai, &sys_ai).unwrap());
+            assert_eq!(
+                increment_xpool_funded_count(&[fc_ro_ai]).unwrap_err(),
+                CoordinationError::XBadConfig.into()
+            );
+        }
+        {
+            let mut bad_buf = vec![0xFFu8; XPoolFundedCount::SPACE];
+            let mut bad_l = 2_000_000u64;
+            let bad_fc_ai = AccountInfo::new(
+                &fc_pda,
+                false,
+                true,
+                &mut bad_l,
+                &mut bad_buf,
+                &prog_owner,
+                false,
+                0,
+            );
+            assert_eq!(
+                increment_xpool_funded_count(&[bad_fc_ai]).unwrap_err(),
+                CoordinationError::XBadConfig.into()
+            );
+        }
+
+        // Initialized writable XPoolFundedCount increments cleanly to 1.
+        {
             let fc_ai = AccountInfo::new(
                 &fc_pda,
                 false,
@@ -4408,7 +4454,7 @@ mod chain_tag_tests {
                 false,
                 0,
             );
-            assert!(increment_xpool_funded_count(&[fc_ai], &payer_ai, &sys_ai).unwrap());
+            assert!(increment_xpool_funded_count(&[fc_ai]).unwrap());
         }
         // After 1 tracked Funded match, funded_match_count == 1 blocks quiescence-requiring config update!
         {
@@ -4481,6 +4527,195 @@ mod chain_tag_tests {
                 pool_core, sf_clear, None, count, true, 50_000_000, 3_600, 900,
             )
             .is_ok());
+        }
+    }
+
+    #[test]
+    fn medium1_create_xmatch_remaining_tournament_enforces_high15_regardless_of_order() {
+        use super::{validate_create_xmatch_remaining_tournament, Tournament, XPoolFundedCount};
+        use anchor_lang::{prelude::AccountInfo, AccountSerialize};
+
+        let prog_owner = crate::ID;
+        let tournament_id = 42u64;
+        let (t_pda, t_bump) = Pubkey::find_program_address(
+            &[b"tournament", &tournament_id.to_le_bytes()],
+            &crate::ID,
+        );
+        let (fc_pda, fc_bump) = Pubkey::find_program_address(&[b"xpool_funded_count"], &crate::ID);
+
+        let fc_state = XPoolFundedCount {
+            funded_match_count: 0,
+            bump: fc_bump,
+        };
+        let mut fc_buf = vec![0u8; XPoolFundedCount::SPACE];
+        fc_state.try_serialize(&mut &mut fc_buf[..]).unwrap();
+        let mut fc_l = 2_000_000u64;
+
+        let make_tournament_buf = |start_time: i64, end_time: i64| -> Vec<u8> {
+            let t = Tournament {
+                tournament_id,
+                authority: Pubkey::new_unique(),
+                start_time,
+                end_time,
+                prize_lamports: 0,
+                game_count: 0,
+                finalized: false,
+                prize_snapshot: 0,
+                merkle_root: [0u8; 32],
+                bump: t_bump,
+            };
+            let mut buf = vec![0u8; Tournament::SPACE];
+            t.try_serialize(&mut &mut buf[..]).unwrap();
+            buf
+        };
+
+        let mut active_buf = make_tournament_buf(1_000, 2_000);
+        let mut active_l = 2_000_000u64;
+        let mut expired_buf = make_tournament_buf(1_000, 1_500);
+        let mut expired_l = 2_000_000u64;
+
+        // 1. Reversed order [XPoolFundedCount, ActiveTournament] passes within active window.
+        {
+            let rem = vec![
+                AccountInfo::new(
+                    &fc_pda,
+                    false,
+                    true,
+                    &mut fc_l,
+                    &mut fc_buf,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &t_pda,
+                    false,
+                    false,
+                    &mut active_l,
+                    &mut active_buf,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+            ];
+            assert!(
+                validate_create_xmatch_remaining_tournament(&rem, tournament_id, 1_500).is_ok()
+            );
+        }
+
+        // 2. Reversed order [XPoolFundedCount, ExpiredTournament] MUST reject OutsideTournamentWindow (HIGH-15)!
+        {
+            let rem = vec![
+                AccountInfo::new(
+                    &fc_pda,
+                    false,
+                    true,
+                    &mut fc_l,
+                    &mut fc_buf,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &t_pda,
+                    false,
+                    false,
+                    &mut expired_l,
+                    &mut expired_buf,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+            ];
+            assert_eq!(
+                validate_create_xmatch_remaining_tournament(&rem, tournament_id, 1_501)
+                    .unwrap_err(),
+                CoordinationError::OutsideTournamentWindow.into()
+            );
+        }
+
+        // 3. Canonical order [ExpiredTournament, XPoolFundedCount] ALSO rejects OutsideTournamentWindow.
+        {
+            let rem = vec![
+                AccountInfo::new(
+                    &t_pda,
+                    false,
+                    false,
+                    &mut expired_l,
+                    &mut expired_buf,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &fc_pda,
+                    false,
+                    true,
+                    &mut fc_l,
+                    &mut fc_buf,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+            ];
+            assert_eq!(
+                validate_create_xmatch_remaining_tournament(&rem, tournament_id, 1_501)
+                    .unwrap_err(),
+                CoordinationError::OutsideTournamentWindow.into()
+            );
+        }
+
+        // 4. Reversed order [XPoolFundedCount, WrongTournamentPDA] MUST reject XBadConfig.
+        {
+            let (wrong_pda, _) = Pubkey::find_program_address(
+                &[b"tournament", &(tournament_id + 1).to_le_bytes()],
+                &crate::ID,
+            );
+            let rem = vec![
+                AccountInfo::new(
+                    &fc_pda,
+                    false,
+                    true,
+                    &mut fc_l,
+                    &mut fc_buf,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+                AccountInfo::new(
+                    &wrong_pda,
+                    false,
+                    false,
+                    &mut active_l,
+                    &mut active_buf,
+                    &prog_owner,
+                    false,
+                    0,
+                ),
+            ];
+            assert_eq!(
+                validate_create_xmatch_remaining_tournament(&rem, tournament_id, 1_500)
+                    .unwrap_err(),
+                CoordinationError::XBadConfig.into()
+            );
+        }
+
+        // 5. [XPoolFundedCount] alone (legacy caller without tournament) or empty succeeds.
+        assert!(validate_create_xmatch_remaining_tournament(&[], tournament_id, 1_500).is_ok());
+        {
+            let rem = vec![AccountInfo::new(
+                &fc_pda,
+                false,
+                true,
+                &mut fc_l,
+                &mut fc_buf,
+                &prog_owner,
+                false,
+                0,
+            )];
+            assert!(
+                validate_create_xmatch_remaining_tournament(&rem, tournament_id, 1_500).is_ok()
+            );
         }
     }
 }

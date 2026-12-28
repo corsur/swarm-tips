@@ -78,6 +78,12 @@ pub fn xpool_shortfall_pda() -> (Pubkey, u8) {
     Pubkey::find_program_address(&[b"xpool_shortfall"], &PROGRAM_ID)
 }
 
+/// Derive the cross-chain payout pool live `Funded` match counter PDA (`ISA-CHAIN-5`).
+/// Seeds: `["xpool_funded_count"]`.
+pub fn xpool_funded_count_pda() -> (Pubkey, u8) {
+    Pubkey::find_program_address(&[b"xpool_funded_count"], &PROGRAM_ID)
+}
+
 /// Derive the per-match cross-chain shortfall PDA (`CHAIN-2`).
 /// Seeds: `["xmatch_shortfall", match_id]`.
 pub fn xmatch_shortfall_pda(match_id: &[u8; 32]) -> (Pubkey, u8) {
@@ -318,6 +324,7 @@ mod tests {
         let (global_config_addr, _) = global_config_pda();
         let (game_counter_addr, _) = game_counter_pda();
         let (xpool_shortfall_addr, _) = xpool_shortfall_pda();
+        let (xpool_funded_count_addr, _) = xpool_funded_count_pda();
         let (xmatch_shortfall_addr, _) = xmatch_shortfall_pda(&[0x11; 32]);
         let (tournament_fin_addr, _) = tournament_finalization_pda(id);
         let (pending_auth_addr, _) = pending_authority_pda();
@@ -330,6 +337,7 @@ mod tests {
             global_config_addr,
             game_counter_addr,
             xpool_shortfall_addr,
+            xpool_funded_count_addr,
             xmatch_shortfall_addr,
             tournament_fin_addr,
             pending_auth_addr,
@@ -348,6 +356,10 @@ mod tests {
         assert_eq!(
             xpool_shortfall_pda(),
             Pubkey::find_program_address(&[b"xpool_shortfall"], &PROGRAM_ID)
+        );
+        assert_eq!(
+            xpool_funded_count_pda(),
+            Pubkey::find_program_address(&[b"xpool_funded_count"], &PROGRAM_ID)
         );
         assert_eq!(
             xmatch_shortfall_pda(&match_id),

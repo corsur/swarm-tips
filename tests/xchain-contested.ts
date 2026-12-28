@@ -17,11 +17,18 @@
 //                                        └─► supersede_xclaim(step-4 cp) ─► settle
 //
 import { BN } from "@coral-xyz/anchor";
-import { Keypair, LAMPORTS_PER_SOL, SystemProgram } from "@solana/web3.js";
+import {
+  ComputeBudgetProgram,
+  Keypair,
+  LAMPORTS_PER_SOL,
+  SystemProgram,
+} from "@solana/web3.js";
 import { assert } from "chai";
 import { createHash } from "crypto";
 import {
+  CertLeg,
   Checkpoint,
+  MatchLiveCert,
   OutcomeCert,
   checkpointDigest,
   outcomeDigest,
@@ -36,6 +43,8 @@ import { startBankrun, BankrunHandle } from "./harness/bankrun";
 import { Ledger } from "./harness/ledger";
 import { assertConservation, assertOracleOutcome } from "./harness/assertions";
 import {
+  EVM_CHAIN_TAG,
+  SOLANA_CHAIN_TAG,
   SessionBundle,
   XchainCtx,
   LockedMatch,
@@ -46,6 +55,7 @@ import {
   settleXclaim,
   refundXmatchTimeout,
   refundTimeoutOpensAt,
+  toCertArg,
   toCheckpointArg,
   xmatchView,
   readXmatch,
@@ -541,7 +551,8 @@ describe("coordination-game cross-chain contested (bankrun, harness)", () => {
       matchupCommitment: keccak256(enc("commit-late-mirror-in-window")),
       player,
     });
-    const step1EndInWin = Number(mInWindow.cert.matchDeadline) + 2 * CLAIM_WINDOW;
+    const step1EndInWin =
+      Number(mInWindow.cert.matchDeadline) + 2 * CLAIM_WINDOW;
     await ctx.rt.warpTo(step1EndInWin + 10);
     const cpLoseInWin: Checkpoint = {
       ...step1Checkpoint(mInWindow),
@@ -765,5 +776,591 @@ describe("coordination-game cross-chain contested (bankrun, harness)", () => {
       "settle_xmatch must reject Tournament PDA whose tournament_id != xmatch.tournament_id"
     );
     assert.match(String(matchErr), /ConstraintSeeds|2006|0x7d6/);
+  });
+
+  it("ISA-CHAIN-5: init_xpool_funded_count, reversed [XPoolFundedCount, Tournament] HIGH-15 enforcement, quiescence blocking, and lock/refund decrement", async () => {
+    const u64le = (n: bigint) => {
+      const b = Buffer.alloc(8);
+      b.writeBigUInt64LE(n);
+      return b;
+    };
+
+    // Isolated Bankrun runtime so pool.lockedLamports == 0 and poolShortfall == 0 cleanly.
+    const isoHandle = await startBankrun();
+    const rt = isoHandle.runtime;
+    const isoPlayer = Keypair.generate();
+    const nonAuthority = Keypair.generate();
+    const isoTreasury = Keypair.generate().publicKey;
+    const isoBundle: SessionBundle = {
+      operator: newSessionSigner(0x4111),
+      local: newSessionSigner(0x4222),
+      counter: newSessionSigner(0x4333),
+    };
+    await rt.fund(isoPlayer.publicKey, 2 * LAMPORTS_PER_SOL);
+    await rt.fund(nonAuthority.publicKey, 1 * LAMPORTS_PER_SOL);
+
+    const activeTid = new BN(9101);
+    const expiredTid = new BN(9102);
+    const isoCtx = await setupXchain(rt, {
+      bundle: isoBundle,
+      tournamentId: activeTid,
+      stake: STAKE,
+      tranche: TRANCHE,
+      claimWindow: CLAIM_WINDOW,
+      treasury: isoTreasury,
+    });
+
+    // Create a short-lived tournament and warp past its end_time so HIGH-15 rejects it.
+    const t0 = await rt.now();
+    const expiredTournamentPda = rt.pda([
+      Buffer.from("tournament"),
+      u64le(BigInt(expiredTid.toString())),
+    ]);
+    await rt.program.methods
+      .createTournament(expiredTid, new BN(t0 - 60), new BN(t0 + 10))
+      .accountsPartial({
+        tournament: expiredTournamentPda,
+        authority: rt.payer,
+        systemProgram: SystemProgram.programId,
+      })
+      .rpc();
+    await rt.warpTo(t0 + 20);
+
+    const fundedCountPda = rt.pda([Buffer.from("xpool_funded_count")]);
+    const xlockOperatorPda = rt.pda([
+      Buffer.from("xlock_operator"),
+      isoCtx.poolPda.toBuffer(),
+    ]);
+
+    // MEDIUM-2 pre-check 1: non-authority cannot initialize XPoolFundedCount.
+    let nonAuthErr: unknown;
+    try {
+      await rt.program.methods
+        .initXpoolFundedCount()
+        .accountsPartial({
+          pool: isoCtx.poolPda,
+          poolFundedCount: fundedCountPda,
+          globalConfig: isoCtx.globalConfigPda,
+          authority: nonAuthority.publicKey,
+          systemProgram: SystemProgram.programId,
+        })
+        .signers([nonAuthority])
+        .rpc();
+    } catch (e) {
+      nonAuthErr = e;
+    }
+    assert.isDefined(
+      nonAuthErr,
+      "non-authority init_xpool_funded_count must revert"
+    );
+    assert.match(String(nonAuthErr), /XBadConfig/);
+
+    // MEDIUM-2 pre-check 2: before authority calls init_xpool_funded_count, passing the
+    // uninitialized XPoolFundedCount PDA to create_xmatch charges ZERO rent to the player
+    // and leaves bit 4 (0x10) unset.
+    const preInitMatchId = Array.from(keccak256(enc("isa-chain-5-pre-init")));
+    const preInitXmatchPda = rt.pda([
+      Buffer.from("xmatch"),
+      Buffer.from(preInitMatchId),
+    ]);
+    const nowPre = await rt.now();
+    await rt.program.methods
+      .createXmatch(preInitMatchId, {
+        tournamentId: activeTid,
+        playerIsP1: true,
+        sessionKey: toArray(isoBundle.local.address),
+        counterSessionKey: toArray(isoBundle.counter.address),
+        stakeLamports: STAKE,
+        fundDeadline: new BN(nowPre + 3600),
+        matchDeadline: new BN(nowPre + 7200),
+      })
+      .accountsPartial({
+        xmatch: preInitXmatchPda,
+        globalConfig: isoCtx.globalConfigPda,
+        matchmaker: rt.payer,
+        player: isoPlayer.publicKey,
+        systemProgram: SystemProgram.programId,
+      })
+      .remainingAccounts([
+        { pubkey: isoCtx.tournamentPda, isWritable: false, isSigner: false },
+        { pubkey: fundedCountPda, isWritable: true, isSigner: false },
+      ])
+      .signers([isoPlayer])
+      .rpc();
+    assert.isNull(
+      await isoHandle.context.banksClient.getAccount(fundedCountPda),
+      "uninitialized XPoolFundedCount must NOT be allocated by create_xmatch player"
+    );
+    const preInitMatch = await rt.program.account.xChainMatch.fetch(
+      preInitXmatchPda
+    );
+    assert.equal(
+      preInitMatch.playerIsP1 & 0x10,
+      0,
+      "FUNDED_COUNT_TRACKED_FLAG must stay unset while XPoolFundedCount is uninitialized"
+    );
+
+    // (a) Authority calls initXpoolFundedCount -> initializes [b"xpool_funded_count"] with 0.
+    await rt.program.methods
+      .initXpoolFundedCount()
+      .accountsPartial({
+        pool: isoCtx.poolPda,
+        poolFundedCount: fundedCountPda,
+        globalConfig: isoCtx.globalConfigPda,
+        authority: rt.payer,
+        systemProgram: SystemProgram.programId,
+      })
+      .rpc();
+    const fcInit = await rt.program.account.xPoolFundedCount.fetch(
+      fundedCountPda
+    );
+    assert.equal(fcInit.fundedMatchCount.toNumber(), 0);
+
+    // (b.1) MEDIUM-1: reversed order [XPoolFundedCount, expiredTournamentPda] MUST still
+    //       enforce HIGH-15 and reject OutsideTournamentWindow without incrementing counter!
+    const badMatchId = Array.from(keccak256(enc("isa-chain-5-expired-rev")));
+    const badXmatchPda = rt.pda([
+      Buffer.from("xmatch"),
+      Buffer.from(badMatchId),
+    ]);
+    const now1 = await rt.now();
+    let expiredRevErr: unknown;
+    try {
+      await rt.program.methods
+        .createXmatch(badMatchId, {
+          tournamentId: expiredTid,
+          playerIsP1: true,
+          sessionKey: toArray(isoBundle.local.address),
+          counterSessionKey: toArray(isoBundle.counter.address),
+          stakeLamports: STAKE,
+          fundDeadline: new BN(now1 + 3600),
+          matchDeadline: new BN(now1 + 7200),
+        })
+        .accountsPartial({
+          xmatch: badXmatchPda,
+          globalConfig: isoCtx.globalConfigPda,
+          matchmaker: rt.payer,
+          player: isoPlayer.publicKey,
+          systemProgram: SystemProgram.programId,
+        })
+        .remainingAccounts([
+          { pubkey: fundedCountPda, isWritable: true, isSigner: false },
+          { pubkey: expiredTournamentPda, isWritable: false, isSigner: false },
+        ])
+        .signers([isoPlayer])
+        .rpc();
+    } catch (e) {
+      expiredRevErr = e;
+    }
+    assert.isDefined(
+      expiredRevErr,
+      "reversed [XPoolFundedCount, expiredTournament] must enforce HIGH-15"
+    );
+    assert.match(String(expiredRevErr), /OutsideTournamentWindow/);
+    assert.equal(
+      (
+        await rt.program.account.xPoolFundedCount.fetch(fundedCountPda)
+      ).fundedMatchCount.toNumber(),
+      0
+    );
+
+    // (b.2) createXmatch with reversed [XPoolFundedCount, activeTournamentPda] increments
+    //       fundedMatchCount to 1 and sets bit 4 (0x10) while preserving bit 0 (is_p1).
+    const m1Id = Array.from(keccak256(enc("isa-chain-5-lock-match")));
+    const m1Pda = rt.pda([Buffer.from("xmatch"), Buffer.from(m1Id)]);
+    const m1ProfilePda = rt.pda([
+      Buffer.from("player"),
+      u64le(BigInt(activeTid.toString())),
+      isoPlayer.publicKey.toBuffer(),
+    ]);
+    const m1MatchDeadline = new BN(now1 + 7200);
+    await rt.program.methods
+      .createXmatch(m1Id, {
+        tournamentId: activeTid,
+        playerIsP1: true,
+        sessionKey: toArray(isoBundle.local.address),
+        counterSessionKey: toArray(isoBundle.counter.address),
+        stakeLamports: STAKE,
+        fundDeadline: new BN(now1 + 3600),
+        matchDeadline: m1MatchDeadline,
+      })
+      .accountsPartial({
+        xmatch: m1Pda,
+        globalConfig: isoCtx.globalConfigPda,
+        matchmaker: rt.payer,
+        player: isoPlayer.publicKey,
+        systemProgram: SystemProgram.programId,
+      })
+      .remainingAccounts([
+        { pubkey: fundedCountPda, isWritable: true, isSigner: false },
+        { pubkey: isoCtx.tournamentPda, isWritable: false, isSigner: false },
+      ])
+      .signers([isoPlayer])
+      .rpc();
+
+    const fcAfterM1 = await rt.program.account.xPoolFundedCount.fetch(
+      fundedCountPda
+    );
+    assert.equal(fcAfterM1.fundedMatchCount.toNumber(), 1);
+    const m1State = await rt.program.account.xChainMatch.fetch(m1Pda);
+    assert.equal(m1State.playerIsP1 & 0x10, 0x10, "bit 4 tracked flag set");
+    assert.equal(m1State.playerIsP1 & 0x01, 0x01, "bit 0 is_p1 preserved");
+
+    // (c) updateXpoolConfig rotating operator_signer OR lowering max_tranche_lamports
+    //     MUST reject with XBadConfig while fundedMatchCount == 1 (even though
+    //     pool.lockedLamports == 0 and poolShortfall == 0)!
+    const poolBefore = await rt.program.account.xPayoutPool.fetch(
+      isoCtx.poolPda
+    );
+    assert.equal(poolBefore.lockedLamports.toNumber(), 0);
+    const newOperator = Keypair.generate().publicKey;
+    const newSigner = toArray(newSessionSigner(0x9999).address);
+    const currentSigner = toArray(isoBundle.operator.address);
+    const lowerMaxTranche = TRANCHE.muln(4);
+    const updateRemaining = [
+      { pubkey: isoCtx.dailyWindowPda, isWritable: false, isSigner: false },
+      { pubkey: fundedCountPda, isWritable: false, isSigner: false },
+      { pubkey: xlockOperatorPda, isWritable: true, isSigner: false },
+    ];
+
+    let rotSignerErr: unknown;
+    try {
+      await rt.program.methods
+        .updateXpoolConfig(
+          newOperator,
+          newSigner,
+          poolBefore.maxTrancheLamports,
+          CLAIM_WINDOW,
+          900
+        )
+        .accountsPartial({
+          pool: isoCtx.poolPda,
+          globalConfig: isoCtx.globalConfigPda,
+          authority: rt.payer,
+          poolShortfall: isoCtx.poolShortfallPda,
+        })
+        .remainingAccounts(updateRemaining)
+        .preInstructions([
+          ComputeBudgetProgram.setComputeUnitLimit({ units: 200_001 }),
+        ])
+        .rpc();
+    } catch (e) {
+      rotSignerErr = e;
+    }
+    assert.isDefined(
+      rotSignerErr,
+      "rotating operator_signer must reject while fundedMatchCount == 1"
+    );
+    assert.match(String(rotSignerErr), /XBadConfig/);
+
+    let lowerTrancheErr: unknown;
+    try {
+      await rt.program.methods
+        .updateXpoolConfig(
+          newOperator,
+          currentSigner,
+          lowerMaxTranche,
+          CLAIM_WINDOW,
+          900
+        )
+        .accountsPartial({
+          pool: isoCtx.poolPda,
+          globalConfig: isoCtx.globalConfigPda,
+          authority: rt.payer,
+          poolShortfall: isoCtx.poolShortfallPda,
+        })
+        .remainingAccounts(updateRemaining)
+        .preInstructions([
+          ComputeBudgetProgram.setComputeUnitLimit({ units: 200_002 }),
+        ])
+        .rpc();
+    } catch (e) {
+      lowerTrancheErr = e;
+    }
+    assert.isDefined(
+      lowerTrancheErr,
+      "lowering max_tranche_lamports must reject while fundedMatchCount == 1"
+    );
+    assert.match(String(lowerTrancheErr), /XBadConfig/);
+
+    // (d.1) lockXtranche on match 1 fails closed if XPoolFundedCount is omitted, then
+    //       decrements fundedMatchCount back to 0 and clears bit 4 when provided.
+    const m1LegA: CertLeg = {
+      chainTag: SOLANA_CHAIN_TAG,
+      contract: rt.program.programId.toBytes(),
+      player: isoPlayer.publicKey.toBytes(),
+      sessionKey: isoBundle.local.address,
+      stake: BigInt(STAKE.toString()),
+      tranche: BigInt(TRANCHE.toString()),
+    };
+    const m1LegB: CertLeg = {
+      chainTag: EVM_CHAIN_TAG,
+      contract: new Uint8Array(32),
+      player: new Uint8Array(32),
+      sessionKey: isoBundle.counter.address,
+      stake: BigInt(STAKE.toString()),
+      tranche: BigInt(TRANCHE.toString()),
+    };
+    const m1Cert: MatchLiveCert = {
+      matchId: Uint8Array.from(m1Id),
+      tournamentId: BigInt(activeTid.toString()),
+      matchupCommitment: keccak256(enc("isa-chain-5-commit-1")),
+      legA: m1LegA,
+      legB: m1LegB,
+      quoteTimestamp: BigInt(now1),
+      quoteMaxAgeSecs: 600,
+      matchDeadline: BigInt(m1MatchDeadline.toString()),
+      claimWindowSecs: CLAIM_WINDOW,
+      aIsP1: 1,
+    };
+    const m1LiveDigest = matchLiveDigest(m1Cert);
+    const m1LiveSigs = [
+      signDigest(isoBundle.local, m1LiveDigest),
+      signDigest(isoBundle.counter, m1LiveDigest),
+      signDigest(isoBundle.operator, m1LiveDigest),
+    ];
+
+    let omitFcLockErr: unknown;
+    try {
+      await rt.program.methods
+        .lockXtranche(toCertArg(m1Cert), m1LiveSigs[2])
+        .accountsPartial({
+          xmatch: m1Pda,
+          pool: isoCtx.poolPda,
+          dailyWindow: isoCtx.dailyWindowPda,
+          poolShortfall: isoCtx.poolShortfallPda,
+          cranker: rt.payer,
+        })
+        .rpc();
+    } catch (e) {
+      omitFcLockErr = e;
+    }
+    assert.isDefined(
+      omitFcLockErr,
+      "lock_xtranche on tracked match must fail closed if XPoolFundedCount is omitted"
+    );
+    assert.match(String(omitFcLockErr), /XBadConfig/);
+
+    await rt.program.methods
+      .lockXtranche(toCertArg(m1Cert), m1LiveSigs[2])
+      .accountsPartial({
+        xmatch: m1Pda,
+        pool: isoCtx.poolPda,
+        dailyWindow: isoCtx.dailyWindowPda,
+        poolShortfall: isoCtx.poolShortfallPda,
+        cranker: rt.payer,
+      })
+      .remainingAccounts([
+        { pubkey: fundedCountPda, isWritable: true, isSigner: false },
+      ])
+      .rpc();
+
+    assert.equal(
+      (
+        await rt.program.account.xPoolFundedCount.fetch(fundedCountPda)
+      ).fundedMatchCount.toNumber(),
+      0,
+      "lock_xtranche decrements fundedMatchCount to 0"
+    );
+    const m1AfterLock = await rt.program.account.xChainMatch.fetch(m1Pda);
+    assert.equal(
+      m1AfterLock.playerIsP1 & 0x10,
+      0,
+      "lock_xtranche clears bit 4 tracked flag"
+    );
+
+    // Settle match 1 so pool.lockedLamports returns to 0 cleanly.
+    const m1Outcome: OutcomeCert = {
+      matchId: m1Cert.matchId,
+      matchLiveDigest: m1LiveDigest,
+      outcomeKind: 0, // HOMOG_BOTH_CORRECT (KeepStake)
+      stepCount: TERMINAL_STEP_COUNT,
+      p1Guess: 0,
+      p2Guess: 0,
+      firstCommitter: 1,
+      matchupType: 0,
+      transcriptHash: keccak256(enc("isa-chain-5-transcript-1")),
+    };
+    const m1OcDigest = outcomeDigest(m1Outcome);
+    const m1OcSigs = [
+      signDigest(isoBundle.local, m1OcDigest),
+      signDigest(isoBundle.counter, m1OcDigest),
+      signDigest(isoBundle.operator, m1OcDigest),
+    ];
+    await rt.program.methods
+      .settleXmatch(
+        {
+          matchId: toArray(m1Cert.matchId),
+          tournamentId: new BN(m1Cert.tournamentId.toString()),
+          matchupCommitment: toArray(m1Cert.matchupCommitment),
+          legB: {
+            chainTag: toArray(m1Cert.legB.chainTag),
+            contract: toArray(m1Cert.legB.contract),
+            player: toArray(m1Cert.legB.player),
+            sessionKey: toArray(m1Cert.legB.sessionKey),
+            stake: new BN(m1Cert.legB.stake.toString()),
+            tranche: new BN(m1Cert.legB.tranche.toString()),
+          },
+          quoteTimestamp: new BN(m1Cert.quoteTimestamp.toString()),
+          quoteMaxAgeSecs: m1Cert.quoteMaxAgeSecs,
+          matchDeadline: new BN(m1Cert.matchDeadline.toString()),
+          claimWindowSecs: m1Cert.claimWindowSecs,
+          aIsP1: m1Cert.aIsP1,
+        },
+        {
+          matchId: toArray(m1Outcome.matchId),
+          matchLiveDigest: toArray(m1Outcome.matchLiveDigest),
+          outcomeKind: m1Outcome.outcomeKind,
+          stepCount: m1Outcome.stepCount,
+          p1Guess: m1Outcome.p1Guess,
+          p2Guess: m1Outcome.p2Guess,
+          firstCommitter: m1Outcome.firstCommitter,
+          matchupType: m1Outcome.matchupType,
+          transcriptHash: toArray(m1Outcome.transcriptHash),
+        },
+        m1LiveSigs,
+        m1OcSigs
+      )
+      .accountsPartial({
+        xmatch: m1Pda,
+        pool: isoCtx.poolPda,
+        tournament: isoCtx.tournamentPda,
+        playerProfile: m1ProfilePda,
+        globalConfig: isoCtx.globalConfigPda,
+        treasury: isoTreasury,
+        player: isoPlayer.publicKey,
+        cranker: rt.payer,
+        systemProgram: SystemProgram.programId,
+      })
+      .rpc();
+
+    // (d.2) Second match: createXmatch -> refundXmatchNocert decrements fundedMatchCount
+    //       back to 0 and clears bit 4 (and fails closed if XPoolFundedCount is omitted).
+    const m2Id = Array.from(keccak256(enc("isa-chain-5-refund-nocert-match")));
+    const m2Pda = rt.pda([Buffer.from("xmatch"), Buffer.from(m2Id)]);
+    const now2 = await rt.now();
+    const m2FundDeadline = now2 + 3600;
+    await rt.program.methods
+      .createXmatch(m2Id, {
+        tournamentId: activeTid,
+        playerIsP1: false,
+        sessionKey: toArray(isoBundle.local.address),
+        counterSessionKey: toArray(isoBundle.counter.address),
+        stakeLamports: STAKE,
+        fundDeadline: new BN(m2FundDeadline),
+        matchDeadline: new BN(now2 + 7200),
+      })
+      .accountsPartial({
+        xmatch: m2Pda,
+        globalConfig: isoCtx.globalConfigPda,
+        matchmaker: rt.payer,
+        player: isoPlayer.publicKey,
+        systemProgram: SystemProgram.programId,
+      })
+      .remainingAccounts([
+        { pubkey: isoCtx.tournamentPda, isWritable: false, isSigner: false },
+        { pubkey: fundedCountPda, isWritable: true, isSigner: false },
+      ])
+      .signers([isoPlayer])
+      .rpc();
+
+    assert.equal(
+      (
+        await rt.program.account.xPoolFundedCount.fetch(fundedCountPda)
+      ).fundedMatchCount.toNumber(),
+      1
+    );
+    const m2BeforeRefund = await rt.program.account.xChainMatch.fetch(m2Pda);
+    assert.equal(
+      m2BeforeRefund.playerIsP1 & 0x10,
+      0x10,
+      "bit 4 set on match 2"
+    );
+    assert.equal(
+      m2BeforeRefund.playerIsP1 & 0x01,
+      0x00,
+      "bit 0 is_p1=false preserved"
+    );
+
+    // Warp strictly past fund_deadline + 2 * skew_margin_secs (900).
+    await rt.warpTo(m2FundDeadline + 2 * 900 + 1);
+
+    let omitFcRefundErr: unknown;
+    try {
+      await rt.program.methods
+        .refundXmatchNocert()
+        .accountsPartial({
+          xmatch: m2Pda,
+          player: isoPlayer.publicKey,
+          pool: isoCtx.poolPda,
+        })
+        .rpc();
+    } catch (e) {
+      omitFcRefundErr = e;
+    }
+    assert.isDefined(
+      omitFcRefundErr,
+      "refund_xmatch_nocert on tracked match must fail closed if XPoolFundedCount is omitted"
+    );
+    assert.match(String(omitFcRefundErr), /XBadConfig/);
+
+    await rt.program.methods
+      .refundXmatchNocert()
+      .accountsPartial({
+        xmatch: m2Pda,
+        player: isoPlayer.publicKey,
+        pool: isoCtx.poolPda,
+      })
+      .remainingAccounts([
+        { pubkey: fundedCountPda, isWritable: true, isSigner: false },
+      ])
+      .rpc();
+
+    assert.equal(
+      (
+        await rt.program.account.xPoolFundedCount.fetch(fundedCountPda)
+      ).fundedMatchCount.toNumber(),
+      0,
+      "refund_xmatch_nocert decrements fundedMatchCount to 0"
+    );
+    const m2AfterRefund = await rt.program.account.xChainMatch.fetch(m2Pda);
+    assert.equal(
+      m2AfterRefund.playerIsP1 & 0x10,
+      0,
+      "refund_xmatch_nocert clears bit 4 tracked flag"
+    );
+    assert.equal(
+      (await readXmatch(isoCtx, m2Pda)).statusLabel,
+      "RefundedNoCert"
+    );
+
+    // (e) With fundedMatchCount == 0, lockedLamports == 0, and pendingShortfall == 0,
+    //     updateXpoolConfig rotating operator + operator_signer + lowering max_tranche SUCCEEDS!
+    await rt.program.methods
+      .updateXpoolConfig(
+        newOperator,
+        newSigner,
+        lowerMaxTranche,
+        CLAIM_WINDOW,
+        900
+      )
+      .accountsPartial({
+        pool: isoCtx.poolPda,
+        globalConfig: isoCtx.globalConfigPda,
+        authority: rt.payer,
+        poolShortfall: isoCtx.poolShortfallPda,
+      })
+      .remainingAccounts(updateRemaining)
+      .preInstructions([
+        ComputeBudgetProgram.setComputeUnitLimit({ units: 200_003 }),
+      ])
+      .rpc();
+
+    const poolAfter = await rt.program.account.xPayoutPool.fetch(
+      isoCtx.poolPda
+    );
+    assert.isTrue(poolAfter.operator.equals(newOperator));
+    assert.deepEqual(Array.from(poolAfter.operatorSigner), newSigner);
+    assert.isTrue(poolAfter.maxTrancheLamports.eq(lowerMaxTranche));
   });
 });
