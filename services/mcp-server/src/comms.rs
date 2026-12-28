@@ -271,6 +271,17 @@ pub struct CommsRoomDoc {
     pub expires_at: Option<FirestoreTimestamp>,
 }
 
+impl CommsRoomDoc {
+    /// Canonical list of all current authorized room member principals (`members`).
+    /// Unlike `member_wallets` (the Firestore listing index that omits unconsented
+    /// invited members per `HIGH-22`), `members` includes every invited and joined
+    /// member and excludes kicked members (`remove_room_member` strips `members`),
+    /// matching `authorize_ws_subscribe` and `authorize_and_debit_blob_download`.
+    fn active_member_wallets(&self) -> Vec<String> {
+        self.members.iter().map(|m| m.wallet.clone()).collect()
+    }
+}
+
 fn default_downloads_remaining() -> u32 {
     8
 }
@@ -1754,10 +1765,11 @@ impl CommsService {
             } else {
                 Some(caller_caip10.to_string())
             };
+            let active_members = room.active_member_wallets();
             let _ = self.hub.send_to_active_members_and_prune(
                 &room.room_id,
-                &room.member_wallets,
-                Some(&room.member_wallets),
+                &active_members,
+                Some(&active_members),
                 HubFrame::MemberJoined {
                     room_id: room.room_id.clone(),
                     wallet: wire_wallet,
@@ -1987,10 +1999,11 @@ impl CommsService {
         } else {
             Some(member.wallet)
         };
+        let active_members = room.active_member_wallets();
         let _ = self.hub.send_to_active_members_and_prune(
             &room.room_id,
-            &room.member_wallets,
-            Some(&room.member_wallets),
+            &active_members,
+            Some(&active_members),
             HubFrame::MemberJoined {
                 room_id: room.room_id.clone(),
                 wallet: wire_wallet,
@@ -2970,11 +2983,11 @@ impl CommsService {
         } else {
             stored_msg
         };
-        let active_members = room_opt.as_ref().map(|r| r.member_wallets.as_slice());
+        let active_members = room_opt.as_ref().map(CommsRoomDoc::active_member_wallets);
         let stats = self.deliver_live_frame(
             &req.room_id,
             &recipients,
-            active_members,
+            active_members.as_deref(),
             HubFrame::RoomMessage(Box::new(wire_msg)),
         );
         Ok(RoomSendReceipt {
@@ -3530,7 +3543,7 @@ impl CommsService {
             }
         }
 
-        let active_members = room_opt.as_ref().map(|r| r.member_wallets.clone());
+        let active_members = room_opt.as_ref().map(CommsRoomDoc::active_member_wallets);
         Ok(AuthorizedLatentTargets {
             room_id,
             room_kind,
@@ -8720,5 +8733,113 @@ mod tests {
             .await
             .expect_err("F4.1: closed room must block latent blob download");
         assert!(matches!(closed_blob_err, CommsError::Gone(_)));
+    }
+
+    #[tokio::test]
+    async fn invited_ws_subscriber_not_in_member_wallets_receives_live_text_and_is_not_pruned() {
+        let alice = sol_caip(194);
+        let bob = sol_caip(195);
+        let inbox = Arc::new(
+            Inbox::new_for_test()
+                .with_test_wallet_verified(&alice)
+                .with_test_wallet_verified(&bob),
+        );
+        let hub = Arc::new(RealtimeHub::new());
+        let svc = CommsService::new_for_test(
+            Arc::clone(&inbox),
+            Arc::clone(&hub),
+            Arc::new(DisabledLatentBlobStorage),
+        );
+
+        // Alice creates a room inviting Bob (without prior inbox consent, so
+        // `room.member_wallets` intentionally omits Bob per HIGH-22 while
+        // `room.members` includes Bob).
+        let room = svc
+            .create_swarm_room(
+                &alice,
+                CreateRoomRequest {
+                    room_slug: Some("invited-live-fanout".into()),
+                    members: vec![RoomMember {
+                        wallet: bob.clone(),
+                        seat_alias: None,
+                        role: MemberRole::Worker,
+                        team_id: None,
+                        muted: false,
+                    }],
+                    allowed_modalities: Some(vec![
+                        CommsModality::Text,
+                        CommsModality::LatentPacket,
+                    ]),
+                    ttl_hours: Some(2),
+                    require_shared_codec_for_latent: Some(false),
+                    require_archived_transport: Some(false),
+                    experiment_id: None,
+                },
+            )
+            .await
+            .expect("create room");
+        assert!(
+            !room.member_wallets.contains(&bob),
+            "precondition: unconsented invitee is absent from member_wallets index"
+        );
+        assert!(
+            room.members.iter().any(|m| m.wallet == bob),
+            "precondition: invitee is an authorized room member"
+        );
+
+        // Bob authorizes WS subscribe and connects.
+        svc.authorize_ws_subscribe(&bob, &room.room_id)
+            .await
+            .expect("invited member must be authorized to subscribe over WS");
+        let (_conn_a, _rx_alice) = svc.hub.connect(&alice, vec![room.room_id.clone()]);
+        let (_conn_b, mut rx_bob) = svc.hub.connect(&bob, vec![room.room_id.clone()]);
+
+        // Alice sends a live text message: Bob MUST receive it and remain subscribed!
+        let receipt = svc
+            .send_room_text(
+                &alice,
+                SendRoomTextRequest {
+                    room_id: room.room_id.clone(),
+                    text: "hello invited peer".into(),
+                    target_wallets: None,
+                    target_seats: None,
+                    client_msg_id: None,
+                },
+            )
+            .await
+            .expect("send room text");
+        assert!(receipt.live_delivered >= 1);
+        match rx_bob.try_recv() {
+            Ok(HubFrame::RoomMessage(msg)) => {
+                assert_eq!(msg.msg_id, receipt.msg_id);
+                assert_eq!(msg.room_id, room.room_id);
+                assert_eq!(msg.seq, receipt.seq);
+            }
+            other => panic!("invited member Bob must receive live RoomMessage, got {other:?}"),
+        }
+        assert!(
+            svc.hub.connected_room_members(&room.room_id).contains(&bob),
+            "invited member Bob must NOT be pruned from live WS subscriptions"
+        );
+
+        // Once kicked (`remove_room_member`), stale WS subscription IS pruned and receives nothing.
+        svc.remove_room_member(&room.room_id, &bob)
+            .await
+            .expect("remove member");
+        svc.hub.subscribe(&bob, &room.room_id); // simulate stale cross-pod subscription
+        svc.send_room_text(
+            &alice,
+            SendRoomTextRequest {
+                room_id: room.room_id.clone(),
+                text: "post-kick secret".into(),
+                target_wallets: None,
+                target_seats: None,
+                client_msg_id: None,
+            },
+        )
+        .await
+        .expect("send post-kick text");
+        assert!(rx_bob.try_recv().is_err());
+        assert!(!svc.hub.connected_room_members(&room.room_id).contains(&bob));
     }
 }
