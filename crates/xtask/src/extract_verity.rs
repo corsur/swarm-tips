@@ -58,14 +58,24 @@ pub struct ExtractVerityTarget {
     pub output_lean_rel: &'static str,
 }
 
-pub const EXTRACT_VERITY_TARGETS: &[ExtractVerityTarget] = &[ExtractVerityTarget {
-    contract_name: "ShillbotEscrow",
-    evm_root_rel: "evm",
-    entry_rel: "src/ShillbotEscrow.sol",
-    def_prefix: "shillbotEscrow",
-    solidity_source_rel: "evm/src/ShillbotEscrow.sol",
-    output_lean_rel: "proofs/SoftwareFV/Verity/ShillbotEscrow.lean",
-}];
+pub const EXTRACT_VERITY_TARGETS: &[ExtractVerityTarget] = &[
+    ExtractVerityTarget {
+        contract_name: "ShillbotEscrow",
+        evm_root_rel: "evm",
+        entry_rel: "src/ShillbotEscrow.sol",
+        def_prefix: "shillbotEscrow",
+        solidity_source_rel: "evm/src/ShillbotEscrow.sol",
+        output_lean_rel: "proofs/SoftwareFV/Verity/ShillbotEscrow.lean",
+    },
+    ExtractVerityTarget {
+        contract_name: "SeasonPot",
+        evm_root_rel: "evm",
+        entry_rel: "src/SeasonPot.sol",
+        def_prefix: "seasonPot",
+        solidity_source_rel: "evm/src/SeasonPot.sol",
+        output_lean_rel: "proofs/SoftwareFV/Verity/SeasonPot.lean",
+    },
+];
 
 #[derive(Debug, Clone)]
 pub struct ExtractVerityArgs {
@@ -786,14 +796,22 @@ def shillbotEscrowSourceDigest : String :=
     #[test]
     fn select_targets_filters_by_contract_and_rejects_unknown() {
         let all = select_targets(None).unwrap();
-        assert_eq!(all.len(), 1);
+        assert_eq!(all.len(), 2);
         assert_eq!(all[0].contract_name, "ShillbotEscrow");
+        assert_eq!(all[1].contract_name, "SeasonPot");
 
         let escrow = select_targets(Some("ShillbotEscrow")).unwrap();
         assert_eq!(escrow.len(), 1);
         assert_eq!(
             escrow[0].output_lean_rel,
             "proofs/SoftwareFV/Verity/ShillbotEscrow.lean"
+        );
+
+        let pot = select_targets(Some("SeasonPot")).unwrap();
+        assert_eq!(pot.len(), 1);
+        assert_eq!(
+            pot[0].output_lean_rel,
+            "proofs/SoftwareFV/Verity/SeasonPot.lean"
         );
 
         assert!(select_targets(Some("NonexistentContract")).is_err());

@@ -191,6 +191,10 @@ pub const EXTRACT_TARGETS: &[ExtractTarget] = &[
             "xchain_core::set_claim_extended_flag",
             "xchain_core::flag_is_late_mirror_claim",
             "xchain_core::set_late_mirror_claim_flag",
+            "xchain_core::flag_is_mirror_lock_clamped",
+            "xchain_core::set_mirror_lock_clamped_flag",
+            "xchain_core::flag_is_funded_count_tracked",
+            "xchain_core::set_funded_count_tracked_flag",
             "xchain_core::outcome_from_u8",
             "xchain_core::outcome_to_u8",
             "xchain_core::is_timeout_outcome",
@@ -227,6 +231,12 @@ pub const EXTRACT_TARGETS: &[ExtractTarget] = &[
             "xchain_core::plan_initialize_xpool",
             "xchain_core::plan_pool_deposit",
             "xchain_core::plan_pool_withdraw",
+            "xchain_core::check_pool_withdraw_shortfall_clear",
+            "xchain_core::available_pool_free_for_lock",
+            "xchain_core::plan_accrue_pending_shortfall",
+            "xchain_core::plan_clear_pending_shortfall",
+            "xchain_core::plan_settle_shortfall",
+            "xchain_core::plan_claim_xshortfall",
             "xchain_core::plan_create_xmatch",
             "xchain_core::plan_daily_tranche_rollover",
             "xchain_core::plan_lock_tranche",
@@ -1236,7 +1246,7 @@ end protocol_math
         assert!(all[3]
             .start_from
             .contains(&"extension_credit_core::is_default_mature"));
-        assert_eq!(all[4].start_from.len(), 52);
+        assert_eq!(all[4].start_from.len(), 62);
         assert_eq!(all[5].start_from.len(), 22);
 
         let expected = [
