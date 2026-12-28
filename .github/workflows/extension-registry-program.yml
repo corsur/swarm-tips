@@ -115,24 +115,10 @@ jobs:
           cargo build-sbf --manifest-path programs/extension-registry/Cargo.toml --sbf-out-dir target/deploy --arch v0
           anchor idl build -p extension-registry -o target/idl/extension_registry.json -t target/types/extension_registry.ts
 
-      - name: Start local validator
-        run: |
-          solana-test-validator \
-            --bpf-program H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j target/deploy/extension_registry.so \
-            --reset --quiet &
-          sleep 8
-          solana config set --url localhost --keypair /home/runner/.config/solana/id.json
-          solana airdrop 100
-
-      - name: Run extension-registry tests
+      # Bankrun suite runs in-process (no validator) loading target/deploy/*.so
+      # built in the step above.
+      - name: Run extension-registry tests (bankrun, no validator)
         run: pnpm vitest run "tests/extension-registry.ts"
-        env:
-          ANCHOR_PROVIDER_URL: http://localhost:8899
-          ANCHOR_WALLET: /home/runner/.config/solana/id.json
-
-      - name: Stop local validator
-        if: always()
-        run: pkill -f solana-test-validator || true
 
   deploy-devnet:
     # Staged pipeline: test -> devnet -> mainnet, automatic on push to main when

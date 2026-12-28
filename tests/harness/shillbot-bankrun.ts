@@ -6,16 +6,10 @@
 
 import { startAnchor, BankrunProvider } from "anchor-bankrun";
 import { Program } from "@coral-xyz/anchor";
-import { Clock } from "solana-bankrun";
-import {
-  Keypair,
-  LAMPORTS_PER_SOL,
-  PublicKey,
-  SystemProgram,
-  Transaction,
-} from "@solana/web3.js";
+import { Keypair, LAMPORTS_PER_SOL } from "@solana/web3.js";
 import { Shillbot } from "../../target/types/shillbot";
 import { SolanaRuntime } from "./target";
+import { createBankrunRuntime } from "./bankrun-runtime";
 import { createMockPullFeedData } from "../helpers/mock-switchboard-feed";
 import {
   DUMMY_SWITCHBOARD_FEED,
@@ -45,62 +39,7 @@ export async function startShillbotBankrun(): Promise<ShillbotBankrunHandle> {
   );
   const provider = new BankrunProvider(context);
   const program = new Program<Shillbot>(IDL, provider);
-
-  const runtime: SolanaRuntime<Shillbot> = {
-    program,
-    payer: provider.wallet.publicKey,
-
-    pda(seeds) {
-      return PublicKey.findProgramAddressSync(seeds, program.programId)[0];
-    },
-
-    async getBalance(pk) {
-      const acct = await context.banksClient.getAccount(pk);
-      return acct === null ? 0n : BigInt(acct.lamports);
-    },
-
-    async now() {
-      const c = await context.banksClient.getClock();
-      return Number(c.unixTimestamp);
-    },
-
-    async warpTo(ts) {
-      const c = await context.banksClient.getClock();
-      context.setClock(
-        new Clock(
-          c.slot,
-          c.epochStartTimestamp,
-          c.epoch,
-          c.leaderScheduleEpoch,
-          BigInt(ts)
-        )
-      );
-    },
-
-    async warpBySlots(slots) {
-      const c = await context.banksClient.getClock();
-      context.setClock(
-        new Clock(
-          c.slot + BigInt(slots),
-          c.epochStartTimestamp,
-          c.epoch,
-          c.leaderScheduleEpoch,
-          c.unixTimestamp
-        )
-      );
-    },
-
-    async fund(recipient, lamports) {
-      const tx = new Transaction().add(
-        SystemProgram.transfer({
-          fromPubkey: provider.wallet.publicKey,
-          toPubkey: recipient,
-          lamports: Number(lamports),
-        })
-      );
-      await provider.sendAndConfirm!(tx);
-    },
-  };
+  const runtime = createBankrunRuntime(context, provider, program);
 
   async function primeFeed(score: number): Promise<void> {
     const clock = await context.banksClient.getClock();
