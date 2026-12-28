@@ -453,6 +453,14 @@ describe("Anvil EVM SDK <-> Contract + Season Finalizer E2E", () => {
     })) as bigint;
   }
 
+  async function totalTxFee(receipt: TransactionReceipt): Promise<bigint> {
+    const raw = (await rpcCall(rpcUrl, "eth_getTransactionReceipt", [
+      receipt.transactionHash,
+    ])) as { l1Fee?: string | null } | null;
+    const l1Fee = raw?.l1Fee ? BigInt(raw.l1Fee) : 0n;
+    return receipt.gasUsed * receipt.effectiveGasPrice + l1Fee;
+  }
+
   async function withdrawAndAssertDelta(
     walletKey: keyof typeof ACCOUNTS,
     expectedWei: bigint
@@ -466,15 +474,22 @@ describe("Anvil EVM SDK <-> Contract + Season Finalizer E2E", () => {
     expect(creditedBefore).toBe(expectedWei);
 
     const balanceBefore = await publicClient.getBalance({ address: addr });
+    const escrowBefore = await publicClient.getBalance({
+      address: escrowAddress,
+    });
     const receipt = await sendAndConfirm(walletKey, {
       abi: escrowArtifact.abi,
       functionName: "withdraw",
       args: [],
       to: escrowAddress,
     });
-    const gasCost = receipt.gasUsed * receipt.effectiveGasPrice;
+    const gasCost = await totalTxFee(receipt);
     const balanceAfter = await publicClient.getBalance({ address: addr });
+    const escrowAfter = await publicClient.getBalance({
+      address: escrowAddress,
+    });
 
+    expect(escrowBefore - escrowAfter).toBe(expectedWei);
     expect(balanceAfter - balanceBefore + gasCost).toBe(expectedWei);
     const creditedAfter = await readWithdrawable(
       escrowAddress,
@@ -1497,6 +1512,9 @@ describe("Anvil EVM SDK <-> Contract + Season Finalizer E2E", () => {
       };
 
       const balBefore = await publicClient.getBalance({ address: claimant });
+      const gameBalBefore = await publicClient.getBalance({
+        address: gameProxyAddress,
+      });
       const claimRes = await claimPrize(
         claimWalletAdapter,
         {
@@ -1512,10 +1530,13 @@ describe("Anvil EVM SDK <-> Contract + Season Finalizer E2E", () => {
         }
       );
       expect(claimRes.receipt?.status).toBe("success");
-      const gasCost =
-        claimRes.receipt!.gasUsed * claimRes.receipt!.effectiveGasPrice;
+      const gasCost = await totalTxFee(claimRes.receipt!);
       const balAfter = await publicClient.getBalance({ address: claimant });
+      const gameBalAfter = await publicClient.getBalance({
+        address: gameProxyAddress,
+      });
 
+      expect(gameBalBefore - gameBalAfter).toBe(BigInt(claim.amount));
       expect(balAfter - balBefore + gasCost).toBe(BigInt(claim.amount));
 
       const recAfter = await readEvmSeasonRecord(
