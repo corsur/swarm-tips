@@ -1,6 +1,19 @@
 name = "AeneasSoftwareFV"
 version = "0.1.0"
-defaultTargets = ["AeneasCert", "AeneasCertSoundness"]
+defaultTargets = [
+  "AeneasCert",
+  "AeneasCertSoundness",
+  "ProtocolMath",
+  "ProtocolMathSoundness",
+  "ChainCoreGame",
+  "ChainCoreGameSoundness",
+  "ExtensionCreditCore",
+  "ExtensionCreditCoreSoundness",
+  "ShillbotCore",
+  "ShillbotCoreSoundness",
+  "XchainCore",
+  "XchainCoreSoundness"
+]
 
 [leanOptions]
 pp.unicode.fun = true
@@ -22,3 +35,33 @@ name = "AeneasCert"
 
 [[lean_lib]]
 name = "AeneasCertSoundness"
+
+[[lean_lib]]
+name = "ProtocolMath"
+
+[[lean_lib]]
+name = "ProtocolMathSoundness"
+
+[[lean_lib]]
+name = "ChainCoreGame"
+
+[[lean_lib]]
+name = "ChainCoreGameSoundness"
+
+[[lean_lib]]
+name = "ExtensionCreditCore"
+
+[[lean_lib]]
+name = "ExtensionCreditCoreSoundness"
+
+[[lean_lib]]
+name = "ShillbotCore"
+
+[[lean_lib]]
+name = "ShillbotCoreSoundness"
+
+[[lean_lib]]
+name = "XchainCore"
+
+[[lean_lib]]
+name = "XchainCoreSoundness"
