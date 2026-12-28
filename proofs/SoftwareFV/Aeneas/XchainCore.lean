@@ -132,6 +132,11 @@ def MAX_MATCH_DURATION_SECS : Result Std.I64 := 14#i64 * 86400#i64
     Visibility: public -/
 @[global_simps, irreducible] def MIRROR_LOCK_CLAMPED_FLAG : Std.U8 := 8#u8
 
+/-- [xchain_core::FUNDED_COUNT_TRACKED_FLAG]
+    Source: 'crates/xchain-core/src/lib.rs', lines 75:0-75:47
+    Visibility: public -/
+@[global_simps, irreducible] def FUNDED_COUNT_TRACKED_FLAG : Std.U8 := 16#u8
+
 /-- [xchain_core::XMatchStatusCore]
     Source: 'crates/xchain-core/src/lib.rs', lines 80:0-89:1
     Visibility: public -/
@@ -327,11 +332,31 @@ def clear_late_mirror_claim_flag (flags : Std.U8) : Result Std.U8 := do
   let i ← lift (~~~ LATE_MIRROR_CLAIM_FLAG)
   ok (flags &&& i)
 
+/-- [xchain_core::flag_is_mirror_lock_clamped]:
+    Source: 'crates/xchain-core/src/lib.rs', lines 280:0-282:1
+    Visibility: public -/
+def flag_is_mirror_lock_clamped (flags : Std.U8) : Result Bool := do
+  let i ← lift (flags &&& MIRROR_LOCK_CLAMPED_FLAG)
+  ok (i != 0#u8)
+
 /-- [xchain_core::set_mirror_lock_clamped_flag]:
     Source: 'crates/xchain-core/src/lib.rs', lines 285:0-287:1
     Visibility: public -/
 def set_mirror_lock_clamped_flag (flags : Std.U8) : Result Std.U8 := do
   ok (flags ||| MIRROR_LOCK_CLAMPED_FLAG)
+
+/-- [xchain_core::flag_is_funded_count_tracked]:
+    Source: 'crates/xchain-core/src/lib.rs', lines 290:0-292:1
+    Visibility: public -/
+def flag_is_funded_count_tracked (flags : Std.U8) : Result Bool := do
+  let i ← lift (flags &&& FUNDED_COUNT_TRACKED_FLAG)
+  ok (i != 0#u8)
+
+/-- [xchain_core::set_funded_count_tracked_flag]:
+    Source: 'crates/xchain-core/src/lib.rs', lines 295:0-297:1
+    Visibility: public -/
+def set_funded_count_tracked_flag (flags : Std.U8) : Result Std.U8 := do
+  ok (flags ||| FUNDED_COUNT_TRACKED_FLAG)
 
 /-- [xchain_core::outcome_from_u8]:
     Source: 'crates/xchain-core/src/lib.rs', lines 309:0-322:1
@@ -1491,6 +1516,245 @@ def plan_pool_withdraw
       | core.ops.control_flow.ControlFlow.Break residual =>
         core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
           CoreXPool (core.convert.FromSame XChainCoreError) residual
+
+/-- [xchain_core::CoreXPoolShortfall]
+    Source: 'crates/xchain-core/src/lib.rs', lines 1140:0-1143:1
+    Visibility: public -/
+structure CoreXPoolShortfall where
+  total_shortfall_lamports : Std.U64
+  total_pending_shortfall_lamports : Std.U64
+
+/-- [xchain_core::CoreXMatchShortfall]
+    Source: 'crates/xchain-core/src/lib.rs', lines 1147:0-1150:1
+    Visibility: public -/
+structure CoreXMatchShortfall where
+  pending_shortfall_lamports : Std.U64
+  owed_shortfall_lamports : Std.U64
+
+/-- [xchain_core::ClaimShortfallPlan]
+    Source: 'crates/xchain-core/src/lib.rs', lines 1154:0-1159:1
+    Visibility: public -/
+structure ClaimShortfallPlan where
+  pool : CoreXPool
+  pool_shortfall : CoreXPoolShortfall
+  match_shortfall : CoreXMatchShortfall
+  paid_lamports : Std.U64
+
+/-- [xchain_core::check_pool_withdraw_shortfall_clear]:
+    Source: 'crates/xchain-core/src/lib.rs', lines 1163:0-1174:1
+    Visibility: public -/
+def check_pool_withdraw_shortfall_clear
+  (shortfall : CoreXPoolShortfall) :
+  Result (core.result.Result Unit XChainCoreError)
+  := do
+  let o ←
+    lift (U64.checked_add shortfall.total_shortfall_lamports
+      shortfall.total_pending_shortfall_lamports)
+  let r ← core.option.Option.ok_or o XChainCoreError.ArithmeticOverflow
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    if val > 0#u64
+    then ok (core.result.Result.Err XChainCoreError.ShortfallOutstanding)
+    else ok (core.result.Result.Ok ())
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      Unit (core.convert.FromSame XChainCoreError) residual
+
+/-- [xchain_core::available_pool_free_for_lock]:
+    Source: 'crates/xchain-core/src/lib.rs', lines 1179:0-1190:1
+    Visibility: public -/
+def available_pool_free_for_lock
+  (pool : CoreXPool) (shortfall : CoreXPoolShortfall) (is_operator : Bool) :
+  Result (core.result.Result Std.U64 XChainCoreError)
+  := do
+  if is_operator
+  then
+    let i ←
+      lift (core.num.U64.saturating_sub pool.free_lamports
+        shortfall.total_shortfall_lamports)
+    ok (core.result.Result.Ok i)
+  else
+    if pool.free_lamports < shortfall.total_shortfall_lamports
+    then ok (core.result.Result.Err XChainCoreError.PoolInsufficient)
+    else
+      let i ←
+        lift (core.num.U64.saturating_sub pool.free_lamports
+          shortfall.total_shortfall_lamports)
+      ok (core.result.Result.Ok i)
+
+/-- [xchain_core::plan_accrue_pending_shortfall]:
+    Source: 'crates/xchain-core/src/lib.rs', lines 1194:0-1227:1
+    Visibility: public -/
+def plan_accrue_pending_shortfall
+  (pool_shortfall : CoreXPoolShortfall) (signed_tranche : Std.U64)
+  (locked_tranche : Std.U64) :
+  Result (core.result.Result (CoreXPoolShortfall × CoreXMatchShortfall ×
+    Std.U64) XChainCoreError)
+  := do
+  let o ← lift (U64.checked_sub signed_tranche locked_tranche)
+  let r ← core.option.Option.ok_or o XChainCoreError.ArithmeticOverflow
+  let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+  match cf with
+  | core.ops.control_flow.ControlFlow.Continue val =>
+    if val = 0#u64
+    then
+      ok (core.result.Result.Ok (pool_shortfall,
+        { pending_shortfall_lamports := 0#u64, owed_shortfall_lamports := 0#u64
+        }, 0#u64))
+    else
+      let o1 ←
+        lift (U64.checked_add pool_shortfall.total_pending_shortfall_lamports
+          val)
+      let r1 ← core.option.Option.ok_or o1 XChainCoreError.ArithmeticOverflow
+      let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+      match cf1 with
+      | core.ops.control_flow.ControlFlow.Continue val1 =>
+        ok (core.result.Result.Ok
+          ({ pool_shortfall with total_pending_shortfall_lamports := val1 },
+          { pending_shortfall_lamports := val, owed_shortfall_lamports := 0#u64
+          }, val))
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          (CoreXPoolShortfall × CoreXMatchShortfall × Std.U64)
+          (core.convert.FromSame XChainCoreError) residual
+  | core.ops.control_flow.ControlFlow.Break residual =>
+    core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+      (CoreXPoolShortfall × CoreXMatchShortfall × Std.U64)
+      (core.convert.FromSame XChainCoreError) residual
+
+/-- [xchain_core::plan_clear_pending_shortfall]:
+    Source: 'crates/xchain-core/src/lib.rs', lines 1230:0-1248:1
+    Visibility: public -/
+def plan_clear_pending_shortfall
+  (pool_shortfall : CoreXPoolShortfall) (match_shortfall : CoreXMatchShortfall)
+  :
+  Result (CoreXPoolShortfall × CoreXMatchShortfall)
+  := do
+  let next_pending_total ←
+    lift (core.num.U64.saturating_sub
+      pool_shortfall.total_pending_shortfall_lamports
+      match_shortfall.pending_shortfall_lamports)
+  ok
+    ({
+       pool_shortfall
+         with
+         total_pending_shortfall_lamports := next_pending_total
+     }, { match_shortfall with pending_shortfall_lamports := 0#u64 })
+
+/-- [xchain_core::plan_settle_shortfall]:
+    Source: 'crates/xchain-core/src/lib.rs', lines 1252:0-1283:1
+    Visibility: public -/
+def plan_settle_shortfall
+  (pool_shortfall : CoreXPoolShortfall) (match_shortfall : CoreXMatchShortfall)
+  (outcome : XOutcomeCore) (local_is_p1 : Bool) :
+  Result (core.result.Result (CoreXPoolShortfall × CoreXMatchShortfall ×
+    Std.U64) XChainCoreError)
+  := do
+  let (cleared_pool, cleared_match) ←
+    plan_clear_pending_shortfall pool_shortfall match_shortfall
+  if match_shortfall.pending_shortfall_lamports = 0#u64
+  then ok (core.result.Result.Ok (cleared_pool, cleared_match, 0#u64))
+  else
+    let b ← is_xleg_win_all outcome local_is_p1
+    if b
+    then
+      let o ←
+        lift (U64.checked_add cleared_pool.total_shortfall_lamports
+          match_shortfall.pending_shortfall_lamports)
+      let r ← core.option.Option.ok_or o XChainCoreError.ArithmeticOverflow
+      let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+      match cf with
+      | core.ops.control_flow.ControlFlow.Continue val =>
+        let o1 ←
+          lift (U64.checked_add cleared_match.owed_shortfall_lamports
+            match_shortfall.pending_shortfall_lamports)
+        let r1 ←
+          core.option.Option.ok_or o1 XChainCoreError.ArithmeticOverflow
+        let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+        match cf1 with
+        | core.ops.control_flow.ControlFlow.Continue val1 =>
+          ok (core.result.Result.Ok
+            ({ cleared_pool with total_shortfall_lamports := val },
+            {
+              pending_shortfall_lamports := 0#u64,
+              owed_shortfall_lamports := val1
+            }, match_shortfall.pending_shortfall_lamports))
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            (CoreXPoolShortfall × CoreXMatchShortfall × Std.U64)
+            (core.convert.FromSame XChainCoreError) residual
+      | core.ops.control_flow.ControlFlow.Break residual =>
+        core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+          (CoreXPoolShortfall × CoreXMatchShortfall × Std.U64)
+          (core.convert.FromSame XChainCoreError) residual
+    else ok (core.result.Result.Ok (cleared_pool, cleared_match, 0#u64))
+
+/-- [xchain_core::plan_claim_xshortfall]:
+    Source: 'crates/xchain-core/src/lib.rs', lines 1292:0-1344:1
+    Visibility: public -/
+def plan_claim_xshortfall
+  (pool : CoreXPool) (pool_shortfall : CoreXPoolShortfall)
+  (match_shortfall : CoreXMatchShortfall) (pool_lamports : Std.U64)
+  (pool_rent_floor : Std.U64) (player_lamports : Std.U64)
+  (min_player_post_balance : Std.U64) :
+  Result (core.result.Result ClaimShortfallPlan XChainCoreError)
+  := do
+  if match_shortfall.owed_shortfall_lamports = 0#u64
+  then ok (core.result.Result.Err XChainCoreError.NothingToClaim)
+  else
+    let spendable_lamports ←
+      lift (core.num.U64.saturating_sub pool_lamports pool_rent_floor)
+    let avail ←
+      if pool.free_lamports < spendable_lamports
+      then ok pool.free_lamports
+      else ok spendable_lamports
+    if avail = 0#u64
+    then ok (core.result.Result.Err XChainCoreError.PoolInsufficient)
+    else
+      let pay ←
+        if avail < match_shortfall.owed_shortfall_lamports
+        then ok avail
+        else ok match_shortfall.owed_shortfall_lamports
+      let i ← lift (core.num.U64.saturating_add player_lamports pay)
+      if i < min_player_post_balance
+      then ok (core.result.Result.Err XChainCoreError.PoolInsufficient)
+      else
+        let o ← lift (U64.checked_sub pool.free_lamports pay)
+        let r ← core.option.Option.ok_or o XChainCoreError.ArithmeticOverflow
+        let cf ← core.result.Result.Insts.CoreOpsTry.branch r
+        match cf with
+        | core.ops.control_flow.ControlFlow.Continue val =>
+          let o1 ←
+            lift (U64.checked_sub match_shortfall.owed_shortfall_lamports pay)
+          let r1 ←
+            core.option.Option.ok_or o1 XChainCoreError.ArithmeticOverflow
+          let cf1 ← core.result.Result.Insts.CoreOpsTry.branch r1
+          match cf1 with
+          | core.ops.control_flow.ControlFlow.Continue val1 =>
+            let next_total_owed ←
+              lift (core.num.U64.saturating_sub
+                pool_shortfall.total_shortfall_lamports pay)
+            ok (core.result.Result.Ok
+              {
+                pool := { pool with free_lamports := val },
+                pool_shortfall :=
+                  {
+                    pool_shortfall
+                      with
+                      total_shortfall_lamports := next_total_owed
+                  },
+                match_shortfall :=
+                  { match_shortfall with owed_shortfall_lamports := val1 },
+                paid_lamports := pay
+              })
+          | core.ops.control_flow.ControlFlow.Break residual =>
+            core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+              ClaimShortfallPlan (core.convert.FromSame XChainCoreError)
+              residual
+        | core.ops.control_flow.ControlFlow.Break residual =>
+          core.result.Result.Insts.CoreOpsTry_traitFromResidualResult.from_residual
+            ClaimShortfallPlan (core.convert.FromSame XChainCoreError) residual
 
 /-- [xchain_core::plan_create_xmatch]:
     Source: 'crates/xchain-core/src/lib.rs', lines 1410:0-1450:1

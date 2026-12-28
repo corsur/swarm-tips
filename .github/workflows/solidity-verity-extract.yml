@@ -83,6 +83,7 @@ jobs:
              [ ! -f "${VERITY_DIR}/.lake/build/lib/lean/Compiler/SolidityImport/EntryPointInvariants.olean" ] || \
              [ ! -f "${VERITY_DIR}/.lake/build/lib/lean/Compiler/SolidityImport/Transactions.olean" ] || \
              [ ! -f "${VERITY_DIR}/.lake/build/lib/lean/Compiler/SolidityImport/Access.olean" ] || \
+             [ ! -f "${VERITY_DIR}/.lake/build/lib/lean/Verity/Core/Model/DenoteByteExternalCalls.olean" ] || \
              [ ! -f "${VERITY_DIR}/.lake/build/bin/verity-importer-check" ]; then
             (
               cd "${VERITY_DIR}"
@@ -93,6 +94,7 @@ jobs:
                 Compiler.SolidityImport.EntryPointInvariants \
                 Compiler.SolidityImport.Transactions \
                 Compiler.SolidityImport.Access \
+                Verity.Core.Model.DenoteByteExternalCalls \
                 verity-importer-check
             )
           fi
@@ -119,7 +121,7 @@ jobs:
           cargo run --locked -p xtask -- extract-verity --check
           cargo test --locked -p xtask -- extract_verity
 
-      - name: Lean 4 typecheck ShillbotEscrow & ShillbotEscrowSoundness
+      - name: Lean 4 typecheck ShillbotEscrow, SeasonPot, and Verity soundness/liveness proofs
         run: |
           set -euo pipefail
           VERITY_DIR="$HOME/.cache/swarm-verity/${VERITY_REV}"
@@ -129,8 +131,13 @@ jobs:
           (
             cd "${VERITY_DIR}"
             lake env lean -R "${VROOT}" -o "${OLEAN_DIR}/ShillbotEscrow.olean" "${VROOT}/ShillbotEscrow.lean"
+            lake env lean -R "${VROOT}" -o "${OLEAN_DIR}/SeasonPot.olean" "${VROOT}/SeasonPot.lean"
             LEAN_PATH="${OLEAN_DIR}:$(lake env printenv LEAN_PATH)" \
-              lake env lean -R "${VROOT}" "${VROOT}/ShillbotEscrowSoundness.lean"
+              lake env lean -R "${VROOT}" -o "${OLEAN_DIR}/ShillbotEscrowSoundness.olean" "${VROOT}/ShillbotEscrowSoundness.lean"
+            LEAN_PATH="${OLEAN_DIR}:$(lake env printenv LEAN_PATH)" \
+              lake env lean -R "${VROOT}" "${VROOT}/ShillbotEscrowLiveness.lean"
+            LEAN_PATH="${OLEAN_DIR}:$(lake env printenv LEAN_PATH)" \
+              lake env lean -R "${VROOT}" "${VROOT}/SeasonPotSoundness.lean"
           )
 
       - name: Assert Cargo.lock and extracted Lean files remained clean
