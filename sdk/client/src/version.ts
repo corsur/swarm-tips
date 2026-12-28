@@ -1,1 +1,1 @@
-export const CLIENT_VERSION = "0.4.72";
+export const CLIENT_VERSION = "0.4.73";

@@ -943,7 +943,7 @@ describe("CLI swarm code subcommands", () => {
       max_cost_micro_usdc: 10000,
     });
 
-    // 3. CLI: `swarm code exec --allow-external-egress --max-external-cost 25000`
+    // 3. CLI: `swarm code exec --allow-external-egress --max-external-cost 25000 --max-spend-usdc 0.05`
     const execIo = makeMemoryIo(mockFetch);
     const execExit = await runSwarmCli(
       [
@@ -954,6 +954,8 @@ describe("CLI swarm code subcommands", () => {
         "--allow-external-egress",
         "--max-external-cost",
         "25000",
+        "--max-spend-usdc",
+        "0.05",
         "--json",
       ],
       execIo.io,

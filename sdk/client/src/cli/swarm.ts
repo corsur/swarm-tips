@@ -3595,11 +3595,19 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
             "Usage: swarm code exec (--script '<js>' | --file <path> | -) [--allow-mutations] [--allow-external-egress] [--max-external-cost N] [--max-calls N] [--timeout-ms N] [--json]",
           );
         }
+        const allowExternalEgress = getBooleanFlag(flags, "--allow-external-egress") ?? false;
+        const explicitExternalMaxCost = getIntFlag(flags, "--max-external-cost");
+        const clampedExternalMaxCost =
+          allowExternalEgress && maxX402SpendMicroUsdc !== undefined
+            ? explicitExternalMaxCost !== undefined
+              ? Math.min(explicitExternalMaxCost, Number(maxX402SpendMicroUsdc))
+              : Number(maxX402SpendMicroUsdc)
+            : explicitExternalMaxCost;
         const res = await agent.codemode.execute({
           script,
           allow_mutations: getBooleanFlag(flags, "--allow-mutations") ?? false,
-          allow_external_egress: getBooleanFlag(flags, "--allow-external-egress") ?? false,
-          max_external_cost_micro_usdc: getIntFlag(flags, "--max-external-cost"),
+          allow_external_egress: allowExternalEgress,
+          max_external_cost_micro_usdc: clampedExternalMaxCost,
           max_tool_calls: getIntFlag(flags, "--max-calls"),
           timeout_ms: getIntFlag(flags, "--timeout-ms"),
         });

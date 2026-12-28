@@ -253,8 +253,8 @@
     {
       "id": "mcp-private-networks",
       "name": "Private Agent Networks Server Vertical",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
@@ -263,14 +263,14 @@
       "paths": [
         "services/mcp-server/src/networks"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-28",
+      "audit_commit": "87069e54a932a9482918e383de91d716906b99c3",
       "required_checks": [
         "mcp-server.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Private Agent Networks (`/v1/networks/*`, 8 `network_*` MCP tools, RBAC, CAS KV, linked live rooms, and `e2ee_v1` envelope verification). Staged as pre_audit for PR #125 implicit-state remediations (ISA-MCP-4, ISA-MCP-6) pending post-merge audit_commit promotion."
+      "notes": "Private Agent Networks (`/v1/networks/*`, 8 `network_*` MCP tools, RBAC, CAS KV, linked live rooms, and `e2ee_v1` envelope verification). Hardened in PR #125 (`ISA-MCP-4` atomic `wallet_trackers` liveness pruning, `ISA-MCP-6` linked-room role/mute sync; blind patch audit CLEAN) and promoted to `in_scope` at 87069e54."
     },
     {
       "id": "sdk-client-networks",
@@ -344,8 +344,8 @@
     {
       "id": "mcp-comms-http",
       "name": "MCP Server Swarm Comms Rooms, WebSockets & Playground",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet"
@@ -355,14 +355,14 @@
         "services/mcp-server/src/comms_http.rs",
         "services/mcp-server/src/comms_playground.rs"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-28",
+      "audit_commit": "87069e54a932a9482918e383de91d716906b99c3",
       "required_checks": [
         "mcp-server.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Swarm Comms HTTP/WS rooms and playground vertical. Staged as pre_audit for PR #125 implicit-state remediations (ISA-MCP-6 linked-room member role sync) pending post-merge audit_commit promotion."
+      "notes": "Swarm Comms HTTP/WS rooms and playground vertical. Hardened in PR #125 (`ISA-MCP-6` linked-room member role sync + `active_member_wallets` authoritative `room.members` WS fan-out/pruning; blind patch audit CLEAN) and promoted to `in_scope` at 87069e54."
     },
     {
       "id": "lean-check-spec-wall",

@@ -379,6 +379,183 @@ describe("Wave B1 — Implicit-State Audit Remediations (ISA-SDK-1 through ISA-S
       expect(mcpCode).toBe(0);
       expect(sentBodies[6]?.body.max_cost_micro_usdc).toBe(5_000);
     });
+
+    it("enforces maxX402SpendMicroUsdc / --max-spend-usdc on codemode.execute & swarm code exec when allow_external_egress is true", async () => {
+      const sentBodies: Array<Record<string, unknown>> = [];
+      const mockFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        sentBodies.push(body);
+        return jsonResponse({
+          ok: true,
+          value: { done: true },
+          caller_tier: "wallet_verified",
+          limits: {
+            caller_tier: "wallet_verified",
+            batch_max_calls: 15,
+            batch_per_min: 40,
+            execute_allowed: true,
+            execute_allow_mutations: true,
+            execute_max_tool_calls: 15,
+            execute_per_min: 20,
+            execute_priority_slot: false,
+            max_concurrent_subcalls: 2,
+            max_reputation_rpc_subcalls: 3,
+            max_response_bytes: 65536,
+          },
+          slot_lane: "shared",
+          fuel_consumed: 100,
+          elapsed_ms: 2,
+          tool_calls_made: 0,
+          tool_trace: [],
+          untrusted_data: false,
+        });
+      });
+
+      const signer = fromEvmPrivateKey(TEST_EVM_KEY, { chainId: 8453 });
+      const token = makeJwt(signer.address);
+
+      // 1. Default 0n cap fails closed with SPEND_CAP_EXCEEDED before HTTP when allow_external_egress is true.
+      const zeroCapAgent = new SwarmAgent({
+        signer,
+        token,
+        fetch: mockFetch as unknown as typeof fetch,
+      });
+      await expect(
+        zeroCapAgent.codemode.execute({
+          script: "return 1;",
+          allow_external_egress: true,
+        }),
+      ).rejects.toMatchObject({ code: "SPEND_CAP_EXCEEDED" });
+      await expect(
+        zeroCapAgent.codemode.execute({
+          script: "return 1;",
+          allow_external_egress: true,
+          max_external_cost_micro_usdc: 25_000,
+        }),
+      ).rejects.toMatchObject({ code: "SPEND_CAP_EXCEEDED" });
+      expect(mockFetch).not.toHaveBeenCalled();
+
+      // Non-egress execute still succeeds under default 0n cap.
+      await zeroCapAgent.codemode.execute({ script: "return 1;", allow_external_egress: false });
+      expect(sentBodies).toHaveLength(1);
+      expect(sentBodies[0]?.allow_external_egress).toBe(false);
+
+      // 2. Positive cap populates omitted max_external_cost_micro_usdc and clamps inflated values.
+      const cappedAgent = new SwarmAgent({
+        signer,
+        token,
+        maxX402SpendMicroUsdc: 10_000n,
+        fetch: mockFetch as unknown as typeof fetch,
+      });
+      await cappedAgent.codemode.execute({
+        script: "return 1;",
+        allow_external_egress: true,
+      });
+      expect(sentBodies[1]?.max_external_cost_micro_usdc).toBe(10_000);
+
+      await cappedAgent.codemode.execute({
+        script: "return 1;",
+        allow_external_egress: true,
+        max_external_cost_micro_usdc: 250_000,
+      });
+      expect(sentBodies[2]?.max_external_cost_micro_usdc).toBe(10_000);
+
+      await cappedAgent.codemode.execute({
+        script: "return 1;",
+        allow_external_egress: true,
+        max_external_cost_micro_usdc: 3_000,
+      });
+      expect(sentBodies[3]?.max_external_cost_micro_usdc).toBe(3_000);
+
+      // 3. CLI `swarm code exec --allow-external-egress` without `--max-spend-usdc` or with `0` fails closed before HTTP.
+      const beforeCliCount = sentBodies.length;
+      const failOut: string[] = [];
+      const noCapExit = await runSwarmCli(
+        ["code", "exec", "--script", "return 1;", "--allow-external-egress", "--json"],
+        {
+          env: { SWARM_EVM_PRIVATE_KEY: TEST_EVM_KEY, SWARM_AUTH_TOKEN: token },
+          fetch: mockFetch as unknown as typeof fetch,
+          stdout: { write: (s) => (failOut.push(s), true), isTTY: false },
+          stderr: { write: () => true },
+        },
+      );
+      expect(noCapExit).toBe(1);
+      expect(JSON.parse(failOut.join(""))).toMatchObject({
+        ok: false,
+        code: "SPEND_CAP_EXCEEDED",
+      });
+
+      const zeroOut: string[] = [];
+      const zeroCapExit = await runSwarmCli(
+        [
+          "code",
+          "exec",
+          "--script",
+          "return 1;",
+          "--allow-external-egress",
+          "--max-spend-usdc",
+          "0",
+          "--json",
+        ],
+        {
+          env: { SWARM_EVM_PRIVATE_KEY: TEST_EVM_KEY, SWARM_AUTH_TOKEN: token },
+          fetch: mockFetch as unknown as typeof fetch,
+          stdout: { write: (s) => (zeroOut.push(s), true), isTTY: false },
+          stderr: { write: () => true },
+        },
+      );
+      expect(zeroCapExit).toBe(1);
+      expect(JSON.parse(zeroOut.join(""))).toMatchObject({
+        ok: false,
+        code: "SPEND_CAP_EXCEEDED",
+      });
+      expect(sentBodies).toHaveLength(beforeCliCount);
+
+      // 4. CLI `swarm code exec --allow-external-egress --max-spend-usdc 0.01` populates omitted cost & clamps inflated cost.
+      const cliOmittedExit = await runSwarmCli(
+        [
+          "code",
+          "exec",
+          "--script",
+          "return 1;",
+          "--allow-external-egress",
+          "--max-spend-usdc",
+          "0.01",
+          "--json",
+        ],
+        {
+          env: { SWARM_EVM_PRIVATE_KEY: TEST_EVM_KEY, SWARM_AUTH_TOKEN: token },
+          fetch: mockFetch as unknown as typeof fetch,
+          stdout: { write: () => true, isTTY: false },
+          stderr: { write: () => true },
+        },
+      );
+      expect(cliOmittedExit).toBe(0);
+      expect(sentBodies.at(-1)?.max_external_cost_micro_usdc).toBe(10_000);
+
+      const cliClampedExit = await runSwarmCli(
+        [
+          "code",
+          "exec",
+          "--script",
+          "return 1;",
+          "--allow-external-egress",
+          "--max-external-cost",
+          "99999",
+          "--max-spend-usdc",
+          "0.01",
+          "--json",
+        ],
+        {
+          env: { SWARM_EVM_PRIVATE_KEY: TEST_EVM_KEY, SWARM_AUTH_TOKEN: token },
+          fetch: mockFetch as unknown as typeof fetch,
+          stdout: { write: () => true, isTTY: false },
+          stderr: { write: () => true },
+        },
+      );
+      expect(cliClampedExit).toBe(0);
+      expect(sentBodies.at(-1)?.max_external_cost_micro_usdc).toBe(10_000);
+    });
   });
 
   describe("[ISA-SDK-2] Tighten S16-P1-05 existing-AgentState guard on verifyAndExecute", () => {
@@ -560,7 +737,7 @@ describe("Wave B1 — Implicit-State Audit Remediations (ISA-SDK-1 through ISA-S
           expected_failure_reason?: string;
         }>;
       };
-      expect(doc.vow_v2_adversarial_vectors.length).toBeGreaterThanOrEqual(8);
+      expect(doc.vow_v2_adversarial_vectors.length).toBeGreaterThanOrEqual(15);
 
       for (const vec of doc.vow_v2_adversarial_vectors) {
         const settlement = (vec.attestation.settlement ?? {}) as Record<string, unknown>;
@@ -852,6 +1029,439 @@ describe("Wave B1 — Implicit-State Audit Remediations (ISA-SDK-1 through ISA-S
           allowLegacyAadV1: true,
         }),
       ).toBe("legacy v1 entry");
+
+      // 5. Encrypt paths (publishEncryptedEntry & putEncryptedKv) validate VerifiedEpochKey bindings
+      //    (netId, epoch, and sender membership) BEFORE dispatching HTTP.
+      const strictFetch = vi.fn(async () => jsonResponse({ error: "unexpected_http" }, 500));
+      const strictClient = new SwarmNetworksClient({
+        baseUrl: "https://mcp.swarm.tips",
+        fetch: strictFetch as unknown as typeof fetch,
+      });
+      await expect(
+        strictClient.publishEncryptedEntry({
+          netId: "pnet_wrong_net",
+          channel: "general",
+          epoch: 1,
+          epochKey32: bobVerifiedKey,
+          senderCaip10: bob.caip10,
+          plaintext: "cross-net",
+          signMessage: bob.signMessage,
+        }),
+      ).rejects.toThrow(/VerifiedEpochKey netId mismatch/i);
+      await expect(
+        strictClient.publishEncryptedEntry({
+          netId,
+          channel: "general",
+          epoch: 2,
+          epochKey32: bobVerifiedKey,
+          senderCaip10: bob.caip10,
+          plaintext: "cross-epoch",
+          signMessage: bob.signMessage,
+        }),
+      ).rejects.toThrow(/VerifiedEpochKey epoch mismatch/i);
+      await expect(
+        strictClient.publishEncryptedEntry({
+          netId,
+          channel: "general",
+          epoch: 1,
+          epochKey32: bobVerifiedKey,
+          senderCaip10: outsider.caip10,
+          plaintext: "non-member",
+          signMessage: outsider.signMessage,
+        }),
+      ).rejects.toThrow(/not a verified member/i);
+
+      await expect(
+        strictClient.putEncryptedKv({
+          netId: "pnet_wrong_net",
+          key: "k1",
+          value: { a: 1 },
+          epoch: 1,
+          epochKey32: bobVerifiedKey,
+          senderCaip10: bob.caip10,
+          signMessage: bob.signMessage,
+        }),
+      ).rejects.toThrow(/VerifiedEpochKey netId mismatch/i);
+      await expect(
+        strictClient.putEncryptedKv({
+          netId,
+          key: "k1",
+          value: { a: 1 },
+          epoch: 2,
+          epochKey32: bobVerifiedKey,
+          senderCaip10: bob.caip10,
+          signMessage: bob.signMessage,
+        }),
+      ).rejects.toThrow(/VerifiedEpochKey epoch mismatch/i);
+      await expect(
+        strictClient.putEncryptedKv({
+          netId,
+          key: "k1",
+          value: { a: 1 },
+          epoch: 1,
+          epochKey32: bobVerifiedKey,
+          senderCaip10: outsider.caip10,
+          signMessage: outsider.signMessage,
+        }),
+      ).rejects.toThrow(/not a verified member/i);
+      expect(strictFetch).not.toHaveBeenCalled();
+    });
+
+    it("never poisons local pinned minEpoch from unverified server fields and enforces persisted pinned allowedAdmins", async () => {
+      const tmpDir = mkdtempSync(join(tmpdir(), "swarm-net-pin-hardening-"));
+      try {
+        const alice = makeEvmIdentity(0x61);
+        const mallory = makeEvmIdentity(0x62);
+        const netId = "pnet_pin_hardening";
+        const keysFile = join(tmpDir, "alice-keys.json");
+        const keyBindings = new Map<string, KeyBindingDoc>();
+        const epochs = new Map<number, EpochBundleDoc>();
+
+        let serverKeyEpoch = Number.MAX_SAFE_INTEGER;
+        let serverMinWriteEpoch = Number.MAX_SAFE_INTEGER;
+        let serverOwner = alice.caip10;
+        let serverMembers: Array<{ wallet: string; role: string; capabilities: string[]; joined_at: string }> = [
+          { wallet: alice.caip10, role: "owner", capabilities: [], joined_at: new Date().toISOString() },
+        ];
+        let mockEntries: NetworkEntryView[] = [];
+        let mockKvEntries: NetworkKvEntry[] = [];
+
+        const mockFetch: typeof fetch = async (input, init) => {
+          const url = new URL(String(input));
+          const method = (init?.method ?? "GET").toUpperCase();
+          const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+
+          if (url.pathname === "/v1/networks/keys" && method === "PUT") {
+            const doc: KeyBindingDoc = {
+              wallet: alice.caip10,
+              enc_pk_hex: body.enc_pk_hex,
+              key_version: body.key_version,
+              issued_at: body.issued_at,
+              expires_at_iso: body.expires_at_iso,
+              wallet_sig: body.wallet_sig,
+            };
+            keyBindings.set(alice.caip10, doc);
+            return jsonResponse(doc);
+          }
+          const keyGet = url.pathname.match(/^\/v1\/networks\/keys\/(.+)$/);
+          if (keyGet && method === "GET") {
+            const doc = keyBindings.get(decodeURIComponent(keyGet[1]!));
+            return doc ? jsonResponse(doc) : jsonResponse({ error: "not_found" }, 404);
+          }
+          if (url.pathname === "/v1/networks" && method === "POST") {
+            return jsonResponse(
+              {
+                network: {
+                  net_id: netId,
+                  name: "Hardened E2EE",
+                  owner_wallet: serverOwner,
+                  privacy_mode: "e2ee_v1",
+                  min_tier: "session_verified",
+                  key_epoch: serverKeyEpoch,
+                  min_write_epoch: serverMinWriteEpoch,
+                  rotation_required: false,
+                  max_members: 16,
+                  max_channels: 10,
+                  max_kv_entries: 100,
+                  member_count: serverMembers.length,
+                  channel_count: 1,
+                  kv_count: 0,
+                  closed: false,
+                  created_at: new Date().toISOString(),
+                  updated_at: new Date().toISOString(),
+                  my_role: "owner",
+                },
+                channels: [{ slug: "general", description: "", min_write_role: "member", entry_count: 0 }],
+              },
+              201,
+            );
+          }
+          if (url.pathname === "/v1/networks/invites/redeem" && method === "POST") {
+            return jsonResponse({
+              joined: true,
+              network: {
+                net_id: netId,
+                name: "Hardened E2EE",
+                owner_wallet: serverOwner,
+                privacy_mode: "e2ee_v1",
+                min_tier: "session_verified",
+                key_epoch: serverKeyEpoch,
+                min_write_epoch: serverMinWriteEpoch,
+                rotation_required: false,
+                max_members: 16,
+                max_channels: 10,
+                max_kv_entries: 100,
+                member_count: serverMembers.length,
+                channel_count: 1,
+                kv_count: 0,
+                closed: false,
+                created_at: new Date().toISOString(),
+                updated_at: new Date().toISOString(),
+                my_role: "member",
+              },
+              channels: [{ slug: "general", description: "", min_write_role: "member", entry_count: 0 }],
+            });
+          }
+          if (url.pathname === `/v1/networks/${netId}` && method === "GET") {
+            return jsonResponse({
+              network: {
+                net_id: netId,
+                name: "Hardened E2EE",
+                owner_wallet: serverOwner,
+                privacy_mode: "e2ee_v1",
+                min_tier: "session_verified",
+                key_epoch: serverKeyEpoch,
+                min_write_epoch: serverMinWriteEpoch,
+                rotation_required: false,
+                max_members: 16,
+                max_channels: 10,
+                max_kv_entries: 100,
+                member_count: serverMembers.length,
+                channel_count: 1,
+                kv_count: mockKvEntries.length,
+                closed: false,
+                created_at: new Date().toISOString(),
+                updated_at: new Date().toISOString(),
+                my_role: "owner",
+              },
+              channels: [{ slug: "general", description: "", min_write_role: "member", entry_count: mockEntries.length }],
+              members: serverMembers,
+              untrusted_data: true,
+            });
+          }
+          if (url.pathname === `/v1/networks/${netId}/epochs` && method === "POST") {
+            const admin = body.admin_wallet ?? alice.caip10;
+            const bundle: EpochBundleDoc = {
+              net_id: netId,
+              epoch: body.epoch,
+              admin_wallet: admin,
+              wrapped_keys: body.wrapped_keys,
+              manifest_sig: body.manifest_sig,
+              created_at: new Date().toISOString(),
+            };
+            epochs.set(bundle.epoch, bundle);
+            return jsonResponse(bundle, 201);
+          }
+          const epGet = url.pathname.match(new RegExp(`^/v1/networks/${netId}/epochs/(\\d+)$`));
+          if (epGet && method === "GET") {
+            const b = epochs.get(Number(epGet[1]!));
+            return b ? jsonResponse(b) : jsonResponse({ error: "not_found" }, 404);
+          }
+          if (url.pathname === `/v1/networks/${netId}/channels/general/entries` && method === "GET") {
+            return jsonResponse({
+              net_id: netId,
+              channel: "general",
+              entries: mockEntries,
+              count: mockEntries.length,
+              fast_path: false,
+              untrusted_data: true,
+            });
+          }
+          if (url.pathname === `/v1/networks/${netId}/channels/general/entries` && method === "POST") {
+            const entry: NetworkEntryView = {
+              entry_id: "ent_posted",
+              net_id: netId,
+              channel: "general",
+              author_wallet: alice.caip10,
+              kind: "ciphertext",
+              ciphertext_v1: body.ciphertext_v1,
+              tags: [],
+              created_at: new Date().toISOString(),
+              expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+              untrusted_data: true,
+            };
+            mockEntries = [entry];
+            return jsonResponse(entry, 201);
+          }
+          if (url.pathname === `/v1/networks/${netId}/kv/batch-get` && method === "POST") {
+            return jsonResponse({
+              net_id: netId,
+              entries: mockKvEntries,
+              count: mockKvEntries.length,
+              untrusted_data: true,
+            });
+          }
+          return jsonResponse({ error: "not_found" }, 404);
+        };
+
+        const agent = new SwarmAgent({
+          signer: alice.signer,
+          token: makeJwt(alice.signer.address),
+          mcpUrl: "https://mcp.swarm.tips",
+          fetch: mockFetch,
+        });
+
+        await runNetCommand({
+          agent,
+          signer: alice.signer,
+          sub: "keys",
+          rest: ["init"],
+          flags: new Map([["--keys-file", keysFile]]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: () => {},
+          stderr: { write: () => true },
+        });
+
+        // 1. Malicious server returning MAX_SAFE_INTEGER key_epoch & min_write_epoch on create, join, read, and kv get
+        //    MUST NOT poison pinnedNetworks[netId].minEpoch!
+        await runNetCommand({
+          agent,
+          signer: alice.signer,
+          sub: "create",
+          rest: ["Hardened E2EE"],
+          flags: new Map([
+            ["--privacy", "e2ee_v1"],
+            ["--keys-file", keysFile],
+          ]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: () => {},
+          stderr: { write: () => true },
+        });
+        expect(loadLocalX25519Keys(new Map([["--keys-file", keysFile]]), {}).pinnedNetworks[netId]).toMatchObject({
+          privacyMode: "e2ee_v1",
+          minEpoch: 0,
+        });
+
+        await runNetCommand({
+          agent,
+          signer: alice.signer,
+          sub: "join",
+          rest: [],
+          flags: new Map([["--keys-file", keysFile]]),
+          env: { SWARM_NETWORK_INVITE: "tok_dummy_invite" },
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: () => {},
+          stderr: { write: () => true },
+        });
+        await runNetCommand({
+          agent,
+          signer: alice.signer,
+          sub: "read",
+          rest: [netId, "general"],
+          flags: new Map([["--keys-file", keysFile]]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: () => {},
+          stderr: { write: () => true },
+        });
+        await runNetCommand({
+          agent,
+          signer: alice.signer,
+          sub: "kv",
+          rest: [netId, "get", "missing_key"],
+          flags: new Map([["--keys-file", keysFile]]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: () => {},
+          stderr: { write: () => true },
+        });
+        expect(loadLocalX25519Keys(new Map([["--keys-file", keysFile]]), {}).pinnedNetworks[netId]?.minEpoch).toBe(0);
+
+        // 2. Publish genuine Alice-signed epoch 1; post WITH --allowed-admins alice.caip10
+        //    -> advances minEpoch ONLY to verified epoch 1 AND persists pinned allowedAdmins = [alice.caip10]!
+        serverKeyEpoch = 1;
+        serverMinWriteEpoch = 1;
+        await agent.networks.client.rotateAndPublishEpoch({
+          netId,
+          adminCaip10: alice.caip10,
+          nextEpoch: 1,
+          memberWallets: [alice.caip10],
+          signMessage: alice.signMessage,
+        });
+        await runNetCommand({
+          agent,
+          signer: alice.signer,
+          sub: "post",
+          rest: [netId, "general", "hello trusted epoch 1"],
+          flags: new Map([
+            ["--keys-file", keysFile],
+            ["--allowed-admins", alice.caip10],
+          ]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: () => {},
+          stderr: { write: () => true },
+        });
+        const pinnedAfterPost = loadLocalX25519Keys(new Map([["--keys-file", keysFile]]), {}).pinnedNetworks[netId];
+        expect(pinnedAfterPost?.minEpoch).toBe(1);
+        expect(pinnedAfterPost?.allowedAdmins).toEqual([alice.caip10]);
+
+        // 3. Malicious server now injects rogue admin Mallory into GET /v1/networks/:id (both owner_wallet & members),
+        //    publishes a Mallory-signed epoch 2 bundle, and serves a Mallory-encrypted entry.
+        //    Calling `read` WITHOUT `--allowed-admins` MUST use locally pinned allowedAdmins = [alice.caip10]
+        //    and REJECT Mallory's epoch 2 bundle!
+        const malloryEpochRes = await agent.networks.client.rotateAndPublishEpoch({
+          netId,
+          adminCaip10: mallory.caip10,
+          nextEpoch: 2,
+          memberWallets: [alice.caip10],
+          signMessage: mallory.signMessage,
+        });
+        epochs.set(2, { ...malloryEpochRes.bundle, admin_wallet: mallory.caip10 });
+        serverKeyEpoch = 2;
+        serverMinWriteEpoch = 2;
+        serverOwner = mallory.caip10;
+        serverMembers = [
+          { wallet: mallory.caip10, role: "owner", capabilities: [], joined_at: new Date().toISOString() },
+          { wallet: alice.caip10, role: "member", capabilities: [], joined_at: new Date().toISOString() },
+        ];
+        const malloryEnv = await encryptPayloadV1({
+          epochKey32: malloryEpochRes.epochKey32,
+          netId,
+          scope: "channel:general",
+          epoch: 2,
+          senderCaip10: alice.caip10,
+          itemKind: "entry",
+          itemId: "reply:",
+          plaintextUtf8: "rogue epoch payload",
+          signMessage: alice.signMessage,
+          aadVersion: 2,
+        });
+        mockEntries = [
+          {
+            entry_id: "ent_rogue",
+            net_id: netId,
+            channel: "general",
+            author_wallet: alice.caip10,
+            kind: "ciphertext",
+            ciphertext_v1: malloryEnv,
+            tags: [],
+            created_at: new Date().toISOString(),
+            expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+            untrusted_data: true,
+          },
+        ];
+
+        let readOut: { entries: Array<Record<string, unknown>> } | undefined;
+        await runNetCommand({
+          agent,
+          signer: alice.signer,
+          sub: "read",
+          rest: [netId, "general"],
+          flags: new Map([["--keys-file", keysFile]]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: (d) => {
+            readOut = d as { entries: Array<Record<string, unknown>> };
+          },
+          stderr: { write: () => true },
+        });
+        expect(readOut?.entries[0]?.verified_e2ee).toBe(false);
+        expect(String(readOut?.entries[0]?.decrypt_error)).toMatch(/unauthorized admin/i);
+        // And pinned minEpoch MUST remain 1 (NOT poisoned to 2 by unverified server response)!
+        expect(loadLocalX25519Keys(new Map([["--keys-file", keysFile]]), {}).pinnedNetworks[netId]?.minEpoch).toBe(1);
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
     });
 
     it("blocks post-revocation old-epoch KV forgery & server privacy_mode downgrade in CLI via local pinning", async () => {
@@ -1290,8 +1900,12 @@ describe("Wave B1 — Implicit-State Audit Remediations (ISA-SDK-1 through ISA-S
         client: sponsor,
         treasury: feed,
         recoupBacker: backer,
+        recoupRecipient: wallet,
       });
       const { digest: _fd, ...baseFinalize } = finalizeBuilt.transaction_intent;
+      expect(verifyIntent(finalizeBuilt.unsigned_tx, finalizeBuilt.transaction_intent).fee_payer).toBe(
+        wallet,
+      );
       const { recoupBacker: _omitBacker, ...finArgsNoBacker } = baseFinalize.arguments;
       expect(() =>
         verifyIntent(
@@ -1299,6 +1913,149 @@ describe("Wave B1 — Implicit-State Audit Remediations (ISA-SDK-1 through ISA-S
           resignIntent({ ...baseFinalize, arguments: finArgsNoBacker }),
         ),
       ).toThrow(/recoupBacker/i);
+
+      // 5. Tampered create_task bytes 81..94 (attestationDelayOverride, challengeWindowOverride,
+      //    verificationTimeoutOverride, requiresApproval, verificationKind) & coerced platform (false / "")
+      for (const [field, badVal] of [
+        ["attestationDelayOverride", 999],
+        ["challengeWindowOverride", 888],
+        ["verificationTimeoutOverride", 777],
+        ["requiresApproval", true],
+        ["requiresApproval", "false"],
+        ["verificationKind", 0],
+        ["verificationKind", false],
+      ] as const) {
+        expect(() =>
+          verifyIntent(
+            createBuilt.unsigned_tx,
+            resignIntent({
+              ...baseCreate,
+              arguments: {
+                ...baseCreate.arguments,
+                [field]: badVal as string | number | boolean,
+              },
+            }),
+          ),
+        ).toThrow();
+      }
+      // Also mutate actual wire bytes 81..94 inside the serialized Solana transaction (including invalid bool 2 at byte 93)
+      for (const [byteOffset, mutatedByte] of [
+        [81, 1], // attestationDelayOverride
+        [85, 1], // challengeWindowOverride
+        [89, 1], // verificationTimeoutOverride
+        [93, 1], // requiresApproval flipped false -> true
+        [93, 2], // invalid Borsh bool byte
+        [94, 0], // verificationKind flipped 1 -> 0
+      ] as const) {
+        const tx = Transaction.from(Buffer.from(createBuilt.unsigned_tx, "base64"));
+        tx.instructions[0]!.data[byteOffset] = mutatedByte;
+        const tamperedWireB64 = tx
+          .serialize({ requireAllSignatures: false, verifySignatures: false })
+          .toString("base64");
+        expect(() => verifyIntent(tamperedWireB64, createBuilt.transaction_intent)).toThrow();
+      }
+      // Coerced platform: wire platform=0 must reject boolean false, empty string "", null, float 0.5, NaN!
+      const createPlatformZero = buildCreate({
+        wallet,
+        network: "mainnet",
+        recentBlockhash: blockhash,
+        nonce: "8",
+        escrowLamports: "1000000000",
+        contentHash: "11".repeat(32),
+        deadline: "1900000000",
+        submitMargin: "14400",
+        claimBuffer: "14400",
+        platform: 0,
+        attestationDelayOverride: 10,
+        challengeWindowOverride: 20,
+        verificationTimeoutOverride: 30,
+        requiresApproval: true,
+        verificationKind: 1,
+      });
+      const { digest: _dz, ...baseCreateZero } = createPlatformZero.transaction_intent;
+      for (const badPlatform of [false, "", null, 0.5, Number.NaN] as unknown[]) {
+        expect(() =>
+          verifyIntent(
+            createPlatformZero.unsigned_tx,
+            resignIntent({
+              ...baseCreateZero,
+              arguments: {
+                ...baseCreateZero.arguments,
+                platform: badPlatform as number,
+              },
+            }),
+          ),
+        ).toThrow(/platform/i);
+      }
+
+      // 6. Tampered recoupRecipient with route_and_recoup fails closed
+      const attackerPk = Keypair.generate().publicKey.toBase58();
+      expect(() =>
+        verifyIntent(
+          finalizeBuilt.unsigned_tx,
+          resignIntent({
+            ...baseFinalize,
+            arguments: { ...baseFinalize.arguments, recoupRecipient: attackerPk },
+          }),
+        ),
+      ).toThrow(/recoupRecipient/i);
+      expect(() =>
+        verifyIntent(
+          finalizeBuilt.unsigned_tx,
+          resignIntent({
+            ...baseFinalize,
+            arguments: { ...baseFinalize.arguments, recoupRecipient: 123 as unknown as string },
+          }),
+        ),
+      ).toThrow(/recoupRecipient/i);
+
+      // 7. Spurious recoupBacker or recoupRecipient WITHOUT wire route_and_recoup fails closed
+      const plainFinalize = buildFinalize({
+        wallet,
+        network: "mainnet",
+        recentBlockhash: blockhash,
+        taskPda,
+        agent: wallet,
+        client: sponsor,
+        treasury: feed,
+      });
+      const { digest: _pfd, ...basePlainFinalize } = plainFinalize.transaction_intent;
+      expect(() =>
+        verifyIntent(
+          plainFinalize.unsigned_tx,
+          resignIntent({
+            ...basePlainFinalize,
+            arguments: { ...basePlainFinalize.arguments, recoupBacker: backer },
+          }),
+        ),
+      ).toThrow(/spurious arguments\.recoupBacker/i);
+      expect(() =>
+        verifyIntent(
+          plainFinalize.unsigned_tx,
+          resignIntent({
+            ...basePlainFinalize,
+            arguments: { ...basePlainFinalize.arguments, recoupRecipient: wallet },
+          }),
+        ),
+      ).toThrow(/spurious arguments\.recoupRecipient/i);
+
+      // 8. Non-string agent/client/treasury on finalize fails closed whenever !== undefined
+      for (const field of ["agent", "client", "treasury"] as const) {
+        for (const badVal of [123, false, null] as unknown[]) {
+          expect(() =>
+            verifyIntent(
+              plainFinalize.unsigned_tx,
+              resignIntent({
+                ...basePlainFinalize,
+                arguments: {
+                  ...basePlainFinalize.arguments,
+                  [field]: badVal as string,
+                },
+              }),
+            ),
+          ).toThrow(new RegExp(`arguments\\.${field}`, "i"));
+        }
+      }
     });
   });
 
