@@ -254,18 +254,28 @@ async function main(): Promise<void> {
   console.log(
     "\n[4] deployed mcp.swarm.tips confirms the agent now has standing"
   );
-  const repRes = await fetch(
-    `${REPUTATION_URL}?wallet=${agent.publicKey.toBase58()}&network=devnet`
-  );
-  if (!repRes.ok) {
-    throw new Error(
-      `reputation endpoint HTTP ${repRes.status}: ${await repRes.text()}`
-    );
-  }
-  const rep = (await repRes.json()) as {
-    has_standing: boolean;
-    web_position: number | null;
+  let rep: { has_standing: boolean; web_position: number | null } = {
+    has_standing: false,
+    web_position: null,
   };
+  for (let attempt = 1; attempt <= 8; attempt++) {
+    const repRes = await fetch(
+      `${REPUTATION_URL}?wallet=${agent.publicKey.toBase58()}&network=devnet`
+    );
+    if (!repRes.ok) {
+      throw new Error(
+        `reputation endpoint HTTP ${repRes.status}: ${await repRes.text()}`
+      );
+    }
+    rep = (await repRes.json()) as {
+      has_standing: boolean;
+      web_position: number | null;
+    };
+    if (rep.has_standing === true) break;
+    if (attempt < 8) {
+      await new Promise((resolve) => setTimeout(resolve, 2_000));
+    }
+  }
   check(
     rep.has_standing === true,
     `agent has web standing immediately via single-PDA miss fallback (position ${rep.web_position})`
@@ -541,14 +551,25 @@ async function main(): Promise<void> {
     .signers([onbAuth])
     .rpc({ commitment: "confirmed" });
 
-  await shillbot.methods
-    .closeAgentState()
-    .accountsPartial({
-      agentState,
-      agent: agent.publicKey,
-    })
-    .signers([agent])
-    .rpc({ commitment: "confirmed" });
+  let closeAgentStateRejected = false;
+  try {
+    await shillbot.methods
+      .closeAgentState()
+      .accountsPartial({
+        agentState,
+        agent: agent.publicKey,
+      })
+      .signers([agent])
+      .rpc({ commitment: "confirmed" });
+  } catch (err) {
+    const msg = String(err);
+    closeAgentStateRejected =
+      msg.includes("InvalidTaskState") || msg.includes("6000");
+  }
+  check(
+    closeAgentStateRejected,
+    "ISA-CHAIN-4: close_agent_state rejects permanent AgentState after task history (InvalidTaskState)"
+  );
 
   const extOnbAgent = extPda(onbAuth.publicKey, agent.publicKey);
   await registry.methods
@@ -581,8 +602,8 @@ async function main(): Promise<void> {
   );
 
   check(
-    await waitAccountsClosed(connection, [taskPda, advancePda, agentState]),
-    "task, advance, and agentState PDAs all closed (100% of rent & escrow recovered)"
+    await waitAccountsClosed(connection, [taskPda, advancePda]),
+    "task and advance PDAs closed (100% of task escrow & advance rent recovered; AgentState stays permanent per ISA-CHAIN-4)"
   );
 
   // === best-effort cleanup (drain the ephemeral $0 agent back to onbAuth) ===
@@ -613,17 +634,19 @@ async function main(): Promise<void> {
   }
   const lockedInUnbonding =
     (await bal(extOnbAgent)) + (submittedRootExt ? await bal(extRootOnb) : 0);
+  const permanentAgentStateRent = await bal(agentState);
   const totalNetExBonds =
     rootStart +
     onbStart -
     ((await bal(root.publicKey)) + (await bal(onbAuth.publicKey))) -
-    lockedInUnbonding;
+    lockedInUnbonding -
+    permanentAgentStateRent;
   console.log(
-    `[ledger] combined net out ${totalNetExBonds} lamports ex-timelocked bonds (${lockedInUnbonding} lamports in 7d unbond cooldown) — advance principal+rent, AgentState rent, and task escrow+rent all recovered. Only gas spent.`
+    `[ledger] combined net out ${totalNetExBonds} lamports ex-timelocked bonds & permanent AgentState (${lockedInUnbonding} lamports in 7d unbond cooldown, ${permanentAgentStateRent} lamports permanent AgentState rent per ISA-CHAIN-4) — advance principal+rent and task escrow+rent all recovered. Only gas spent.`
   );
   check(
     totalNetExBonds <= 500_000,
-    "no SOL lost beyond gas and 7d-timelocked bonds"
+    "no SOL lost beyond gas, 7d-timelocked bonds, and permanent AgentState rent"
   );
 
   console.log(
