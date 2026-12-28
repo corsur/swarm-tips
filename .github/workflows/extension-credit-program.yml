@@ -123,25 +123,10 @@ jobs:
           cargo build-sbf --manifest-path programs/extension-credit/Cargo.toml --sbf-out-dir target/deploy --arch v0
           anchor idl build -p extension-credit -o target/idl/extension_credit.json -t target/types/extension_credit.ts
 
-      - name: Start local validator
-        run: |
-          solana-test-validator \
-            --bpf-program H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j target/deploy/extension_registry.so \
-            --bpf-program Ec628D7GH3hwgnVf1gqrUh83qcZprYjmTzvtdHHEr7oh target/deploy/extension_credit.so \
-            --reset --quiet &
-          sleep 8
-          solana config set --url localhost --keypair /home/runner/.config/solana/id.json
-          solana airdrop 100
-
-      - name: Run extension-credit tests
+      # Bankrun suite runs in-process (no validator) loading target/deploy/*.so
+      # built in the step above.
+      - name: Run extension-credit tests (bankrun, no validator)
         run: pnpm vitest run "tests/extension-credit.ts"
-        env:
-          ANCHOR_PROVIDER_URL: http://localhost:8899
-          ANCHOR_WALLET: /home/runner/.config/solana/id.json
-
-      - name: Stop local validator
-        if: always()
-        run: pkill -f solana-test-validator || true
 
   deploy-devnet:
     # Staged pipeline: test -> devnet -> mainnet, automatic on push to main when

@@ -6,7 +6,7 @@
     "lint": "prettier \"**/*.ts\" --check && tsc --noEmit -p tsconfig.lint.json",
     "test": "vitest run",
     "test:matrix": "vitest run tests/shillbot-matrix.ts tests/game-matrix.ts tests/timeout-harness.ts tests/xchain-contested.ts",
-    "test:unit": "vitest run tests/rpc-endpoints.test.ts tests/evm-send-retry.test.ts tests/unit/*.unit.test.ts"
+    "test:unit": "vitest run tests/rpc-endpoints.test.ts scripts/finalize-season.test.ts tests/unit/*.unit.test.ts"
   },
   "dependencies": {
     "@coral-xyz/anchor": "^0.32.1",
