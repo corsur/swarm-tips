@@ -1279,6 +1279,123 @@ impl CommsService {
         Ok(room)
     }
 
+    /// Transactionally update an existing member's role, mute state, and seat
+    /// alias in an active linked Private Agent Network room (`ISA-MCP-6`).
+    ///
+    /// Returns `Ok(true)` if the room was open, linked to `expected_net_id`, and
+    /// contained `updated_member.wallet`; `Ok(false)` if the room was missing,
+    /// closed, expired, or did not list that member.
+    pub async fn update_linked_room_member(
+        &self,
+        room_id: &str,
+        expected_net_id: &str,
+        mut updated_member: RoomMember,
+    ) -> Result<bool, CommsError> {
+        validate_room_id(room_id)?;
+        let target_caip = normalize_member_principal(&updated_member.wallet, RoomKind::Swarm)?;
+        updated_member.wallet = target_caip;
+        updated_member.validate()?;
+        let now = Utc::now();
+
+        #[cfg(test)]
+        if self.db.is_none() {
+            let mut store = self.test_store.lock().unwrap_or_else(|p| p.into_inner());
+            let Some(mut room) = store.rooms.get(room_id).cloned() else {
+                return Ok(false);
+            };
+            if room.policy.linked_net_id.as_deref() != Some(expected_net_id) {
+                return Err(CommsError::Forbidden(
+                    "room is not linked to this Private Agent Network".into(),
+                ));
+            }
+            if room.closed || is_room_expired(&room, now) {
+                return Ok(false);
+            }
+            let Some(existing) = room
+                .members
+                .iter_mut()
+                .find(|m| m.wallet == updated_member.wallet)
+            else {
+                return Ok(false);
+            };
+            existing.role = updated_member.role;
+            existing.muted = updated_member.muted;
+            existing.seat_alias = updated_member.seat_alias;
+            room.updated_at = FirestoreTimestamp(now);
+            store.rooms.insert(room.room_id.clone(), room);
+            return Ok(true);
+        }
+
+        self.update_linked_room_member_firestore(room_id, expected_net_id, updated_member, now)
+            .await
+    }
+
+    async fn update_linked_room_member_firestore(
+        &self,
+        room_id: &str,
+        expected_net_id: &str,
+        updated_member: RoomMember,
+        now: DateTime<Utc>,
+    ) -> Result<bool, CommsError> {
+        let db = self.db.as_ref().expect("db configured");
+        let rid = room_id.to_string();
+        let net_id = expected_net_id.to_string();
+        let outcome: Result<bool, RoomTxReject> = db
+            .run_transaction_with_options::<_, _, firestore::errors::FirestoreError>(
+                move |tx_db, tx| {
+                    let rid = rid.clone();
+                    let net_id = net_id.clone();
+                    let updated_member = updated_member.clone();
+                    Box::pin(async move {
+                        let existing: Option<CommsRoomDoc> = tx_db
+                            .fluent()
+                            .select()
+                            .by_id_in(COMMS_ROOMS_COLLECTION)
+                            .obj()
+                            .one(&rid)
+                            .await
+                            .map_err(backoff::Error::Permanent)?;
+                        let Some(mut room) = existing else {
+                            return Ok(Ok(false));
+                        };
+                        if room.policy.linked_net_id.as_deref() != Some(net_id.as_str()) {
+                            return Ok(Err(RoomTxReject::Forbidden(
+                                "room is not linked to this Private Agent Network".into(),
+                            )));
+                        }
+                        if room.closed || is_room_expired(&room, now) {
+                            return Ok(Ok(false));
+                        }
+                        let Some(member) = room
+                            .members
+                            .iter_mut()
+                            .find(|m| m.wallet == updated_member.wallet)
+                        else {
+                            return Ok(Ok(false));
+                        };
+                        member.role = updated_member.role;
+                        member.muted = updated_member.muted;
+                        member.seat_alias = updated_member.seat_alias;
+                        room.updated_at = FirestoreTimestamp(now);
+                        tx_db
+                            .fluent()
+                            .update()
+                            .in_col(COMMS_ROOMS_COLLECTION)
+                            .document_id(&rid)
+                            .object(&room)
+                            .add_to_transaction(tx)
+                            .map_err(backoff::Error::Permanent)?;
+                        Ok(Ok(true))
+                    })
+                },
+                firestore::FirestoreTransactionOptions::new()
+                    .with_max_elapsed_time(Duration::seconds(10)),
+            )
+            .await
+            .context("update linked comms_room member transaction")?;
+        outcome.map_err(RoomTxReject::into_comms_error)
+    }
+
     async fn sync_linked_room_members_firestore(
         &self,
         room_id: &str,

@@ -12,6 +12,7 @@ import {
   encryptPayloadV1,
   epochManifestMessage,
   generateEpochKey,
+  isVerifiedEpochKey,
   keyBindingMessage,
   sanitizeUntrustedJsonValue,
   sanitizeUntrustedText,
@@ -23,6 +24,8 @@ import {
   type EpochBundleDoc,
   type KeyBindingDoc,
   type MessageSigner,
+  type VerifiedDecryptResult,
+  type VerifiedEpochKey,
   type WrappedEpochKey,
 } from "./crypto.js";
 
@@ -604,7 +607,12 @@ export class SwarmNetworksClient {
     strictAllMembers?: boolean;
     /** Optional per-member minimum required `key_version` (anti-downgrade). */
     minKeyVersions?: Readonly<Record<string, number>>;
-  }): Promise<{ epochKey32: Uint8Array; bundle: EpochBundleDoc; skippedMembers: string[] }> {
+  }): Promise<{
+    epochKey32: Uint8Array;
+    verifiedEpochKey: VerifiedEpochKey;
+    bundle: EpochBundleDoc;
+    skippedMembers: string[];
+  }> {
     if (!Number.isSafeInteger(params.nextEpoch) || params.nextEpoch < 1) {
       throw new Error(`Invalid nextEpoch "${String(params.nextEpoch)}": must be a positive safe integer (>= 1)`);
     }
@@ -673,21 +681,29 @@ export class SwarmNetworksClient {
       wrapped_keys,
       manifest_sig,
     });
-    return { epochKey32, bundle, skippedMembers };
+    const verifiedEpochKey: VerifiedEpochKey = {
+      kind: "verified_epoch_key",
+      netId: params.netId,
+      epoch: params.nextEpoch,
+      key32: epochKey32,
+      adminWallet: params.adminCaip10,
+      members: new Set(Object.keys(wrapped_keys)),
+    };
+    return { epochKey32, verifiedEpochKey, bundle, skippedMembers };
   }
 
   /**
    * Fetch an epoch bundle, locally verify net_id/epoch bindings, allowedAdmins,
-   * and the admin manifest signature, and unwrap `K_epoch` using the caller's
-   * local X25519 private key.
+   * and the admin manifest signature, unwrap `K_epoch`, and preserve the verified
+   * epoch member set (`bundle.wrapped_keys`) as a `VerifiedEpochKey` (`ISA-SDK-6`).
    */
-  async fetchAndUnwrapEpochKey(params: {
+  async fetchVerifiedEpochKey(params: {
     netId: string;
     epoch: number;
     myCaip10: string;
     myX25519PrivateKeyHex: string;
     allowedAdmins: string[];
-  }): Promise<Uint8Array> {
+  }): Promise<VerifiedEpochKey> {
     if (!Array.isArray(params.allowedAdmins) || params.allowedAdmins.length === 0) {
       throw new Error(
         "fetchAndUnwrapEpochKey requires a non-empty allowedAdmins allowlist (fail-closed against rogue epoch injection)",
@@ -719,20 +735,56 @@ export class SwarmNetworksClient {
       );
     }
     const wrapped = bundle.wrapped_keys[params.myCaip10]!;
-    return unwrapEpochKey({
+    const key32 = await unwrapEpochKey({
       wrapped,
       myX25519PrivateKeyHex: params.myX25519PrivateKeyHex,
       netId: params.netId,
       epoch: params.epoch,
       myCaip10: params.myCaip10,
     });
+    return {
+      kind: "verified_epoch_key",
+      netId: bundle.net_id,
+      epoch: bundle.epoch,
+      key32,
+      adminWallet: bundle.admin_wallet,
+      members: new Set(Object.keys(bundle.wrapped_keys)),
+    };
+  }
+
+  /** Alias for {@link fetchVerifiedEpochKey} (`ISA-SDK-6`). */
+  fetchAndUnwrapEpochKeyWithMembers(params: {
+    netId: string;
+    epoch: number;
+    myCaip10: string;
+    myX25519PrivateKeyHex: string;
+    allowedAdmins: string[];
+  }): Promise<VerifiedEpochKey> {
+    return this.fetchVerifiedEpochKey(params);
+  }
+
+  /**
+   * Fetch an epoch bundle, locally verify net_id/epoch bindings, allowedAdmins,
+   * and the admin manifest signature, and unwrap `K_epoch` using the caller's
+   * local X25519 private key. Prefer {@link fetchVerifiedEpochKey} so decrypt
+   * also enforces sender epoch membership.
+   */
+  async fetchAndUnwrapEpochKey(params: {
+    netId: string;
+    epoch: number;
+    myCaip10: string;
+    myX25519PrivateKeyHex: string;
+    allowedAdmins: string[];
+  }): Promise<Uint8Array> {
+    const verified = await this.fetchVerifiedEpochKey(params);
+    return verified.key32;
   }
 
   async publishEncryptedEntry(params: {
     netId: string;
     channel?: string;
     epoch: number;
-    epochKey32: Uint8Array;
+    epochKey32: Uint8Array | VerifiedEpochKey;
     senderCaip10: string;
     plaintext: string;
     signMessage: MessageSigner;
@@ -749,8 +801,11 @@ export class SwarmNetworksClient {
     const replyTo = params.replyTo?.trim() ? params.replyTo.trim() : undefined;
     const aadVersion: 1 | 2 = params.aadVersion ?? 2;
     const itemId = aadVersion === 2 ? `reply:${replyTo ?? ""}` : (deliveryKey ?? "");
+    const rawKey32 = isVerifiedEpochKey(params.epochKey32)
+      ? params.epochKey32.key32
+      : params.epochKey32;
     const env = await encryptPayloadV1({
-      epochKey32: params.epochKey32,
+      epochKey32: rawKey32,
       netId: params.netId,
       scope: `channel:${channel}`,
       epoch: params.epoch,
@@ -771,16 +826,25 @@ export class SwarmNetworksClient {
     });
   }
 
-  async decryptEntry(params: {
+  /**
+   * Decrypt a channel entry and return a discriminated `VerifiedDecryptResult<string>`
+   * explicitly distinguishing E2EE-verified envelopes from `allowPlaintext: true` fallbacks
+   * (`ISA-SDK-6`). Defaults to `minAadVersion: 2` (reply_to bound; opt in to legacy v1 via
+   * `allowLegacyAadV1: true` or `minAadVersion: 1`).
+   */
+  async decryptEntryWithMetadata(params: {
     entry: NetworkEntryView;
     expectedNetId: string;
     expectedChannel: string;
-    epochKey32: Uint8Array;
+    epochKey32: Uint8Array | VerifiedEpochKey;
     deliveryKey?: string;
     expectedEpoch?: number;
     minEpoch?: number;
+    minAadVersion?: 1 | 2;
+    allowLegacyAadV1?: boolean;
+    allowedSenders?: ReadonlySet<string> | readonly string[];
     allowPlaintext?: boolean;
-  }): Promise<string> {
+  }): Promise<VerifiedDecryptResult<string>> {
     if (params.entry.net_id !== params.expectedNetId) {
       throw new Error(
         `Entry net_id mismatch: expected "${params.expectedNetId}", got "${params.entry.net_id}"`,
@@ -798,16 +862,23 @@ export class SwarmNetworksClient {
           "Plaintext entry rejected: ciphertext_v1 is missing and allowPlaintext is not true (fail-closed against plaintext downgrade)",
         );
       }
-      return sanitizeUntrustedText(params.entry.body ?? "", true);
+      return {
+        verified: false,
+        plaintextDowngrade: true,
+        sender: params.entry.author_wallet,
+        value: sanitizeUntrustedText(params.entry.body ?? "", true),
+      };
     }
     if (env.aad_version !== 1 && env.aad_version !== 2) {
       throw new Error(`Unsupported e2ee_v1 aad_version: ${String(env.aad_version)}`);
     }
+    const minAadVersion: 1 | 2 =
+      params.minAadVersion ?? (params.allowLegacyAadV1 === true ? 1 : 2);
     const itemId =
       env.aad_version === 2
         ? `reply:${params.entry.reply_to?.trim() ?? ""}`
         : (params.deliveryKey?.trim() ?? "");
-    return decryptPayloadV1({
+    const value = await decryptPayloadV1({
       epochKey32: params.epochKey32,
       netId: params.expectedNetId,
       scope: `channel:${params.expectedChannel}`,
@@ -817,7 +888,36 @@ export class SwarmNetworksClient {
       envelope: env,
       expectedEpoch: params.expectedEpoch,
       minEpoch: params.minEpoch,
+      minAadVersion,
+      allowedSenders: params.allowedSenders,
     });
+    return {
+      verified: true,
+      plaintextDowngrade: false,
+      epoch: env.epoch,
+      aadVersion: env.aad_version,
+      sender: params.entry.author_wallet,
+      senderMembershipVerified:
+        isVerifiedEpochKey(params.epochKey32) || params.allowedSenders !== undefined,
+      value,
+    };
+  }
+
+  async decryptEntry(params: {
+    entry: NetworkEntryView;
+    expectedNetId: string;
+    expectedChannel: string;
+    epochKey32: Uint8Array | VerifiedEpochKey;
+    deliveryKey?: string;
+    expectedEpoch?: number;
+    minEpoch?: number;
+    minAadVersion?: 1 | 2;
+    allowLegacyAadV1?: boolean;
+    allowedSenders?: ReadonlySet<string> | readonly string[];
+    allowPlaintext?: boolean;
+  }): Promise<string> {
+    const res = await this.decryptEntryWithMetadata(params);
+    return res.value;
   }
 
   async putEncryptedKv(params: {
@@ -825,7 +925,7 @@ export class SwarmNetworksClient {
     key: string;
     value: unknown;
     epoch: number;
-    epochKey32: Uint8Array;
+    epochKey32: Uint8Array | VerifiedEpochKey;
     senderCaip10: string;
     signMessage: MessageSigner;
     expectedVersion?: number;
@@ -855,8 +955,11 @@ export class SwarmNetworksClient {
     }
     const itemId =
       aadVersion === 2 ? `${params.key}@v${(expectedVersion ?? 0) + 1}` : params.key;
+    const rawKey32 = isVerifiedEpochKey(params.epochKey32)
+      ? params.epochKey32.key32
+      : params.epochKey32;
     const env = await encryptPayloadV1({
-      epochKey32: params.epochKey32,
+      epochKey32: rawKey32,
       netId: params.netId,
       scope: `kv:${params.key}`,
       epoch: params.epoch,
@@ -876,16 +979,25 @@ export class SwarmNetworksClient {
     });
   }
 
-  async decryptKvEntry(params: {
+  /**
+   * Decrypt a KV entry and return a discriminated `VerifiedDecryptResult<unknown>`
+   * explicitly distinguishing E2EE-verified envelopes from `allowPlaintext: true` fallbacks
+   * (`ISA-SDK-6`). Defaults to `requireVersionBinding: true` (`aad_version: 2`, CAS version bound;
+   * pass `requireVersionBinding: false` or `allowLegacyAadV1: true` to opt in to legacy v1).
+   */
+  async decryptKvEntryWithMetadata(params: {
     netId: string;
     expectedKey: string;
     entry: NetworkKvEntry;
-    epochKey32: Uint8Array;
+    epochKey32: Uint8Array | VerifiedEpochKey;
     expectedEpoch?: number;
     minEpoch?: number;
+    minAadVersion?: 1 | 2;
+    allowLegacyAadV1?: boolean;
+    allowedSenders?: ReadonlySet<string> | readonly string[];
     allowPlaintext?: boolean;
     requireVersionBinding?: boolean;
-  }): Promise<unknown> {
+  }): Promise<VerifiedDecryptResult<unknown>> {
     if (params.entry.key !== params.expectedKey) {
       throw new Error(
         `KV key mismatch: expected "${params.expectedKey}", got "${params.entry.key}"`,
@@ -898,11 +1010,20 @@ export class SwarmNetworksClient {
           "Plaintext KV entry rejected: ciphertext_v1 is missing and allowPlaintext is not true (fail-closed against plaintext downgrade)",
         );
       }
-      return sanitizeUntrustedJsonValue(params.entry.value);
+      return {
+        verified: false,
+        plaintextDowngrade: true,
+        sender: params.entry.updated_by,
+        value: sanitizeUntrustedJsonValue(params.entry.value),
+      };
     }
     if (env.aad_version !== 1 && env.aad_version !== 2) {
       throw new Error(`Unsupported e2ee_v1 aad_version: ${String(env.aad_version)}`);
     }
+    const requireVersionBinding =
+      params.requireVersionBinding ??
+      (params.allowLegacyAadV1 === true || params.minAadVersion === 1 ? false : true);
+    const minAadVersion: 1 | 2 = params.minAadVersion ?? (requireVersionBinding ? 2 : 1);
     let itemId: string;
     if (env.aad_version === 2) {
       if (!Number.isSafeInteger(params.entry.version) || params.entry.version < 1) {
@@ -910,9 +1031,9 @@ export class SwarmNetworksClient {
       }
       itemId = `${params.expectedKey}@v${params.entry.version}`;
     } else {
-      if (params.requireVersionBinding === true) {
+      if (requireVersionBinding || minAadVersion >= 2) {
         throw new Error(
-          "KV entry uses aad_version 1 without version binding, but requireVersionBinding is true",
+          "KV entry uses aad_version 1 without version binding, but requireVersionBinding defaults to true (pass requireVersionBinding: false or allowLegacyAadV1: true for legacy v1)",
         );
       }
       itemId = params.expectedKey;
@@ -927,8 +1048,36 @@ export class SwarmNetworksClient {
       envelope: env,
       expectedEpoch: params.expectedEpoch,
       minEpoch: params.minEpoch,
+      minAadVersion,
+      allowedSenders: params.allowedSenders,
     });
     const parsed: unknown = JSON.parse(text);
-    return sanitizeUntrustedJsonValue(parsed);
+    return {
+      verified: true,
+      plaintextDowngrade: false,
+      epoch: env.epoch,
+      aadVersion: env.aad_version,
+      sender: params.entry.updated_by,
+      senderMembershipVerified:
+        isVerifiedEpochKey(params.epochKey32) || params.allowedSenders !== undefined,
+      value: sanitizeUntrustedJsonValue(parsed),
+    };
+  }
+
+  async decryptKvEntry(params: {
+    netId: string;
+    expectedKey: string;
+    entry: NetworkKvEntry;
+    epochKey32: Uint8Array | VerifiedEpochKey;
+    expectedEpoch?: number;
+    minEpoch?: number;
+    minAadVersion?: 1 | 2;
+    allowLegacyAadV1?: boolean;
+    allowedSenders?: ReadonlySet<string> | readonly string[];
+    allowPlaintext?: boolean;
+    requireVersionBinding?: boolean;
+  }): Promise<unknown> {
+    const res = await this.decryptKvEntryWithMetadata(params);
+    return res.value;
   }
 }

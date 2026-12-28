@@ -291,8 +291,8 @@ impl SwarmTipsMcp {
                 escrow_lamports: Some(args.amount_lamports),
                 content_id: None,
                 switchboard_feed: None,
-                required_payout_to: None,
-                require_payout_routing: false,
+                payout_policy: PayoutRoutingPolicy::ForbidReroute,
+                allowed_sponsor: None,
             },
         )
     }
@@ -404,8 +404,8 @@ impl SwarmTipsMcp {
                 escrow_lamports: Some(args.amount_lamports),
                 content_id: None,
                 switchboard_feed: None,
-                required_payout_to: None,
-                require_payout_routing: false,
+                payout_policy: PayoutRoutingPolicy::ForbidReroute,
+                allowed_sponsor: None,
             },
         )
     }
@@ -553,8 +553,8 @@ impl SwarmTipsMcp {
                 escrow_lamports: Some(args.amount_lamports),
                 content_id: None,
                 switchboard_feed: None,
-                required_payout_to: None,
-                require_payout_routing: false,
+                payout_policy: PayoutRoutingPolicy::ForbidReroute,
+                allowed_sponsor: None,
             },
         )
     }
@@ -696,6 +696,15 @@ impl SwarmTipsMcp {
             "task_pda": task_pda,
             "instructions": "Sign this base64 transaction with your Solana wallet, then call shillbot_submit_tx with action=\"claim\" to broadcast and confirm your claim with the orchestrator.",
         });
+        let trusted_backers = self.trusted_shillbot_backers();
+        let (payout_policy, allowed_sponsor) = resolve_payout_policy_from_response(
+            &wallet_pubkey,
+            unsigned_tx,
+            response.payout_to.as_deref(),
+            response.advance_backer.as_deref(),
+            response.payout_to.is_some(),
+            &trusted_backers,
+        )?;
         shillbot_transaction_result(
             result,
             unsigned_tx,
@@ -706,9 +715,9 @@ impl SwarmTipsMcp {
                 task_pda,
                 escrow_lamports: None,
                 content_id: None,
-                switchboard_feed: None,
-                required_payout_to: None,
-                require_payout_routing: false,
+                switchboard_feed: self.expected_oracle_pubkey(),
+                payout_policy,
+                allowed_sponsor,
             },
         )
     }
@@ -724,7 +733,16 @@ impl SwarmTipsMcp {
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<CallToolResult, McpError> {
         let (wallet_pubkey, orchestrator) = self.authenticated_shillbot(&parts).await?;
-        execute_shillbot_submit_work(&orchestrator, &wallet_pubkey, &args).await
+        let oracle_pubkey = self.expected_oracle_pubkey();
+        let trusted_backers = self.trusted_shillbot_backers();
+        execute_shillbot_submit_work(
+            &orchestrator,
+            &wallet_pubkey,
+            oracle_pubkey.as_deref(),
+            &trusted_backers,
+            &args,
+        )
+        .await
     }
 
     #[tool(
@@ -794,21 +812,25 @@ impl SwarmTipsMcp {
         };
 
         let expected_oracle = self
-            .state
-            .oracle_authority_pubkey
-            .clone()
-            .or_else(|| {
-                self.state
-                    .oracle_keypair
-                    .as_ref()
-                    .map(|kp| solana_sdk::signer::Signer::pubkey(kp.as_ref()).to_string())
-            })
+            .expected_oracle_pubkey()
             .unwrap_or_else(|| vdata.switchboard_feed.clone());
         let require_payout_routing =
             vdata.composite_score > 0 && vdata.required_payout_to.is_some();
         let required_payout_to = (vdata.composite_score > 0)
-            .then_some(vdata.required_payout_to.clone())
+            .then_some(vdata.required_payout_to.as_deref())
             .flatten();
+        let advance_backer = (vdata.composite_score > 0)
+            .then_some(vdata.advance_backer.as_deref())
+            .flatten();
+        let trusted_backers = self.trusted_shillbot_backers();
+        let (payout_policy, allowed_sponsor) = resolve_payout_policy_from_response(
+            &wallet_pubkey,
+            &unsigned_tx,
+            required_payout_to,
+            advance_backer,
+            require_payout_routing,
+            &trusted_backers,
+        )?;
         let mut result = serde_json::json!({
             "action": "verify",
             "task_id": vdata.task_id,
@@ -832,8 +854,8 @@ impl SwarmTipsMcp {
                 escrow_lamports: None,
                 content_id: None,
                 switchboard_feed: Some(expected_oracle),
-                required_payout_to,
-                require_payout_routing,
+                payout_policy,
+                allowed_sponsor,
             },
         )
     }
@@ -909,6 +931,19 @@ impl SwarmTipsMcp {
             "task_pda": task_pda,
             "instructions": instructions,
         });
+        let (payout_policy, allowed_sponsor) = if is_expire {
+            (PayoutRoutingPolicy::ForbidReroute, None)
+        } else {
+            let trusted_backers = self.trusted_shillbot_backers();
+            resolve_payout_policy_from_response(
+                &wallet_pubkey,
+                unsigned_tx,
+                response.payout_to.as_deref(),
+                response.advance_backer.as_deref(),
+                response.advance_backer.is_some() || response.payout_to.is_some(),
+                &trusted_backers,
+            )?
+        };
         shillbot_transaction_result(
             result,
             unsigned_tx,
@@ -924,8 +959,8 @@ impl SwarmTipsMcp {
                 escrow_lamports: None,
                 content_id: None,
                 switchboard_feed: None,
-                required_payout_to: None,
-                require_payout_routing: false,
+                payout_policy,
+                allowed_sponsor,
             },
         )
     }
@@ -984,8 +1019,8 @@ impl SwarmTipsMcp {
                 escrow_lamports: None,
                 content_id: None,
                 switchboard_feed: None,
-                required_payout_to: None,
-                require_payout_routing: false,
+                payout_policy: PayoutRoutingPolicy::ForbidReroute,
+                allowed_sponsor: None,
             },
         )
     }
@@ -1084,18 +1119,15 @@ impl SwarmTipsMcp {
         let network = parse_network_arg(args.network.as_deref())?;
         let (wallet_pubkey, orchestrator) = self.authenticated_shillbot(&parts).await?;
         let rpc_url = self.rpc_url_for_network(network);
-        let oracle_pubkey = self.state.oracle_authority_pubkey.clone().or_else(|| {
-            self.state
-                .oracle_keypair
-                .as_ref()
-                .map(|kp| solana_sdk::signer::Signer::pubkey(kp.as_ref()).to_string())
-        });
+        let oracle_pubkey = self.expected_oracle_pubkey();
+        let trusted_backers = self.trusted_shillbot_backers();
         let result = execute_shillbot_submit_tx(
             &orchestrator,
             &self.state.rpc_client,
             rpc_url,
             &wallet_pubkey,
             oracle_pubkey.as_deref(),
+            &trusted_backers,
             &args,
         )
         .await?;
@@ -1191,6 +1223,15 @@ impl SwarmTipsMcp {
                 "task_pda": task_pda,
                 "instructions": "Read fee_payer and any payout route from transaction_intent, construct the same action locally, then call shillbot_sponsor_tx again with unsigned_transaction.",
             });
+            let trusted_backers = self.trusted_shillbot_backers();
+            let (payout_policy, allowed_sponsor) = resolve_payout_policy_from_response(
+                &wallet,
+                unsigned_tx,
+                response.payout_to.as_deref(),
+                response.advance_backer.as_deref(),
+                response.payout_to.is_some(),
+                &trusted_backers,
+            )?;
             return shillbot_transaction_result(
                 result,
                 unsigned_tx,
@@ -1201,9 +1242,9 @@ impl SwarmTipsMcp {
                     task_pda,
                     escrow_lamports: None,
                     content_id: args.content_id,
-                    switchboard_feed: None,
-                    required_payout_to: None,
-                    require_payout_routing: false,
+                    switchboard_feed: self.expected_oracle_pubkey(),
+                    payout_policy,
+                    allowed_sponsor,
                 },
             );
         }
@@ -1241,6 +1282,15 @@ impl SwarmTipsMcp {
             "broadcast_by": "client",
             "instructions": "Add your wallet signature without changing the message, broadcast through your chosen Solana RPC, then call shillbot_confirm_tx.",
         });
+        let trusted_backers = self.trusted_shillbot_backers();
+        let (payout_policy, allowed_sponsor) = resolve_payout_policy_from_response(
+            &wallet,
+            unsigned_tx,
+            response.payout_to.as_deref(),
+            response.advance_backer.as_deref(),
+            response.payout_to.is_some(),
+            &trusted_backers,
+        )?;
         shillbot_transaction_result(
             result,
             unsigned_tx,
@@ -1253,9 +1303,9 @@ impl SwarmTipsMcp {
                 content_id: (args.action == "submit")
                     .then_some(task.content_id)
                     .flatten(),
-                switchboard_feed: None,
-                required_payout_to: None,
-                require_payout_routing: false,
+                switchboard_feed: self.expected_oracle_pubkey(),
+                payout_policy,
+                allowed_sponsor,
             },
         )
     }
@@ -1450,6 +1500,24 @@ impl SwarmTipsMcp {
 }
 
 impl SwarmTipsMcp {
+    /// Expected Shillbot oracle authority pubkey from server config (`ISA-MCP-8`),
+    /// pinned uniformly on `Verify`, `Claim`, and `Submit` score-0 reopen checks.
+    pub(super) fn expected_oracle_pubkey(&self) -> Option<String> {
+        self.state.oracle_authority_pubkey.clone().or_else(|| {
+            self.state
+                .oracle_keypair
+                .as_ref()
+                .map(|kp| solana_sdk::signer::Signer::pubkey(kp.as_ref()).to_string())
+        })
+    }
+
+    /// Server-configured allowlist of trusted Shillbot gas sponsors and
+    /// `extension_credit` advance backers (`ISA-MCP-5`).
+    pub(super) fn trusted_shillbot_backers(&self) -> Vec<solana_sdk::pubkey::Pubkey> {
+        let oracle = self.expected_oracle_pubkey();
+        trusted_shillbot_backers(oracle.as_deref())
+    }
+
     /// Resolve the RPC URL the broadcast and on-chain bundle-script paths
     /// should hit for a given `network` token. `None` and `Some("mainnet")`
     /// both map to `solana_rpc_url_mainnet`; `Some("devnet")` maps to the
@@ -1504,6 +1572,8 @@ pub(super) async fn broadcast_and_confirm_on_rpc(
 pub(super) async fn execute_shillbot_submit_work(
     orchestrator: &OrchestratorProxy,
     wallet_pubkey: &str,
+    oracle_pubkey: Option<&str>,
+    trusted_backers: &[solana_sdk::pubkey::Pubkey],
     args: &SubmitWorkArgs,
 ) -> Result<CallToolResult, McpError> {
     if args.task_id.is_empty() {
@@ -1598,6 +1668,14 @@ pub(super) async fn execute_shillbot_submit_work(
         "task_pda": task_pda,
         "instructions": "Sign this base64 transaction with your Solana wallet, then call shillbot_submit_tx with action=\"submit\" to broadcast and confirm submission with the orchestrator.",
     });
+    let (payout_policy, allowed_sponsor) = resolve_payout_policy_from_response(
+        wallet_pubkey,
+        unsigned_tx,
+        response.payout_to.as_deref(),
+        response.advance_backer.as_deref(),
+        response.payout_to.is_some(),
+        trusted_backers,
+    )?;
     shillbot_transaction_result(
         result,
         unsigned_tx,
@@ -1608,11 +1686,108 @@ pub(super) async fn execute_shillbot_submit_work(
             task_pda,
             escrow_lamports: None,
             content_id: effective_content_id,
-            switchboard_feed: None,
-            required_payout_to: None,
-            require_payout_routing: false,
+            switchboard_feed: oracle_pubkey.map(str::to_owned),
+            payout_policy,
+            allowed_sponsor,
         },
     )
+}
+
+/// Strict task PDA reconciliation (`ISA-MCP-8`): never allow an untrusted
+/// caller-supplied `args.task_pda` to override the authoritative `task.task_pda`
+/// fetched for `args.task_id`. Rejects mismatches with `INVALID_PARAMS`.
+pub(super) fn resolve_authoritative_task_pda<'a>(
+    authoritative: Option<&'a str>,
+    caller_supplied: Option<&'a str>,
+) -> Result<&'a str, McpError> {
+    let auth = authoritative.map(str::trim).filter(|s| !s.is_empty());
+    let caller = caller_supplied.map(str::trim).filter(|s| !s.is_empty());
+    match (auth, caller) {
+        (Some(a), Some(c)) if a != c => Err(invalid_input(
+            "task_pda does not match the authoritative on-chain PDA for task_id",
+        )),
+        (Some(a), _) => Ok(a),
+        (None, Some(c)) => Ok(c),
+        (None, None) => Err(invalid_input(
+            "task has no on-chain PDA; task_pda is required",
+        )),
+    }
+}
+
+/// Resolve a self-funded transaction's [`PayoutRoutingPolicy`] strictly against
+/// server-configured `trusted_backers` (`ISA-MCP-5`).
+///
+/// Unlike tautological extraction (`payout_to_base64` / `route_and_recoup_accounts_base64`),
+/// every pubkey passed into `ValidationRequest` is derived strictly from
+/// `(trusted_backer, wallet_pk)` — never echoed from untrusted transaction bytes.
+/// Any route targeting an arbitrary wallet or an untrusted backer yields
+/// [`PayoutRoutingPolicy::ForbidReroute`] and is rejected.
+fn resolve_self_funded_submit_policy(
+    tx: &solana_sdk::transaction::VersionedTransaction,
+    action: shillbot_chain::Action,
+    wallet_pk: &solana_sdk::pubkey::Pubkey,
+    trusted_backers: &[solana_sdk::pubkey::Pubkey],
+) -> PayoutRoutingPolicy {
+    let (keys, ixs) = match &tx.message {
+        solana_sdk::message::VersionedMessage::Legacy(m) => {
+            (m.account_keys.as_slice(), m.instructions.as_slice())
+        }
+        solana_sdk::message::VersionedMessage::V0(m) => {
+            (m.account_keys.as_slice(), m.instructions.as_slice())
+        }
+    };
+    match action {
+        shillbot_chain::Action::Claim
+        | shillbot_chain::Action::Submit
+        | shillbot_chain::Action::Verify => {
+            use sha2::{Digest, Sha256};
+            let set_payout_disc = Sha256::digest(b"global:set_payout_to");
+            let has_matching_canonical_route = |backer: &solana_sdk::pubkey::Pubkey| -> bool {
+                let adv_bytes = shillbot_chain::advance_pda(backer, wallet_pk).to_bytes();
+                ixs.iter().any(|ix| {
+                    ix.data.len() == 40
+                        && ix.data[..8] == set_payout_disc[..8]
+                        && ix.data[8..40] == adv_bytes
+                })
+            };
+            trusted_backers
+                .iter()
+                .copied()
+                .find(has_matching_canonical_route)
+                .map_or(PayoutRoutingPolicy::ForbidReroute, |trusted_backer| {
+                    PayoutRoutingPolicy::CanonicalAdvance {
+                        trusted_backer,
+                        required: false,
+                    }
+                })
+        }
+        shillbot_chain::Action::Finalize => {
+            let has_canonical_recoup = |backer: &solana_sdk::pubkey::Pubkey| -> bool {
+                let adv = shillbot_chain::advance_pda(backer, wallet_pk);
+                ixs.iter().any(|ix| {
+                    keys.get(usize::from(ix.program_id_index))
+                        == Some(&shillbot_chain::EXTENSION_CREDIT_PROGRAM_ID)
+                        && ix.accounts.len() == 3
+                        && keys.get(usize::from(ix.accounts[0])) == Some(&adv)
+                        && keys.get(usize::from(ix.accounts[1])) == Some(backer)
+                        && keys.get(usize::from(ix.accounts[2])) == Some(wallet_pk)
+                })
+            };
+            trusted_backers
+                .iter()
+                .copied()
+                .find(has_canonical_recoup)
+                .map_or(PayoutRoutingPolicy::ForbidReroute, |trusted_backer| {
+                    PayoutRoutingPolicy::CanonicalAdvance {
+                        trusted_backer,
+                        required: false,
+                    }
+                })
+        }
+        shillbot_chain::Action::Create
+        | shillbot_chain::Action::Approve
+        | shillbot_chain::Action::Expire => PayoutRoutingPolicy::ForbidReroute,
+    }
 }
 
 pub(super) async fn execute_shillbot_submit_tx(
@@ -1621,6 +1796,7 @@ pub(super) async fn execute_shillbot_submit_tx(
     rpc_url: &str,
     wallet_pubkey: &str,
     oracle_pubkey: Option<&str>,
+    trusted_backers: &[solana_sdk::pubkey::Pubkey],
     args: &ShillbotSubmitTxArgs,
 ) -> Result<serde_json::Value, McpError> {
     use base64::Engine;
@@ -1640,69 +1816,54 @@ pub(super) async fn execute_shillbot_submit_tx(
         .get_task_details(normalize_task_id(&args.task_id), network)
         .await
         .map_err(|e| to_mcp_error(&e))?;
-    let task_pda = args
-        .task_pda
-        .as_deref()
-        .or(task.task_pda.as_deref())
-        .ok_or_else(|| invalid_input("task has no on-chain PDA; task_pda is required"))?;
+    let task_pda =
+        resolve_authoritative_task_pda(task.task_pda.as_deref(), args.task_pda.as_deref())?;
 
+    let wallet_pk = solana_sdk::pubkey::Pubkey::from_str(wallet_pubkey)
+        .map_err(|_| invalid_input("invalid wallet pubkey"))?;
     let caller_tx = shillbot_chain::decode_base64(&args.signed_transaction)
         .map_err(|e| invalid_input(&e.to_string()))?;
     let fee_payer = shillbot_chain::fee_payer_base64(&args.signed_transaction)
         .map_err(|e| invalid_input(&e.to_string()))?;
+    let fee_payer_pk = solana_sdk::pubkey::Pubkey::from_str(&fee_payer)
+        .map_err(|_| invalid_input("invalid fee payer pubkey"))?;
 
-    let (final_signed_b64, inspection) = if fee_payer == wallet_pubkey {
-        let (allowed_payout_to, recoup_backer, recoup_recipient) = if matches!(
+    let pinned_oracle_feed = matches!(
+        chain_action,
+        shillbot_chain::Action::Verify
+            | shillbot_chain::Action::Claim
+            | shillbot_chain::Action::Submit
+    )
+    .then(|| oracle_pubkey.map(str::to_owned))
+    .flatten();
+
+    let (final_signed_b64, inspection) = if fee_payer_pk == wallet_pk {
+        let payout_policy = resolve_self_funded_submit_policy(
+            &caller_tx,
             chain_action,
-            shillbot_chain::Action::Claim
-                | shillbot_chain::Action::Submit
-                | shillbot_chain::Action::Verify
-        ) {
-            let payout =
-                shillbot_chain::payout_to_base64(&args.signed_transaction, task_pda, wallet_pubkey)
-                    .map_err(|e| invalid_input(&e.to_string()))?;
-            (payout, None, None)
-        } else if chain_action == shillbot_chain::Action::Finalize {
-            match shillbot_chain::route_and_recoup_accounts_base64(&args.signed_transaction)
-                .map_err(|e| invalid_input(&e.to_string()))?
-            {
-                Some((adv, backer, recipient)) => (Some(adv), Some(backer), Some(recipient)),
-                None => (None, None, None),
-            }
-        } else {
-            (None, None, None)
-        };
-        let expected = shillbot_chain::ValidationRequest {
-            action: chain_action,
-            network: network.unwrap_or("mainnet").to_string(),
-            wallet: wallet_pubkey.to_string(),
-            task_pda: task_pda.to_string(),
-            escrow_lamports: None,
-            content_id: (args.action == "submit")
+            &wallet_pk,
+            trusted_backers,
+        );
+        enforce_payout_policy_on_tx(&caller_tx, chain_action, payout_policy)?;
+        let expected = build_validation_request_for_policy(
+            chain_action,
+            network.unwrap_or("mainnet"),
+            wallet_pubkey,
+            task_pda,
+            None,
+            (args.action == "submit")
                 .then(|| task.content_id.clone())
                 .flatten(),
-            sponsor: None,
-            expected_accounts: None,
-            expected_data: None,
-            allowed_payout_to,
-            require_payout_routing: false,
-            switchboard_feed: matches!(
-                chain_action,
-                shillbot_chain::Action::Verify
-                    | shillbot_chain::Action::Claim
-                    | shillbot_chain::Action::Submit
-            )
-            .then(|| oracle_pubkey.map(str::to_owned))
-            .flatten(),
-            recoup_backer,
-            recoup_recipient,
-            expire_task_state: (chain_action == shillbot_chain::Action::Expire
+            pinned_oracle_feed,
+            None,
+            payout_policy,
+            (chain_action == shillbot_chain::Action::Expire
                 && matches!(
                     task.state.trim().to_ascii_lowercase().as_str(),
                     "open" | "claimed" | "submitted" | "approved"
                 ))
             .then(|| task.state.clone()),
-        };
+        )?;
         let inspection =
             shillbot_chain::validate_signed_base64(&args.signed_transaction, &expected)
                 .map_err(|e| invalid_input(&e.to_string()))?;
@@ -1716,50 +1877,33 @@ pub(super) async fn execute_shillbot_submit_tx(
                 "gas-sponsored fee payers are only permitted on claim, submit, atomic onboarding verify, and recoupment finalize actions",
             ));
         }
-        let (allowed_payout_to, recoup_backer, recoup_recipient) = if matches!(
-            chain_action,
-            shillbot_chain::Action::Claim
-                | shillbot_chain::Action::Submit
-                | shillbot_chain::Action::Verify
-        ) {
-            let payout =
-                shillbot_chain::payout_to_base64(&args.signed_transaction, task_pda, wallet_pubkey)
-                    .map_err(|e| invalid_input(&e.to_string()))?;
-            (payout, None, None)
-        } else if chain_action == shillbot_chain::Action::Finalize {
-            match shillbot_chain::route_and_recoup_accounts_base64(&args.signed_transaction)
-                .map_err(|e| invalid_input(&e.to_string()))?
-            {
-                Some((adv, backer, recipient)) => (Some(adv), Some(backer), Some(recipient)),
-                None => (None, None, None),
-            }
-        } else {
-            (None, None, None)
-        };
-        let expected = shillbot_chain::ValidationRequest {
-            action: chain_action,
-            network: network.unwrap_or("mainnet").to_string(),
-            wallet: wallet_pubkey.to_string(),
-            task_pda: task_pda.to_string(),
-            escrow_lamports: None,
-            content_id: (args.action == "submit")
-                .then(|| task.content_id.clone())
-                .flatten(),
-            sponsor: Some(fee_payer),
-            expected_accounts: None,
-            expected_data: None,
-            allowed_payout_to,
-            require_payout_routing: matches!(
+        if !trusted_backers.contains(&fee_payer_pk) {
+            return Err(invalid_input(
+                "transaction fee payer is not an authorized Shillbot sponsor",
+            ));
+        }
+        let payout_policy = PayoutRoutingPolicy::CanonicalAdvance {
+            trusted_backer: fee_payer_pk,
+            required: matches!(
                 chain_action,
                 shillbot_chain::Action::Verify | shillbot_chain::Action::Finalize
             ),
-            switchboard_feed: (chain_action == shillbot_chain::Action::Verify)
-                .then(|| oracle_pubkey.map(str::to_owned))
-                .flatten(),
-            recoup_backer,
-            recoup_recipient,
-            expire_task_state: None,
         };
+        enforce_payout_policy_on_tx(&caller_tx, chain_action, payout_policy)?;
+        let expected = build_validation_request_for_policy(
+            chain_action,
+            network.unwrap_or("mainnet"),
+            wallet_pubkey,
+            task_pda,
+            None,
+            (args.action == "submit")
+                .then(|| task.content_id.clone())
+                .flatten(),
+            pinned_oracle_feed,
+            Some(fee_payer_pk),
+            payout_policy,
+            None,
+        )?;
         // Validate message structure and intent before checking signatures or calling sponsor.
         shillbot_chain::validate(&caller_tx, &expected)
             .map_err(|e| invalid_input(&e.to_string()))?;
@@ -1770,8 +1914,6 @@ pub(super) async fn execute_shillbot_submit_tx(
                 "transaction signature count does not match required signers",
             ));
         }
-        let wallet_pk = solana_sdk::pubkey::Pubkey::from_str(wallet_pubkey)
-            .map_err(|_| invalid_input("invalid wallet pubkey"))?;
         let static_keys = caller_tx.message.static_account_keys();
         let agent_sig_idx = static_keys
             .get(..num_req)
@@ -2195,6 +2337,226 @@ pub(super) fn next_action_for_task_state(
     }
 }
 
+/// Explicit payout-routing & advance-recoupment policy (`ISA-MCP-5`).
+///
+/// Built strictly from server configuration and authoritative orchestrator
+/// metadata — NEVER from tautological self-extraction over untrusted candidate
+/// transaction bytes (`payout_to_base64` / `route_and_recoup_accounts_base64`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PayoutRoutingPolicy {
+    /// Forbid `set_payout_to` and `extension_credit::route_and_recoup` completely.
+    ForbidReroute,
+    /// Authorize routing strictly to `shillbot_chain::advance_pda(&trusted_backer, &wallet)`.
+    /// On `Action::Finalize`, also pins `recoup_backer = trusted_backer` and
+    /// `recoup_recipient = wallet`.
+    CanonicalAdvance {
+        trusted_backer: solana_sdk::pubkey::Pubkey,
+        required: bool,
+    },
+}
+
+/// Resolve the server-configured allowlist of trusted Shillbot gas sponsors and
+/// `extension_credit` advance backers (`ISA-MCP-5`).
+pub(super) fn trusted_shillbot_backers(
+    oracle_pubkey: Option<&str>,
+) -> Vec<solana_sdk::pubkey::Pubkey> {
+    use std::str::FromStr;
+    let mut out = Vec::new();
+    let mut push_unique = |raw: &str| {
+        if let Ok(pk) = solana_sdk::pubkey::Pubkey::from_str(raw.trim()) {
+            if !out.contains(&pk) {
+                out.push(pk);
+            }
+        }
+    };
+    if let Ok(raw) = std::env::var("SHILLBOT_ONBOARDER_PUBKEY") {
+        for entry in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            push_unique(entry);
+        }
+    }
+    for w in chain_registry::platform_constants::WEB_POSITION_DELEGATES_SOL {
+        push_unique(w);
+    }
+    for w in crate::web_position::resolve_onboarding_sponsor_wallets() {
+        push_unique(&w);
+    }
+    if let Some(opk) = oracle_pubkey {
+        push_unique(opk);
+    }
+    out
+}
+
+/// Fail-closed policy check on decoded transaction instructions: rejects any
+/// `extension_credit` (`route_and_recoup`) instruction on `Action::Finalize`
+/// whenever [`PayoutRoutingPolicy::ForbidReroute`] is active (`ISA-MCP-5`).
+fn enforce_payout_policy_on_tx(
+    tx: &solana_sdk::transaction::VersionedTransaction,
+    action: shillbot_chain::Action,
+    policy: PayoutRoutingPolicy,
+) -> Result<(), McpError> {
+    if action == shillbot_chain::Action::Finalize && policy == PayoutRoutingPolicy::ForbidReroute {
+        let (keys, ixs) = match &tx.message {
+            solana_sdk::message::VersionedMessage::Legacy(m) => {
+                (m.account_keys.as_slice(), m.instructions.as_slice())
+            }
+            solana_sdk::message::VersionedMessage::V0(m) => {
+                (m.account_keys.as_slice(), m.instructions.as_slice())
+            }
+        };
+        for ix in ixs {
+            if keys.get(usize::from(ix.program_id_index))
+                == Some(&shillbot_chain::EXTENSION_CREDIT_PROGRAM_ID)
+            {
+                return Err(invalid_input(
+                    "transaction rejected: unexpected advance recoupment instruction (payout rerouting is forbidden)",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_validation_request_for_policy(
+    action: shillbot_chain::Action,
+    network: &str,
+    wallet: &str,
+    task_pda: &str,
+    escrow_lamports: Option<u64>,
+    content_id: Option<String>,
+    switchboard_feed: Option<String>,
+    allowed_sponsor: Option<solana_sdk::pubkey::Pubkey>,
+    payout_policy: PayoutRoutingPolicy,
+    expire_task_state: Option<String>,
+) -> Result<shillbot_chain::ValidationRequest, McpError> {
+    use std::str::FromStr;
+    let wallet_pk = solana_sdk::pubkey::Pubkey::from_str(wallet)
+        .map_err(|_| invalid_input("invalid wallet pubkey"))?;
+    let (allowed_payout_to, require_payout_routing, recoup_backer, recoup_recipient) =
+        match payout_policy {
+            PayoutRoutingPolicy::ForbidReroute => (None, false, None, None),
+            PayoutRoutingPolicy::CanonicalAdvance {
+                trusted_backer,
+                required,
+            } => {
+                let adv = shillbot_chain::advance_pda(&trusted_backer, &wallet_pk);
+                let is_finalize = action == shillbot_chain::Action::Finalize;
+                (
+                    Some(adv.to_string()),
+                    required,
+                    is_finalize.then(|| trusted_backer.to_string()),
+                    is_finalize.then(|| wallet.to_string()),
+                )
+            }
+        };
+    Ok(shillbot_chain::ValidationRequest {
+        action,
+        network: network.to_string(),
+        wallet: wallet.to_string(),
+        task_pda: task_pda.to_string(),
+        escrow_lamports,
+        content_id,
+        sponsor: allowed_sponsor.map(|pk| pk.to_string()),
+        expected_accounts: None,
+        expected_data: None,
+        allowed_payout_to,
+        require_payout_routing,
+        switchboard_feed,
+        recoup_backer,
+        recoup_recipient,
+        expire_task_state,
+    })
+}
+
+/// Derive `(PayoutRoutingPolicy, allowed_sponsor)` for an unsigned/co-signed
+/// orchestrator response strictly from trusted server config + authoritative
+/// response metadata (`payout_to`, `advance_backer`) — never from untrusted
+/// transaction payout/recoup instructions (`ISA-MCP-5`).
+fn resolve_payout_policy_from_response(
+    wallet: &str,
+    tx_b64: &str,
+    response_payout_to: Option<&str>,
+    response_advance_backer: Option<&str>,
+    require_when_present: bool,
+    trusted_backers: &[solana_sdk::pubkey::Pubkey],
+) -> Result<(PayoutRoutingPolicy, Option<solana_sdk::pubkey::Pubkey>), McpError> {
+    use std::str::FromStr;
+    let wallet_pk = solana_sdk::pubkey::Pubkey::from_str(wallet)
+        .map_err(|_| invalid_input("invalid wallet pubkey"))?;
+    let fee_payer_str =
+        shillbot_chain::fee_payer_base64(tx_b64).map_err(|e| invalid_input(&e.to_string()))?;
+    let fee_payer_pk = solana_sdk::pubkey::Pubkey::from_str(&fee_payer_str)
+        .map_err(|_| invalid_input("invalid transaction fee payer pubkey"))?;
+
+    let allowed_sponsor = if fee_payer_pk == wallet_pk {
+        None
+    } else {
+        if !trusted_backers.contains(&fee_payer_pk) {
+            return Err(invalid_input(
+                "transaction fee payer is not an authorized Shillbot sponsor",
+            ));
+        }
+        Some(fee_payer_pk)
+    };
+
+    let clean_backer = response_advance_backer
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let clean_payout = response_payout_to.map(str::trim).filter(|s| !s.is_empty());
+
+    let policy = match (clean_backer, clean_payout) {
+        (Some(backer_str), payout_opt) => {
+            let backer_pk = solana_sdk::pubkey::Pubkey::from_str(backer_str)
+                .map_err(|_| invalid_input("invalid advance_backer pubkey"))?;
+            if !trusted_backers.contains(&backer_pk) {
+                return Err(invalid_input(
+                    "advance_backer is not an authorized protocol backer",
+                ));
+            }
+            let canonical_adv = shillbot_chain::advance_pda(&backer_pk, &wallet_pk);
+            if let Some(p_str) = payout_opt {
+                let p_pk = solana_sdk::pubkey::Pubkey::from_str(p_str)
+                    .map_err(|_| invalid_input("invalid payout_to pubkey"))?;
+                if p_pk != canonical_adv {
+                    return Err(invalid_input(
+                        "payout_to does not match canonical Advance PDA for advance_backer",
+                    ));
+                }
+            }
+            PayoutRoutingPolicy::CanonicalAdvance {
+                trusted_backer: backer_pk,
+                required: require_when_present,
+            }
+        }
+        (None, Some(payout_str)) => {
+            let payout_pk = solana_sdk::pubkey::Pubkey::from_str(payout_str)
+                .map_err(|_| invalid_input("invalid payout_to pubkey"))?;
+            let matched_backer = trusted_backers
+                .iter()
+                .copied()
+                .find(|b| shillbot_chain::advance_pda(b, &wallet_pk) == payout_pk)
+                .ok_or_else(|| {
+                    invalid_input(
+                        "payout_to does not match a canonical Advance PDA for any authorized backer",
+                    )
+                })?;
+            PayoutRoutingPolicy::CanonicalAdvance {
+                trusted_backer: matched_backer,
+                required: require_when_present,
+            }
+        }
+        (None, None) => match allowed_sponsor {
+            Some(sponsor_pk) => PayoutRoutingPolicy::CanonicalAdvance {
+                trusted_backer: sponsor_pk,
+                required: false,
+            },
+            None => PayoutRoutingPolicy::ForbidReroute,
+        },
+    };
+
+    Ok((policy, allowed_sponsor))
+}
+
 pub(super) struct ShillbotTransactionContext<'a> {
     pub(super) action: shillbot_chain::Action,
     pub(super) network: &'a str,
@@ -2203,8 +2565,8 @@ pub(super) struct ShillbotTransactionContext<'a> {
     pub(super) escrow_lamports: Option<u64>,
     pub(super) content_id: Option<String>,
     pub(super) switchboard_feed: Option<String>,
-    pub(super) required_payout_to: Option<String>,
-    pub(super) require_payout_routing: bool,
+    pub(super) payout_policy: PayoutRoutingPolicy,
+    pub(super) allowed_sponsor: Option<solana_sdk::pubkey::Pubkey>,
 }
 
 pub(super) fn shillbot_transaction_result(
@@ -2212,55 +2574,22 @@ pub(super) fn shillbot_transaction_result(
     unsigned_tx: &str,
     context: ShillbotTransactionContext<'_>,
 ) -> Result<CallToolResult, McpError> {
-    let fee_payer = shillbot_chain::fee_payer_base64(unsigned_tx)
+    let decoded = shillbot_chain::decode_base64(unsigned_tx)
         .map_err(|error| invalid_input(&error.to_string()))?;
-    let sponsor = (fee_payer != context.wallet).then_some(fee_payer);
-    let (allowed_payout_to, require_payout_routing, recoup_backer, recoup_recipient) =
-        if context.action == shillbot_chain::Action::Verify {
-            // S09a-P1-01: pin authoritative payout routing from VerificationDataResponse
-            // rather than reading payout_to back out of the untrusted candidate tx.
-            (
-                context.required_payout_to,
-                context.require_payout_routing,
-                None,
-                None,
-            )
-        } else if matches!(
-            context.action,
-            shillbot_chain::Action::Claim | shillbot_chain::Action::Submit
-        ) {
-            let payout =
-                shillbot_chain::payout_to_base64(unsigned_tx, context.task_pda, context.wallet)
-                    .map_err(|error| invalid_input(&error.to_string()))?;
-            (payout, false, None, None)
-        } else if context.action == shillbot_chain::Action::Finalize {
-            match shillbot_chain::route_and_recoup_accounts_base64(unsigned_tx)
-                .map_err(|error| invalid_input(&error.to_string()))?
-            {
-                Some((adv, backer, recipient)) => (Some(adv), false, Some(backer), Some(recipient)),
-                None => (None, false, None, None),
-            }
-        } else {
-            (None, false, None, None)
-        };
-    let request = shillbot_chain::ValidationRequest {
-        action: context.action,
-        network: context.network.to_string(),
-        wallet: context.wallet.to_string(),
-        task_pda: context.task_pda.to_string(),
-        escrow_lamports: context.escrow_lamports,
-        content_id: context.content_id,
-        sponsor,
-        expected_accounts: None,
-        expected_data: None,
-        allowed_payout_to,
-        require_payout_routing,
-        switchboard_feed: context.switchboard_feed,
-        recoup_backer,
-        recoup_recipient,
-        expire_task_state: None,
-    };
-    let inspection = shillbot_chain::validate_base64(unsigned_tx, &request)
+    enforce_payout_policy_on_tx(&decoded, context.action, context.payout_policy)?;
+    let request = build_validation_request_for_policy(
+        context.action,
+        context.network,
+        context.wallet,
+        context.task_pda,
+        context.escrow_lamports,
+        context.content_id,
+        context.switchboard_feed,
+        context.allowed_sponsor,
+        context.payout_policy,
+        None,
+    )?;
+    let inspection = shillbot_chain::validate(&decoded, &request)
         .map_err(|error| invalid_input(&error.to_string()))?;
     if value
         .get("content_id")

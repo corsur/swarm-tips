@@ -1556,7 +1556,8 @@ async fn shillbot_submit_work_forwards_proof_lean_and_validates_sponsored_atomic
     let server = MockServer::start().await;
     let agent = Keypair::new();
     let sponsor = Keypair::new();
-    let payout_vault = Keypair::new().pubkey();
+    let payout_vault = shillbot_chain::advance_pda(&sponsor.pubkey(), &agent.pubkey());
+    let trusted_backers = vec![sponsor.pubkey()];
     let client = Keypair::new().pubkey();
     let task = shillbot_chain::task_pda(77, &client);
 
@@ -1603,6 +1604,8 @@ async fn shillbot_submit_work_forwards_proof_lean_and_validates_sponsored_atomic
     let lean_res = execute_shillbot_submit_work(
         &proxy,
         &agent.pubkey().to_string(),
+        None,
+        &trusted_backers,
         &SubmitWorkArgs {
             task_id: "camp1:lean1".to_string(),
             content_id: String::new(),
@@ -1676,6 +1679,8 @@ async fn shillbot_submit_work_forwards_proof_lean_and_validates_sponsored_atomic
             "task_id": "camp1:oca1",
             "task_pda": task.to_string(),
             "transaction": atomic_tx_b64,
+            "payout_to": payout_vault.to_string(),
+            "advance_backer": sponsor.pubkey().to_string(),
         })))
         .expect(1)
         .mount(&server)
@@ -1684,6 +1689,8 @@ async fn shillbot_submit_work_forwards_proof_lean_and_validates_sponsored_atomic
     let atomic_res = execute_shillbot_submit_work(
         &proxy,
         &agent.pubkey().to_string(),
+        None,
+        &trusted_backers,
         &SubmitWorkArgs {
             task_id: "camp1:oca1".to_string(),
             content_id: proof_ref.clone(),
@@ -1741,6 +1748,8 @@ async fn shillbot_submit_work_handles_open_competition_202_attempt_at_zero_gas()
     let res = execute_shillbot_submit_work(
         &proxy,
         &agent.pubkey().to_string(),
+        None,
+        &[],
         &SubmitWorkArgs {
             task_id: "camp1:openlean".to_string(),
             content_id: String::new(),
@@ -1786,7 +1795,8 @@ async fn shillbot_submit_tx_cosigns_agent_signed_sponsored_tx_and_supports_pre_c
     let rpc_server = MockServer::start().await;
     let agent = Keypair::new();
     let sponsor = Keypair::new();
-    let payout_vault = Keypair::new().pubkey();
+    let payout_vault = shillbot_chain::advance_pda(&sponsor.pubkey(), &agent.pubkey());
+    let trusted_backers = vec![sponsor.pubkey()];
     let client = Keypair::new().pubkey();
     let task = shillbot_chain::task_pda(88, &client);
 
@@ -1918,6 +1928,7 @@ async fn shillbot_submit_tx_cosigns_agent_signed_sponsored_tx_and_supports_pre_c
         &rpc_server.uri(),
         &agent.pubkey().to_string(),
         None,
+        &trusted_backers,
         &ShillbotSubmitTxArgs {
             task_id: "camp2:t1".to_string(),
             action: "claim".to_string(),
@@ -1964,6 +1975,7 @@ async fn shillbot_submit_tx_cosigns_agent_signed_sponsored_tx_and_supports_pre_c
         &rpc_server.uri(),
         &agent.pubkey().to_string(),
         None,
+        &trusted_backers,
         &ShillbotSubmitTxArgs {
             task_id: "camp2:t1".to_string(),
             action: "claim".to_string(),
@@ -2018,6 +2030,7 @@ async fn shillbot_submit_tx_cosigns_agent_signed_sponsored_tx_and_supports_pre_c
         &rpc_server.uri(),
         &agent.pubkey().to_string(),
         None,
+        &trusted_backers,
         &ShillbotSubmitTxArgs {
             task_id: "camp2:t1".to_string(),
             action: "claim".to_string(),
@@ -2053,6 +2066,7 @@ async fn shillbot_submit_tx_rejects_unpermitted_sponsored_action_missing_agent_s
     let rpc_server = MockServer::start().await;
     let agent = Keypair::new();
     let sponsor = Keypair::new();
+    let trusted_backers = vec![sponsor.pubkey()];
     let client = Keypair::new().pubkey();
     let treasury = Keypair::new().pubkey();
     let task = shillbot_chain::task_pda(99, &client);
@@ -2096,6 +2110,7 @@ async fn shillbot_submit_tx_rejects_unpermitted_sponsored_action_missing_agent_s
         &rpc_server.uri(),
         &agent.pubkey().to_string(),
         None,
+        &trusted_backers,
         &ShillbotSubmitTxArgs {
             task_id: "camp3:t1".to_string(),
             action: "finalize".to_string(),
@@ -2130,6 +2145,7 @@ async fn shillbot_submit_tx_rejects_unpermitted_sponsored_action_missing_agent_s
         &rpc_server.uri(),
         &agent.pubkey().to_string(),
         None,
+        &trusted_backers,
         &ShillbotSubmitTxArgs {
             task_id: "camp3:t1".to_string(),
             action: "claim".to_string(),
@@ -2184,6 +2200,7 @@ async fn shillbot_submit_tx_rejects_unpermitted_sponsored_action_missing_agent_s
         &rpc_server.uri(),
         &agent.pubkey().to_string(),
         None,
+        &trusted_backers,
         &ShillbotSubmitTxArgs {
             task_id: "camp3:t1".to_string(),
             action: "claim".to_string(),
@@ -3689,8 +3706,9 @@ fn shillbot_transaction_result_pins_verify_payout_to_against_tautological_bypass
     let wallet_kp = Keypair::new();
     let wallet = wallet_kp.pubkey();
     let oracle = Keypair::new().pubkey();
+    let trusted_backer = Keypair::new().pubkey();
     let task = shillbot_chain::task_pda(42, &Pubkey::new_unique());
-    let expected_vault = Pubkey::new_unique();
+    let expected_vault = shillbot_chain::advance_pda(&trusted_backer, &wallet);
     let attacker_vault = Pubkey::new_unique();
 
     let encode_tx = |ixs: Vec<solana_sdk::instruction::Instruction>| -> String {
@@ -3728,8 +3746,11 @@ fn shillbot_transaction_result_pins_verify_payout_to_against_tautological_bypass
             escrow_lamports: None,
             content_id: None,
             switchboard_feed: Some(oracle_s.clone()),
-            required_payout_to: Some(expected_vault.to_string()),
-            require_payout_routing: true,
+            payout_policy: PayoutRoutingPolicy::CanonicalAdvance {
+                trusted_backer,
+                required: true,
+            },
+            allowed_sponsor: None,
         },
     )
     .is_err());
@@ -3746,8 +3767,11 @@ fn shillbot_transaction_result_pins_verify_payout_to_against_tautological_bypass
             escrow_lamports: None,
             content_id: None,
             switchboard_feed: Some(oracle_s.clone()),
-            required_payout_to: Some(expected_vault.to_string()),
-            require_payout_routing: true,
+            payout_policy: PayoutRoutingPolicy::CanonicalAdvance {
+                trusted_backer,
+                required: true,
+            },
+            allowed_sponsor: None,
         },
     )
     .is_err());
@@ -3764,8 +3788,8 @@ fn shillbot_transaction_result_pins_verify_payout_to_against_tautological_bypass
             escrow_lamports: None,
             content_id: None,
             switchboard_feed: Some(oracle_s.clone()),
-            required_payout_to: None,
-            require_payout_routing: false,
+            payout_policy: PayoutRoutingPolicy::ForbidReroute,
+            allowed_sponsor: None,
         },
     )
     .is_err());
@@ -3782,11 +3806,606 @@ fn shillbot_transaction_result_pins_verify_payout_to_against_tautological_bypass
             escrow_lamports: None,
             content_id: None,
             switchboard_feed: Some(oracle_s),
-            required_payout_to: Some(expected_vault.to_string()),
-            require_payout_routing: true,
+            payout_policy: PayoutRoutingPolicy::CanonicalAdvance {
+                trusted_backer,
+                required: true,
+            },
+            allowed_sponsor: None,
         },
     )
     .is_ok());
+}
+
+#[tokio::test]
+async fn isa_mcp_5_rejects_tampered_payout_recoup_and_sponsor_across_all_actions_and_submit_tx() {
+    use base64::Engine;
+    use solana_sdk::{
+        hash::Hash,
+        message::{v0, VersionedMessage},
+        pubkey::Pubkey,
+        signature::Keypair,
+        signer::Signer,
+        transaction::VersionedTransaction,
+    };
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let agent = Keypair::new();
+    let trusted_backer = Keypair::new();
+    let oracle = Keypair::new();
+    let attacker = Keypair::new();
+    let client = Keypair::new().pubkey();
+    let treasury = Keypair::new().pubkey();
+    let task = shillbot_chain::task_pda(105, &client);
+    let agent_s = agent.pubkey().to_string();
+    let task_s = task.to_string();
+    let oracle_s = oracle.pubkey().to_string();
+    let trusted_backers = vec![trusted_backer.pubkey()];
+
+    let sign_tx = |payer: &Pubkey,
+                   signers: &[&Keypair],
+                   ixs: &[solana_sdk::instruction::Instruction]|
+     -> String {
+        let msg = VersionedMessage::V0(
+            v0::Message::try_compile(payer, ixs, &[], Hash::new_unique()).unwrap(),
+        );
+        let tx = VersionedTransaction::try_new(msg, signers).unwrap();
+        base64::engine::general_purpose::STANDARD.encode(bincode::serialize(&tx).unwrap())
+    };
+
+    // --- Part A: `shillbot_transaction_result` rejects tampered payout/recoup/sponsor ---
+    // 1. Self-funded Claim + set_payout_to(attacker) -> REJECTED.
+    let tampered_claim = sign_tx(
+        &agent.pubkey(),
+        &[&agent],
+        &[
+            shillbot_chain::claim_task_instruction(agent.pubkey(), task),
+            shillbot_chain::set_payout_to_instruction(agent.pubkey(), task, attacker.pubkey()),
+        ],
+    );
+    assert!(
+        shillbot_transaction_result(
+            serde_json::json!({"action": "claim"}),
+            &tampered_claim,
+            ShillbotTransactionContext {
+                action: shillbot_chain::Action::Claim,
+                network: "mainnet",
+                wallet: &agent_s,
+                task_pda: &task_s,
+                escrow_lamports: None,
+                content_id: None,
+                switchboard_feed: Some(oracle_s.clone()),
+                payout_policy: PayoutRoutingPolicy::ForbidReroute,
+                allowed_sponsor: None,
+            },
+        )
+        .is_err(),
+        "ISA-MCP-5: Claim must reject unauthorized set_payout_to(attacker)"
+    );
+
+    // 2. Self-funded Submit + set_payout_to(attacker) -> REJECTED.
+    let tampered_submit = sign_tx(
+        &agent.pubkey(),
+        &[&agent],
+        &[
+            shillbot_chain::submit_work_instruction(agent.pubkey(), task, b"cid-1".to_vec()),
+            shillbot_chain::set_payout_to_instruction(agent.pubkey(), task, attacker.pubkey()),
+        ],
+    );
+    assert!(
+        shillbot_transaction_result(
+            serde_json::json!({"action": "submit"}),
+            &tampered_submit,
+            ShillbotTransactionContext {
+                action: shillbot_chain::Action::Submit,
+                network: "mainnet",
+                wallet: &agent_s,
+                task_pda: &task_s,
+                escrow_lamports: None,
+                content_id: Some("cid-1".into()),
+                switchboard_feed: Some(oracle_s.clone()),
+                payout_policy: PayoutRoutingPolicy::ForbidReroute,
+                allowed_sponsor: None,
+            },
+        )
+        .is_err(),
+        "ISA-MCP-5: Submit must reject unauthorized set_payout_to(attacker)"
+    );
+
+    // 3. Self-funded Verify + set_payout_to(attacker) -> REJECTED.
+    let tampered_verify = sign_tx(
+        &agent.pubkey(),
+        &[&agent, &oracle],
+        &[
+            shillbot_chain::set_payout_to_instruction(agent.pubkey(), task, attacker.pubkey()),
+            shillbot_chain::verify_task_co_signed_instruction(
+                task,
+                oracle.pubkey(),
+                850_000,
+                [9u8; 32],
+            ),
+        ],
+    );
+    assert!(
+        shillbot_transaction_result(
+            serde_json::json!({"action": "verify"}),
+            &tampered_verify,
+            ShillbotTransactionContext {
+                action: shillbot_chain::Action::Verify,
+                network: "mainnet",
+                wallet: &agent_s,
+                task_pda: &task_s,
+                escrow_lamports: None,
+                content_id: None,
+                switchboard_feed: Some(oracle_s.clone()),
+                payout_policy: PayoutRoutingPolicy::ForbidReroute,
+                allowed_sponsor: None,
+            },
+        )
+        .is_err(),
+        "ISA-MCP-5: Verify must reject unauthorized set_payout_to(attacker)"
+    );
+
+    // 4. Self-funded Finalize + route_and_recoup(advance_pda(attacker, attacker), attacker, attacker)
+    //    AND route_and_recoup(advance_pda(attacker, agent), attacker, agent) -> BOTH REJECTED!
+    let attacker_self_adv = shillbot_chain::advance_pda(&attacker.pubkey(), &attacker.pubkey());
+    let tampered_finalize_self = sign_tx(
+        &agent.pubkey(),
+        &[&agent],
+        &[
+            shillbot_chain::finalize_task_instruction(task, attacker_self_adv, client, treasury),
+            shillbot_chain::route_and_recoup_instruction(
+                attacker_self_adv,
+                attacker.pubkey(),
+                attacker.pubkey(),
+            ),
+        ],
+    );
+    assert!(
+        shillbot_transaction_result(
+            serde_json::json!({"action": "finalize"}),
+            &tampered_finalize_self,
+            ShillbotTransactionContext {
+                action: shillbot_chain::Action::Finalize,
+                network: "mainnet",
+                wallet: &agent_s,
+                task_pda: &task_s,
+                escrow_lamports: None,
+                content_id: None,
+                switchboard_feed: None,
+                payout_policy: PayoutRoutingPolicy::ForbidReroute,
+                allowed_sponsor: None,
+            },
+        )
+        .is_err(),
+        "ISA-MCP-5: Finalize under ForbidReroute must reject injected route_and_recoup"
+    );
+
+    let attacker_backer_adv = shillbot_chain::advance_pda(&attacker.pubkey(), &agent.pubkey());
+    let tampered_finalize_untrusted_backer = sign_tx(
+        &agent.pubkey(),
+        &[&agent],
+        &[
+            shillbot_chain::finalize_task_instruction(task, attacker_backer_adv, client, treasury),
+            shillbot_chain::route_and_recoup_instruction(
+                attacker_backer_adv,
+                attacker.pubkey(),
+                agent.pubkey(),
+            ),
+        ],
+    );
+    assert!(
+        shillbot_transaction_result(
+            serde_json::json!({"action": "finalize"}),
+            &tampered_finalize_untrusted_backer,
+            ShillbotTransactionContext {
+                action: shillbot_chain::Action::Finalize,
+                network: "mainnet",
+                wallet: &agent_s,
+                task_pda: &task_s,
+                escrow_lamports: None,
+                content_id: None,
+                switchboard_feed: None,
+                payout_policy: PayoutRoutingPolicy::CanonicalAdvance {
+                    trusted_backer: trusted_backer.pubkey(),
+                    required: true,
+                },
+                allowed_sponsor: None,
+            },
+        )
+        .is_err(),
+        "ISA-MCP-5: Finalize must reject route_and_recoup for an untrusted backer"
+    );
+
+    // 5. Valid self-funded Finalize recouping canonical advance_pda(trusted_backer, agent) -> ACCEPTED!
+    let canonical_adv = shillbot_chain::advance_pda(&trusted_backer.pubkey(), &agent.pubkey());
+    let valid_finalize_recoup = sign_tx(
+        &agent.pubkey(),
+        &[&agent],
+        &[
+            shillbot_chain::finalize_task_instruction(task, canonical_adv, client, treasury),
+            shillbot_chain::route_and_recoup_instruction(
+                canonical_adv,
+                trusted_backer.pubkey(),
+                agent.pubkey(),
+            ),
+        ],
+    );
+    assert!(
+        shillbot_transaction_result(
+            serde_json::json!({"action": "finalize"}),
+            &valid_finalize_recoup,
+            ShillbotTransactionContext {
+                action: shillbot_chain::Action::Finalize,
+                network: "mainnet",
+                wallet: &agent_s,
+                task_pda: &task_s,
+                escrow_lamports: None,
+                content_id: None,
+                switchboard_feed: None,
+                payout_policy: PayoutRoutingPolicy::CanonicalAdvance {
+                    trusted_backer: trusted_backer.pubkey(),
+                    required: true,
+                },
+                allowed_sponsor: None,
+            },
+        )
+        .is_ok(),
+        "valid canonical advance recoupment for trusted backer must pass"
+    );
+
+    // --- Part B: `execute_shillbot_submit_tx` rejects ALL tampered txs BEFORE RPC broadcast ---
+    let orch_server = MockServer::start().await;
+    let rpc_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/tasks/camp5:t1"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "task_id": "camp5:t1",
+            "state": "claimed",
+            "platform": 5,
+            "task_pda": task_s,
+            "content_id": "cid-1",
+        })))
+        .mount(&orch_server)
+        .await;
+
+    let proxy = OrchestratorProxy::new(orch_server.uri(), orch_server.uri())
+        .authenticated("user-jwt".into());
+    let http = reqwest::Client::new();
+
+    // Rogue untrusted sponsor fee payer on Claim -> REJECTED!
+    let rogue_sponsored_claim = sign_tx(
+        &attacker.pubkey(),
+        &[&attacker, &agent],
+        &[shillbot_chain::claim_task_instruction(agent.pubkey(), task)],
+    );
+
+    for (label, action, tx_b64) in [
+        ("self-funded claim reroute", "claim", tampered_claim),
+        ("self-funded submit reroute", "submit", tampered_submit),
+        ("self-funded verify reroute", "verify", tampered_verify),
+        (
+            "self-funded finalize attacker self recoup",
+            "finalize",
+            tampered_finalize_self,
+        ),
+        (
+            "self-funded finalize untrusted backer",
+            "finalize",
+            tampered_finalize_untrusted_backer,
+        ),
+        (
+            "rogue untrusted sponsor claim",
+            "claim",
+            rogue_sponsored_claim,
+        ),
+    ] {
+        let err = execute_shillbot_submit_tx(
+            &proxy,
+            &http,
+            &rpc_server.uri(),
+            &agent_s,
+            Some(&oracle_s),
+            &trusted_backers,
+            &ShillbotSubmitTxArgs {
+                task_id: "camp5:t1".into(),
+                action: action.into(),
+                signed_transaction: tx_b64,
+                task_pda: None,
+                network: None,
+            },
+        )
+        .await
+        .expect_err(&format!("ISA-MCP-5: {label} must be rejected"));
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    }
+
+    assert!(
+        rpc_server.received_requests().await.unwrap().is_empty(),
+        "no tampered transaction may ever reach Solana RPC"
+    );
+}
+
+#[tokio::test]
+async fn isa_mcp_8_rejects_mismatched_task_pda_and_pins_oracle_on_score_zero_reopen_companions() {
+    use base64::Engine;
+    use solana_sdk::{
+        hash::Hash,
+        message::{v0, VersionedMessage},
+        signature::Keypair,
+        signer::Signer,
+        transaction::VersionedTransaction,
+    };
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    // 1. Unit checks for resolve_authoritative_task_pda.
+    assert!(resolve_authoritative_task_pda(Some("PDA_A"), Some("PDA_B")).is_err());
+    assert_eq!(
+        resolve_authoritative_task_pda(Some("PDA_A"), Some("PDA_A")).unwrap(),
+        "PDA_A"
+    );
+    assert_eq!(
+        resolve_authoritative_task_pda(Some("PDA_A"), None).unwrap(),
+        "PDA_A"
+    );
+    assert_eq!(
+        resolve_authoritative_task_pda(None, Some("PDA_B")).unwrap(),
+        "PDA_B"
+    );
+    assert!(resolve_authoritative_task_pda(None, None).is_err());
+
+    // 2. End-to-end checks in execute_shillbot_submit_tx & execute_shillbot_submit_work.
+    let agent = Keypair::new();
+    let sponsor = Keypair::new();
+    let real_oracle = Keypair::new();
+    let rogue_oracle = Keypair::new();
+    let client = Keypair::new().pubkey();
+    let task_a = shillbot_chain::task_pda(201, &client);
+    let task_b = shillbot_chain::task_pda(202, &client);
+    let agent_s = agent.pubkey().to_string();
+    let real_oracle_s = real_oracle.pubkey().to_string();
+    let trusted_backers = vec![sponsor.pubkey()];
+
+    let orch_server = MockServer::start().await;
+    let rpc_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/tasks/camp8:taskA"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "task_id": "camp8:taskA",
+            "state": "open",
+            "platform": 5,
+            "task_pda": task_a.to_string(),
+            "content_id": "cid-a",
+        })))
+        .mount(&orch_server)
+        .await;
+
+    let proxy = OrchestratorProxy::new(orch_server.uri(), orch_server.uri())
+        .authenticated("user-jwt".into());
+    let http = reqwest::Client::new();
+
+    // 2a. Caller passes args.task_pda = Some(task_b) while authoritative task.task_pda == task_a -> REJECTED!
+    let tx_targeting_b_msg = VersionedMessage::V0(
+        v0::Message::try_compile(
+            &agent.pubkey(),
+            &[shillbot_chain::claim_task_instruction(
+                agent.pubkey(),
+                task_b,
+            )],
+            &[],
+            Hash::new_unique(),
+        )
+        .unwrap(),
+    );
+    let tx_targeting_b = VersionedTransaction::try_new(tx_targeting_b_msg, &[&agent]).unwrap();
+    let tx_targeting_b_b64 = base64::engine::general_purpose::STANDARD
+        .encode(bincode::serialize(&tx_targeting_b).unwrap());
+
+    let err_pda_mismatch = execute_shillbot_submit_tx(
+        &proxy,
+        &http,
+        &rpc_server.uri(),
+        &agent_s,
+        Some(&real_oracle_s),
+        &trusted_backers,
+        &ShillbotSubmitTxArgs {
+            task_id: "camp8:taskA".into(),
+            action: "claim".into(),
+            signed_transaction: tx_targeting_b_b64,
+            task_pda: Some(task_b.to_string()),
+            network: None,
+        },
+    )
+    .await
+    .expect_err("ISA-MCP-8: mismatched args.task_pda must be rejected");
+    assert_eq!(
+        err_pda_mismatch.code,
+        rmcp::model::ErrorCode::INVALID_PARAMS
+    );
+    assert!(err_pda_mismatch.message.contains("does not match"));
+
+    // 2b. Score-0 reopen companion signed by ROGUE oracle MUST be rejected on:
+    //     - sponsored `Claim` in `execute_shillbot_submit_tx`
+    //     - sponsored `Submit` in `execute_shillbot_submit_tx`
+    //     - unsigned `Submit` in `execute_shillbot_submit_work`
+    let rogue_reopen_ix = shillbot_chain::verify_task_co_signed_instruction(
+        task_a,
+        rogue_oracle.pubkey(),
+        0,
+        [0xAAu8; 32],
+    );
+    let sponsored_rogue_claim_msg = VersionedMessage::V0(
+        v0::Message::try_compile(
+            &sponsor.pubkey(),
+            &[
+                rogue_reopen_ix.clone(),
+                shillbot_chain::claim_task_instruction(agent.pubkey(), task_a),
+            ],
+            &[],
+            Hash::new_unique(),
+        )
+        .unwrap(),
+    );
+    let sponsored_rogue_claim_tx = VersionedTransaction::try_new(
+        sponsored_rogue_claim_msg,
+        &[&sponsor, &rogue_oracle, &agent],
+    )
+    .unwrap();
+    let sponsored_rogue_claim_b64 = base64::engine::general_purpose::STANDARD
+        .encode(bincode::serialize(&sponsored_rogue_claim_tx).unwrap());
+
+    let err_sponsored_claim = execute_shillbot_submit_tx(
+        &proxy,
+        &http,
+        &rpc_server.uri(),
+        &agent_s,
+        Some(&real_oracle_s),
+        &trusted_backers,
+        &ShillbotSubmitTxArgs {
+            task_id: "camp8:taskA".into(),
+            action: "claim".into(),
+            signed_transaction: sponsored_rogue_claim_b64,
+            task_pda: None,
+            network: None,
+        },
+    )
+    .await
+    .expect_err("ISA-MCP-8: sponsored Claim with rogue score-0 reopen oracle must reject");
+    assert_eq!(
+        err_sponsored_claim.code,
+        rmcp::model::ErrorCode::INVALID_PARAMS
+    );
+
+    let sponsored_rogue_submit_msg = VersionedMessage::V0(
+        v0::Message::try_compile(
+            &sponsor.pubkey(),
+            &[
+                rogue_reopen_ix,
+                shillbot_chain::claim_task_instruction(agent.pubkey(), task_a),
+                shillbot_chain::submit_work_instruction(agent.pubkey(), task_a, b"cid-a".to_vec()),
+            ],
+            &[],
+            Hash::new_unique(),
+        )
+        .unwrap(),
+    );
+    let sponsored_rogue_submit_tx = VersionedTransaction::try_new(
+        sponsored_rogue_submit_msg,
+        &[&sponsor, &rogue_oracle, &agent],
+    )
+    .unwrap();
+    let sponsored_rogue_submit_b64 = base64::engine::general_purpose::STANDARD
+        .encode(bincode::serialize(&sponsored_rogue_submit_tx).unwrap());
+
+    let err_sponsored_submit = execute_shillbot_submit_tx(
+        &proxy,
+        &http,
+        &rpc_server.uri(),
+        &agent_s,
+        Some(&real_oracle_s),
+        &trusted_backers,
+        &ShillbotSubmitTxArgs {
+            task_id: "camp8:taskA".into(),
+            action: "submit".into(),
+            signed_transaction: sponsored_rogue_submit_b64.clone(),
+            task_pda: None,
+            network: None,
+        },
+    )
+    .await
+    .expect_err("ISA-MCP-8: sponsored Submit with rogue score-0 reopen oracle must reject");
+    assert_eq!(
+        err_sponsored_submit.code,
+        rmcp::model::ErrorCode::INVALID_PARAMS
+    );
+
+    // Same rogue score-0 reopen bundle returned by POST /tasks/camp8:taskA/submit -> REJECTED!
+    Mock::given(method("POST"))
+        .and(path("/tasks/camp8:taskA/submit"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "message": "ok",
+            "task_id": "camp8:taskA",
+            "task_pda": task_a.to_string(),
+            "transaction": sponsored_rogue_submit_b64,
+        })))
+        .mount(&orch_server)
+        .await;
+
+    let err_unsigned_submit = execute_shillbot_submit_work(
+        &proxy,
+        &agent_s,
+        Some(&real_oracle_s),
+        &trusted_backers,
+        &SubmitWorkArgs {
+            task_id: "camp8:taskA".into(),
+            content_id: "cid-a".into(),
+            proof_lean: None,
+            upload_id: None,
+            artifact_kind: None,
+            source_upload_id: None,
+            agent_harness: None,
+            model_family: None,
+            network: Some("devnet".into()),
+        },
+    )
+    .await
+    .expect_err("ISA-MCP-8: submit_work must reject rogue score-0 reopen oracle");
+    assert_eq!(
+        err_unsigned_submit.code,
+        rmcp::model::ErrorCode::INVALID_PARAMS
+    );
+
+    // 2c. Score-0 reopen signed by the REAL pinned oracle authority passes shillbot_transaction_result!
+    let real_reopen_ix = shillbot_chain::verify_task_co_signed_instruction(
+        task_a,
+        real_oracle.pubkey(),
+        0,
+        [0xBBu8; 32],
+    );
+    let valid_reopen_msg = VersionedMessage::V0(
+        v0::Message::try_compile(
+            &sponsor.pubkey(),
+            &[
+                real_reopen_ix,
+                shillbot_chain::claim_task_instruction(agent.pubkey(), task_a),
+            ],
+            &[],
+            Hash::new_unique(),
+        )
+        .unwrap(),
+    );
+    let valid_reopen_tx =
+        VersionedTransaction::try_new(valid_reopen_msg, &[&sponsor, &real_oracle, &agent]).unwrap();
+    let valid_reopen_b64 = base64::engine::general_purpose::STANDARD
+        .encode(bincode::serialize(&valid_reopen_tx).unwrap());
+    assert!(
+        shillbot_transaction_result(
+            serde_json::json!({"action": "claim"}),
+            &valid_reopen_b64,
+            ShillbotTransactionContext {
+                action: shillbot_chain::Action::Claim,
+                network: "devnet",
+                wallet: &agent_s,
+                task_pda: &task_a.to_string(),
+                escrow_lamports: None,
+                content_id: None,
+                switchboard_feed: Some(real_oracle_s),
+                payout_policy: PayoutRoutingPolicy::CanonicalAdvance {
+                    trusted_backer: sponsor.pubkey(),
+                    required: false,
+                },
+                allowed_sponsor: Some(sponsor.pubkey()),
+            },
+        )
+        .is_ok(),
+        "score-0 reopen signed by the real pinned oracle must succeed"
+    );
+
+    assert!(
+        rpc_server.received_requests().await.unwrap().is_empty(),
+        "no rejected ISA-MCP-8 transaction may reach Solana RPC"
+    );
 }
 
 #[tokio::test]

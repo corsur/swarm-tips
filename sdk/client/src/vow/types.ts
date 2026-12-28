@@ -35,16 +35,36 @@ export type VowV2SettlementState =
   | "resolved_agent_won";
 
 /**
- * Settlement proof anchor embedded in every VOW v2 attestation.
+ * Settlement proof anchor for Tier-1 live-PDA (`state === "verified"`) attestations (`ISA-SDK-5`).
+ * Finalized-only fields (`finalize_tx_signature`, `finalized_at`) MUST be absent or `null`.
  */
-export interface VowV2Settlement {
-  state: VowV2SettlementState;
-  /** Base58 64-byte Solana signature of `verify_task_attested` / `verify_task`.
-   *  Required for `"finalized"` and `"resolved_agent_won"`; optional for `"verified"`. */
+export interface VowV2LiveSettlement {
+  state: "verified";
+  /** Optional base58 64-byte Solana signature of `verify_task_attested` / `verify_task`.
+   *  When non-null, the verifier requires `getTransaction` and cryptographically validates it. */
   verify_tx_signature?: string | null;
-  /** Base58 64-byte Solana signature of `finalize_task`, `resolve_challenge(challenger_won=false)`,
-   *  or `resolve_challenge_default`. Required for `"finalized"` and `"resolved_agent_won"`. */
-  finalize_tx_signature?: string | null;
+  finalize_tx_signature?: null;
+  /** Optional base58 signature of `create_task` (cryptographically verified when non-null). */
+  create_tx_signature?: string | null;
+  /** Optional base58 signature of `submit_work` / `submit_work_session` (cryptographically verified when non-null). */
+  submit_tx_signature?: string | null;
+  /** Optional decimal u64 string of lamports paid to the agent. */
+  payment_amount?: string | null;
+  /** Optional decimal u64 string of protocol fee lamports. */
+  fee_amount?: string | null;
+  finalized_at?: null;
+}
+
+/**
+ * Settlement proof anchor for Tier-2 finalized (`state === "finalized" | "resolved_agent_won"`) attestations.
+ */
+export interface VowV2FinalizedSettlement {
+  state: "finalized" | "resolved_agent_won";
+  /** Required base58 64-byte Solana signature of `verify_task_attested` / `verify_task`. */
+  verify_tx_signature: string;
+  /** Required base58 64-byte Solana signature of `finalize_task`, `resolve_challenge(challenger_won=false)`,
+   *  or `resolve_challenge_default`. */
+  finalize_tx_signature: string;
   /** Optional base58 signature of `create_task`. */
   create_tx_signature?: string | null;
   /** Optional base58 signature of `submit_work` / `submit_work_session`. */
@@ -56,6 +76,11 @@ export interface VowV2Settlement {
   /** Optional RFC 3339 UTC timestamp (no fractional seconds) of finalization. */
   finalized_at?: string | null;
 }
+
+/**
+ * Settlement proof anchor embedded in every VOW v2 attestation.
+ */
+export type VowV2Settlement = VowV2LiveSettlement | VowV2FinalizedSettlement;
 
 /**
  * VOW v2 Hybrid Two-Tier wire format (`docs/specs/vow-v2.md` §2).
@@ -144,6 +169,7 @@ export interface VowVerificationChecks {
   statement_hash_verified?: boolean;
   artifact_hash_verified?: boolean;
   continuity_verified?: boolean;
+  verify_tx_verified?: boolean;
   create_slot?: number;
   verify_slot?: number;
   finalize_slot?: number;

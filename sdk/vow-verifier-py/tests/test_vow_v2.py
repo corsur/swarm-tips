@@ -3025,3 +3025,71 @@ def test_vow_py_4_memo_spam_550_and_write_lock_filter_and_pagination_cap():
 
     res_ov_custom = verify_v2(att, SHILLBOT_PROTOCOL, rpc_overflow, max_continuity_pages=5)
     assert res_ov_custom["valid"] is False and res_ov_custom["failure_reason"] == "pda_lifecycle_discontinuous"
+
+
+def test_isa_sdk_4_and_5_shared_vow_v2_adversarial_vectors():
+    """ISA-SDK-4 & ISA-SDK-5: Execute EVERY shared vow_v2_adversarial_vector in policies/vow-wire-adversarial-vectors.json."""
+    vectors_path = (
+        Path(__file__).resolve().parents[3]
+        / "policies"
+        / "vow-wire-adversarial-vectors.json"
+    )
+    doc = json.loads(vectors_path.read_text(encoding="utf-8"))
+    v2_vectors = doc["vow_v2_adversarial_vectors"]
+    assert len(v2_vectors) >= 8
+
+    for vec in v2_vectors:
+        att = vec["attestation"]
+        rpc_spec = vec["rpc"]
+        genesis_hash = rpc_spec["genesis_hash"]
+        acct_spec = rpc_spec.get("account_info")
+        txs = rpc_spec.get("txs") or {}
+        settlement = att.get("settlement") or {}
+        verify_sig = settlement.get("verify_tx_signature")
+        finalize_sig = settlement.get("finalize_tx_signature")
+
+        class _VectorRpc:
+            def __call__(self, addr: str):
+                if acct_spec is not None and addr == att["account"]:
+                    return (acct_spec["owner"], base64.b64decode(acct_spec["data_base64"]))
+                return None
+
+            def get_genesis_hash(self):
+                return genesis_hash
+
+        rpc = _VectorRpc()
+        if not rpc_spec.get("omit_get_transaction", False):
+            rpc.get_transaction = lambda sig, commitment="finalized", _txs=txs: _txs.get(sig)
+
+            def _get_sigs(
+                addr: str,
+                before: Optional[str] = None,
+                until: Optional[str] = None,
+                limit: int = 100,
+                commitment: str = "finalized",
+                _spec=rpc_spec,
+                _v_sig=verify_sig,
+                _f_sig=finalize_sig,
+            ):
+                if before == _f_sig:
+                    return list(
+                        _spec.get("signatures_between_verify_and_finalize")
+                        or _spec.get("signatures")
+                        or []
+                    )
+                if before == _v_sig:
+                    return list(_spec.get("signatures_between_create_and_verify") or [])
+                return []
+
+            rpc.get_signatures_for_address = _get_sigs
+
+        verdict = verify_vow(att, SHILLBOT_PROTOCOL, rpc)
+        assert verdict["valid"] is vec["expected_valid"], (vec["id"], verdict)
+        if vec["expected_valid"]:
+            if "expected_mode" in vec:
+                assert verdict["mode"] == vec["expected_mode"], vec["id"]
+        else:
+            assert verdict["failure_reason"] == vec["expected_failure_reason"], (
+                vec["id"],
+                verdict,
+            )

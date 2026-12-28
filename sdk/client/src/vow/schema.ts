@@ -203,6 +203,13 @@ export function checkSchemaV2(input: unknown): FailureReason | null {
     if (!isSolanaSignature(s.finalize_tx_signature)) {
       return "schema_invalid:settlement.finalize_tx_signature";
     }
+    if (
+      s.finalized_at !== undefined &&
+      s.finalized_at !== null &&
+      !isRfc3339NoFraction(s.finalized_at)
+    ) {
+      return "schema_invalid:settlement.finalized_at";
+    }
   } else {
     if (
       s.verify_tx_signature !== undefined &&
@@ -211,12 +218,13 @@ export function checkSchemaV2(input: unknown): FailureReason | null {
     ) {
       return "schema_invalid:settlement.verify_tx_signature";
     }
-    if (
-      s.finalize_tx_signature !== undefined &&
-      s.finalize_tx_signature !== null &&
-      !isSolanaSignature(s.finalize_tx_signature)
-    ) {
+    // ISA-SDK-5: Live-PDA (`state === "verified"`) receipts MUST NOT carry finalized-only
+    // settlement fields (`finalize_tx_signature`, `finalized_at`).
+    if (s.finalize_tx_signature !== undefined && s.finalize_tx_signature !== null) {
       return "schema_invalid:settlement.finalize_tx_signature";
+    }
+    if (s.finalized_at !== undefined && s.finalized_at !== null) {
+      return "schema_invalid:settlement.finalized_at";
     }
   }
 
@@ -247,13 +255,6 @@ export function checkSchemaV2(input: unknown): FailureReason | null {
     !isDecimalU64(s.fee_amount)
   ) {
     return "schema_invalid:settlement.fee_amount";
-  }
-  if (
-    s.finalized_at !== undefined &&
-    s.finalized_at !== null &&
-    !isRfc3339NoFraction(s.finalized_at)
-  ) {
-    return "schema_invalid:settlement.finalized_at";
   }
 
   if (a.extensions !== undefined && !isPlainObject(a.extensions)) {

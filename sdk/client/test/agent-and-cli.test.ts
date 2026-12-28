@@ -4914,12 +4914,15 @@ describe("Phase 0A: M2 Open-Competition 1-tx verify bundles, $0 off-chain submit
     expect(verifySpy).toHaveBeenCalledWith("camp_1:task_7", {
       attemptId: "att_1",
       payoutTo: undefined,
+      feePayer: undefined,
     });
     expect(finalizeSpy).toHaveBeenCalledWith("camp_1:task_7", {
       payoutTo: undefined,
+      feePayer: undefined,
     });
 
-    // Host-trusted `hostPayoutTo` & `hostFeePayer` options override untrusted args cleanly.
+    // Host-trusted `hostPayoutTo` & `hostFeePayer` options override untrusted args cleanly
+    // across claim, verify, and finalize (ISA-SDK-8).
     const pinnedMap = agent.codemode.createToolMap({
       allowMutations: true,
       executeSigned: true,
@@ -4927,14 +4930,21 @@ describe("Phase 0A: M2 Open-Competition 1-tx verify bundles, $0 off-chain submit
       hostFeePayer: hostFeePayerKp.publicKey.toBase58(),
     });
     await pinnedMap.call("shillbot_claim_task", attackerArgs);
+    await pinnedMap.call("shillbot_verify_task", attackerArgs);
     await pinnedMap.call("shillbot_finalize_task", attackerArgs);
     expect(claimSpy).toHaveBeenLastCalledWith("camp_1:task_7", {
       sponsor: undefined,
       payoutTo: hostColdWallet.publicKey.toBase58(),
       feePayer: hostFeePayerKp.publicKey.toBase58(),
     });
+    expect(verifySpy).toHaveBeenLastCalledWith("camp_1:task_7", {
+      attemptId: "att_1",
+      payoutTo: hostColdWallet.publicKey.toBase58(),
+      feePayer: hostFeePayerKp.publicKey.toBase58(),
+    });
     expect(finalizeSpy).toHaveBeenLastCalledWith("camp_1:task_7", {
       payoutTo: hostColdWallet.publicKey.toBase58(),
+      feePayer: hostFeePayerKp.publicKey.toBase58(),
     });
 
     claimSpy.mockRestore();

@@ -625,8 +625,7 @@ export function buildTransaction(request: BuildRequest): BuiltTransaction {
   const task =
     lifecycle.keys[request.action === "create" ? 1 : 0].pubkey.toBase58();
   const accounts = lifecycle.keys.map((key) => key.pubkey.toBase58());
-  const signers = [payer.toBase58()];
-  if (payer.toBase58() !== request.wallet) signers.push(request.wallet);
+  const signers = inspectTransaction(unsignedTx).signers;
   const movements =
     request.action === "create"
       ? [
@@ -730,47 +729,117 @@ const VALID_SHILLBOT_ACTIONS = new Set<Action>([
   "expire",
 ]);
 
+function parseStrictDecimalU64(value: unknown, fieldName: string): bigint {
+  if (typeof value !== "string" && typeof value !== "number") {
+    throw new Error(`intent argument ${fieldName} must be a non-negative integer`);
+  }
+  const str = String(value).trim();
+  if (!/^\d+$/.test(str)) {
+    throw new Error(`intent argument ${fieldName} must be a non-negative decimal integer`);
+  }
+  const parsed = BigInt(str);
+  if (parsed < 0n || parsed > 0xffff_ffff_ffff_ffffn) {
+    throw new Error(`intent argument ${fieldName} out of u64 range`);
+  }
+  return parsed;
+}
+
+function parseStrictDecimalI64(value: unknown, fieldName: string): bigint {
+  if (typeof value !== "string" && typeof value !== "number") {
+    throw new Error(`intent argument ${fieldName} must be an integer`);
+  }
+  const str = String(value).trim();
+  if (!/^-?\d+$/.test(str)) {
+    throw new Error(`intent argument ${fieldName} must be a decimal integer`);
+  }
+  const parsed = BigInt(str);
+  if (parsed < -(1n << 63n) || parsed > (1n << 63n) - 1n) {
+    throw new Error(`intent argument ${fieldName} out of i64 range`);
+  }
+  return parsed;
+}
+
 export function verifyIntent(
   encoded: string,
   intent: TransactionIntent
 ): TransactionInspection {
+  if (!intent || typeof intent !== "object" || Array.isArray(intent)) {
+    throw new Error("intent must be a plain object");
+  }
   const { digest: _digest, ...rest } = intent;
   const expectedDigest = intentDigest(rest);
   if (expectedDigest !== intent.digest)
     throw new Error("intent digest mismatch");
+  // ISA-SDK-7: Strictly verify intent version, risk, signers, movements, and required
+  // action-critical arguments directly against the decoded wire transaction.
+  if (intent.version !== SCHEMA_VERSION) {
+    throw new Error(`unsupported intent version: ${String(intent.version)}`);
+  }
   if (intent.network !== "mainnet" && intent.network !== "devnet") {
     throw new Error(`unsupported intent network: ${String(intent.network)}`);
   }
   if (!VALID_SHILLBOT_ACTIONS.has(intent.action)) {
     throw new Error(`unsupported intent action: ${String(intent.action)}`);
   }
+  const expectedRisk = actionRisk(intent.action);
+  if (intent.risk !== expectedRisk) {
+    throw new Error(
+      `intent risk "${String(intent.risk)}" differs from expected "${expectedRisk}" for action "${intent.action}"`
+    );
+  }
   const shillbotProgramId = SHILLBOT_PROGRAM_ID.toBase58();
   if (intent.program_id !== shillbotProgramId) {
     throw new Error(`unexpected intent program_id: ${String(intent.program_id)}`);
   }
+  if (
+    !intent.arguments ||
+    typeof intent.arguments !== "object" ||
+    Array.isArray(intent.arguments)
+  ) {
+    throw new Error("intent arguments must be an object");
+  }
+  if (!Array.isArray(intent.signers) || intent.signers.length === 0) {
+    throw new Error("intent signers must be a non-empty array");
+  }
+  if (!Array.isArray(intent.movements)) {
+    throw new Error("intent movements must be an array");
+  }
 
   const rawPayoutTo =
-    typeof intent.arguments?.payoutTo === "string" && intent.arguments.payoutTo.trim()
+    typeof intent.arguments.payoutTo === "string" && intent.arguments.payoutTo.trim()
       ? intent.arguments.payoutTo.trim()
       : undefined;
   const rawRecoupBacker =
-    typeof intent.arguments?.recoupBacker === "string" && intent.arguments.recoupBacker.trim()
+    typeof intent.arguments.recoupBacker === "string" && intent.arguments.recoupBacker.trim()
       ? intent.arguments.recoupBacker.trim()
       : undefined;
-  const rawSwitchboardFeed =
-    intent.action === "verify" &&
-    typeof intent.arguments?.switchboardFeed === "string" &&
-    intent.arguments.switchboardFeed.trim()
-      ? intent.arguments.switchboardFeed.trim()
-      : undefined;
-  const rawEscrowLamports =
-    intent.action === "create" && intent.arguments?.escrowLamports !== undefined
-      ? BigInt(String(intent.arguments.escrowLamports))
-      : undefined;
-  const rawContentId =
-    intent.action === "submit" && typeof intent.arguments?.contentId === "string"
-      ? intent.arguments.contentId
-      : undefined;
+
+  let rawSwitchboardFeed: string | undefined;
+  let rawEscrowLamports: bigint | undefined;
+  let rawContentId: string | undefined;
+
+  if (intent.action === "create") {
+    if (intent.arguments.escrowLamports === undefined) {
+      throw new Error("create intent missing required arguments.escrowLamports");
+    }
+    rawEscrowLamports = parseStrictDecimalU64(
+      intent.arguments.escrowLamports,
+      "escrowLamports"
+    );
+  } else if (intent.action === "submit") {
+    if (typeof intent.arguments.contentId !== "string") {
+      throw new Error("submit intent missing required arguments.contentId");
+    }
+    rawContentId = intent.arguments.contentId;
+  } else if (intent.action === "verify") {
+    if (
+      typeof intent.arguments.switchboardFeed !== "string" ||
+      !intent.arguments.switchboardFeed.trim()
+    ) {
+      throw new Error("verify intent missing required arguments.switchboardFeed");
+    }
+    rawSwitchboardFeed = intent.arguments.switchboardFeed.trim();
+  }
 
   const inspected = verifyBuiltTransaction(
     encoded,
@@ -792,6 +861,17 @@ export function verifyIntent(
   if (inspected.fee_payer !== intent.fee_payer) {
     throw new Error("fee payer differs from intent");
   }
+
+  // Verify intent.signers strictly matches wire-transaction required signers.
+  if (
+    intent.signers.length !== inspected.signers.length ||
+    new Set(intent.signers).size !== intent.signers.length ||
+    intent.signers[0] !== inspected.fee_payer ||
+    !inspected.signers.every((s) => intent.signers.includes(s))
+  ) {
+    throw new Error("intent signers differ from wire transaction required signers");
+  }
+
   const expectedDiscriminator = shillbotInstructionDiscriminator(
     intent.action === "submit" ? "submit_work" : `${intent.action}_task`
   );
@@ -808,6 +888,164 @@ export function verifyIntent(
   if (lifecycle[0].accounts.join(",") !== intent.accounts.join(",")) {
     throw new Error("lifecycle accounts differ from intent");
   }
+
+  const ixData = Buffer.from(lifecycle[0].data_base64, "base64");
+  const ixView = new DataView(ixData.buffer, ixData.byteOffset, ixData.byteLength);
+
+  // Wire-derived cross-checks for action-specific arguments and companion instructions.
+  let wireEscrowLamports: bigint | undefined;
+  if (intent.action === "create") {
+    if (ixData.length < 81) {
+      throw new Error("create_task instruction data is truncated");
+    }
+    const wireNonce = ixView.getBigUint64(8, true);
+    wireEscrowLamports = ixView.getBigUint64(16, true);
+    if (wireEscrowLamports !== rawEscrowLamports) {
+      throw new Error(
+        `create intent escrowLamports (${rawEscrowLamports}) differs from wire escrow (${wireEscrowLamports})`
+      );
+    }
+    if (intent.arguments.nonce !== undefined) {
+      const argNonce = parseStrictDecimalU64(intent.arguments.nonce, "nonce");
+      if (argNonce !== wireNonce) {
+        throw new Error(`create intent nonce (${argNonce}) differs from wire nonce (${wireNonce})`);
+      }
+      if (taskPda(wireNonce, asSolanaPublicKey(intent.wallet)).toBase58() !== intent.task_pda) {
+        throw new Error("create intent task_pda does not match derived PDA for (nonce, wallet)");
+      }
+    }
+    if (intent.arguments.contentHash !== undefined) {
+      const wireContentHash = ixData.subarray(24, 56).toString("hex");
+      if (String(intent.arguments.contentHash).toLowerCase() !== wireContentHash) {
+        throw new Error("create intent contentHash differs from wire instruction");
+      }
+    }
+    if (intent.arguments.deadline !== undefined) {
+      const argDeadline = parseStrictDecimalI64(intent.arguments.deadline, "deadline");
+      const wireDeadline = ixView.getBigInt64(56, true);
+      if (argDeadline !== wireDeadline) {
+        throw new Error("create intent deadline differs from wire instruction");
+      }
+    }
+    if (intent.arguments.submitMargin !== undefined) {
+      const argMargin = parseStrictDecimalI64(intent.arguments.submitMargin, "submitMargin");
+      const wireMargin = ixView.getBigInt64(64, true);
+      if (argMargin !== wireMargin) {
+        throw new Error("create intent submitMargin differs from wire instruction");
+      }
+    }
+    if (intent.arguments.claimBuffer !== undefined) {
+      const argBuf = parseStrictDecimalI64(intent.arguments.claimBuffer, "claimBuffer");
+      const wireBuf = ixView.getBigInt64(72, true);
+      if (argBuf !== wireBuf) {
+        throw new Error("create intent claimBuffer differs from wire instruction");
+      }
+    }
+    if (intent.arguments.platform !== undefined) {
+      const wirePlatform = ixData[80];
+      if (Number(intent.arguments.platform) !== wirePlatform) {
+        throw new Error("create intent platform differs from wire instruction");
+      }
+    }
+  } else if (intent.action === "verify") {
+    if (ixData.length !== 48) {
+      throw new Error("verify_task instruction data length invalid");
+    }
+    const wireScore = ixView.getBigUint64(8, true);
+    const wireHash = ixData.subarray(16, 48).toString("hex");
+    if (intent.arguments.compositeScore !== undefined) {
+      const argScore = parseStrictDecimalU64(intent.arguments.compositeScore, "compositeScore");
+      if (argScore !== wireScore) {
+        throw new Error("verify intent compositeScore differs from wire instruction");
+      }
+    }
+    if (intent.arguments.verificationHash !== undefined) {
+      if (String(intent.arguments.verificationHash).toLowerCase() !== wireHash) {
+        throw new Error("verify intent verificationHash differs from wire instruction");
+      }
+    }
+  } else if (intent.action === "finalize") {
+    const hasRouteAndRecoup = inspected.instructions.some((ix) => {
+      if (ix.program_id !== EXTENSION_CREDIT_PROGRAM_ID.toBase58()) return false;
+      const d = Buffer.from(ix.data_base64, "base64");
+      return d.length >= 8 && d.subarray(0, 8).equals(routeAndRecoupDiscriminator());
+    });
+    if (hasRouteAndRecoup && !rawRecoupBacker) {
+      throw new Error("finalize intent omits arguments.recoupBacker for wire route_and_recoup instruction");
+    }
+    if (
+      typeof intent.arguments.agent === "string" &&
+      lifecycle[0].accounts[2] !== intent.arguments.agent
+    ) {
+      throw new Error("finalize intent arguments.agent differs from wire instruction");
+    }
+    if (
+      typeof intent.arguments.client === "string" &&
+      lifecycle[0].accounts[3] !== intent.arguments.client
+    ) {
+      throw new Error("finalize intent arguments.client differs from wire instruction");
+    }
+    if (
+      typeof intent.arguments.treasury === "string" &&
+      lifecycle[0].accounts[4] !== intent.arguments.treasury
+    ) {
+      throw new Error("finalize intent arguments.treasury differs from wire instruction");
+    }
+  } else if (intent.action === "expire") {
+    if (
+      typeof intent.arguments.client === "string" &&
+      lifecycle[0].accounts[2] !== intent.arguments.client
+    ) {
+      throw new Error("expire intent arguments.client differs from wire instruction");
+    }
+  }
+
+  // Verify intent.movements strictly matches wire-derived expected asset movements.
+  const expectedMovements: TransactionIntent["movements"] =
+    intent.action === "create"
+      ? [
+          {
+            asset: "SOL",
+            from: intent.wallet,
+            to: intent.task_pda,
+            amount: wireEscrowLamports!.toString(),
+            condition: "escrow deposit",
+          },
+        ]
+      : intent.action === "approve"
+      ? [
+          {
+            asset: "escrow control",
+            from: intent.task_pda,
+            to: intent.task_pda,
+            condition: "authorizes verification; no immediate transfer",
+          },
+        ]
+      : [];
+
+  if (intent.movements.length !== expectedMovements.length) {
+    throw new Error(
+      `intent movements count (${intent.movements.length}) differs from expected (${expectedMovements.length}) for action "${intent.action}"`
+    );
+  }
+  for (let i = 0; i < expectedMovements.length; i++) {
+    const actual = intent.movements[i];
+    const exp = expectedMovements[i];
+    if (
+      !actual ||
+      typeof actual !== "object" ||
+      actual.asset !== exp.asset ||
+      actual.from !== exp.from ||
+      actual.to !== exp.to ||
+      actual.condition !== exp.condition ||
+      (exp.amount !== undefined ? actual.amount !== exp.amount : actual.amount !== undefined)
+    ) {
+      throw new Error(
+        `intent movement[${i}] differs from wire-derived expected movement for action "${intent.action}"`
+      );
+    }
+  }
+
   return inspected;
 }
 
