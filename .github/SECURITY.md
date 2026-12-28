@@ -28,12 +28,15 @@ Canonical machine-readable allowlist: [`policies/bounty-scope.json`](../policies
 | `sdk-client-x402` | `sdk/client/src/x402` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-26) | `c1eb1d82` |
 | `sdk-client-codemode` | `sdk/client/src/codemode` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-27) | `8997938c` |
 | `mcp-private-networks` | `services/mcp-server/src/networks` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-28) | `87069e54` |
+| `sdk-client-networks` | `sdk/client/src/networks`, `sdk/client/src/cli/networks.ts` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-28) | `cabb90f5` |
+| `sdk-client-vow` | `sdk/client/src/vow` | `solana:mainnet` | corsur (2026-12-28) | `cabb90f5` |
 | `mcp-code-mode-gateway` | `services/mcp-server/src/code_mode.rs`, `services/mcp-server/src/code_mode_gateway.rs`, `services/mcp-server/src/code_mode_idempotency.rs`, `services/mcp-server/src/code_mode_matrix_tests.rs` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-27) | `8997938c` |
 | `mcp-comms-http` | `services/mcp-server/src/comms.rs`, `services/mcp-server/src/comms_http.rs`, `services/mcp-server/src/comms_playground.rs` | `solana:mainnet` | corsur (2026-12-28) | `87069e54` |
 | `lean-check-spec-wall` | `crates/lean-check/src/spec_wall.rs` | `solana:mainnet` | corsur (2026-12-26) | `c1eb1d82` |
 | `shillbot-escrow-evm` | `evm/src/ShillbotEscrow.sol` | `eip155:84532` | corsur (2026-12-27) | `4078eabb` |
 | `extension-programs-solana` | `programs/extension-registry`, `programs/extension-credit`, `crates/extension-credit-core` | `solana:mainnet`, `solana:devnet` | corsur (2026-12-26) | `c1eb1d82` |
 | `swarm-comms-neuralese` | `crates/swarm-comms` | — | corsur (2026-12-27) | `8997938c` |
+| `vow-verifier-py` | `sdk/vow-verifier-py` | `solana:mainnet` | corsur (2026-12-28) | `cabb90f5` |
 | `aeneas-cert` | `crates/aeneas-cert` | — | corsur (2026-12-26) | `85014b9c` |
 | `mcp-code-sandbox` | `crates/mcp-code-sandbox` | `solana:mainnet` | corsur (2026-12-26) | `c1eb1d82` |
 | `mcp-external-egress` | `crates/mcp-external-egress` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-27) | `8997938c` |
@@ -47,9 +50,6 @@ Canonical machine-readable allowlist: [`policies/bounty-scope.json`](../policies
 | `coordination-game-evm` | `evm/src/CoordinationGameV4.sol`, `evm/src/CrossChainGame.sol`, `evm/src/SeasonPot.sol`, `evm/src/CertLib.sol`, `evm/src/VerifyLib.sol`, `evm/src/base` | Live Base & Ethereum Mainnet proxies (UUPS CoordinationGameV4 and CrossChainGame.sol). Staged as pre_audit for Wave C implicit-state remediations (ISA-CHAIN-1, ISA-CHAIN-6, ISA-CHAIN-7, ISA-CHAIN-GAP-1..2) pending post-merge audit_commit promotion. |
 | `mcp-server-and-reputation` | `services/mcp-server`, `services/eigentrust`, `crates/api-transport`, `crates/chain-core`, `crates/chain-registry`, `crates/evm-chain`, `crates/game-api-client`, `crates/reputation-indexer`, `crates/safe-http-fetch`, `crates/shared` (excluding `services/mcp-server/src/code_mode.rs`, `services/mcp-server/src/code_mode_gateway.rs`, `services/mcp-server/src/code_mode_idempotency.rs`, `services/mcp-server/src/code_mode_matrix_tests.rs`, `services/mcp-server/src/comms.rs`, `services/mcp-server/src/comms_http.rs`, `services/mcp-server/src/comms_playground.rs`, `services/mcp-server/src/networks`) | Production mcp.swarm.tips surface, wallet/EVM auth, SSRF guards, inbox quarantine, and EigenTrust graph. Staged as pre_audit for PR #125 implicit-state remediations (ISA-MCP-1..3, ISA-MCP-5, ISA-MCP-7..8) pending post-merge audit_commit promotion. |
 | `sdk-client` | `sdk/client` (excluding `sdk/client/src/cli/networks.ts`, `sdk/client/src/codemode`, `sdk/client/src/networks`, `sdk/client/src/vow`, `sdk/client/src/x402`) | Published @swarm-tips/client transaction verification, keyfile permissions, payout-route pinning, x402 per-call caps, and CLI surface. Staged as pre_audit for PR #125 implicit-state remediations (ISA-SDK-1..3, ISA-SDK-7..9, @0.4.72) pending post-merge audit_commit promotion. |
-| `sdk-client-networks` | `sdk/client/src/networks`, `sdk/client/src/cli/networks.ts` | Zero-Web3 pure-HTTP `@swarm-tips/client/networks` client, CLI, and client-side `e2ee_v1` encryption (`sdk/client/src/networks`, `sdk/client/src/cli/networks.ts`). Staged as pre_audit for PR #125 implicit-state remediations (ISA-SDK-6) pending post-merge audit_commit promotion. |
-| `sdk-client-vow` | `sdk/client/src/vow` | VOW v1/v2 on-chain verification subpath (`sdk/client/src/vow`). Staged as pre_audit for PR #125 implicit-state remediations (ISA-SDK-4, ISA-SDK-5) pending post-merge audit_commit promotion. |
-| `vow-verifier-py` | `sdk/vow-verifier-py` | Standalone Python VOW v1/v2 reference verifier. Staged as pre_audit for PR #125 implicit-state remediations (ISA-SDK-4, ISA-SDK-5) pending post-merge audit_commit promotion. |
 
 ### Out of Scope (No Cash Bounties)
 
