@@ -9,6 +9,12 @@ on:
       - 'tests/fixtures/cert-vectors.json'
       - 'tests/fixtures/verify-vectors.json'
       - 'tests/fixtures/task-payout-vectors.json'
+      - 'tests/anvil-evm-e2e.ts'
+      - 'scripts/finalize-season.ts'
+      - 'scripts/season-core.ts'
+      - 'sdk/client/src/evm/**'
+      - 'sdk/client/src/coordination-game/evm/**'
+      - 'sdk/client/src/shillbot/payout-oracle.ts'
       - 'policies/**'
       - '.github/workflows/evm-ci.yml'
       - 'crates/chain-registry/**'
@@ -20,6 +26,12 @@ on:
       - 'tests/fixtures/cert-vectors.json'
       - 'tests/fixtures/verify-vectors.json'
       - 'tests/fixtures/task-payout-vectors.json'
+      - 'tests/anvil-evm-e2e.ts'
+      - 'scripts/finalize-season.ts'
+      - 'scripts/season-core.ts'
+      - 'sdk/client/src/evm/**'
+      - 'sdk/client/src/coordination-game/evm/**'
+      - 'sdk/client/src/shillbot/payout-oracle.ts'
       - 'policies/**'
       - '.github/workflows/evm-ci.yml'
   workflow_dispatch:
@@ -236,3 +248,39 @@ jobs:
             fi
           done < <(cargo run -q -p chain-registry --example evm_parity_export)
           exit $fail
+
+  anvil-sdk-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1
+        with:
+          version: stable
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: lts/*
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Build EVM contracts
+        working-directory: evm
+        run: forge build
+
+      - name: Install JS dependencies & build @swarm-tips/client
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @swarm-tips/client build
+
+      - name: Run Anvil EVM SDK ↔ Contract + Season Finalizer E2E
+        run: pnpm vitest run tests/anvil-evm-e2e.ts
