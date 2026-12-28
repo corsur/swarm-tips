@@ -128,6 +128,25 @@ fn starter_ip_quota_key(ip_cluster: &str, day: &str) -> String {
     format!("starter_ip:{safe_ip}:{day}")
 }
 
+/// Canonical projection from a Private Agent Network member to a linked live
+/// `CommsRoomDoc` member (`ISA-MCP-6`). Shared by `open_live_room` and
+/// `update_member` so role/mute rules can never drift.
+fn live_room_member_from_network_member(m: &NetworkMemberDoc) -> RoomMember {
+    RoomMember {
+        wallet: m.wallet.clone(),
+        seat_alias: m.alias.clone(),
+        role: if m.role.can_admin() {
+            MemberRole::Coordinator
+        } else if m.role == NetworkRole::ReadOnly {
+            MemberRole::Observer
+        } else {
+            MemberRole::Worker
+        },
+        team_id: None,
+        muted: m.role == NetworkRole::ReadOnly,
+    }
+}
+
 fn canonical_verified_caller(raw: &str) -> Result<String, NetworkError> {
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -798,7 +817,10 @@ impl PrivateNetworkService {
         for link in &links {
             if link.expires_at.as_ref().is_some_and(|e| e.0 <= now) {
                 stale_link_ids.push(link.net_id.clone());
-                let _ = self.store.delete_wallet_link(&me, &link.net_id).await;
+                let _ = self
+                    .store
+                    .prune_dead_wallet_link_and_tracker(&me, &link.net_id, now)
+                    .await;
                 continue;
             }
             if let Some(net) = self.store.get_network(&link.net_id).await? {
@@ -809,11 +831,17 @@ impl PrivateNetworkService {
                     }
                 } else {
                     stale_link_ids.push(link.net_id.clone());
-                    let _ = self.store.delete_wallet_link(&me, &link.net_id).await;
+                    let _ = self
+                        .store
+                        .prune_dead_wallet_link_and_tracker(&me, &link.net_id, now)
+                        .await;
                 }
             } else {
                 stale_link_ids.push(link.net_id.clone());
-                let _ = self.store.delete_wallet_link(&me, &link.net_id).await;
+                let _ = self
+                    .store
+                    .prune_dead_wallet_link_and_tracker(&me, &link.net_id, now)
+                    .await;
             }
         }
         let active_owned = active_owned_ids.len();
@@ -1103,6 +1131,10 @@ impl PrivateNetworkService {
 
         for link in links {
             if link.expires_at.as_ref().is_some_and(|e| e.0 <= now) {
+                let _ = self
+                    .store
+                    .prune_dead_wallet_link_and_tracker(&me, &link.net_id, now)
+                    .await;
                 continue;
             }
             doc_reads = doc_reads.saturating_add(1);
@@ -1116,8 +1148,16 @@ impl PrivateNetworkService {
                         joined_at: link.joined_at.0,
                     });
                 } else {
-                    let _ = self.store.delete_wallet_link(&me, &link.net_id).await;
+                    let _ = self
+                        .store
+                        .prune_dead_wallet_link_and_tracker(&me, &link.net_id, now)
+                        .await;
                 }
+            } else {
+                let _ = self
+                    .store
+                    .prune_dead_wallet_link_and_tracker(&me, &link.net_id, now)
+                    .await;
             }
         }
 
@@ -1603,7 +1643,10 @@ impl PrivateNetworkService {
         for link in &links {
             if link.expires_at.as_ref().is_some_and(|e| e.0 <= now) {
                 stale_link_ids.push(link.net_id.clone());
-                let _ = self.store.delete_wallet_link(&me, &link.net_id).await;
+                let _ = self
+                    .store
+                    .prune_dead_wallet_link_and_tracker(&me, &link.net_id, now)
+                    .await;
                 continue;
             }
             doc_reads = doc_reads.saturating_add(1);
@@ -1616,7 +1659,10 @@ impl PrivateNetworkService {
                 }
                 _ => {
                     stale_link_ids.push(link.net_id.clone());
-                    let _ = self.store.delete_wallet_link(&me, &link.net_id).await;
+                    let _ = self
+                        .store
+                        .prune_dead_wallet_link_and_tracker(&me, &link.net_id, now)
+                        .await;
                 }
             }
         }
@@ -1779,7 +1825,8 @@ impl PrivateNetworkService {
         )
         .await?;
 
-        let updated = self
+        let sync_live_room = req.role.is_some() || validated_alias.is_some();
+        let (updated, linked_live_room_id) = self
             .store
             .update_member_atomic(
                 net_id,
@@ -1792,6 +1839,31 @@ impl PrivateNetworkService {
                 now,
             )
             .await?;
+
+        // Propagate role/mute/alias changes to any active linked live room so a
+        // member demoted to `ReadOnly` is immediately muted in the live room (`ISA-MCP-6`).
+        if sync_live_room {
+            if let Some(ref room_id) = linked_live_room_id {
+                if let Err(e) = self
+                    .comms
+                    .update_linked_room_member(
+                        room_id,
+                        net_id,
+                        live_room_member_from_network_member(&updated),
+                    )
+                    .await
+                {
+                    tracing::error!(
+                        net_id,
+                        room_id = %room_id,
+                        target = %target_caip10,
+                        role = ?updated.role,
+                        error = %e,
+                        "failed to sync updated member role/alias to linked live room"
+                    );
+                }
+            }
+        }
         Ok(NetworkMemberView::from(&updated))
     }
 
@@ -2844,21 +2916,9 @@ impl PrivateNetworkService {
         .await?;
 
         let room_members: Vec<RoomMember> = active_members
-            .into_iter()
+            .iter()
             .take(swarm_comms::MAX_ROOM_MEMBERS)
-            .map(|m| RoomMember {
-                wallet: m.wallet,
-                seat_alias: m.alias,
-                role: if m.role.can_admin() {
-                    MemberRole::Coordinator
-                } else if m.role == NetworkRole::ReadOnly {
-                    MemberRole::Observer
-                } else {
-                    MemberRole::Worker
-                },
-                team_id: None,
-                muted: m.role == NetworkRole::ReadOnly,
-            })
+            .map(live_room_member_from_network_member)
             .collect();
 
         // Enforce at most ONE active linked live room per network (PN-AUD-2):

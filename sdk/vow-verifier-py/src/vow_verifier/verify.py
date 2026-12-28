@@ -982,9 +982,26 @@ def _verify_v2_live_pda(
     if a["state"] not in valid:
         return {"reason": "state_invalid"}
 
+    # ISA-SDK-5: Never silently skip asserted settlement tx signatures on Tier-1 live_pda.
+    # If any of verify_tx_signature, create_tx_signature, or submit_tx_signature is asserted,
+    # fail closed with rpc_method_unsupported when RPC lacks get_transaction, and verify every
+    # asserted signature cryptographically against the chain.
     verify_sig = settlement.get("verify_tx_signature")
+    create_sig = settlement.get("create_tx_signature")
+    submit_sig = settlement.get("submit_tx_signature")
+    if (verify_sig or create_sig or submit_sig) and not callable(
+        getattr(rpc, "get_transaction", None)
+    ):
+        return {
+            "reason": "rpc_method_unsupported",
+            "hint": "Live-PDA attestation asserts settlement transaction signature(s), which require an RPC connection exposing get_transaction.",
+        }
+
     checked_verify_tx = False
-    if verify_sig and callable(getattr(rpc, "get_transaction", None)):
+    verify_slot: Optional[int] = None
+    fetched_verify_tx: Optional[_NormalizedSolanaTx] = None
+    verify_res_ok: Optional[Dict[str, Any]] = None
+    if verify_sig:
         fetched = _fetch_tx_or_pruned(rpc, rpc_endpoint, verify_sig, "confirmed")
         if not fetched["ok"]:
             return {k: v for k, v in fetched.items() if k in ("reason", "hint")}
@@ -1003,8 +1020,65 @@ def _verify_v2_live_pda(
         )
         if post_verify_break is not None:
             return {"reason": post_verify_break}
-        checks["verify_slot"] = fetched["tx"].slot
+        verify_slot = fetched["tx"].slot
+        fetched_verify_tx = fetched["tx"]
+        verify_res_ok = verify_res
+        checks["verify_slot"] = verify_slot
+        checks["verify_tx_verified"] = True
         checked_verify_tx = True
+
+    create_slot: Optional[int] = None
+    if create_sig:
+        if (
+            verify_sig
+            and create_sig == verify_sig
+            and fetched_verify_tx is not None
+            and verify_res_ok is not None
+            and verify_slot is not None
+        ):
+            cr = _validate_create_transaction(a, fetched_verify_tx, verify_slot, global_state_pda)
+            if not cr["ok"]:
+                return {"reason": cr["reason"]}
+            if not (cr["create_ix_index"] < verify_res_ok["verify_ix_index"]):
+                return {"reason": "tx_order_invalid"}
+            create_slot = verify_slot
+            checks["create_slot"] = verify_slot
+        else:
+            fetched_create = _fetch_tx_or_pruned(rpc, rpc_endpoint, create_sig, "confirmed")
+            if not fetched_create["ok"]:
+                return {k: v for k, v in fetched_create.items() if k in ("reason", "hint")}
+            cr = _validate_create_transaction(
+                a,
+                fetched_create["tx"],
+                verify_slot if verify_slot is not None else fetched_create["tx"].slot,
+                global_state_pda,
+            )
+            if not cr["ok"]:
+                return {"reason": cr["reason"]}
+            create_slot = fetched_create["tx"].slot
+            checks["create_slot"] = create_slot
+
+    if submit_sig:
+        if verify_sig and submit_sig == verify_sig and verify_res_ok is not None:
+            if not verify_res_ok["work_submitted_verified_agent"]:
+                return {"reason": "instruction_not_found"}
+        else:
+            if verify_sig and create_sig == verify_sig:
+                return {"reason": "tx_order_invalid"}
+            if verify_res_ok is not None and verify_res_ok["work_submitted_verified_agent"]:
+                return {"reason": "pda_lifecycle_discontinuous"}
+            fetched_submit = _fetch_tx_or_pruned(rpc, rpc_endpoint, submit_sig, "confirmed")
+            if not fetched_submit["ok"]:
+                return {k: v for k, v in fetched_submit.items() if k in ("reason", "hint")}
+            sub_res = _validate_submit_transaction(
+                a,
+                fetched_submit["tx"],
+                create_slot,
+                verify_slot if verify_slot is not None else fetched_submit["tx"].slot,
+                global_state_pda,
+            )
+            if not sub_res["ok"]:
+                return {"reason": sub_res["reason"]}
 
     if a.get("attester") is not None and not checked_verify_tx:
         if a["program_id"] == SHILLBOT_PROGRAM_ID and a["account_kind"] == "Task":
@@ -1851,6 +1925,8 @@ def _scan_tx_range_for_lifecycle_break(
     breaking_top_level_indexes = set()
     verify_top_level_indexes = set()
     verify_cpi_targets = set()
+    other_task_targeting_top_level_indexes = set()
+    other_task_targeting_cpi_targets = set()
 
     for ix_idx in range(min_top_level, max_idx_excl):
         if ix_idx == skip_top_level_index:
@@ -1865,10 +1941,10 @@ def _scan_tx_range_for_lifecycle_break(
             if _instruction_targets_task_pda(breaking, ix, a["account"], global_state_pda):
                 breaking_top_level_indexes.add(ix_idx)
             continue
-        if check_task_reopened:
-            ver_dec = decode_verify_task_instruction(ix.data)
+        ver_dec = decode_verify_task_instruction(ix.data)
+        if ver_dec is not None:
             if (
-                ver_dec is not None
+                check_task_reopened
                 and len(ix.accounts) >= 3
                 and ix.accounts[0] == a["account"]
                 and ix.accounts[1] == global_state_pda
@@ -1877,6 +1953,9 @@ def _scan_tx_range_for_lifecycle_break(
                     breaking_top_level_indexes.add(ix_idx)
                 else:
                     verify_top_level_indexes.add(ix_idx)
+            continue
+        if a["account"] in ix.accounts:
+            other_task_targeting_top_level_indexes.add(ix_idx)
 
     if tx.inner_instructions_by_top_level is not None:
         for top_idx, inner_ixs in tx.inner_instructions_by_top_level.items():
@@ -1897,10 +1976,10 @@ def _scan_tx_range_for_lifecycle_break(
                     ):
                         breaking_top_level_indexes.add(top_idx)
                     continue
-                if check_task_reopened:
-                    ver_dec = decode_verify_task_instruction(inner_ix.data)
+                ver_dec = decode_verify_task_instruction(inner_ix.data)
+                if ver_dec is not None:
                     if (
-                        ver_dec is not None
+                        check_task_reopened
                         and len(inner_ix.accounts) >= 3
                         and inner_ix.accounts[0] == a["account"]
                         and inner_ix.accounts[1] == global_state_pda
@@ -1909,6 +1988,9 @@ def _scan_tx_range_for_lifecycle_break(
                             breaking_top_level_indexes.add(top_idx)
                         else:
                             verify_cpi_targets.add((top_idx, cpi_ord))
+                    continue
+                if a["account"] in inner_ix.accounts:
+                    other_task_targeting_cpi_targets.add((top_idx, cpi_ord))
 
     if breaking_top_level_indexes:
         return "pda_lifecycle_discontinuous"
@@ -1987,18 +2069,36 @@ def _scan_tx_range_for_lifecycle_break(
 
         if ev.depth == 1:
             if (
-                ev.top_level_index in breaking_top_level_indexes
-                or is_breaking_task_created
-                or (is_breaking_task_reopened and ev.top_level_index in verify_top_level_indexes)
+                is_breaking_task_created
+                or (
+                    is_breaking_task_reopened
+                    and (
+                        ev.top_level_index in verify_top_level_indexes
+                        or ev.top_level_index in other_task_targeting_top_level_indexes
+                    )
+                )
+                or (
+                    is_other_breaking_event
+                    and ev.top_level_index in other_task_targeting_top_level_indexes
+                )
             ):
                 return "pda_lifecycle_discontinuous"
         elif has_inner_instructions:
+            cpi_key = (ev.top_level_index, ev.cpi_ordinal) if ev.cpi_ordinal is not None else None
             if (
-                ev.top_level_index in breaking_top_level_indexes
-                or is_breaking_task_created
+                is_breaking_task_created
                 or (
                     is_breaking_task_reopened
-                    and (ev.top_level_index, ev.cpi_ordinal) in verify_cpi_targets
+                    and cpi_key is not None
+                    and (
+                        cpi_key in verify_cpi_targets
+                        or cpi_key in other_task_targeting_cpi_targets
+                    )
+                )
+                or (
+                    is_other_breaking_event
+                    and cpi_key is not None
+                    and cpi_key in other_task_targeting_cpi_targets
                 )
             ):
                 return "pda_lifecycle_discontinuous"

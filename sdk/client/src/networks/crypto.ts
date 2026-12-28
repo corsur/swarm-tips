@@ -139,6 +139,55 @@ export interface X25519Keypair {
   publicKeyHex: string;
 }
 
+/**
+ * Cryptographically verified epoch key unwrapped from an admin-signed `EpochBundleDoc`
+ * (`ISA-SDK-6`). Retains the verified `netId`, `epoch`, `adminWallet`, and exact
+ * `members` set (`Object.keys(bundle.wrapped_keys)`) so decryption verifies sender
+ * epoch membership and resists cross-network/cross-epoch key confusion.
+ */
+export interface VerifiedEpochKey {
+  readonly kind: "verified_epoch_key";
+  readonly netId: string;
+  readonly epoch: number;
+  readonly key32: Uint8Array;
+  readonly adminWallet: string;
+  readonly members: ReadonlySet<string>;
+}
+
+export function isVerifiedEpochKey(value: unknown): value is VerifiedEpochKey {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    (value as { kind?: unknown }).kind === "verified_epoch_key" &&
+    typeof (value as { netId?: unknown }).netId === "string" &&
+    typeof (value as { epoch?: unknown }).epoch === "number" &&
+    (value as { key32?: unknown }).key32 instanceof Uint8Array &&
+    typeof (value as { adminWallet?: unknown }).adminWallet === "string" &&
+    (value as { members?: unknown }).members instanceof Set
+  );
+}
+
+/**
+ * Explicit discriminated union separating E2EE-authenticated plaintexts from
+ * explicit `allowPlaintext: true` downgrade fallbacks (`ISA-SDK-6`).
+ */
+export type VerifiedDecryptResult<T> =
+  | {
+      readonly verified: true;
+      readonly plaintextDowngrade: false;
+      readonly epoch: number;
+      readonly aadVersion: 1 | 2;
+      readonly sender: string;
+      readonly senderMembershipVerified: boolean;
+      readonly value: T;
+    }
+  | {
+      readonly verified: false;
+      readonly plaintextDowngrade: true;
+      readonly sender: string;
+      readonly value: T;
+    };
+
 export type MessageSigner = (messageUtf8: string) => Promise<string> | string;
 
 const encoder = new TextEncoder();
@@ -963,7 +1012,7 @@ export async function encryptPayloadV1(params: {
  * decrypt UTF-8 plaintext, and strip BiDi/invisible prompt-injection controls.
  */
 export async function decryptPayloadV1(params: {
-  epochKey32: Uint8Array;
+  epochKey32: Uint8Array | VerifiedEpochKey;
   netId: string;
   scope: string;
   senderCaip10: string;
@@ -972,9 +1021,13 @@ export async function decryptPayloadV1(params: {
   envelope: CiphertextV1Envelope;
   expectedEpoch?: number;
   minEpoch?: number;
+  minAadVersion?: 1 | 2;
+  allowedSenders?: ReadonlySet<string> | readonly string[];
   sanitize?: boolean;
 }): Promise<string> {
-  if (params.epochKey32.length !== 32) {
+  const verifiedKey = isVerifiedEpochKey(params.epochKey32) ? params.epochKey32 : undefined;
+  const rawKey32 = verifiedKey ? verifiedKey.key32 : (params.epochKey32 as Uint8Array);
+  if (rawKey32.length !== 32) {
     throw new Error("epochKey32 must be 32 bytes");
   }
   if (params.envelope.alg !== E2EE_ALG_AES_GCM_HKDF) {
@@ -983,8 +1036,46 @@ export async function decryptPayloadV1(params: {
   if (params.envelope.aad_version !== 1 && params.envelope.aad_version !== 2) {
     throw new Error(`Unsupported e2ee_v1 aad_version: ${String(params.envelope.aad_version)}`);
   }
+  if (params.minAadVersion !== undefined) {
+    if (params.minAadVersion !== 1 && params.minAadVersion !== 2) {
+      throw new Error(`Invalid minAadVersion: ${String(params.minAadVersion)}`);
+    }
+    if (params.envelope.aad_version < params.minAadVersion) {
+      throw new Error(
+        `e2ee_v1 aad_version downgrade rejected: envelope aad_version ${params.envelope.aad_version} < minAadVersion ${params.minAadVersion}`,
+      );
+    }
+  }
   if (!Number.isSafeInteger(params.envelope.epoch) || params.envelope.epoch < 1) {
     throw new Error(`Invalid e2ee_v1 epoch: ${String(params.envelope.epoch)}`);
+  }
+  if (verifiedKey) {
+    if (verifiedKey.netId !== params.netId) {
+      throw new Error(
+        `VerifiedEpochKey netId mismatch: key bound to "${verifiedKey.netId}", got "${params.netId}"`,
+      );
+    }
+    if (verifiedKey.epoch !== params.envelope.epoch) {
+      throw new Error(
+        `VerifiedEpochKey epoch mismatch: key bound to epoch ${verifiedKey.epoch}, got envelope epoch ${params.envelope.epoch}`,
+      );
+    }
+    if (!verifiedKey.members.has(params.senderCaip10)) {
+      throw new Error(
+        `Sender ${params.senderCaip10} is not a verified member of epoch ${verifiedKey.epoch}`,
+      );
+    }
+  }
+  if (params.allowedSenders !== undefined) {
+    const allowedSet =
+      params.allowedSenders instanceof Set
+        ? params.allowedSenders
+        : new Set(params.allowedSenders);
+    if (!allowedSet.has(params.senderCaip10)) {
+      throw new Error(
+        `Sender ${params.senderCaip10} is not in allowedSenders for epoch ${params.envelope.epoch}`,
+      );
+    }
   }
   if (params.expectedEpoch !== undefined) {
     if (!Number.isSafeInteger(params.expectedEpoch) || params.expectedEpoch < 1) {
@@ -1027,7 +1118,7 @@ export async function decryptPayloadV1(params: {
   }
   const msgKey = hkdf(
     sha256,
-    params.epochKey32,
+    rawKey32,
     salt,
     concatBytes(encoder.encode("swarm:pnet:msgkey:v1|"), aad),
     32,

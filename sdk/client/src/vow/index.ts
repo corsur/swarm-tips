@@ -1,6 +1,8 @@
 export type {
   VowV1Attestation,
   VowV2Attestation,
+  VowV2FinalizedSettlement,
+  VowV2LiveSettlement,
   VowV2Settlement,
   VowV2SettlementState,
   VowAttestation,

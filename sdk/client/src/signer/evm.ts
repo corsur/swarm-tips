@@ -408,6 +408,53 @@ function parseCaip2NumericChainId(caip2: string): number {
 }
 
 /**
+ * Single canonical chain validator shared by `fromEvmPrivateKey` and `fromEvmWalletClient`
+ * (`ISA-SDK-3`). Validates BOTH `call.chain` and `call.chainId` when both are provided,
+ * rejects any conflict or signer mismatch with `TRANSACTION_MISMATCH`, and derives the
+ * numeric chainId strictly from the single validated CAIP-2 identifier.
+ */
+function resolveAndValidateEvmCallChain(
+  signerChainId: string | number | undefined,
+  call: Pick<EvmCallRequest, "chain" | "chainId">,
+  signerLabel: string,
+): { caip2: string; numericChainId: number } {
+  const signerChain =
+    signerChainId !== undefined ? normalizeSignerEvmChain(signerChainId) : undefined;
+  const fromChain =
+    call.chain !== undefined ? normalizeSignerEvmChain(call.chain) : undefined;
+  const fromChainId =
+    call.chainId !== undefined ? normalizeSignerEvmChain(call.chainId) : undefined;
+
+  if (fromChain !== undefined && fromChainId !== undefined && fromChain !== fromChainId) {
+    throw new SwarmClientError({
+      code: "TRANSACTION_MISMATCH",
+      operation: "signer.sendTransaction",
+      message: `Conflicting EVM call chain (${fromChain}) and chainId (${fromChainId})`,
+    });
+  }
+
+  const requestedChain = fromChain ?? fromChainId;
+  if (signerChain && requestedChain && signerChain !== requestedChain) {
+    throw new SwarmClientError({
+      code: "TRANSACTION_MISMATCH",
+      operation: "signer.sendTransaction",
+      message: `${signerLabel} chain ${signerChain} differs from call chain ${requestedChain}`,
+    });
+  }
+
+  const resolvedCaip2 = requestedChain ?? signerChain;
+  if (!resolvedCaip2) {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation: "signer.sendTransaction",
+      message: `An explicit EVM chain (on ${signerLabel} or call.chain/call.chainId) is required to send transactions`,
+    });
+  }
+  const numericChainId = parseCaip2NumericChainId(resolvedCaip2);
+  return { caip2: resolvedCaip2, numericChainId };
+}
+
+/**
  * Create a browser-clean `EvmSwarmSigner` from a `0x`-prefixed 32-byte hex private key.
  * Derives the EIP-55 address, EIP-191 `personal_sign`, and EIP-712 `signTypedData`
  * signatures via `@noble/curves/secp256k1` without requiring optional peer `viem` or
@@ -472,31 +519,11 @@ export function fromEvmPrivateKey(
           message: "rpcUrl is required in fromEvmPrivateKey options to broadcast EVM transactions",
         });
       }
-      const signerChain =
-        opts.chainId !== undefined ? normalizeSignerEvmChain(opts.chainId) : undefined;
-      const requestedChain =
-        call.chain !== undefined
-          ? normalizeSignerEvmChain(call.chain)
-          : call.chainId !== undefined
-          ? normalizeSignerEvmChain(call.chainId)
-          : undefined;
-      if (signerChain && requestedChain && signerChain !== requestedChain) {
-        throw new SwarmClientError({
-          code: "TRANSACTION_MISMATCH",
-          operation: "signer.sendTransaction",
-          message: `EVM signer chain ${signerChain} differs from call chain ${requestedChain}`,
-        });
-      }
-      const resolvedCaip2 = requestedChain ?? signerChain;
-      if (!resolvedCaip2) {
-        throw new SwarmClientError({
-          code: "INVALID_ARGUMENT",
-          operation: "signer.sendTransaction",
-          message:
-            "An explicit EVM chainId (in fromEvmPrivateKey options or call.chain/call.chainId) is required to broadcast EVM transactions",
-        });
-      }
-      const chainId = parseCaip2NumericChainId(resolvedCaip2);
+      const { numericChainId: chainId } = resolveAndValidateEvmCallChain(
+        opts.chainId,
+        call,
+        "EVM signer",
+      );
       const [{ createWalletClient, http }, { privateKeyToAccount }] = await Promise.all([
         import("viem"),
         import("viem/accounts"),
@@ -571,32 +598,11 @@ export function fromEvmWalletClient(walletClient: EvmWalletClientLike): EvmSwarm
     ...(walletClient.sendTransaction
       ? {
           async sendTransaction(call: EvmCallRequest): Promise<`0x${string}`> {
-            const signerChain =
-              chainId !== undefined ? normalizeSignerEvmChain(chainId) : undefined;
-            const requestedChain =
-              call.chain !== undefined
-                ? normalizeSignerEvmChain(call.chain)
-                : call.chainId !== undefined
-                ? normalizeSignerEvmChain(call.chainId)
-                : undefined;
-            if (signerChain && requestedChain && signerChain !== requestedChain) {
-              throw new SwarmClientError({
-                code: "TRANSACTION_MISMATCH",
-                operation: "signer.sendTransaction",
-                message: `WalletClient chain ${signerChain} differs from call chain ${requestedChain}`,
-              });
-            }
-            const resolvedNumeric =
-              call.chainId ??
-              (requestedChain ? parseCaip2NumericChainId(requestedChain) : chainId);
-            if (resolvedNumeric === undefined) {
-              throw new SwarmClientError({
-                code: "INVALID_ARGUMENT",
-                operation: "signer.sendTransaction",
-                message:
-                  "An explicit EVM chain (on walletClient.chain or call.chain/call.chainId) is required to send transactions",
-              });
-            }
+            const { numericChainId: resolvedNumeric } = resolveAndValidateEvmCallChain(
+              chainId,
+              call,
+              "WalletClient",
+            );
             // S16-P1-04: viem's sendTransaction ignores `chainId` and only runs
             // `assertCurrentChain` against a full `chain` object. Pass `chain`
             // explicitly so mismatched browser wallets fail closed before broadcast.

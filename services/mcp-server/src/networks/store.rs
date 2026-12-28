@@ -57,6 +57,34 @@ fn is_expired(ts: Option<&FirestoreTimestamp>, now: DateTime<Utc>) -> bool {
     ts.is_some_and(|t| t.0 <= now)
 }
 
+/// Authoritative liveness classification for a network ID recorded in
+/// `wallet_trackers` (`ISA-MCP-4`). Used inside `create_network_bundle` and
+/// `redeem_invite_atomic` to prune closed/expired/missing networks atomically
+/// before enforcing per-wallet owned/joined caps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TrackedNetLiveness {
+    ActiveOwned,
+    ActiveJoined,
+    DeadOrExpired,
+}
+
+fn classify_tracked_network(
+    net: Option<&PrivateNetworkDoc>,
+    wallet: &str,
+    now: DateTime<Utc>,
+) -> TrackedNetLiveness {
+    match net {
+        Some(n) if !n.closed && !is_expired(n.expires_at.as_ref(), now) => {
+            if n.owner_wallet == wallet {
+                TrackedNetLiveness::ActiveOwned
+            } else {
+                TrackedNetLiveness::ActiveJoined
+            }
+        }
+        _ => TrackedNetLiveness::DeadOrExpired,
+    }
+}
+
 fn prefix_upper_bound(prefix: &str) -> Option<String> {
     let mut bytes = prefix.as_bytes().to_vec();
     while let Some(last) = bytes.pop() {
@@ -243,58 +271,59 @@ impl NetworkStore {
         }
         let Some(ref db) = self.db else {
             let mut m = self.mem.lock().unwrap_or_else(|p| p.into_inner());
-            let mut active_owned = 0usize;
-            let mut active_joined = 0usize;
-            let mut stale_links = Vec::new();
-            for ((w, nid), link) in &m.wallet_links {
-                if w != &owner_member.wallet {
-                    continue;
-                }
-                if is_expired(link.expires_at.as_ref(), now) {
-                    stale_links.push(nid.clone());
-                    continue;
-                }
-                if let Some(existing_net) = m.networks.get(nid) {
-                    if !existing_net.closed && !is_expired(existing_net.expires_at.as_ref(), now) {
-                        active_joined = active_joined.saturating_add(1);
-                        if existing_net.owner_wallet == owner_member.wallet {
-                            active_owned = active_owned.saturating_add(1);
-                        }
-                    } else {
-                        stale_links.push(nid.clone());
-                    }
-                } else {
-                    stale_links.push(nid.clone());
-                }
-            }
-            for stale_nid in &stale_links {
-                m.wallet_links
-                    .remove(&(owner_member.wallet.clone(), stale_nid.clone()));
-            }
             let stale_set: std::collections::HashSet<&str> =
                 stale_link_ids.iter().map(String::as_str).collect();
-            let mut owned_set: std::collections::BTreeSet<String> =
-                pre_scanned_owned_ids.iter().cloned().collect();
-            let mut joined_set: std::collections::BTreeSet<String> =
-                pre_scanned_joined_ids.iter().cloned().collect();
+            let mut candidate_ids: std::collections::BTreeSet<String> = pre_scanned_owned_ids
+                .iter()
+                .chain(pre_scanned_joined_ids.iter())
+                .filter(|id| !stale_set.contains(id.as_str()))
+                .cloned()
+                .collect();
+            for (w, nid) in m.wallet_links.keys() {
+                if w == &owner_member.wallet && !stale_set.contains(nid.as_str()) {
+                    candidate_ids.insert(nid.clone());
+                }
+            }
             if let Some(tracker) = m.wallet_trackers.get(&owner_member.wallet).cloned() {
-                for id in tracker.owned_net_ids {
+                for id in tracker
+                    .owned_net_ids
+                    .into_iter()
+                    .chain(tracker.joined_net_ids)
+                {
                     if !stale_set.contains(id.as_str()) {
-                        owned_set.insert(id);
+                        candidate_ids.insert(id);
                     }
                 }
-                for id in tracker.joined_net_ids {
-                    if !stale_set.contains(id.as_str()) {
+            }
+
+            // Transactionally verify liveness of every candidate net ID against
+            // `networks` and prune closed/expired/missing entries (`ISA-MCP-4`).
+            let mut owned_set: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            let mut joined_set: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+            let mut dead_ids: Vec<String> = stale_link_ids.to_vec();
+            for id in candidate_ids {
+                match classify_tracked_network(m.networks.get(&id), &owner_member.wallet, now) {
+                    TrackedNetLiveness::ActiveOwned => {
+                        owned_set.insert(id.clone());
                         joined_set.insert(id);
                     }
+                    TrackedNetLiveness::ActiveJoined => {
+                        joined_set.insert(id);
+                    }
+                    TrackedNetLiveness::DeadOrExpired => {
+                        dead_ids.push(id);
+                    }
                 }
             }
-            for stale_nid in &stale_links {
-                owned_set.remove(stale_nid);
-                joined_set.remove(stale_nid);
+            for dead_nid in &dead_ids {
+                m.wallet_links
+                    .remove(&(owner_member.wallet.clone(), dead_nid.clone()));
             }
-            let effective_owned = active_owned.max(owned_set.len());
-            let effective_joined = active_joined.max(joined_set.len());
+
+            let effective_owned = owned_set.len();
+            let effective_joined = joined_set.len();
             if effective_owned >= max_owned_networks {
                 return Err(NetworkError::QuotaExceeded {
                     code: "max_owned_networks_reached",
@@ -373,22 +402,57 @@ impl NetworkStore {
                             .map_err(backoff::Error::Permanent)?;
                         let stale_set: std::collections::HashSet<&str> =
                             stale_ids.iter().map(String::as_str).collect();
-                        let mut owned_set: std::collections::BTreeSet<String> =
-                            pre_owned.into_iter().collect();
-                        let mut joined_set: std::collections::BTreeSet<String> =
-                            pre_joined.into_iter().collect();
+                        let mut candidate_ids: std::collections::BTreeSet<String> = pre_owned
+                            .into_iter()
+                            .chain(pre_joined)
+                            .filter(|id| !stale_set.contains(id.as_str()))
+                            .collect();
                         if let Some(tracker) = tracker_opt {
-                            for id in tracker.owned_net_ids {
+                            for id in tracker
+                                .owned_net_ids
+                                .into_iter()
+                                .chain(tracker.joined_net_ids)
+                            {
                                 if !stale_set.contains(id.as_str()) {
-                                    owned_set.insert(id);
-                                }
-                            }
-                            for id in tracker.joined_net_ids {
-                                if !stale_set.contains(id.as_str()) {
-                                    joined_set.insert(id);
+                                    candidate_ids.insert(id);
                                 }
                             }
                         }
+
+                        // Transactionally verify liveness of every tracked/scanned net ID
+                        // against `PRIVATE_NETWORKS_COLLECTION` before enforcing quotas (`ISA-MCP-4`).
+                        let mut owned_set: std::collections::BTreeSet<String> =
+                            std::collections::BTreeSet::new();
+                        let mut joined_set: std::collections::BTreeSet<String> =
+                            std::collections::BTreeSet::new();
+                        let mut dead_ids: Vec<String> = stale_ids.clone();
+                        for id in candidate_ids {
+                            let existing_net: Option<PrivateNetworkDoc> = tx_db
+                                .fluent()
+                                .select()
+                                .by_id_in(PRIVATE_NETWORKS_COLLECTION)
+                                .obj()
+                                .one(&id)
+                                .await
+                                .map_err(backoff::Error::Permanent)?;
+                            match classify_tracked_network(
+                                existing_net.as_ref(),
+                                &owner_member_owned.wallet,
+                                now,
+                            ) {
+                                TrackedNetLiveness::ActiveOwned => {
+                                    owned_set.insert(id.clone());
+                                    joined_set.insert(id);
+                                }
+                                TrackedNetLiveness::ActiveJoined => {
+                                    joined_set.insert(id);
+                                }
+                                TrackedNetLiveness::DeadOrExpired => {
+                                    dead_ids.push(id);
+                                }
+                            }
+                        }
+
                         if owned_set.len() >= max_owned_networks {
                             return Ok(Err(TxReject::QuotaExceeded {
                                 code: "max_owned_networks_reached",
@@ -425,6 +489,18 @@ impl NetworkStore {
                             )
                             .map_err(backoff::Error::Permanent)?;
 
+                        for dead_id in &dead_ids {
+                            if dead_id != &network_owned.net_id {
+                                tx_db
+                                    .fluent()
+                                    .delete()
+                                    .from(PNET_LINKS_SUBCOLLECTION)
+                                    .document_id(dead_id)
+                                    .parent(&wallet_parent)
+                                    .add_to_transaction(tx)
+                                    .map_err(backoff::Error::Permanent)?;
+                            }
+                        }
                         tx_db
                             .fluent()
                             .update()
@@ -940,7 +1016,7 @@ impl NetworkStore {
         new_capabilities: Option<Vec<String>>,
         new_notify_webhook: Option<bool>,
         now: DateTime<Utc>,
-    ) -> Result<NetworkMemberDoc, NetworkError> {
+    ) -> Result<(NetworkMemberDoc, Option<String>), NetworkError> {
         let Some(ref db) = self.db else {
             let mut m = self.mem.lock().unwrap_or_else(|p| p.into_inner());
             let Some(mut net) = m.networks.get(net_id).cloned() else {
@@ -949,6 +1025,7 @@ impl NetworkStore {
             if net.closed || is_expired(net.expires_at.as_ref(), now) {
                 return Err(NetworkError::NotFound);
             }
+            let linked_room_id = net.linked_live_room_id.clone();
             let Some(actor) = m
                 .members
                 .get(&(net_id.to_string(), actor_caip10.to_string()))
@@ -1018,13 +1095,13 @@ impl NetworkStore {
                 (net_id.to_string(), target_caip10.to_string()),
                 target.clone(),
             );
-            return Ok(target);
+            return Ok((target, linked_room_id));
         };
 
         let nid = net_id.to_string();
         let actor_w = actor_caip10.to_string();
         let target_w = target_caip10.to_string();
-        let outcome: Result<NetworkMemberDoc, TxReject> = db
+        let outcome: Result<(NetworkMemberDoc, Option<String>), TxReject> = db
             .run_transaction_with_options::<_, _, firestore::errors::FirestoreError>(
                 move |tx_db, tx| {
                     let nid = nid.clone();
@@ -1047,6 +1124,7 @@ impl NetworkStore {
                         if net.closed || is_expired(net.expires_at.as_ref(), now) {
                             return Ok(Err(TxReject::NotFound));
                         }
+                        let linked_room_id = net.linked_live_room_id.clone();
                         let net_parent = tx_db
                             .parent_path(PRIVATE_NETWORKS_COLLECTION, &nid)
                             .map_err(backoff::Error::Permanent)?;
@@ -1157,7 +1235,7 @@ impl NetworkStore {
                             .object(&target)
                             .add_to_transaction(tx)
                             .map_err(backoff::Error::Permanent)?;
-                        Ok(Ok(target))
+                        Ok(Ok((target, linked_room_id)))
                     })
                 },
                 firestore::FirestoreTransactionOptions::new()
@@ -1321,6 +1399,100 @@ impl NetworkStore {
             .parent(&parent)
             .execute()
             .await;
+        Ok(())
+    }
+
+    /// Transactionally verify that `net_id` is closed, expired, or missing and
+    /// prune it from BOTH `wallet_links` and `wallet_trackers` atomically so the
+    /// two projections never diverge (`ISA-MCP-4`).
+    pub async fn prune_dead_wallet_link_and_tracker(
+        &self,
+        caip10: &str,
+        net_id: &str,
+        now: DateTime<Utc>,
+    ) -> Result<(), NetworkError> {
+        validate_firestore_doc_id(caip10)?;
+        validate_firestore_doc_id(net_id)?;
+        let Some(ref db) = self.db else {
+            let mut m = self.mem.lock().unwrap_or_else(|p| p.into_inner());
+            let link_expired = m
+                .wallet_links
+                .get(&(caip10.to_string(), net_id.to_string()))
+                .is_some_and(|l| is_expired(l.expires_at.as_ref(), now));
+            let net_dead = classify_tracked_network(m.networks.get(net_id), caip10, now)
+                == TrackedNetLiveness::DeadOrExpired;
+            if net_dead || link_expired {
+                m.wallet_links
+                    .remove(&(caip10.to_string(), net_id.to_string()));
+                if let Some(tracker) = m.wallet_trackers.get_mut(caip10) {
+                    tracker.owned_net_ids.retain(|id| id != net_id);
+                    tracker.joined_net_ids.retain(|id| id != net_id);
+                    tracker.updated_at = Some(FirestoreTimestamp(now));
+                }
+            }
+            return Ok(());
+        };
+
+        let wallet = caip10.to_string();
+        let nid = net_id.to_string();
+        db.run_transaction_with_options::<_, _, firestore::errors::FirestoreError>(
+            move |tx_db, tx| {
+                let wallet = wallet.clone();
+                let nid = nid.clone();
+                Box::pin(async move {
+                    let net_opt: Option<PrivateNetworkDoc> = tx_db
+                        .fluent()
+                        .select()
+                        .by_id_in(PRIVATE_NETWORKS_COLLECTION)
+                        .obj()
+                        .one(&nid)
+                        .await
+                        .map_err(backoff::Error::Permanent)?;
+                    if classify_tracked_network(net_opt.as_ref(), &wallet, now)
+                        != TrackedNetLiveness::DeadOrExpired
+                    {
+                        return Ok(());
+                    }
+                    let tracker_opt: Option<WalletMembershipTrackerDoc> = tx_db
+                        .fluent()
+                        .select()
+                        .by_id_in(WALLET_PNET_MEMBERSHIPS_COLLECTION)
+                        .obj()
+                        .one(&wallet)
+                        .await
+                        .map_err(backoff::Error::Permanent)?;
+                    let wallet_parent = tx_db
+                        .parent_path(WALLET_PNET_MEMBERSHIPS_COLLECTION, &wallet)
+                        .map_err(backoff::Error::Permanent)?;
+                    tx_db
+                        .fluent()
+                        .delete()
+                        .from(PNET_LINKS_SUBCOLLECTION)
+                        .document_id(&nid)
+                        .parent(&wallet_parent)
+                        .add_to_transaction(tx)
+                        .map_err(backoff::Error::Permanent)?;
+                    if let Some(mut tracker) = tracker_opt {
+                        tracker.owned_net_ids.retain(|id| id != &nid);
+                        tracker.joined_net_ids.retain(|id| id != &nid);
+                        tracker.updated_at = Some(FirestoreTimestamp(now));
+                        tx_db
+                            .fluent()
+                            .update()
+                            .in_col(WALLET_PNET_MEMBERSHIPS_COLLECTION)
+                            .document_id(&wallet)
+                            .object(&tracker)
+                            .add_to_transaction(tx)
+                            .map_err(backoff::Error::Permanent)?;
+                    }
+                    Ok(())
+                })
+            },
+            firestore::FirestoreTransactionOptions::new()
+                .with_max_elapsed_time(Duration::seconds(10)),
+        )
+        .await
+        .context("prune dead wallet link and tracker transaction")?;
         Ok(())
     }
 
@@ -1818,21 +1990,51 @@ impl NetworkStore {
             }
             let stale_set: std::collections::HashSet<&str> =
                 stale_link_ids.iter().map(String::as_str).collect();
+            let mut candidate_ids: std::collections::BTreeSet<String> = pre_scanned_joined_ids
+                .iter()
+                .filter(|id| !stale_set.contains(id.as_str()))
+                .cloned()
+                .collect();
+            for (w, nid) in m.wallet_links.keys() {
+                if w == caller_caip10 && !stale_set.contains(nid.as_str()) {
+                    candidate_ids.insert(nid.clone());
+                }
+            }
+            if let Some(tracker) = m.wallet_trackers.get(caller_caip10).cloned() {
+                for id in tracker
+                    .owned_net_ids
+                    .into_iter()
+                    .chain(tracker.joined_net_ids)
+                {
+                    if !stale_set.contains(id.as_str()) {
+                        candidate_ids.insert(id);
+                    }
+                }
+            }
+            // Transactionally verify liveness of every tracked/scanned net ID against
+            // `networks` and prune closed/expired/missing entries (`ISA-MCP-4`).
             let mut owned_set: std::collections::BTreeSet<String> =
                 std::collections::BTreeSet::new();
             let mut merged_joined: std::collections::BTreeSet<String> =
-                pre_scanned_joined_ids.iter().cloned().collect();
-            if let Some(tracker) = m.wallet_trackers.get(caller_caip10).cloned() {
-                for id in tracker.owned_net_ids {
-                    if !stale_set.contains(id.as_str()) {
-                        owned_set.insert(id);
-                    }
-                }
-                for id in tracker.joined_net_ids {
-                    if !stale_set.contains(id.as_str()) {
+                std::collections::BTreeSet::new();
+            let mut dead_ids: Vec<String> = stale_link_ids.to_vec();
+            for id in candidate_ids {
+                match classify_tracked_network(m.networks.get(&id), caller_caip10, now) {
+                    TrackedNetLiveness::ActiveOwned => {
+                        owned_set.insert(id.clone());
                         merged_joined.insert(id);
                     }
+                    TrackedNetLiveness::ActiveJoined => {
+                        merged_joined.insert(id);
+                    }
+                    TrackedNetLiveness::DeadOrExpired => {
+                        dead_ids.push(id);
+                    }
                 }
+            }
+            for dead_nid in &dead_ids {
+                m.wallet_links
+                    .remove(&(caller_caip10.to_string(), dead_nid.clone()));
             }
             if merged_joined.len() >= max_joined_for_caller {
                 return Err(NetworkError::QuotaExceeded {
@@ -1994,19 +2196,51 @@ impl NetworkStore {
                             .map_err(backoff::Error::Permanent)?;
                         let stale_set: std::collections::HashSet<&str> =
                             stale_ids.iter().map(String::as_str).collect();
+                        let mut candidate_ids: std::collections::BTreeSet<String> = pre_joined
+                            .into_iter()
+                            .filter(|id| !stale_set.contains(id.as_str()))
+                            .collect();
+                        if let Some(tracker) = tracker_opt {
+                            for id in tracker
+                                .owned_net_ids
+                                .into_iter()
+                                .chain(tracker.joined_net_ids)
+                            {
+                                if !stale_set.contains(id.as_str()) {
+                                    candidate_ids.insert(id);
+                                }
+                            }
+                        }
+                        // Transactionally verify liveness of every tracked/scanned net ID
+                        // against `PRIVATE_NETWORKS_COLLECTION` before enforcing join cap (`ISA-MCP-4`).
                         let mut owned_set: std::collections::BTreeSet<String> =
                             std::collections::BTreeSet::new();
                         let mut merged_joined: std::collections::BTreeSet<String> =
-                            pre_joined.into_iter().collect();
-                        if let Some(tracker) = tracker_opt {
-                            for id in tracker.owned_net_ids {
-                                if !stale_set.contains(id.as_str()) {
-                                    owned_set.insert(id);
-                                }
-                            }
-                            for id in tracker.joined_net_ids {
-                                if !stale_set.contains(id.as_str()) {
+                            std::collections::BTreeSet::new();
+                        let mut dead_ids: Vec<String> = stale_ids.clone();
+                        for id in candidate_ids {
+                            let existing_net: Option<PrivateNetworkDoc> = if id == net.net_id {
+                                Some(net.clone())
+                            } else {
+                                tx_db
+                                    .fluent()
+                                    .select()
+                                    .by_id_in(PRIVATE_NETWORKS_COLLECTION)
+                                    .obj()
+                                    .one(&id)
+                                    .await
+                                    .map_err(backoff::Error::Permanent)?
+                            };
+                            match classify_tracked_network(existing_net.as_ref(), &caller, now) {
+                                TrackedNetLiveness::ActiveOwned => {
+                                    owned_set.insert(id.clone());
                                     merged_joined.insert(id);
+                                }
+                                TrackedNetLiveness::ActiveJoined => {
+                                    merged_joined.insert(id);
+                                }
+                                TrackedNetLiveness::DeadOrExpired => {
+                                    dead_ids.push(id);
                                 }
                             }
                         }
@@ -2060,6 +2294,18 @@ impl NetworkStore {
                             joined_net_ids: merged_joined.into_iter().collect(),
                             updated_at: Some(FirestoreTimestamp(now)),
                         };
+                        for dead_id in &dead_ids {
+                            if dead_id != &net.net_id {
+                                tx_db
+                                    .fluent()
+                                    .delete()
+                                    .from(PNET_LINKS_SUBCOLLECTION)
+                                    .document_id(dead_id)
+                                    .parent(&wallet_parent)
+                                    .add_to_transaction(tx)
+                                    .map_err(backoff::Error::Permanent)?;
+                            }
+                        }
                         if inv.uses >= inv.max_uses {
                             net.active_invite_count = net.active_invite_count.saturating_sub(1);
                             tx_db
@@ -3949,5 +4195,13 @@ impl NetworkStore {
             .wallet_trackers
             .get(caip10)
             .cloned()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_network_for_test(&self, net_id: &str, past: DateTime<Utc>) {
+        let mut m = self.mem.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(net) = m.networks.get_mut(net_id) {
+            net.expires_at = Some(FirestoreTimestamp(past));
+        }
     }
 }

@@ -114,12 +114,54 @@ fn is_evictable_session(s: &GameSession) -> bool {
     }
 }
 
+/// Pinned Solana cluster recorded when a guess commitment is built/landed
+/// (`ISA-MCP-3`). Ensures `build_reveal_tx` and `load_reveal_inputs` always
+/// query the exact cluster where `commit_guess` landed so a mid-game network
+/// argument can never query the wrong cluster and wipe `commit_preimage`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommittedCluster {
+    Mainnet,
+    Devnet,
+    Default,
+}
+
+impl CommittedCluster {
+    fn from_network(network: Option<&str>) -> Self {
+        match network {
+            Some("devnet") => Self::Devnet,
+            Some("mainnet") => Self::Mainnet,
+            _ => Self::Default,
+        }
+    }
+
+    fn as_network_opt(self) -> Option<&'static str> {
+        match self {
+            Self::Devnet => Some("devnet"),
+            Self::Mainnet => Some("mainnet"),
+            Self::Default => None,
+        }
+    }
+}
+
+/// Resolve the authoritative cluster to query during reveal: prefers the
+/// commit-pinned cluster (`committed_cluster`) over mutable `network` (`ISA-MCP-3`).
+fn effective_reveal_network(s: &GameSession) -> Option<String> {
+    match s.committed_cluster {
+        Some(cluster) => cluster.as_network_opt().map(str::to_string),
+        None => s.network.clone(),
+    }
+}
+
 /// Whether `build_find_match_tx` may mutate `s.network` and `s.tournament_id`.
-/// An unverified caller (`caller_verified == false`) must NEVER mutate an active
-/// session (`P0-07`) — building the unsigned `deposit_stake` tx remains stateless
-/// and read-only, while ownership proof happens on `submit_signed_game_tx("deposit_stake")`.
+/// Neither an unverified caller (`P0-07`) nor a verified caller mid-game
+/// (`Queued`/`Matched`/`InGame`/`Committed` or holding `commit_preimage`,
+/// `ISA-MCP-3`) may overwrite an active session's cluster or tournament while
+/// building an unsigned `deposit_stake` tx — pending `network` and
+/// `tournament_id` are committed onto the session ONLY in `after_deposit_stake`
+/// after the signed `deposit_stake` confirms on-chain.
 fn should_mutate_session_on_find_match(caller_verified: bool, s: &GameSession) -> bool {
-    caller_verified || is_evictable_session(s)
+    caller_verified && is_evictable_session(s)
 }
 
 /// Reset prior game fields once a newly signed `deposit_stake` transaction has
@@ -135,6 +177,7 @@ fn reset_session_for_new_stake(s: &mut GameSession) {
     s.match_found = None;
     s.matchup_commitment = None;
     s.commit_preimage = None;
+    s.committed_cluster = None;
     s.game_ready = None;
     s.reveal_data = None;
 }
@@ -177,6 +220,10 @@ pub struct PersistedGameSession {
     pub reveal_data: Option<String>,
     #[serde(default)]
     pub network: Option<String>,
+    /// Cluster pinned when entering `Committed` so reveal always queries the
+    /// exact cluster where `commit_guess` landed (`ISA-MCP-3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_cluster: Option<CommittedCluster>,
     pub updated_at: firestore::FirestoreTimestamp,
 }
 
@@ -221,6 +268,8 @@ pub struct GameSession {
     /// queue join, cosign, and game-state notifications all hit the same
     /// cluster the deposit was broadcast on.
     pub network: Option<String>,
+    /// Cluster pinned when a commit preimage is created/confirmed (`ISA-MCP-3`).
+    pub committed_cluster: Option<CommittedCluster>,
 }
 
 impl GameSession {
@@ -237,6 +286,7 @@ impl GameSession {
         self.match_found = None;
         self.matchup_commitment = None;
         self.commit_preimage = None;
+        self.committed_cluster = None;
         self.game_ready = None;
         self.reveal_data = None;
     }
@@ -328,6 +378,8 @@ pub struct GameSessionManager {
     default_network: String,
     internal_jwt_secret: Option<String>,
     db: Option<Arc<FirestoreDb>>,
+    #[cfg(test)]
+    test_persisted_store: Option<Arc<std::sync::Mutex<HashMap<String, PersistedGameSession>>>>,
 }
 
 /// Inputs assembled from the in-memory session for `build_reveal_tx`.
@@ -510,31 +562,97 @@ async fn read_next_game_id(tx_builder: &GameTxBuilder) -> Result<u64> {
     tx_builder.read_game_counter().await
 }
 
-/// Pump the Queued → Matched state transition once `match_found` has arrived
-/// over the WebSocket. Idempotent for any non-Queued state. Reads from
-/// `match_found` and writes `session_id`, `role`, and `state` on the session.
-fn advance_queued_to_matched(s: &mut GameSession) -> Result<()> {
+/// Extract the `game_pda` (`accounts[0]`) from a validated signed `create_game`
+/// or `join_game` transaction so post-broadcast confirmation can recover the
+/// authoritative `game_id` across Cloud Run pod hops (`ISA-MCP-2`).
+fn extract_game_pda_from_signed_tx(
+    signed_bytes: &[u8],
+    action: &str,
+) -> Option<solana_sdk::pubkey::Pubkey> {
+    if !matches!(action, "create_game" | "join_game") {
+        return None;
+    }
+    let expected_disc = game_chain::client::expected_action_discriminator(action).ok()?;
+    let coord_program = solana_sdk::pubkey::Pubkey::from_str(
+        chain_registry::platform_constants::COORDINATION_GAME_PROGRAM_ID,
+    )
+    .ok()?;
+    let tx: solana_sdk::transaction::Transaction = bincode::deserialize(signed_bytes).ok()?;
+    let mut found = None;
+    for ix in &tx.message.instructions {
+        let program_id = tx
+            .message
+            .account_keys
+            .get(usize::from(ix.program_id_index))?;
+        if *program_id == coord_program {
+            if found.is_some() || ix.data.len() < 8 || ix.data[..8] != expected_disc {
+                return None;
+            }
+            let pda_idx = *ix.accounts.first()?;
+            found = Some(*tx.message.account_keys.get(usize::from(pda_idx))?);
+        }
+    }
+    found
+}
+
+/// Parse and self-authenticate `game_id` from raw on-chain `Game` account data:
+/// checks the 8-byte Anchor `account:Game` discriminator and proves that
+/// `game_chain::pda::game_pda(game_id).0 == *game_pda` (`ISA-MCP-2`).
+fn parse_game_id_from_account_data(
+    game_pda: &solana_sdk::pubkey::Pubkey,
+    data: &[u8],
+) -> Option<u64> {
+    if data.len() < 16 {
+        return None;
+    }
+    use sha2::{Digest, Sha256};
+    let disc = Sha256::digest(b"account:Game");
+    if data[..8] != disc[..8] {
+        return None;
+    }
+    let id_bytes: [u8; 8] = data[8..16].try_into().ok()?;
+    let game_id = u64::from_le_bytes(id_bytes);
+    if game_id == 0 {
+        return None;
+    }
+    let (expected_pda, _) = game_chain::pda::game_pda(game_id);
+    (expected_pda == *game_pda).then_some(game_id)
+}
+
+/// Pump the `Queued` (or WS-raced `Connected`) → `Matched` state transition
+/// once `match_found` has arrived over the WebSocket (`ISA-MCP-7`).
+/// Returns `Ok(true)` when state transitioned to `Matched`, `Ok(false)` when
+/// already `Matched`, and `Err` for post-match states (`InGame`/`Committed`/`Resolved`).
+fn advance_queued_to_matched(s: &mut GameSession) -> Result<bool> {
     debug_assert!(
         s.match_found.is_some(),
         "advance requires match_found populated"
     );
-    if s.state != GameSessionState::Queued {
-        return Ok(());
+    match s.state {
+        GameSessionState::Queued | GameSessionState::Connected => {
+            let (sid, role) = {
+                let mf = s.match_found.as_ref().context("match_found missing")?;
+                (mf.session_id.clone(), mf.role)
+            };
+            s.session_id = Some(sid);
+            s.role = Some(role);
+            s.state = GameSessionState::Matched;
+            // Postcondition: state advanced and identifying fields are populated.
+            debug_assert_eq!(
+                s.state,
+                GameSessionState::Matched,
+                "state must be Matched after advance"
+            );
+            Ok(true)
+        }
+        GameSessionState::Matched => Ok(false),
+        GameSessionState::InGame | GameSessionState::Committed | GameSessionState::Resolved => {
+            anyhow::bail!(
+                "cannot advance session to Matched from {} state",
+                s.state.as_str()
+            );
+        }
     }
-    let (sid, role) = {
-        let mf = s.match_found.as_ref().context("match_found missing")?;
-        (mf.session_id.clone(), mf.role)
-    };
-    s.session_id = Some(sid);
-    s.role = Some(role);
-    s.state = GameSessionState::Matched;
-    // Postcondition: state advanced and identifying fields are populated.
-    debug_assert_eq!(
-        s.state,
-        GameSessionState::Matched,
-        "state must be Matched after advance"
-    );
-    Ok(())
 }
 
 /// Construct the "matched but no tx yet" `check_match` response — the agent
@@ -606,6 +724,7 @@ fn build_persisted_doc(session: &GameSession) -> PersistedGameSession {
         game_ready: session.game_ready,
         reveal_data: session.reveal_data.clone(),
         network: session.network.clone(),
+        committed_cluster: session.committed_cluster,
         updated_at: firestore::FirestoreTimestamp(chrono::Utc::now()),
     }
 }
@@ -837,6 +956,10 @@ fn build_restored_session(
         game_ready: persisted.game_ready,
         reveal_data: persisted.reveal_data.clone(),
         network: persisted.network.clone(),
+        committed_cluster: persisted.committed_cluster.or_else(|| {
+            (state == GameSessionState::Committed || preimage.is_some())
+                .then(|| CommittedCluster::from_network(persisted.network.as_deref()))
+        }),
     }
 }
 
@@ -878,6 +1001,8 @@ impl GameSessionManager {
             default_network: "mainnet".to_string(),
             internal_jwt_secret: None,
             db: Some(db),
+            #[cfg(test)]
+            test_persisted_store: None,
         }
     }
 
@@ -900,7 +1025,24 @@ impl GameSessionManager {
             default_network: "mainnet".to_string(),
             internal_jwt_secret: None,
             db: None,
+            test_persisted_store: None,
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_persisted_store(
+        mut self,
+        store: Arc<std::sync::Mutex<HashMap<String, PersistedGameSession>>>,
+    ) -> Self {
+        self.test_persisted_store = Some(store);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_network_rpc_urls(mut self, mainnet: String, devnet: String) -> Self {
+        self.solana_rpc_url_mainnet = mainnet;
+        self.solana_rpc_url_devnet = devnet;
+        self
     }
 
     /// Install a new WS listener sink + cancellation token for `wallet`,
@@ -1044,6 +1186,19 @@ impl GameSessionManager {
 
     // -- Firestore persistence helpers --
 
+    /// Mutate a `GameSession` under its lock and immediately persist the
+    /// resulting snapshot so multi-pod transitions (`sessionAffinity: false`)
+    /// never lose `game_id` or `state` (`ISA-MCP-2`).
+    async fn mutate_and_persist<F, R>(&self, session: &Arc<Mutex<GameSession>>, f: F) -> Result<R>
+    where
+        F: FnOnce(&mut GameSession) -> R,
+    {
+        let mut s = session.lock().await;
+        let out = f(&mut s);
+        self.persist_session(&s).await?;
+        Ok(out)
+    }
+
     /// Persist the current session state to Firestore (write-through).
     ///
     /// Returns an error only when the session contains a commit preimage —
@@ -1051,6 +1206,13 @@ impl GameSessionManager {
     /// For other states, Firestore failures are logged but non-fatal.
     async fn persist_session(&self, session: &GameSession) -> Result<()> {
         let Some(db) = self.db.as_ref() else {
+            #[cfg(test)]
+            if let Some(ref store) = self.test_persisted_store {
+                store
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(session.wallet.clone(), build_persisted_doc(session));
+            }
             return Ok(());
         };
         let has_preimage = session.commit_preimage.is_some();
@@ -1203,6 +1365,14 @@ impl GameSessionManager {
     /// happens for a genuinely absent doc.
     async fn load_persisted_session(&self, wallet: &str) -> Result<Option<PersistedGameSession>> {
         let Some(db) = self.db.as_ref() else {
+            #[cfg(test)]
+            if let Some(ref store) = self.test_persisted_store {
+                return Ok(store
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get(wallet)
+                    .cloned());
+            }
             return Ok(None);
         };
         db.fluent()
@@ -1217,6 +1387,13 @@ impl GameSessionManager {
     /// Delete the persisted session document.
     async fn delete_persisted_session(&self, wallet: &str) {
         let Some(db) = self.db.as_ref() else {
+            #[cfg(test)]
+            if let Some(ref store) = self.test_persisted_store {
+                store
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(wallet);
+            }
             return;
         };
         if let Err(e) = db
@@ -1577,6 +1754,7 @@ impl GameSessionManager {
             game_ready: None,
             reveal_data: None,
             network: None,
+            committed_cluster: None,
         }));
 
         self.sessions
@@ -1800,10 +1978,16 @@ impl GameSessionManager {
             .clone();
 
         match action {
-            "join_game" => self.after_join_game(wallet, &session).await?,
+            "join_game" => {
+                self.after_join_game(wallet, &session, &signed_bytes, network)
+                    .await?
+            }
             "commit_guess" => self.after_commit_guess(wallet, &session).await?,
             "reveal_guess" => self.after_reveal_guess(wallet, &session).await,
-            "create_game" => self.after_create_game(wallet, &session).await?,
+            "create_game" => {
+                self.after_create_game(wallet, &session, &signed_bytes, network)
+                    .await?
+            }
             _ if is_xchain_solana_action(action) => {
                 // Cross-chain Solana-leg actions don't drive the same-chain
                 // GameSession state machine (cross-chain resolution happens via
@@ -2069,20 +2253,75 @@ impl GameSessionManager {
         Ok(())
     }
 
-    async fn after_join_game(&self, wallet: &str, session: &Arc<Mutex<GameSession>>) -> Result<()> {
-        let (jwt, session_id) = {
-            let mut s = session.lock().await;
-            s.state = GameSessionState::InGame;
-            (s.jwt.clone(), s.session_id.clone().unwrap_or_default())
-        };
-        {
+    /// Recover the authoritative `game_id` directly from a validated signed
+    /// `create_game` or `join_game` transaction by reading its `game_pda`
+    /// (`accounts[0]`) on-chain and self-authenticating `game_pda(game_id)` (`ISA-MCP-2`).
+    async fn resolve_game_id_from_signed_tx(
+        &self,
+        wallet: &str,
+        signed_bytes: &[u8],
+        action: &str,
+        network: Option<&str>,
+    ) -> Option<u64> {
+        let game_pda = extract_game_pda_from_signed_tx(signed_bytes, action)?;
+        let pubkey = solana_sdk::pubkey::Pubkey::from_str(wallet).ok()?;
+        let tx_builder = self.tx_builder_for_network(pubkey, network);
+        let resp = tx_builder
+            .rpc()
+            .get_account_with_commitment(
+                &game_pda,
+                solana_sdk::commitment_config::CommitmentConfig::processed(),
+            )
+            .await
+            .ok()?;
+        let account = resp.value?;
+        parse_game_id_from_account_data(&game_pda, &account.data)
+    }
+
+    async fn after_join_game(
+        &self,
+        wallet: &str,
+        session: &Arc<Mutex<GameSession>>,
+        signed_bytes: &[u8],
+        network: Option<&str>,
+    ) -> Result<()> {
+        let (jwt, session_id, session_game_id, session_network) = {
             let s = session.lock().await;
-            self.persist_session(&s).await?;
-        }
-        let game_id = session.lock().await.game_id.unwrap_or(0);
-        let network = session.lock().await.network.clone();
+            (
+                s.jwt.clone(),
+                s.session_id.clone().unwrap_or_default(),
+                s.game_id
+                    .filter(|&id| id > 0)
+                    .or_else(|| s.game_ready.filter(|&id| id > 0)),
+                s.network.clone(),
+            )
+        };
+        let effective_network = session_network.or_else(|| network.map(str::to_string));
+        let game_id = match session_game_id {
+            Some(id) => id,
+            None => self
+                .resolve_game_id_from_signed_tx(
+                    wallet,
+                    signed_bytes,
+                    "join_game",
+                    effective_network.as_deref(),
+                )
+                .await
+                .filter(|&id| id > 0)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "join_game confirmed on-chain but game_id could not be resolved from session or Game PDA"
+                    )
+                })?,
+        };
+        self.mutate_and_persist(session, |s| {
+            s.game_id = Some(game_id);
+            s.state = GameSessionState::InGame;
+            s.match_found = None;
+        })
+        .await?;
         if !session_id.is_empty() {
-            let api_client = self.api_client()?.with_network(network);
+            let api_client = self.api_client()?.with_network(effective_network);
             api_client
                 .post_games_joined(&jwt, game_id, &session_id)
                 .await?;
@@ -2098,13 +2337,21 @@ impl GameSessionManager {
     ) -> Result<()> {
         // Must persist preimage before we drop the lock — it has to survive a
         // pod restart between commit and reveal.
-        let (jwt, session_id) = {
-            let mut s = session.lock().await;
-            s.state = GameSessionState::Committed;
-            self.persist_session(&s).await?;
-            (s.jwt.clone(), s.session_id.clone().unwrap_or_default())
-        };
-        let network = session.lock().await.network.clone();
+        let (jwt, session_id, network) = self
+            .mutate_and_persist(session, |s| {
+                s.state = GameSessionState::Committed;
+                s.match_found = None;
+                if s.committed_cluster.is_none() {
+                    s.committed_cluster =
+                        Some(CommittedCluster::from_network(s.network.as_deref()));
+                }
+                (
+                    s.jwt.clone(),
+                    s.session_id.clone().unwrap_or_default(),
+                    effective_reveal_network(s),
+                )
+            })
+            .await?;
         if !session_id.is_empty() {
             let api_client = self.api_client()?.with_network(network);
             let mut last_err = None;
@@ -2134,20 +2381,20 @@ impl GameSessionManager {
     }
 
     async fn after_reveal_guess(&self, wallet: &str, session: &Arc<Mutex<GameSession>>) {
-        {
-            let mut s = session.lock().await;
-            s.state = GameSessionState::Resolved;
-            s.commit_preimage = None;
-        }
         // Write the terminal state through, like every other transition. Without
         // this the doc stays Committed, so a pod restart resurrects a stale
         // Committed session for an already-resolved game — and the restore path's
         // resolved-cleanup branch never fires.
+        if let Err(e) = self
+            .mutate_and_persist(session, |s| {
+                s.state = GameSessionState::Resolved;
+                s.commit_preimage = None;
+                s.committed_cluster = None;
+                s.match_found = None;
+            })
+            .await
         {
-            let s = session.lock().await;
-            if let Err(e) = self.persist_session(&s).await {
-                tracing::warn!(wallet = %wallet, error = %e, "failed to persist resolved session");
-            }
+            tracing::warn!(wallet = %wallet, error = %e, "failed to persist resolved session");
         }
         tracing::info!(wallet = %wallet, "revealed guess on-chain");
 
@@ -2250,16 +2497,35 @@ impl GameSessionManager {
         &self,
         wallet: &str,
         session: &Arc<Mutex<GameSession>>,
+        signed_bytes: &[u8],
+        network: Option<&str>,
     ) -> Result<()> {
-        let (jwt, session_id, predicted_game_id, tournament_id, network) = {
+        let (jwt, session_id, session_game_id, tournament_id, session_network) = {
             let s = session.lock().await;
             (
                 s.jwt.clone(),
                 s.session_id.clone().unwrap_or_default(),
-                s.game_id.unwrap_or(0),
+                s.game_id.filter(|&id| id > 0),
                 s.tournament_id.unwrap_or(0),
                 s.network.clone(),
             )
+        };
+        let effective_network = session_network.or_else(|| network.map(str::to_string));
+
+        // If session RAM missed `game_id` (e.g., pod hop before persist), recover
+        // the authoritative `game_id` from the signed `create_game` transaction's
+        // `game_pda` (`accounts[0]`) on-chain (`ISA-MCP-2`).
+        let predicted_game_id = match session_game_id {
+            Some(id) => id,
+            None => self
+                .resolve_game_id_from_signed_tx(
+                    wallet,
+                    signed_bytes,
+                    "create_game",
+                    effective_network.as_deref(),
+                )
+                .await
+                .unwrap_or(0),
         };
 
         // Referential integrity before anything downstream consumes the id:
@@ -2270,11 +2536,16 @@ impl GameSessionManager {
         // and P1's commit hit InvalidGameState. Verify the landed game is OURS
         // (player_one + tournament) and scan a bounded window forward if not.
         let game_id = self
-            .verify_created_game_id(wallet, predicted_game_id, tournament_id, network.as_deref())
+            .verify_created_game_id(
+                wallet,
+                predicted_game_id,
+                tournament_id,
+                effective_network.as_deref(),
+            )
             .await?;
-        {
-            let mut s = session.lock().await;
+        self.mutate_and_persist(session, |s| {
             s.state = GameSessionState::InGame;
+            s.match_found = None;
             if s.game_id != Some(game_id) {
                 tracing::warn!(
                     wallet = %wallet,
@@ -2284,10 +2555,10 @@ impl GameSessionManager {
                 );
                 s.game_id = Some(game_id);
             }
-            self.persist_session(&s).await?;
-        }
+        })
+        .await?;
         if !session_id.is_empty() {
-            let api_client = self.api_client()?.with_network(network);
+            let api_client = self.api_client()?.with_network(effective_network);
             api_client
                 .post_games_started(&jwt, game_id, &session_id)
                 .await?;
@@ -2444,8 +2715,22 @@ impl GameSessionManager {
             };
         if let Err(e) = join_result {
             let mut s = session.lock().await;
-            s.state = GameSessionState::Connected;
-            let _ = self.persist_session(&s).await;
+            if s.match_found.is_some() {
+                // WS already delivered a synchronous `match_found` before the HTTP
+                // call failed/timed out (`ISA-MCP-7`): advance to `Matched` rather
+                // than rolling back to `Connected` (which deadlocks Player 2).
+                if let Err(adv_err) = advance_queued_to_matched(&mut s) {
+                    tracing::warn!(
+                        wallet = %wallet,
+                        error = %adv_err,
+                        "join_queue failed after WS match_found arrived; preserving session state"
+                    );
+                }
+                let _ = self.persist_session(&s).await;
+            } else if s.state == GameSessionState::Queued {
+                s.state = GameSessionState::Connected;
+                let _ = self.persist_session(&s).await;
+            }
             return Err(e);
         }
 
@@ -2474,9 +2759,25 @@ impl GameSessionManager {
 
         let mut s = session.lock().await;
 
-        // Already in game — return current state.
-        if s.state == GameSessionState::InGame {
-            return Ok(match_status_in_game(s.game_id, s.role));
+        // Exhaustive state gate (`ISA-MCP-7`): stale `match_found` must never
+        // re-enter match creation/join once the session is `Committed` or `Resolved`.
+        match s.state {
+            GameSessionState::InGame => return Ok(match_status_in_game(s.game_id, s.role)),
+            GameSessionState::Committed | GameSessionState::Resolved => {
+                anyhow::bail!(
+                    "cannot check_match while session is in {} state",
+                    s.state.as_str()
+                );
+            }
+            GameSessionState::Connected if s.match_found.is_none() => {
+                let loaded = self.load_persisted_session(&s.wallet).await;
+                if reconcile_queued_session(&mut s, loaded) == ReconcileOutcome::StillQueued {
+                    anyhow::bail!(
+                        "not queued — call game_find_match and submit deposit_stake first"
+                    );
+                }
+            }
+            GameSessionState::Connected | GameSessionState::Queued | GameSessionState::Matched => {}
         }
 
         // Still waiting for match — but this instance's copy may simply be
@@ -2492,8 +2793,11 @@ impl GameSessionManager {
             }
         }
 
-        // Match found but not yet processed — advance Queued → Matched.
-        advance_queued_to_matched(&mut s)?;
+        // Match found but not yet processed — advance Queued/Connected → Matched
+        // and persist immediately so pod hops observe `Matched` (`ISA-MCP-2`).
+        if advance_queued_to_matched(&mut s)? {
+            self.persist_session(&s).await?;
+        }
 
         let role = s.role.unwrap_or(1);
         let tournament_id = s.tournament_id.context("tournament_id not set")?;
@@ -2566,9 +2870,12 @@ impl GameSessionManager {
             .build_create_game_tx(wallet, tournament_id, commitment_hex, jwt)
             .await?;
 
-        // Store game_id but don't transition to InGame — that happens after submit.
-        let mut s = session.lock().await;
-        s.game_id = Some(game_id);
+        // Store game_id and persist immediately so a pod hop before
+        // `game_submit_tx("create_game")` never sees `game_id == None` (`ISA-MCP-2`).
+        self.mutate_and_persist(session, |s| {
+            s.game_id = Some(game_id);
+        })
+        .await?;
 
         Ok(MatchStatus {
             status: "needs_signature".to_string(),
@@ -2617,9 +2924,12 @@ impl GameSessionManager {
         match tx_builder.read_game_freshest(game_id).await? {
             Some(g) if g.state == game_chain::GameState::Pending => {}
             Some(g) if g.state == game_chain::GameState::Active => {
-                let mut s = session.lock().await;
-                s.game_id = Some(game_id);
-                s.state = GameSessionState::InGame;
+                self.mutate_and_persist(session, |s| {
+                    s.game_id = Some(game_id);
+                    s.state = GameSessionState::InGame;
+                    s.match_found = None;
+                })
+                .await?;
                 return Ok(match_status_in_game(Some(game_id), Some(1)));
             }
             _ => {
@@ -2646,10 +2956,12 @@ impl GameSessionManager {
             .await
             .context("failed to get matchmaker cosign for join")?;
 
-        // Store game_id but don't transition to InGame yet —
-        // that happens after the agent submits the signed tx.
-        let mut s = session.lock().await;
-        s.game_id = Some(game_id);
+        // Store game_id and persist immediately so a pod hop before
+        // `game_submit_tx("join_game")` never sees `game_id == None` (`ISA-MCP-2`).
+        self.mutate_and_persist(session, |s| {
+            s.game_id = Some(game_id);
+        })
+        .await?;
 
         tracing::info!(wallet = %wallet, game_id, "P2 join_game tx built + cosigned (needs signing)");
 
@@ -2748,14 +3060,14 @@ impl GameSessionManager {
         let tx_builder = self.tx_builder_for_network(pubkey, network.as_deref());
         let unsigned = tx_builder.build_commit_guess(game_id, commitment).await?;
 
-        // Store preimage for the reveal step and persist to Firestore.
-        // This is the most critical persist point — without the preimage,
-        // the agent cannot reveal even if they reconnect.
-        {
-            let mut s = session.lock().await;
+        // Store preimage + pin the commit cluster for the reveal step and
+        // persist to Firestore (`ISA-MCP-3`). This is the most critical persist
+        // point — without the preimage and cluster pin, the agent cannot reveal.
+        self.mutate_and_persist(&session, |s| {
             s.commit_preimage = Some(preimage);
-            self.persist_session(&s).await?;
-        }
+            s.committed_cluster = Some(CommittedCluster::from_network(network.as_deref()));
+        })
+        .await?;
 
         let preimage_hex = hex::encode(preimage);
         tracing::info!(wallet = %wallet, game_id, guess, "built unsigned commit_guess tx");
@@ -2789,10 +3101,13 @@ impl GameSessionManager {
             r_matchup,
         } = reveal_inputs;
 
-        // Same network-routing fix as build_commit_guess_tx — read the
-        // session's pinned network so the on-chain Game read + reveal
-        // blockhash both come from the right cluster.
-        let network = session.lock().await.network.clone();
+        // Query the commit-pinned cluster (`committed_cluster`, falling back to
+        // `network`) so a mid-game network change can never query the wrong
+        // cluster and prematurely wipe `commit_preimage` (`ISA-MCP-3`).
+        let network = {
+            let s = session.lock().await;
+            effective_reveal_network(&s)
+        };
         let pubkey = solana_sdk::pubkey::Pubkey::from_str(wallet).context("invalid wallet")?;
         let tx_builder = self.tx_builder_for_network(pubkey, network.as_deref());
 
@@ -2807,9 +3122,14 @@ impl GameSessionManager {
         // cost 17-18 minutes per homogeneous cell.
         let Some(game) = tx_builder.read_game_freshest(game_id).await? else {
             // Game PDA already closed (post-resolution close_game): treat as Resolved.
-            let mut s = session.lock().await;
-            s.state = GameSessionState::Resolved;
-            s.commit_preimage = None;
+            let _ = self
+                .mutate_and_persist(&session, |s| {
+                    s.state = GameSessionState::Resolved;
+                    s.commit_preimage = None;
+                    s.committed_cluster = None;
+                    s.match_found = None;
+                })
+                .await;
             return Ok(RevealTxOutcome::AlreadyTerminal("Resolved".to_string()));
         };
 
@@ -2826,9 +3146,14 @@ impl GameSessionManager {
                 state = %state_str,
                 "game already terminal; returning AlreadyTerminal instead of waiting"
             );
-            let mut s = session.lock().await;
-            s.state = GameSessionState::Resolved;
-            s.commit_preimage = None;
+            let _ = self
+                .mutate_and_persist(&session, |s| {
+                    s.state = GameSessionState::Resolved;
+                    s.commit_preimage = None;
+                    s.committed_cluster = None;
+                    s.match_found = None;
+                })
+                .await;
             return Ok(RevealTxOutcome::AlreadyTerminal(state_str));
         }
 
@@ -2894,7 +3219,7 @@ impl GameSessionManager {
                 s.reveal_data.clone(),
                 s.jwt.clone(),
                 s.session_id.clone().unwrap_or_default(),
-                s.network.clone(),
+                effective_reveal_network(&s),
             )
         };
         let reveal_hex = if let Some(hex) = cached_reveal {
@@ -2987,11 +3312,14 @@ impl GameSessionManager {
 
         let state = format!("{:?}", game.state);
         if matches!(state.as_str(), "Resolved" | "Cancelled") {
-            {
-                let mut s = session.lock().await;
-                s.state = GameSessionState::Resolved;
-                s.commit_preimage = None;
-            }
+            let _ = self
+                .mutate_and_persist(&session, |s| {
+                    s.state = GameSessionState::Resolved;
+                    s.commit_preimage = None;
+                    s.committed_cluster = None;
+                    s.match_found = None;
+                })
+                .await;
             self.close_ws(wallet).await;
         }
 
@@ -3439,6 +3767,8 @@ async fn run_ws_read_loop(
                             tracing::info!(wallet = %wallet, "ws: game_resolved — closing listener");
                             s.state = GameSessionState::Resolved;
                             s.commit_preimage = None;
+                            s.committed_cluster = None;
+                            s.match_found = None;
                             if let Some(db) = db {
                                 persist_ws_transition(db, &s, "game_resolved").await;
                             }

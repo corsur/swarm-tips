@@ -384,7 +384,10 @@ impl McpSessionBinding {
                 }
             }
         };
-        doc?.pending_nonce.filter(|n| !n.trim().is_empty())
+        let now_secs = chrono::Utc::now().timestamp();
+        doc.filter(|d| !is_session_expired_at(d, now_secs))?
+            .pending_nonce
+            .filter(|n| !n.trim().is_empty())
     }
 
     /// Look up the wallet bound to `session_id`. Returns `None` if no
@@ -952,6 +955,31 @@ fn build_bound_session_doc(
     build_bound_session_doc_with_nonce(existing, session_id, wallet, None, now)
 }
 
+/// Explicit lifecycle classification for an existing `McpHttpSessionDoc` on re-bind
+/// (`ISA-MCP-1`). An idle-expired (>= 7d) or absolute-expired (>= 30d) session is
+/// NEVER carried forward by an unauthenticated `register_wallet` / `bind_with_nonce`
+/// call — preventing idle-expired verification resurrection and absolute-expiry bricking.
+enum ExistingSessionState {
+    ActiveSameWallet(McpHttpSessionDoc),
+    ResetRequired,
+}
+
+fn classify_existing_session(
+    existing: Option<McpHttpSessionDoc>,
+    canonical_wallet: &str,
+    now_secs: i64,
+) -> ExistingSessionState {
+    match existing {
+        Some(prev)
+            if !is_session_expired_at(&prev, now_secs)
+                && crate::jwt::wallets_match(&prev.wallet, canonical_wallet) =>
+        {
+            ExistingSessionState::ActiveSameWallet(prev)
+        }
+        _ => ExistingSessionState::ResetRequired,
+    }
+}
+
 fn build_bound_session_doc_with_nonce(
     existing: Option<McpHttpSessionDoc>,
     session_id: &str,
@@ -961,37 +989,40 @@ fn build_bound_session_doc_with_nonce(
 ) -> McpHttpSessionDoc {
     let canonical = crate::jwt::normalize_wallet(wallet);
     let next_nonce = pending_nonce.map(str::to_string);
-    if let Some(prev) = existing.filter(|d| crate::jwt::wallets_match(&d.wallet, &canonical)) {
-        let expires_at = prev.expires_at.or_else(|| {
-            let anchor = prev.verified_at.as_ref().unwrap_or(&prev.created_at);
-            Some(session_expires_at(anchor))
-        });
-        McpHttpSessionDoc {
-            session_id: session_id.to_string(),
-            wallet: canonical.clone(),
-            created_at: prev.created_at,
-            last_seen_at: now,
-            expires_at,
-            pending_nonce: next_nonce.or(prev.pending_nonce),
-            verified_wallet: prev
-                .verified_wallet
-                .filter(|v| crate::jwt::wallets_match(v, &canonical))
-                .map(|_| canonical),
-            verified_at: prev.verified_at,
-            access_token: prev.access_token,
+    match classify_existing_session(existing, &canonical, now.0.timestamp()) {
+        ExistingSessionState::ActiveSameWallet(prev) => {
+            let expires_at = prev.expires_at.or_else(|| {
+                let anchor = prev.verified_at.as_ref().unwrap_or(&prev.created_at);
+                Some(session_expires_at(anchor))
+            });
+            McpHttpSessionDoc {
+                session_id: session_id.to_string(),
+                wallet: canonical.clone(),
+                created_at: prev.created_at,
+                last_seen_at: now,
+                expires_at,
+                pending_nonce: next_nonce.or(prev.pending_nonce),
+                verified_wallet: prev
+                    .verified_wallet
+                    .filter(|v| crate::jwt::wallets_match(v, &canonical))
+                    .map(|_| canonical),
+                verified_at: prev.verified_at,
+                access_token: prev.access_token,
+            }
         }
-    } else {
-        let expires_at = Some(session_expires_at(&now));
-        McpHttpSessionDoc {
-            session_id: session_id.to_string(),
-            wallet: canonical,
-            created_at: now.clone(),
-            last_seen_at: now,
-            expires_at,
-            pending_nonce: next_nonce,
-            verified_wallet: None,
-            verified_at: None,
-            access_token: None,
+        ExistingSessionState::ResetRequired => {
+            let expires_at = Some(session_expires_at(&now));
+            McpHttpSessionDoc {
+                session_id: session_id.to_string(),
+                wallet: canonical,
+                created_at: now.clone(),
+                last_seen_at: now,
+                expires_at,
+                pending_nonce: next_nonce,
+                verified_wallet: None,
+                verified_at: None,
+                access_token: None,
+            }
         }
     }
 }
@@ -1460,5 +1491,171 @@ mod tests {
             jwt_exp.0.timestamp() - jwt_doc.created_at.0.timestamp(),
             SESSION_ABSOLUTE_TTL_SECS
         );
+    }
+
+    #[test]
+    fn isa_mcp_1_bind_does_not_resurrect_idle_expired_or_brick_absolute_expired_session() {
+        let t0 = chrono::DateTime::from_timestamp(1_795_000_000, 0).expect("valid ts");
+        let wallet = "CKsZ7ZMLLUzbHUeu2Vm5mjuB8QQi3vfvqvXFdFxT7xmY";
+        let verified = McpHttpSessionDoc {
+            session_id: "sid-isa-mcp-1".into(),
+            wallet: wallet.into(),
+            created_at: firestore::FirestoreTimestamp(t0),
+            last_seen_at: firestore::FirestoreTimestamp(t0),
+            expires_at: Some(session_expires_at(&firestore::FirestoreTimestamp(t0))),
+            pending_nonce: Some("stale-nonce".into()),
+            verified_wallet: Some(wallet.into()),
+            verified_at: Some(firestore::FirestoreTimestamp(t0)),
+            access_token: Some("stale-jwt".into()),
+        };
+
+        // (a) 7d+ idle-expired verified session (< 30d absolute) MUST NOT resurrect.
+        let t_idle = t0 + chrono::Duration::days(8);
+        assert!(is_session_expired_at(&verified, t_idle.timestamp()));
+        let rebound_idle = build_bound_session_doc_with_nonce(
+            Some(verified.clone()),
+            "sid-isa-mcp-1",
+            wallet,
+            None,
+            firestore::FirestoreTimestamp(t_idle),
+        );
+        assert!(
+            rebound_idle.verified_wallet.is_none(),
+            "idle-expired verification must NOT be resurrected by register_wallet"
+        );
+        assert!(rebound_idle.verified_at.is_none());
+        assert!(rebound_idle.access_token.is_none());
+        assert!(rebound_idle.pending_nonce.is_none());
+        assert_eq!(
+            rebound_idle.created_at,
+            firestore::FirestoreTimestamp(t_idle)
+        );
+        assert_eq!(
+            rebound_idle.last_seen_at,
+            firestore::FirestoreTimestamp(t_idle)
+        );
+        assert_eq!(
+            rebound_idle.expires_at,
+            Some(session_expires_at(&firestore::FirestoreTimestamp(t_idle)))
+        );
+        assert!(!is_session_expired_at(&rebound_idle, t_idle.timestamp()));
+
+        // (b) 30d+ absolute-expired session (even with fresh last_seen_at at day 29)
+        // MUST reset cleanly to an unverified fresh session instead of staying bricked.
+        let mut abs_expired = verified.clone();
+        abs_expired.last_seen_at = firestore::FirestoreTimestamp(t0 + chrono::Duration::days(29));
+        let t_abs = t0 + chrono::Duration::days(31);
+        assert!(is_session_expired_at(&abs_expired, t_abs.timestamp()));
+        let rebound_abs = build_bound_session_doc_with_nonce(
+            Some(abs_expired),
+            "sid-isa-mcp-1",
+            wallet,
+            Some("fresh-nonce"),
+            firestore::FirestoreTimestamp(t_abs),
+        );
+        assert!(rebound_abs.verified_wallet.is_none());
+        assert!(rebound_abs.verified_at.is_none());
+        assert!(rebound_abs.access_token.is_none());
+        assert_eq!(rebound_abs.pending_nonce.as_deref(), Some("fresh-nonce"));
+        assert_eq!(rebound_abs.created_at, firestore::FirestoreTimestamp(t_abs));
+        assert!(!is_session_expired_at(&rebound_abs, t_abs.timestamp()));
+
+        // (c) Active non-expired same-wallet session (< 7d idle, < 30d absolute)
+        // preserves existing verification as expected.
+        let t_active = t0 + chrono::Duration::days(6);
+        assert!(!is_session_expired_at(&verified, t_active.timestamp()));
+        let rebound_active = build_bound_session_doc_with_nonce(
+            Some(verified),
+            "sid-isa-mcp-1",
+            wallet,
+            None,
+            firestore::FirestoreTimestamp(t_active),
+        );
+        assert_eq!(rebound_active.verified_wallet.as_deref(), Some(wallet));
+        assert_eq!(
+            rebound_active.verified_at,
+            Some(firestore::FirestoreTimestamp(t0))
+        );
+        assert_eq!(rebound_active.access_token.as_deref(), Some("stale-jwt"));
+        assert_eq!(rebound_active.created_at, firestore::FirestoreTimestamp(t0));
+        assert_eq!(
+            rebound_active.last_seen_at,
+            firestore::FirestoreTimestamp(t_active)
+        );
+    }
+
+    #[tokio::test]
+    async fn isa_mcp_1_async_rebind_blocks_idle_resurrection_jwt_mint_and_unbricks_abs_expiry() {
+        let secret = "test-jwt-secret-key-32-bytes-min";
+        let wallet = "CKsZ7ZMLLUzbHUeu2Vm5mjuB8QQi3vfvqvXFdFxT7xmY";
+        let binding =
+            McpSessionBinding::new_in_memory_for_test().with_jwt_secret(Some(secret.to_string()));
+        let now = chrono::Utc::now();
+
+        let eight_days_ago = now - chrono::Duration::days(8);
+        let thirty_one_days_ago = now - chrono::Duration::days(31);
+        {
+            let mut map = binding.mem.lock().unwrap_or_else(|p| p.into_inner());
+            map.insert(
+                "sid-idle".into(),
+                McpHttpSessionDoc {
+                    session_id: "sid-idle".into(),
+                    wallet: wallet.into(),
+                    created_at: firestore::FirestoreTimestamp(eight_days_ago),
+                    last_seen_at: firestore::FirestoreTimestamp(eight_days_ago),
+                    expires_at: Some(session_expires_at(&firestore::FirestoreTimestamp(
+                        eight_days_ago,
+                    ))),
+                    pending_nonce: Some("old-idle-nonce".into()),
+                    verified_wallet: Some(wallet.into()),
+                    verified_at: Some(firestore::FirestoreTimestamp(eight_days_ago)),
+                    access_token: None,
+                },
+            );
+            map.insert(
+                "sid-abs".into(),
+                McpHttpSessionDoc {
+                    session_id: "sid-abs".into(),
+                    wallet: wallet.into(),
+                    created_at: firestore::FirestoreTimestamp(thirty_one_days_ago),
+                    last_seen_at: firestore::FirestoreTimestamp(now - chrono::Duration::days(1)),
+                    expires_at: Some(session_expires_at(&firestore::FirestoreTimestamp(
+                        thirty_one_days_ago,
+                    ))),
+                    pending_nonce: Some("old-abs-nonce".into()),
+                    verified_wallet: Some(wallet.into()),
+                    verified_at: Some(firestore::FirestoreTimestamp(thirty_one_days_ago)),
+                    access_token: None,
+                },
+            );
+        }
+
+        // Before rebind, expired sessions cannot resolve pending nonces or verification.
+        assert!(binding.resolve_pending_nonce("sid-idle").await.is_none());
+        assert!(binding.resolve_verified("sid-idle").await.is_none());
+
+        // Calling bind (register_wallet) on the 8d idle-expired session MUST NOT resurrect
+        // verification or allow resolve_access_token to mint a fresh JWT.
+        binding.bind("sid-idle", wallet).await.unwrap();
+        assert_eq!(binding.resolve("sid-idle").await.as_deref(), Some(wallet));
+        assert!(binding.resolve_verified("sid-idle").await.is_none());
+        assert!(binding
+            .resolve_access_token("sid-idle")
+            .await
+            .unwrap()
+            .is_none());
+
+        // Calling set_pending_nonce (agent_verify_wallet challenge step) on the 31d
+        // absolute-expired session MUST cleanly unbrick it for fresh verification.
+        binding
+            .set_pending_nonce("sid-abs", wallet, "fresh-challenge-nonce")
+            .await
+            .unwrap();
+        assert_eq!(binding.resolve("sid-abs").await.as_deref(), Some(wallet));
+        assert_eq!(
+            binding.resolve_pending_nonce("sid-abs").await.as_deref(),
+            Some("fresh-challenge-nonce")
+        );
+        assert!(binding.resolve_verified("sid-abs").await.is_none());
     }
 }

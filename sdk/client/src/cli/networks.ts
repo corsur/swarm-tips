@@ -16,6 +16,7 @@ import {
   type NetworkDetailResponse,
   type NetworkRole,
   type PrivacyMode,
+  type VerifiedEpochKey,
 } from "../networks/index.js";
 import { readSecureKeypairFile, writeSecureKeypairFile } from "./keyfile.js";
 import { CliUsageError } from "./usage.js";
@@ -53,8 +54,8 @@ Subcommands:
   leave <net_id>                    Leave a network
   channels <net_id>                 List channels or create one with \`channels <net_id> create <slug>\`
   post <net_id> [channel] <body?>   Post an entry to a channel (--channel, --kind, --tags, --reply-to, --target-wallets, --delivery-key, --ttl-secs, --e2ee, --plaintext, --epoch, --min-epoch, --allowed-admins, --keys-file)
-  read <net_id> [channel]           Read cursor-paged entries (--after, --limit, --tag, --reply-to, --e2ee, --raw, --min-epoch, --allowed-admins, --keys-file)
-  kv <net_id> <list|get|set|del>    Shared versioned CAS KV memory (--prefix, --expected-version, --ttl-secs, --tags, --e2ee, --plaintext, --raw, --epoch, --min-epoch, --allowed-admins, --allow-legacy-aad-v1, --keys-file)
+  read <net_id> [channel]           Read cursor-paged entries (--after, --limit, --tag, --reply-to, --e2ee, --raw, --min-epoch, --allow-historical-epoch, --allow-legacy-aad-v1, --allowed-admins, --keys-file)
+  kv <net_id> <list|get|set|del>    Shared versioned CAS KV memory (--prefix, --expected-version, --ttl-secs, --tags, --e2ee, --plaintext, --raw, --epoch, --min-epoch, --allow-historical-epoch, --allowed-admins, --allow-legacy-aad-v1, --keys-file)
   keys <init|get> [wallet]          Generate/publish 0o600 local X25519 key binding or fetch peer key binding (--keys-file, --force)
   rotate-epoch <net_id>             Generate, wrap, sign, and publish next e2ee_v1 epoch key bundle (--members <csv>, --epoch N)
   live-room <net_id>                Open a linked zero-archive live/Neuralese swarm: room (--ttl-hours)
@@ -119,8 +120,16 @@ export interface StoredX25519KeyEntry {
   createdAt: string;
 }
 
+export interface PinnedNetworkState {
+  privacyMode: PrivacyMode;
+  minEpoch: number;
+  allowedAdmins?: string[];
+  updatedAt: string;
+}
+
 interface StoredX25519KeyFile extends StoredX25519KeyEntry {
   history?: StoredX25519KeyEntry[];
+  pinnedNetworks?: Record<string, PinnedNetworkState>;
 }
 
 export interface LoadedLocalX25519Keys {
@@ -129,6 +138,124 @@ export interface LoadedLocalX25519Keys {
   history: StoredX25519KeyEntry[];
   /** Current key followed by historical keys (newest-first) for epoch unwrapping. */
   all: StoredX25519KeyEntry[];
+  pinnedNetworks: Record<string, PinnedNetworkState>;
+}
+
+function resolveKeysFilePath(
+  flags: Map<string, string | boolean>,
+  env: Record<string, string | undefined>,
+): string {
+  return strFlag(flags, "--keys-file")?.trim()
+    ? resolve(strFlag(flags, "--keys-file")!.trim())
+    : defaultKeysFilePath(env);
+}
+
+function sanitizePinnedNetworks(raw: unknown): Record<string, PinnedNetworkState> {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return {};
+  const out: Record<string, PinnedNetworkState> = {};
+  for (const [netId, val] of Object.entries(raw as Record<string, unknown>)) {
+    if (netId === "__proto__" || netId === "constructor" || netId === "prototype") continue;
+    if (!val || typeof val !== "object" || Array.isArray(val)) continue;
+    const rec = val as Record<string, unknown>;
+    if (rec.privacyMode !== "e2ee_v1" && rec.privacyMode !== "server_acl") continue;
+    const minEpoch =
+      typeof rec.minEpoch === "number" && Number.isSafeInteger(rec.minEpoch) && rec.minEpoch >= 0
+        ? rec.minEpoch
+        : 0;
+    const allowedAdmins = Array.isArray(rec.allowedAdmins)
+      ? rec.allowedAdmins.filter((a): a is string => typeof a === "string" && a.trim().length > 0)
+      : undefined;
+    out[netId] = {
+      privacyMode: rec.privacyMode,
+      minEpoch,
+      ...(allowedAdmins && allowedAdmins.length > 0 ? { allowedAdmins } : {}),
+      updatedAt: typeof rec.updatedAt === "string" ? rec.updatedAt : new Date().toISOString(),
+    };
+  }
+  return out;
+}
+
+function tryReadPinnedNetworkState(
+  flags: Map<string, string | boolean>,
+  env: Record<string, string | undefined>,
+  netId: string,
+): PinnedNetworkState | undefined {
+  const keysPath = resolveKeysFilePath(flags, env);
+  let raw: string;
+  try {
+    raw = readSecureKeypairFile(keysPath);
+  } catch {
+    return undefined;
+  }
+  try {
+    const parsed = JSON.parse(raw) as Partial<StoredX25519KeyFile>;
+    if (!isStoredKeyEntry(parsed)) return undefined;
+    const pinned = sanitizePinnedNetworks((parsed as Partial<StoredX25519KeyFile>).pinnedNetworks);
+    return Object.hasOwn(pinned, netId) ? pinned[netId] : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function persistPinnedNetworkState(
+  flags: Map<string, string | boolean>,
+  env: Record<string, string | undefined>,
+  netId: string,
+  update: { privacyMode?: PrivacyMode; minEpoch?: number; allowedAdmins?: string[] },
+): void {
+  if (netId === "__proto__" || netId === "constructor" || netId === "prototype") return;
+  const keysPath = resolveKeysFilePath(flags, env);
+  let raw: string;
+  try {
+    raw = readSecureKeypairFile(keysPath);
+  } catch {
+    // Only persist pins when the user's 0o600 local X25519 keys file already exists.
+    return;
+  }
+  let parsed: Partial<StoredX25519KeyFile>;
+  try {
+    parsed = JSON.parse(raw) as Partial<StoredX25519KeyFile>;
+  } catch {
+    return;
+  }
+  if (!isStoredKeyEntry(parsed)) return;
+  const parsedFile = parsed as StoredX25519KeyFile;
+  const pinnedNetworks = sanitizePinnedNetworks(parsedFile.pinnedNetworks);
+  const prev = Object.hasOwn(pinnedNetworks, netId) ? pinnedNetworks[netId] : undefined;
+  // Sticky e2ee_v1 pin: once a network is locally pinned as e2ee_v1, never downgrade to server_acl.
+  const nextPrivacyMode: PrivacyMode =
+    prev?.privacyMode === "e2ee_v1" || update.privacyMode === "e2ee_v1"
+      ? "e2ee_v1"
+      : (update.privacyMode ?? prev?.privacyMode ?? "server_acl");
+  // Monotonic high-water minEpoch: never decrease locally pinned minimum epoch.
+  const candidateMinEpoch =
+    typeof update.minEpoch === "number" && Number.isSafeInteger(update.minEpoch) && update.minEpoch > 0
+      ? update.minEpoch
+      : 0;
+  const nextMinEpoch = Math.max(prev?.minEpoch ?? 0, candidateMinEpoch);
+  const nextAllowedAdmins =
+    update.allowedAdmins && update.allowedAdmins.length > 0
+      ? Array.from(new Set(update.allowedAdmins))
+      : prev?.allowedAdmins;
+  pinnedNetworks[netId] = {
+    privacyMode: nextPrivacyMode,
+    minEpoch: nextMinEpoch,
+    ...(nextAllowedAdmins && nextAllowedAdmins.length > 0
+      ? { allowedAdmins: nextAllowedAdmins }
+      : {}),
+    updatedAt: new Date().toISOString(),
+  };
+  const nextPayload: StoredX25519KeyFile = {
+    privateKeyHex: parsed.privateKeyHex,
+    publicKeyHex: parsed.publicKeyHex,
+    keyVersion: parsed.keyVersion,
+    createdAt: parsed.createdAt,
+    ...(Array.isArray(parsedFile.history) && parsedFile.history.length > 0
+      ? { history: parsedFile.history }
+      : {}),
+    pinnedNetworks,
+  };
+  writeSecureKeypairFile(keysPath, `${JSON.stringify(nextPayload, null, 2)}\n`, { force: true });
 }
 
 function isStoredKeyEntry(v: unknown): v is StoredX25519KeyEntry {
@@ -216,6 +343,7 @@ export function loadLocalX25519Keys(
     current,
     history,
     all: [current, ...history],
+    pinnedNetworks: sanitizePinnedNetworks((parsed as Partial<StoredX25519KeyFile>).pinnedNetworks),
   };
 }
 
@@ -272,8 +400,8 @@ async function unwrapEpochKeyWithLocalKeys(params: {
   myCaip10: string;
   allowedAdmins: string[];
   keys: LoadedLocalX25519Keys;
-  cache?: Map<number, Promise<Uint8Array>>;
-}): Promise<Uint8Array> {
+  cache?: Map<number, Promise<VerifiedEpochKey>>;
+}): Promise<VerifiedEpochKey> {
   const existing = params.cache?.get(params.epoch);
   if (existing) return existing;
   const inflight = (async () => {
@@ -311,13 +439,21 @@ async function unwrapEpochKeyWithLocalKeys(params: {
     let lastErr: unknown;
     for (const candidate of params.keys.all) {
       try {
-        return await unwrapEpochKey({
+        const key32 = await unwrapEpochKey({
           wrapped,
           myX25519PrivateKeyHex: candidate.privateKeyHex,
           netId: params.netId,
           epoch: params.epoch,
           myCaip10: params.myCaip10,
         });
+        return {
+          kind: "verified_epoch_key" as const,
+          netId: bundle.net_id,
+          epoch: bundle.epoch,
+          key32,
+          adminWallet: bundle.admin_wallet,
+          members: new Set(Object.keys(bundle.wrapped_keys)),
+        };
       } catch (err) {
         lastErr = err;
       }
@@ -341,22 +477,32 @@ async function resolvePrivacyMode(
   agent: SwarmAgent,
   netId: string,
   flags: Map<string, string | boolean>,
-): Promise<{ mode: PrivacyMode; detail?: NetworkDetailResponse }> {
+  env: Record<string, string | undefined>,
+): Promise<{ mode: PrivacyMode; detail?: NetworkDetailResponse; pinned?: PinnedNetworkState }> {
   const forceE2ee = Boolean(flags.get("--e2ee"));
   const forcePlaintext = Boolean(flags.get("--plaintext"));
   if (forceE2ee && forcePlaintext) {
     throw new CliUsageError("Cannot pass both --e2ee and --plaintext.");
   }
+  const pinned = tryReadPinnedNetworkState(flags, env, netId);
+  const pinnedE2ee = pinned?.privacyMode === "e2ee_v1";
   if (forcePlaintext) {
-    return { mode: "server_acl" };
+    if (pinnedE2ee) {
+      throw new CliUsageError(
+        `Refusing --plaintext downgrade on locally pinned e2ee_v1 network ${netId}.`,
+      );
+    }
+    return { mode: "server_acl", pinned };
   }
   const detail = await agent.networks.get(netId);
-  if (forceE2ee && detail.network.privacy_mode !== "e2ee_v1") {
+  if ((forceE2ee || pinnedE2ee) && detail.network.privacy_mode !== "e2ee_v1") {
     throw new CliUsageError(
-      `Network ${netId} has privacy_mode="${detail.network.privacy_mode}", not "e2ee_v1".`,
+      pinnedE2ee
+        ? `Refusing server privacy_mode downgrade on locally pinned e2ee_v1 network ${netId}: server reported "${detail.network.privacy_mode}".`
+        : `Network ${netId} has privacy_mode="${detail.network.privacy_mode}", not "e2ee_v1".`,
     );
   }
-  return { mode: forceE2ee ? "e2ee_v1" : detail.network.privacy_mode, detail };
+  return { mode: forceE2ee || pinnedE2ee ? "e2ee_v1" : detail.network.privacy_mode, detail, pinned };
 }
 
 async function resolveInviteToken(ctx: NetCliContext): Promise<string> {
@@ -475,6 +621,12 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
           }
         : {}),
     });
+    if (res.network.privacy_mode === "e2ee_v1") {
+      persistPinnedNetworkState(flags, env, res.network.net_id, {
+        privacyMode: "e2ee_v1",
+        minEpoch: Math.max(res.network.key_epoch ?? 0, res.network.min_write_epoch ?? 0),
+      });
+    }
     writeOutput(res);
     return 0;
   }
@@ -549,6 +701,12 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
         ? { capabilities: csvList(strFlag(flags, "--capabilities")) }
         : {}),
     });
+    if (res.network.privacy_mode === "e2ee_v1") {
+      persistPinnedNetworkState(flags, env, res.network.net_id, {
+        privacyMode: "e2ee_v1",
+        minEpoch: Math.max(res.network.key_epoch ?? 0, res.network.min_write_epoch ?? 0),
+      });
+    }
     writeOutput(res);
     return 0;
   }
@@ -626,7 +784,7 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
     if (!body) {
       throw new CliUsageError("Post body is required (pass as argument or pipe via stdin).");
     }
-    const { mode, detail } = await resolvePrivacyMode(agent, netId, flags);
+    const { mode, detail, pinned } = await resolvePrivacyMode(agent, netId, flags, env);
     if (mode === "e2ee_v1") {
       if (!signer) {
         throw new CliUsageError(
@@ -642,14 +800,18 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
         );
       }
       const epoch = intFlag(flags, "--epoch") ?? netDetail.network.key_epoch;
-      const minAllowedEpoch = Math.max(minEpoch ?? 0, netDetail.network.min_write_epoch ?? 0);
+      const minAllowedEpoch = Math.max(
+        minEpoch ?? 0,
+        netDetail.network.min_write_epoch ?? 0,
+        pinned?.minEpoch ?? 0,
+      );
       if (!Number.isSafeInteger(epoch) || epoch < 1 || epoch < minAllowedEpoch) {
         throw new CliUsageError(
           `Network ${netId} cannot accept e2ee_v1 write at epoch=${String(epoch)} (required epoch >= ${Math.max(1, minAllowedEpoch)}, key_epoch=${netDetail.network.key_epoch}). Run \`swarm net rotate-epoch ${netId}\` first.`,
         );
       }
       const myCaip10 = canonicalNetworkCaip10(signer.address);
-      const epochKey32 = await unwrapEpochKeyWithLocalKeys({
+      const verifiedKey = await unwrapEpochKeyWithLocalKeys({
         agent,
         netId,
         epoch,
@@ -657,12 +819,16 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
         allowedAdmins: resolveAllowedAdminsForE2ee(flags, netDetail, ctx.stderr),
         keys,
       });
+      persistPinnedNetworkState(flags, env, netId, {
+        privacyMode: "e2ee_v1",
+        minEpoch: Math.max(epoch, netDetail.network.min_write_epoch ?? 0),
+      });
       const tags = csvList(strFlag(flags, "--tags"));
       const res = await agent.networks.client.publishEncryptedEntry({
         netId,
         channel,
         epoch,
-        epochKey32,
+        epochKey32: verifiedKey,
         senderCaip10: myCaip10,
         plaintext: body,
         signMessage: (msg) => signWalletMessageString(signer, msg),
@@ -720,6 +886,15 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
       throw new CliUsageError("Cannot pass both --e2ee and --raw.");
     }
     const minEpoch = parseMinEpochFlag(flags);
+    const allowHistoricalEpoch = Boolean(flags.get("--allow-historical-epoch"));
+    const allowLegacyAadV1 = Boolean(flags.get("--allow-legacy-aad-v1"));
+    const pinned = tryReadPinnedNetworkState(flags, env, netId);
+    const pinnedE2ee = pinned?.privacyMode === "e2ee_v1";
+    if (forcePlaintext && pinnedE2ee) {
+      throw new CliUsageError(
+        `Refusing --plaintext downgrade on locally pinned e2ee_v1 network ${netId}.`,
+      );
+    }
     const page = await agent.networks.readEntries(netId, channel, {
       ...(strFlag(flags, "--after") ? { after: strFlag(flags, "--after") } : {}),
       ...(intFlag(flags, "--limit") !== undefined ? { limit: intFlag(flags, "--limit") } : {}),
@@ -734,12 +909,14 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
       (e) => e.ciphertext_v1 !== undefined || e.kind === "ciphertext",
     );
     const netDetail = await agent.networks.get(netId);
-    if (forceE2ee && netDetail.network.privacy_mode !== "e2ee_v1") {
+    if ((forceE2ee || pinnedE2ee) && netDetail.network.privacy_mode !== "e2ee_v1") {
       throw new CliUsageError(
-        `Network ${netId} has privacy_mode="${netDetail.network.privacy_mode}", not "e2ee_v1".`,
+        pinnedE2ee
+          ? `Refusing server privacy_mode downgrade on locally pinned e2ee_v1 network ${netId}: server reported "${netDetail.network.privacy_mode}".`
+          : `Network ${netId} has privacy_mode="${netDetail.network.privacy_mode}", not "e2ee_v1".`,
       );
     }
-    if (!forceE2ee && netDetail.network.privacy_mode !== "e2ee_v1" && !hasCiphertext) {
+    if (!forceE2ee && !pinnedE2ee && netDetail.network.privacy_mode !== "e2ee_v1" && !hasCiphertext) {
       writeOutput(page);
       return 0;
     }
@@ -752,7 +929,17 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
     }
     const myCaip10 = canonicalNetworkCaip10(myWallet);
     const allowedAdmins = resolveAllowedAdminsForE2ee(flags, netDetail, ctx.stderr);
-    const epochCache = new Map<number, Promise<Uint8Array>>();
+    const effectiveMinEpochCandidate = allowHistoricalEpoch
+      ? (minEpoch ?? 0)
+      : Math.max(minEpoch ?? 0, netDetail.network.min_write_epoch ?? 0, pinned?.minEpoch ?? 0);
+    const effectiveMinEpoch = effectiveMinEpochCandidate >= 1 ? effectiveMinEpochCandidate : undefined;
+    if (netDetail.network.privacy_mode === "e2ee_v1") {
+      persistPinnedNetworkState(flags, env, netId, {
+        privacyMode: "e2ee_v1",
+        minEpoch: Math.max(netDetail.network.min_write_epoch ?? 0, netDetail.network.key_epoch ?? 0),
+      });
+    }
+    const epochCache = new Map<number, Promise<VerifiedEpochKey>>();
     const decryptedEntries = await Promise.all(
       page.entries.map(async (entry) => {
         try {
@@ -762,12 +949,14 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
               "Plaintext entry rejected on e2ee_v1 network: ciphertext_v1 is missing (fail-closed against plaintext downgrade)",
             );
           }
-          if (minEpoch !== undefined && epoch < minEpoch) {
+          if (effectiveMinEpoch !== undefined && epoch < effectiveMinEpoch) {
             throw new Error(
-              `Ciphertext epoch ${epoch} is below required --min-epoch ${minEpoch}`,
+              minEpoch !== undefined && epoch < minEpoch
+                ? `Ciphertext epoch ${epoch} is below required --min-epoch ${minEpoch}`
+                : `Ciphertext epoch ${epoch} is below required minimum epoch ${effectiveMinEpoch} (pass --allow-historical-epoch to inspect archival channel history)`,
             );
           }
-          const epochKey32 = await unwrapEpochKeyWithLocalKeys({
+          const verifiedKey = await unwrapEpochKeyWithLocalKeys({
             agent,
             netId,
             epoch,
@@ -776,18 +965,32 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
             keys,
             cache: epochCache,
           });
-          const plaintext = await agent.networks.client.decryptEntry({
+          const decrypted = await agent.networks.client.decryptEntryWithMetadata({
             entry,
             expectedNetId: netId,
             expectedChannel: channel,
-            epochKey32,
-            ...(minEpoch !== undefined ? { minEpoch } : {}),
+            epochKey32: verifiedKey,
+            ...(effectiveMinEpoch !== undefined ? { minEpoch: effectiveMinEpoch } : {}),
+            ...(allowLegacyAadV1 ? { allowLegacyAadV1: true } : {}),
           });
-          return { ...entry, decrypted_body: plaintext, decrypted: plaintext };
+          return {
+            ...entry,
+            decrypted_body: decrypted.value,
+            decrypted: decrypted.value,
+            verified_e2ee: decrypted.verified,
+            ...(decrypted.verified
+              ? {
+                  verified_epoch: decrypted.epoch,
+                  verified_aad_version: decrypted.aadVersion,
+                  sender_membership_verified: decrypted.senderMembershipVerified,
+                }
+              : {}),
+          };
         } catch (err) {
           const { body: _strippedUntrustedBody, ...safeEntry } = entry;
           return {
             ...safeEntry,
+            verified_e2ee: false,
             decrypt_error: err instanceof Error ? err.message : String(err),
           };
         }
@@ -828,7 +1031,15 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
         throw new CliUsageError("Cannot pass both --e2ee and --raw.");
       }
       const minEpoch = parseMinEpochFlag(flags);
+      const allowHistoricalEpoch = Boolean(flags.get("--allow-historical-epoch"));
       const requireVersionBinding = !Boolean(flags.get("--allow-legacy-aad-v1"));
+      const pinned = tryReadPinnedNetworkState(flags, env, netId);
+      const pinnedE2ee = pinned?.privacyMode === "e2ee_v1";
+      if (forcePlaintext && pinnedE2ee) {
+        throw new CliUsageError(
+          `Refusing --plaintext downgrade on locally pinned e2ee_v1 network ${netId}.`,
+        );
+      }
       const res = await agent.networks.batchGetKv(netId, keysArg);
       if (rawMode || forcePlaintext) {
         writeOutput(res);
@@ -836,12 +1047,14 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
       }
       const hasCiphertext = res.entries.some((e) => e.ciphertext_v1 !== undefined);
       const netDetail = await agent.networks.get(netId);
-      if (forceE2ee && netDetail.network.privacy_mode !== "e2ee_v1") {
+      if ((forceE2ee || pinnedE2ee) && netDetail.network.privacy_mode !== "e2ee_v1") {
         throw new CliUsageError(
-          `Network ${netId} has privacy_mode="${netDetail.network.privacy_mode}", not "e2ee_v1".`,
+          pinnedE2ee
+            ? `Refusing server privacy_mode downgrade on locally pinned e2ee_v1 network ${netId}: server reported "${netDetail.network.privacy_mode}".`
+            : `Network ${netId} has privacy_mode="${netDetail.network.privacy_mode}", not "e2ee_v1".`,
         );
       }
-      if (!forceE2ee && netDetail.network.privacy_mode !== "e2ee_v1" && !hasCiphertext) {
+      if (!forceE2ee && !pinnedE2ee && netDetail.network.privacy_mode !== "e2ee_v1" && !hasCiphertext) {
         writeOutput(res);
         return 0;
       }
@@ -854,8 +1067,18 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
       }
       const myCaip10 = canonicalNetworkCaip10(myWallet);
       const allowedAdmins = resolveAllowedAdminsForE2ee(flags, netDetail, ctx.stderr);
+      const effectiveMinEpochCandidate = allowHistoricalEpoch
+        ? (minEpoch ?? 0)
+        : Math.max(minEpoch ?? 0, netDetail.network.min_write_epoch ?? 0, pinned?.minEpoch ?? 0);
+      const effectiveMinEpoch = effectiveMinEpochCandidate >= 1 ? effectiveMinEpochCandidate : undefined;
+      if (netDetail.network.privacy_mode === "e2ee_v1") {
+        persistPinnedNetworkState(flags, env, netId, {
+          privacyMode: "e2ee_v1",
+          minEpoch: Math.max(netDetail.network.min_write_epoch ?? 0, netDetail.network.key_epoch ?? 0),
+        });
+      }
       const requestedKeys = new Set(keysArg);
-      const epochCache = new Map<number, Promise<Uint8Array>>();
+      const epochCache = new Map<number, Promise<VerifiedEpochKey>>();
       const decryptedEntries = await Promise.all(
         res.entries.map(async (entry) => {
           try {
@@ -870,12 +1093,14 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
                 "Plaintext KV entry rejected on e2ee_v1 network: ciphertext_v1 is missing (fail-closed against plaintext downgrade)",
               );
             }
-            if (minEpoch !== undefined && epoch < minEpoch) {
+            if (effectiveMinEpoch !== undefined && epoch < effectiveMinEpoch) {
               throw new Error(
-                `KV ciphertext epoch ${epoch} is below required --min-epoch ${minEpoch}`,
+                minEpoch !== undefined && epoch < minEpoch
+                  ? `KV ciphertext epoch ${epoch} is below required --min-epoch ${minEpoch}`
+                  : `KV ciphertext epoch ${epoch} is below required minimum epoch ${effectiveMinEpoch} (min_write_epoch / pinned epoch — possible post-revocation forgery)`,
               );
             }
-            const epochKey32 = await unwrapEpochKeyWithLocalKeys({
+            const verifiedKey = await unwrapEpochKeyWithLocalKeys({
               agent,
               netId,
               epoch,
@@ -884,19 +1109,32 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
               keys: localKeys,
               cache: epochCache,
             });
-            const val = await agent.networks.client.decryptKvEntry({
+            const decrypted = await agent.networks.client.decryptKvEntryWithMetadata({
               netId,
               expectedKey: entry.key,
               entry,
-              epochKey32,
-              ...(minEpoch !== undefined ? { minEpoch } : {}),
+              epochKey32: verifiedKey,
+              ...(effectiveMinEpoch !== undefined ? { minEpoch: effectiveMinEpoch } : {}),
               requireVersionBinding,
             });
-            return { ...entry, decrypted_value: val, decrypted: val };
+            return {
+              ...entry,
+              decrypted_value: decrypted.value,
+              decrypted: decrypted.value,
+              verified_e2ee: decrypted.verified,
+              ...(decrypted.verified
+                ? {
+                    verified_epoch: decrypted.epoch,
+                    verified_aad_version: decrypted.aadVersion,
+                    sender_membership_verified: decrypted.senderMembershipVerified,
+                  }
+                : {}),
+            };
           } catch (err) {
             const { value: _strippedUntrustedValue, ...safeEntry } = entry;
             return {
               ...safeEntry,
+              verified_e2ee: false,
               decrypt_error: err instanceof Error ? err.message : String(err),
             };
           }
@@ -918,7 +1156,7 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
       } catch {
         value = rawVal;
       }
-      const { mode, detail } = await resolvePrivacyMode(agent, netId, flags);
+      const { mode, detail, pinned } = await resolvePrivacyMode(agent, netId, flags, env);
       if (mode === "e2ee_v1") {
         if (!signer) {
           throw new CliUsageError(
@@ -934,20 +1172,28 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
           );
         }
         const epoch = intFlag(flags, "--epoch") ?? netDetail.network.key_epoch;
-        const minAllowedEpoch = Math.max(minEpoch ?? 0, netDetail.network.min_write_epoch ?? 0);
+        const minAllowedEpoch = Math.max(
+          minEpoch ?? 0,
+          netDetail.network.min_write_epoch ?? 0,
+          pinned?.minEpoch ?? 0,
+        );
         if (!Number.isSafeInteger(epoch) || epoch < 1 || epoch < minAllowedEpoch) {
           throw new CliUsageError(
             `Network ${netId} cannot accept e2ee_v1 KV write at epoch=${String(epoch)} (required epoch >= ${Math.max(1, minAllowedEpoch)}, key_epoch=${netDetail.network.key_epoch}). Run \`swarm net rotate-epoch ${netId}\` first.`,
           );
         }
         const myCaip10 = canonicalNetworkCaip10(signer.address);
-        const epochKey32 = await unwrapEpochKeyWithLocalKeys({
+        const verifiedKey = await unwrapEpochKeyWithLocalKeys({
           agent,
           netId,
           epoch,
           myCaip10,
           allowedAdmins: resolveAllowedAdminsForE2ee(flags, netDetail, ctx.stderr),
           keys: localKeys,
+        });
+        persistPinnedNetworkState(flags, env, netId, {
+          privacyMode: "e2ee_v1",
+          minEpoch: Math.max(epoch, netDetail.network.min_write_epoch ?? 0),
         });
         const tags = csvList(strFlag(flags, "--tags"));
         writeOutput(
@@ -956,7 +1202,7 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
             key,
             value,
             epoch,
-            epochKey32,
+            epochKey32: verifiedKey,
             senderCaip10: myCaip10,
             signMessage: (msg) => signWalletMessageString(signer, msg),
             ...(intFlag(flags, "--expected-version") !== undefined
@@ -1032,6 +1278,7 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
       const explicitKeyVersion = intFlag(flags, "--key-version");
       let keyVersion = explicitKeyVersion ?? 1;
       const priorHistory: StoredX25519KeyEntry[] = [];
+      let preservedPinnedNetworks: Record<string, PinnedNetworkState> = {};
       let rawExisting: string | undefined;
       let existingPresent = false;
       try {
@@ -1056,6 +1303,9 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
             );
           }
         } else {
+          preservedPinnedNetworks = sanitizePinnedNetworks(
+            (prev as Partial<StoredX25519KeyFile>).pinnedNetworks,
+          );
           const seen = new Set<string>();
           let maxPrevVersion = 0;
           const prevHistory = (prev as Partial<StoredX25519KeyFile>).history;
@@ -1100,6 +1350,9 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
         keyVersion,
         createdAt: new Date().toISOString(),
         ...(priorHistory.length > 0 ? { history: priorHistory } : {}),
+        ...(Object.keys(preservedPinnedNetworks).length > 0
+          ? { pinnedNetworks: preservedPinnedNetworks }
+          : {}),
       };
       // Persist locally BEFORE publishing public key binding to prevent permanent
       // key loss if disk write fails after server already accepted the pubkey (NET-05).
@@ -1177,6 +1430,10 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
       memberWallets,
       strictAllMembers: Boolean(flags.get("--strict-all-members")),
       signMessage: (msg) => signWalletMessageString(signer, msg),
+    });
+    persistPinnedNetworkState(flags, env, netId, {
+      privacyMode: "e2ee_v1",
+      minEpoch: bundle.epoch,
     });
     writeOutput({
       rotated: true,

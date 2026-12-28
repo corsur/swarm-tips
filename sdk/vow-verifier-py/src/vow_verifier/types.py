@@ -37,17 +37,33 @@ VowV2SettlementState = Literal["verified", "finalized", "resolved_agent_won"]
 VowVerificationMode = Literal["live_pda", "tx_finalized"]
 
 
-class VowV2Settlement(TypedDict, total=False):
-    """Settlement proof anchor embedded in every VOW v2 attestation."""
+class VowV2LiveSettlement(TypedDict, total=False):
+    """Settlement proof anchor for Tier-1 live-PDA (``state == "verified"``) attestations."""
 
-    state: VowV2SettlementState
+    state: Literal["verified"]
     verify_tx_signature: Optional[str]
-    finalize_tx_signature: Optional[str]
+    finalize_tx_signature: None
+    create_tx_signature: Optional[str]
+    submit_tx_signature: Optional[str]
+    payment_amount: Optional[str]
+    fee_amount: Optional[str]
+    finalized_at: None
+
+
+class VowV2FinalizedSettlement(TypedDict, total=False):
+    """Settlement proof anchor for Tier-2 finalized attestations."""
+
+    state: Literal["finalized", "resolved_agent_won"]
+    verify_tx_signature: str
+    finalize_tx_signature: str
     create_tx_signature: Optional[str]
     submit_tx_signature: Optional[str]
     payment_amount: Optional[str]
     fee_amount: Optional[str]
     finalized_at: Optional[str]
+
+
+VowV2Settlement = Union[VowV2LiveSettlement, VowV2FinalizedSettlement]
 
 
 class VowV2Attestation(TypedDict, total=False):

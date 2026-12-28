@@ -88,8 +88,8 @@
     {
       "id": "mcp-server-and-reputation",
       "name": "MCP Server, Inbox Quarantine, Auth & EigenTrust",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
@@ -149,21 +149,21 @@
         "services/mcp-server/src/comms_playground.rs",
         "services/mcp-server/src/networks"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-27",
-      "audit_commit": "36e92c84b157fc895bb72e99abe14b30b0e59296",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "mcp-server.yml",
         "eigentrust.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Production mcp.swarm.tips surface, wallet/EVM auth, SSRF guards, inbox quarantine, and EigenTrust graph. Blind-audited, hardened in PR #122 + PR #123 (`F1.1..F1.4` lease-fenced reputation writes/prunes & RFC 7235 case-insensitive Bearer rate limiting, `F6.1` O(N) incremental raw-byte SSE parser), plus auto server.json 0.7.20 bump at 36e92c84; promoted to in_scope at 36e92c84."
+      "notes": "Production mcp.swarm.tips surface, wallet/EVM auth, SSRF guards, inbox quarantine, and EigenTrust graph. Staged as pre_audit for PR #125 implicit-state remediations (ISA-MCP-1..3, ISA-MCP-5, ISA-MCP-7..8) pending post-merge audit_commit promotion."
     },
     {
       "id": "sdk-client",
       "name": "Unified Client SDK & CLI (@swarm-tips/client)",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
@@ -196,15 +196,15 @@
         "sdk/client/src/vow",
         "sdk/client/src/x402"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-27",
-      "audit_commit": "8997938c6c730b3c365ec95341b0d9b6ea2af1ce",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "client-publish.yml",
         "mcp-server.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Published @swarm-tips/client transaction verification, keyfile permissions, payout-route pinning, x402 per-call caps, and CLI surface. Blind-audited, hardened in PR #123 (`SDK-01..04`: removed untrusted LLM payout_to/fee_payer forwarding in createToolMap, normalized McpHttpClient headers/JSON errors, rejected conflicting --auto-pay + --payment-signature, scoped cli/networks.ts to sdk-client-networks), and promoted to in_scope at 8997938c."
+      "notes": "Published @swarm-tips/client transaction verification, keyfile permissions, payout-route pinning, x402 per-call caps, and CLI surface. Staged as pre_audit for PR #125 implicit-state remediations (ISA-SDK-1..3, ISA-SDK-7..9, @0.4.72) pending post-merge audit_commit promotion."
     },
     {
       "id": "sdk-client-x402",
@@ -253,8 +253,8 @@
     {
       "id": "mcp-private-networks",
       "name": "Private Agent Networks Server Vertical",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
@@ -263,20 +263,20 @@
       "paths": [
         "services/mcp-server/src/networks"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-27",
-      "audit_commit": "8997938c6c730b3c365ec95341b0d9b6ea2af1ce",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "mcp-server.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Private Agent Networks (`/v1/networks/*`, 8 `network_*` MCP tools, RBAC, CAS KV, linked live rooms, and `e2ee_v1` envelope verification). Blind-audited, hardened in PR #123 (`F2.1..F2.4`: atomic `WalletMembershipTrackerDoc` cap & tier/EigenTrust checks in `redeem_invite_atomic`, CAS-fenced `put_kv_atomic` count reconciliation, canonical X25519 key validation in `WrappedEpochKey`, duplicate session header rejection), and promoted to in_scope at 8997938c."
+      "notes": "Private Agent Networks (`/v1/networks/*`, 8 `network_*` MCP tools, RBAC, CAS KV, linked live rooms, and `e2ee_v1` envelope verification). Staged as pre_audit for PR #125 implicit-state remediations (ISA-MCP-4, ISA-MCP-6) pending post-merge audit_commit promotion."
     },
     {
       "id": "sdk-client-networks",
       "name": "Client SDK Private Agent Networks Subpath & E2EE Crypto",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
@@ -286,20 +286,20 @@
         "sdk/client/src/networks",
         "sdk/client/src/cli/networks.ts"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-27",
-      "audit_commit": "8997938c6c730b3c365ec95341b0d9b6ea2af1ce",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "client-publish.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Zero-Web3 pure-HTTP `@swarm-tips/client/networks` client, CLI, and client-side `e2ee_v1` encryption (`sdk/client/src/networks`, `sdk/client/src/cli/networks.ts`). Blind-audited, hardened in PR #123 (`NET-01..07`: explicit `--allowed-admins`/`--min-epoch`, strict `--e2ee` enforcement & decrypt-error raw body stripping, canonical X25519 check in `validateWrappedEpochKey`, atomic `O_NOFOLLOW` persist-before-publish keyfile I/O, `minKeyVersions` & post-resolution `expectedVersion` validation), and promoted to in_scope at 8997938c."
+      "notes": "Zero-Web3 pure-HTTP `@swarm-tips/client/networks` client, CLI, and client-side `e2ee_v1` encryption (`sdk/client/src/networks`, `sdk/client/src/cli/networks.ts`). Staged as pre_audit for PR #125 implicit-state remediations (ISA-SDK-6) pending post-merge audit_commit promotion."
     },
     {
       "id": "sdk-client-vow",
       "name": "Client SDK VOW v1/v2 On-Chain Verification Subpath",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet"
@@ -307,14 +307,14 @@
       "paths": [
         "sdk/client/src/vow"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-27",
-      "audit_commit": "4078eabbb19edcc06c0bfec709938905c8980dad",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "client-publish.yml",
         "xtask-guards.yml"
       ],
-      "notes": "VOW v1/v2 on-chain verification subpath (`sdk/client/src/vow`). Re-promoted to in_scope after PR #115 VOW v2 account_kind hardening at 4078eabb."
+      "notes": "VOW v1/v2 on-chain verification subpath (`sdk/client/src/vow`). Staged as pre_audit for PR #125 implicit-state remediations (ISA-SDK-4, ISA-SDK-5) pending post-merge audit_commit promotion."
     },
     {
       "id": "mcp-code-mode-gateway",
@@ -344,8 +344,8 @@
     {
       "id": "mcp-comms-http",
       "name": "MCP Server Swarm Comms Rooms, WebSockets & Playground",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet"
@@ -355,14 +355,14 @@
         "services/mcp-server/src/comms_http.rs",
         "services/mcp-server/src/comms_playground.rs"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-27",
-      "audit_commit": "8997938c6c730b3c365ec95341b0d9b6ea2af1ce",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "mcp-server.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Swarm Comms HTTP/WS rooms and playground vertical. Blind-audited, hardened in PR #123 (`F4.1..F4.3`: live room-membership check in `authorize_and_debit_blob_download`, `send_to_active_members_and_prune` + `close_room` unsubscribe, duplicate session header rejection), and promoted to in_scope at 8997938c."
+      "notes": "Swarm Comms HTTP/WS rooms and playground vertical. Staged as pre_audit for PR #125 implicit-state remediations (ISA-MCP-6 linked-room member role sync) pending post-merge audit_commit promotion."
     },
     {
       "id": "lean-check-spec-wall",
@@ -452,8 +452,8 @@
     {
       "id": "vow-verifier-py",
       "name": "Python VOW v1/v2 Reference Verifier",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet"
@@ -461,14 +461,14 @@
       "paths": [
         "sdk/vow-verifier-py"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-27",
-      "audit_commit": "9fb2ee40e98099fa10a3844c7e23a99af360b078",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "client-publish.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Standalone Python VOW v1/v2 reference verifier. Re-promoted to in_scope after PR #115 extension VOW verifier hardening + PR #118 2-line README doc tweak at 9fb2ee40."
+      "notes": "Standalone Python VOW v1/v2 reference verifier. Staged as pre_audit for PR #125 implicit-state remediations (ISA-SDK-4, ISA-SDK-5) pending post-merge audit_commit promotion."
     },
     {
       "id": "aeneas-cert",

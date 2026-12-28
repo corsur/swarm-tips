@@ -356,8 +356,10 @@ mod tests {
         };
 
         let server = MockServer::start().await;
+        let rpc_path = format!("/rpc-v1-extensions-{ext1}");
+        let rpc_url = format!("{}{rpc_path}", server.uri());
         Mock::given(method("POST"))
-            .and(path("/"))
+            .and(path(rpc_path.as_str()))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -381,7 +383,7 @@ mod tests {
 
         let app = axum::Router::new().route(
             "/v1/extensions",
-            extensions_handler(server.uri(), server.uri()),
+            extensions_handler(rpc_url.clone(), rpc_url),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

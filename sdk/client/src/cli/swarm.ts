@@ -103,6 +103,7 @@ const BOOLEAN_FLAGS = new Set([
   "--raw",
   "--strict-all-members",
   "--allow-legacy-aad-v1",
+  "--allow-historical-epoch",
 ]);
 
 export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
@@ -3657,6 +3658,13 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
             "Flag --auto-pay requires explicit --max-spend-usdc <amount> (C9 fail-closed default is 0).",
           );
         }
+        const explicitExtMaxCost = getIntFlag(flags, "--max-cost");
+        const clampedExtMaxCost =
+          maxX402SpendMicroUsdc !== undefined
+            ? explicitExtMaxCost !== undefined
+              ? Math.min(explicitExtMaxCost, Number(maxX402SpendMicroUsdc))
+              : Number(maxX402SpendMicroUsdc)
+            : explicitExtMaxCost;
         const extReq = {
           provider_id: providerId,
           method,
@@ -3664,7 +3672,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
           query: parseJsonObjectFlag("--query"),
           body,
           headers: parseJsonObjectFlag("--headers"),
-          max_cost_micro_usdc: getIntFlag(flags, "--max-cost"),
+          max_cost_micro_usdc: clampedExtMaxCost,
           bucket: getStringFlag(flags, "--bucket")?.trim(),
           idempotency_key: getStringFlag(flags, "--idempotency-key")?.trim(),
         };
@@ -3716,11 +3724,18 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
             "Flag --auto-pay requires explicit --max-spend-usdc <amount> (C9 fail-closed default is 0).",
           );
         }
+        const explicitMcpMaxCost = getIntFlag(flags, "--max-cost");
+        const clampedMcpMaxCost =
+          maxX402SpendMicroUsdc !== undefined
+            ? explicitMcpMaxCost !== undefined
+              ? Math.min(explicitMcpMaxCost, Number(maxX402SpendMicroUsdc))
+              : Number(maxX402SpendMicroUsdc)
+            : explicitMcpMaxCost;
         const mcpReq = {
           vendor_id: vendorId,
           tool_name: toolName,
           arguments: parsedArgs,
-          max_cost_micro_usdc: getIntFlag(flags, "--max-cost"),
+          max_cost_micro_usdc: clampedMcpMaxCost,
           bucket: getStringFlag(flags, "--bucket")?.trim(),
           idempotency_key: getStringFlag(flags, "--idempotency-key")?.trim(),
         };

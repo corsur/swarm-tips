@@ -444,7 +444,8 @@ describe("SwarmNetworksClient", () => {
       }),
     ).toEqual({ ok: true });
 
-    // Explicit legacy aadVersion: 1 KV is rejected when requireVersionBinding is true.
+    // Explicit legacy aadVersion: 1 KV is rejected by default (ISA-SDK-6 fail-closed requireVersionBinding: true),
+    // and only accepted with explicit opt-in (`requireVersionBinding: false` or `allowLegacyAadV1: true`).
     const kvUnversioned = await client.putEncryptedKv({
       netId,
       key: "tasks/unversioned",
@@ -456,23 +457,32 @@ describe("SwarmNetworksClient", () => {
       aadVersion: 1,
     });
     expect(kvUnversioned.ciphertext_v1?.aad_version).toBe(1);
-    expect(
-      await client.decryptKvEntry({
-        netId,
-        expectedKey: "tasks/unversioned",
-        entry: kvUnversioned,
-        epochKey32: unwrappedByWorker,
-      }),
-    ).toEqual({ ok: true });
     await expect(
       client.decryptKvEntry({
         netId,
         expectedKey: "tasks/unversioned",
         entry: kvUnversioned,
         epochKey32: unwrappedByWorker,
-        requireVersionBinding: true,
       }),
     ).rejects.toThrow(/requireVersionBinding/i);
+    expect(
+      await client.decryptKvEntry({
+        netId,
+        expectedKey: "tasks/unversioned",
+        entry: kvUnversioned,
+        epochKey32: unwrappedByWorker,
+        requireVersionBinding: false,
+      }),
+    ).toEqual({ ok: true });
+    expect(
+      await client.decryptKvEntry({
+        netId,
+        expectedKey: "tasks/unversioned",
+        entry: kvUnversioned,
+        epochKey32: unwrappedByWorker,
+        allowLegacyAadV1: true,
+      }),
+    ).toEqual({ ok: true });
 
     // PN-3: rotateAndPublishEpoch skips missing/invalid member bindings by default, fails on strictAllMembers: true or 0 valid members.
     const uninitPeer = makeSolanaIdentity(23);

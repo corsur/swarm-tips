@@ -200,15 +200,21 @@ def check_schema_v2(input_value: Any) -> Optional[str]:
             return "schema_invalid:settlement.verify_tx_signature"
         if not is_solana_signature(settlement.get("finalize_tx_signature")):
             return "schema_invalid:settlement.finalize_tx_signature"
+        if settlement.get("finalized_at") is not None and not _is_rfc3339_no_fraction(
+            settlement.get("finalized_at")
+        ):
+            return "schema_invalid:settlement.finalized_at"
     else:
         if settlement.get("verify_tx_signature") is not None and not is_solana_signature(
             settlement.get("verify_tx_signature")
         ):
             return "schema_invalid:settlement.verify_tx_signature"
-        if settlement.get("finalize_tx_signature") is not None and not is_solana_signature(
-            settlement.get("finalize_tx_signature")
-        ):
+        # ISA-SDK-5: Live-PDA (state == "verified") receipts MUST NOT carry finalized-only
+        # settlement fields (finalize_tx_signature, finalized_at).
+        if settlement.get("finalize_tx_signature") is not None:
             return "schema_invalid:settlement.finalize_tx_signature"
+        if settlement.get("finalized_at") is not None:
+            return "schema_invalid:settlement.finalized_at"
 
     if settlement.get("create_tx_signature") is not None and not is_solana_signature(
         settlement.get("create_tx_signature")
@@ -226,10 +232,6 @@ def check_schema_v2(input_value: Any) -> Optional[str]:
         settlement.get("fee_amount")
     ):
         return "schema_invalid:settlement.fee_amount"
-    if settlement.get("finalized_at") is not None and not _is_rfc3339_no_fraction(
-        settlement.get("finalized_at")
-    ):
-        return "schema_invalid:settlement.finalized_at"
 
     if "extensions" in a and not isinstance(a["extensions"], dict):
         return "schema_invalid:extensions"

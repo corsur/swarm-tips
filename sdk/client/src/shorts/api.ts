@@ -81,10 +81,10 @@ export interface CreateShortCryptoOptions {
   token?: string | null;
 }
 
-export interface CreateShortCryptoResponse {
-  session_id?: string;
-  status?: ShortStatus | string;
-  payment_required?: boolean;
+export interface CreateShortCryptoPaymentRequiredResponse {
+  payment_required: true;
+  session_id?: undefined;
+  status?: undefined;
   payment_details?: Record<string, unknown>;
   /** Raw `PAYMENT-REQUIRED` header value when server responds HTTP 402. */
   payment_required_header?: string | null;
@@ -92,6 +92,20 @@ export interface CreateShortCryptoResponse {
   payment_required_parsed?: X402PaymentRequired | null;
   [key: string]: unknown;
 }
+
+export interface CreatedShortCryptoResponse {
+  payment_required?: false;
+  session_id: string;
+  status: ShortStatus | string;
+  payment_details?: Record<string, unknown>;
+  payment_required_header?: null;
+  payment_required_parsed?: null;
+  [key: string]: unknown;
+}
+
+export type CreateShortCryptoResponse =
+  | CreateShortCryptoPaymentRequiredResponse
+  | CreatedShortCryptoResponse;
 
 export interface ShortStatusResponse {
   session_id: string;
@@ -240,7 +254,16 @@ export class ShortsClient {
         message: "Shorts response JSON must be an object",
       });
     }
-    return parsed as CreateShortCryptoResponse;
+    if ((parsed as Record<string, unknown>).payment_required === true) {
+      throw new SwarmClientError({
+        code: "INVALID_RESPONSE",
+        operation: "POST /shorts/create-crypto",
+        status: res.status,
+        retryable: false,
+        message: "Shorts 2xx response unexpectedly indicated payment_required: true",
+      });
+    }
+    return parsed as CreatedShortCryptoResponse;
   }
 
   /** Poll generation status for a short video session (`GET /shorts/:id`). */

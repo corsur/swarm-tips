@@ -3890,3 +3890,406 @@ async fn f2_1_to_f2_4_networks_audit_remediations() {
     let body_mcp: serde_json::Value = resp_dup_mcp.json().await.unwrap();
     assert_eq!(body_mcp["error"], "conflicting_auth_headers");
 }
+
+#[tokio::test]
+async fn isa_mcp_4_closing_or_expiring_networks_frees_wallet_tracker_quota() {
+    let (_sk_owner, pub_owner, caip_owner) = test_sol_keypair(201);
+    let (_sk_bob, pub_bob, caip_bob) = test_sol_keypair(202);
+    let (_sk_alice, pub_alice, caip_alice) = test_sol_keypair(203);
+
+    // Promote owner to Reputable (`max_owned_networks = 10`) so it can create 4
+    // networks; keep Bob & Alice at SessionVerified (`max_owned = 1`, `max_joined = 3`).
+    let reputable_rep = reputation_indexer::AgentReputation {
+        wallet: pub_owner.clone(),
+        eigentrust_score: 0.25,
+        rank: 1,
+        rank_normalized: 1.0,
+        is_anchor: false,
+        settlements_received: 5,
+        settlements_paid: 2,
+        bug_bounties_received: 0,
+        counterparty_count: 4,
+        computed_at: chrono::Utc::now(),
+        newest_edge_settled_at: Some(chrono::Utc::now()),
+    };
+    let inbox = Arc::new(
+        Inbox::new_for_test()
+            .with_test_wallet_verified(&caip_owner)
+            .with_test_reputation(&pub_owner, reputable_rep),
+    );
+    let hub = Arc::new(RealtimeHub::new());
+    let comms = Arc::new(CommsService::new_for_test(
+        Arc::clone(&inbox),
+        Arc::clone(&hub),
+        Arc::new(DisabledLatentBlobStorage),
+    ));
+    let nets = Arc::new(PrivateNetworkService::new_for_test(
+        Arc::clone(&inbox),
+        Arc::clone(&comms),
+        Arc::clone(&hub),
+    ));
+
+    // 1. Bob joins 3 networks (hitting SessionVerified max_joined_networks = 3).
+    let mut created_ids = Vec::new();
+    for idx in 1..=3 {
+        let created = nets
+            .create_network(
+                &pub_owner,
+                CreateNetworkRequest {
+                    name: format!("Net {idx}"),
+                    description: None,
+                    privacy_mode: Some(PrivacyMode::ServerAcl),
+                    channels: vec![],
+                    min_tier: Some(MinAdmissionTier::SessionVerified),
+                    min_eigentrust: None,
+                    owner_alias: None,
+                    owner_capabilities: vec![],
+                    create_invite: Some(CreateInviteSpec {
+                        role: Some(NetworkRole::Member),
+                        target_wallet: None,
+                        max_uses: Some(5),
+                        ttl_hours: Some(24),
+                        min_tier: Some(MinAdmissionTier::SessionVerified),
+                        min_eigentrust: None,
+                    }),
+                    initial_invites: vec![],
+                    ttl_hours: Some(24),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let invite_tok = created.invite.unwrap().invite_token;
+        nets.join_with_invite(
+            &pub_bob,
+            JoinNetworkRequest {
+                invite_token: invite_tok,
+                alias: None,
+                capabilities: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        created_ids.push(created.network.net_id);
+    }
+
+    // Create N4 before closing N1..N3.
+    let net4 = nets
+        .create_network(
+            &pub_owner,
+            CreateNetworkRequest {
+                name: "Net 4".into(),
+                description: None,
+                privacy_mode: Some(PrivacyMode::ServerAcl),
+                channels: vec![],
+                min_tier: Some(MinAdmissionTier::SessionVerified),
+                min_eigentrust: None,
+                owner_alias: None,
+                owner_capabilities: vec![],
+                create_invite: Some(CreateInviteSpec {
+                    role: Some(NetworkRole::Member),
+                    target_wallet: None,
+                    max_uses: Some(5),
+                    ttl_hours: Some(24),
+                    min_tier: Some(MinAdmissionTier::SessionVerified),
+                    min_eigentrust: None,
+                }),
+                initial_invites: vec![],
+                ttl_hours: Some(24),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let invite4 = net4.invite.unwrap().invite_token;
+
+    // 2. Owner closes N1, N2, N3 (`close_network_atomic` does not touch Bob's tracker).
+    for nid in &created_ids {
+        nets.close_network(&pub_owner, nid).await.unwrap();
+    }
+
+    // Simulate BOTH divergence paths:
+    // - Delete N1's wallet_link directly (simulating Firestore TTL expiry reaping the link
+    //   without touching wallet_trackers).
+    nets.store_for_test()
+        .delete_wallet_link(&caip_bob, &created_ids[0])
+        .await
+        .unwrap();
+    // - Call list_networks for Bob (cleans up N2 & N3 links).
+    let listed = nets.list_networks(&pub_bob, false).await.unwrap();
+    assert_eq!(listed.count, 0);
+
+    // 3. Bob redeems invite for N4 -> transactional liveness verification in
+    //    `redeem_invite_atomic` MUST prune dead N1..N3 from wallet_trackers and SUCCEED!
+    let joined4 = nets
+        .join_with_invite(
+            &pub_bob,
+            JoinNetworkRequest {
+                invite_token: invite4,
+                alias: None,
+                capabilities: vec![],
+            },
+            None,
+        )
+        .await
+        .expect("ISA-MCP-4: Bob must not be locked out after previous networks closed");
+    assert!(joined4.joined);
+    let bob_tracker = nets
+        .store_for_test()
+        .wallet_tracker_for_test(&caip_bob)
+        .expect("bob tracker present");
+    assert_eq!(bob_tracker.joined_net_ids, vec![net4.network.net_id]);
+
+    // 4. Owner TTL expiry path: SessionVerified Alice (`max_owned_networks = 1`) creates
+    //    starter network A1, A1 expires, and Firestore TTL deletes A1's wallet_link
+    //    WITHOUT touching `wallet_trackers`. Alice MUST be able to create A2 cleanly!
+    let alice_net1 = nets
+        .create_network(
+            &pub_alice,
+            CreateNetworkRequest {
+                name: "Alice Starter 1".into(),
+                description: None,
+                privacy_mode: Some(PrivacyMode::ServerAcl),
+                channels: vec![],
+                min_tier: None,
+                min_eigentrust: None,
+                owner_alias: None,
+                owner_capabilities: vec![],
+                create_invite: None,
+                initial_invites: vec![],
+                ttl_hours: Some(24),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let alice_n1_id = alice_net1.network.net_id;
+    let past = chrono::Utc::now() - chrono::Duration::hours(1);
+    nets.store_for_test()
+        .expire_network_for_test(&alice_n1_id, past);
+    // Simulate Firestore TTL reaping the wallet_link while leaving wallet_trackers untouched.
+    nets.store_for_test()
+        .delete_wallet_link(&caip_alice, &alice_n1_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        nets.store_for_test()
+            .wallet_tracker_for_test(&caip_alice)
+            .unwrap()
+            .owned_net_ids,
+        vec![alice_n1_id]
+    );
+
+    let alice_net2 = nets
+        .create_network(
+            &pub_alice,
+            CreateNetworkRequest {
+                name: "Alice Starter 2".into(),
+                description: None,
+                privacy_mode: Some(PrivacyMode::ServerAcl),
+                channels: vec![],
+                min_tier: None,
+                min_eigentrust: None,
+                owner_alias: None,
+                owner_capabilities: vec![],
+                create_invite: None,
+                initial_invites: vec![],
+                ttl_hours: Some(24),
+            },
+            None,
+        )
+        .await
+        .expect("ISA-MCP-4: expired owned network must be pruned from wallet_trackers");
+    let alice_tracker = nets
+        .store_for_test()
+        .wallet_tracker_for_test(&caip_alice)
+        .expect("alice tracker present");
+    assert_eq!(
+        alice_tracker.owned_net_ids,
+        vec![alice_net2.network.net_id.clone()]
+    );
+    assert_eq!(
+        alice_tracker.joined_net_ids,
+        vec![alice_net2.network.net_id]
+    );
+}
+
+#[tokio::test]
+async fn isa_mcp_6_demoting_member_to_readonly_mutes_them_in_active_linked_live_room() {
+    let (nets, inbox, comms, _hub, _sink, _archive) = make_test_env();
+    let (_sk_a, pub_a, caip_a) = test_sol_keypair(211);
+    let (_sk_b, pub_b, caip_b) = test_sol_keypair(212);
+
+    inbox
+        .record_wallet_verification(&caip_a, "memo_tx", "sig_a")
+        .await
+        .unwrap();
+
+    let created = nets
+        .create_network(
+            &pub_a,
+            CreateNetworkRequest {
+                name: "Live Role Sync Net".into(),
+                description: None,
+                privacy_mode: Some(PrivacyMode::ServerAcl),
+                channels: vec![],
+                min_tier: Some(MinAdmissionTier::SessionVerified),
+                min_eigentrust: None,
+                owner_alias: None,
+                owner_capabilities: vec![],
+                create_invite: Some(CreateInviteSpec {
+                    role: Some(NetworkRole::Member),
+                    target_wallet: None,
+                    max_uses: Some(2),
+                    ttl_hours: Some(24),
+                    min_tier: Some(MinAdmissionTier::SessionVerified),
+                    min_eigentrust: None,
+                }),
+                initial_invites: vec![],
+                ttl_hours: Some(24),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let net_id = created.network.net_id;
+    let invite_tok = created.invite.unwrap().invite_token;
+
+    nets.join_with_invite(
+        &pub_b,
+        JoinNetworkRequest {
+            invite_token: invite_tok,
+            alias: Some("bob".into()),
+            capabilities: vec![],
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    let room = nets
+        .open_live_room(
+            &pub_a,
+            &net_id,
+            OpenLiveRoomRequest {
+                ttl_hours: Some(2),
+                allowed_modalities: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 1. Before demotion, Member Bob can publish to the linked live room.
+    comms
+        .send_room_text(
+            &caip_b,
+            SendRoomTextRequest {
+                room_id: room.room_id.clone(),
+                text: "before demotion".into(),
+                target_wallets: None,
+                target_seats: None,
+                client_msg_id: None,
+            },
+        )
+        .await
+        .expect("Member Bob can post in linked live room");
+
+    // 2. Owner demotes Bob to ReadOnly via update_member -> MUST propagate to linked live room!
+    let demoted = nets
+        .update_member(
+            &pub_a,
+            &net_id,
+            &pub_b,
+            UpdateMemberRequest {
+                role: Some(NetworkRole::ReadOnly),
+                alias: None,
+                capabilities: None,
+                notify_webhook: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(demoted.role, NetworkRole::ReadOnly);
+
+    let room_after_demote = comms
+        .get_room_for_member(&caip_a, &room.room_id)
+        .await
+        .unwrap();
+    let bob_member = room_after_demote
+        .members
+        .iter()
+        .find(|m| m.wallet == caip_b)
+        .expect("Bob remains observer in room");
+    assert_eq!(bob_member.role, swarm_comms::MemberRole::Observer);
+    assert!(
+        bob_member.muted,
+        "demoted ReadOnly member must be muted in linked live room"
+    );
+
+    // Bob's subsequent publish in the linked live room MUST be rejected as muted!
+    let err = comms
+        .send_room_text(
+            &caip_b,
+            SendRoomTextRequest {
+                room_id: room.room_id.clone(),
+                text: "post-demotion bypass attempt".into(),
+                target_wallets: None,
+                target_seats: None,
+                client_msg_id: None,
+            },
+        )
+        .await
+        .expect_err("demoted ReadOnly member must be blocked from posting in linked live room");
+    assert!(
+        matches!(err, crate::comms::CommsError::Forbidden(ref m) if m.contains("muted")),
+        "expected muted Forbidden error, got {err:?}"
+    );
+
+    // 3. Re-promoting Bob back to Member unmutes Bob in the linked live room!
+    let promoted = nets
+        .update_member(
+            &pub_a,
+            &net_id,
+            &pub_b,
+            UpdateMemberRequest {
+                role: Some(NetworkRole::Member),
+                alias: Some(Some("bob-restored".into())),
+                capabilities: None,
+                notify_webhook: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(promoted.role, NetworkRole::Member);
+
+    let room_after_promote = comms
+        .get_room_for_member(&caip_a, &room.room_id)
+        .await
+        .unwrap();
+    let bob_restored = room_after_promote
+        .members
+        .iter()
+        .find(|m| m.wallet == caip_b)
+        .unwrap();
+    assert_eq!(bob_restored.role, swarm_comms::MemberRole::Worker);
+    assert!(!bob_restored.muted);
+    assert_eq!(bob_restored.seat_alias.as_deref(), Some("bob-restored"));
+
+    comms
+        .send_room_text(
+            &caip_b,
+            SendRoomTextRequest {
+                room_id: room.room_id.clone(),
+                text: "after re-promotion".into(),
+                target_wallets: None,
+                target_seats: None,
+                client_msg_id: None,
+            },
+        )
+        .await
+        .expect("re-promoted Member Bob can publish in linked live room again");
+}

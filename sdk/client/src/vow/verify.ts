@@ -1005,17 +1005,28 @@ async function verifyV2LivePda(
     return { reason: "state_invalid" };
   }
 
-  // Optional verify_tx_signature cross-check when present and RPC exposes getTransaction.
+  // ISA-SDK-5: Never silently skip asserted settlement tx signatures on Tier-1 live_pda.
+  // If any of verify_tx_signature, create_tx_signature, or submit_tx_signature is asserted,
+  // fail closed with rpc_method_unsupported when RPC lacks getTransaction, and verify every
+  // asserted signature cryptographically against the chain.
+  const verifySig = a.settlement.verify_tx_signature ?? null;
+  const createSig = a.settlement.create_tx_signature ?? null;
+  const submitSig = a.settlement.submit_tx_signature ?? null;
+  if ((verifySig || createSig || submitSig) && typeof rpc.getTransaction !== "function") {
+    return {
+      reason: "rpc_method_unsupported",
+      hint: "Live-PDA attestation asserts settlement transaction signature(s), which require an RPC connection exposing getTransaction.",
+    };
+  }
+
   let checkedVerifyTx = false;
-  if (
-    a.settlement.verify_tx_signature &&
-    typeof rpc.getTransaction === "function"
-  ) {
-    const fetched = await fetchTxOrPruned(
-      rpc,
-      a.settlement.verify_tx_signature,
-      "confirmed",
-    );
+  let verifySlot: number | null = null;
+  let fetchedVerifyTx: NormalizedSolanaTx | null = null;
+  let verifyResOk:
+    | Extract<ReturnType<typeof validateVerifyTransaction>, { ok: true }>
+    | null = null;
+  if (verifySig) {
+    const fetched = await fetchTxOrPruned(rpc, verifySig, "confirmed");
     if (!fetched.ok) {
       return { reason: fetched.reason, hint: fetched.hint };
     }
@@ -1038,8 +1049,72 @@ async function verifyV2LivePda(
     if (postVerifyBreak !== null) {
       return { reason: postVerifyBreak };
     }
-    checks.verify_slot = fetched.tx.slot;
+    verifySlot = fetched.tx.slot;
+    fetchedVerifyTx = fetched.tx;
+    verifyResOk = verifyRes;
+    checks.verify_slot = verifySlot;
+    checks.verify_tx_verified = true;
     checkedVerifyTx = true;
+  }
+
+  let createSlot: number | null = null;
+  if (createSig) {
+    if (verifySig && createSig === verifySig && fetchedVerifyTx && verifyResOk) {
+      const cr = validateCreateTransaction(a, fetchedVerifyTx, verifySlot!, globalStatePda);
+      if (!cr.ok) {
+        return { reason: cr.reason };
+      }
+      if (!(cr.createIxIndex < verifyResOk.verifyIxIndex)) {
+        return { reason: "tx_order_invalid" };
+      }
+      createSlot = verifySlot;
+      checks.create_slot = verifySlot!;
+    } else {
+      const fetchedCreate = await fetchTxOrPruned(rpc, createSig, "confirmed");
+      if (!fetchedCreate.ok) {
+        return { reason: fetchedCreate.reason, hint: fetchedCreate.hint };
+      }
+      const cr = validateCreateTransaction(
+        a,
+        fetchedCreate.tx,
+        verifySlot ?? fetchedCreate.tx.slot,
+        globalStatePda,
+      );
+      if (!cr.ok) {
+        return { reason: cr.reason };
+      }
+      createSlot = fetchedCreate.tx.slot;
+      checks.create_slot = createSlot;
+    }
+  }
+
+  if (submitSig) {
+    if (verifySig && submitSig === verifySig && verifyResOk) {
+      if (!verifyResOk.workSubmittedVerifiedAgent) {
+        return { reason: "instruction_not_found" };
+      }
+    } else {
+      if (verifySig && createSig === verifySig) {
+        return { reason: "tx_order_invalid" };
+      }
+      if (verifyResOk && verifyResOk.workSubmittedVerifiedAgent) {
+        return { reason: "pda_lifecycle_discontinuous" };
+      }
+      const fetchedSubmit = await fetchTxOrPruned(rpc, submitSig, "confirmed");
+      if (!fetchedSubmit.ok) {
+        return { reason: fetchedSubmit.reason, hint: fetchedSubmit.hint };
+      }
+      const subRes = validateSubmitTransaction(
+        a,
+        fetchedSubmit.tx,
+        createSlot,
+        verifySlot ?? fetchedSubmit.tx.slot,
+        globalStatePda,
+      );
+      if (!subRes.ok) {
+        return { reason: subRes.reason };
+      }
+    }
   }
 
   // When a non-null attester claim is present on a live-PDA receipt and verify_tx was not
@@ -1596,6 +1671,15 @@ function validateFinalizeTransaction(
       finEv.fee_amount.toString() !== a.settlement.fee_amount
     ) {
       return { ok: false, reason: "field_mismatch:fee_amount" };
+    }
+    // ISA-SDK-4 / VOW-PY-3 parity: TaskFinalized does not carry content_id_hash; fail closed
+    // if the receipt asserts a non-null content_id_hash without a verified WorkSubmitted binding.
+    if (
+      a.content_id_hash !== undefined &&
+      a.content_id_hash !== null &&
+      !workSubmittedVerifiedAgent
+    ) {
+      return { ok: false, reason: "event_not_found" };
     }
   } else if (a.settlement.state === "resolved_agent_won") {
     const rcIxIndex = tx.parsed.instructions.findIndex(
@@ -2291,6 +2375,10 @@ function scanTxRangeForLifecycleBreak(
   const ignoreCreateTask = opts?.ignoreCreateTask ?? false;
   const checkTaskReopened = opts?.checkTaskReopened ?? false;
   const breakingTopLevelIndexes = new Set<number>();
+  const verifyTopLevelIndexes = new Set<number>();
+  const verifyCpiTargets = new Set<string>();
+  const otherTaskTargetingTopLevelIndexes = new Set<number>();
+  const otherTaskTargetingCpiTargets = new Set<string>();
 
   for (let ixIdx = minIdx; ixIdx < maxIdxExcl && ixIdx < tx.parsed.instructions.length; ixIdx++) {
     if (ixIdx === skipIdx) continue;
@@ -2304,25 +2392,35 @@ function scanTxRangeForLifecycleBreak(
       }
       continue;
     }
-    if (checkTaskReopened) {
-      const verDec = decodeVerifyTaskInstruction(ix.data);
+    const verDec = decodeVerifyTaskInstruction(ix.data);
+    if (verDec !== null) {
       if (
-        verDec &&
-        verDec.score === 0n &&
+        checkTaskReopened &&
         ix.accounts.length >= 3 &&
         ix.accounts[0] === a.account &&
         ix.accounts[1] === globalStatePda
       ) {
-        breakingTopLevelIndexes.add(ixIdx);
+        if (verDec.score === 0n) {
+          breakingTopLevelIndexes.add(ixIdx);
+        } else {
+          verifyTopLevelIndexes.add(ixIdx);
+        }
       }
+      continue;
+    }
+    if (ix.accounts.includes(a.account)) {
+      otherTaskTargetingTopLevelIndexes.add(ixIdx);
     }
   }
 
   if (tx.innerInstructionsByTopLevel !== null) {
     for (const [topLevelIdx, innerIxs] of tx.innerInstructionsByTopLevel.entries()) {
       if (topLevelIdx < minIdx || topLevelIdx >= maxIdxExcl) continue;
+      let shillbotCpiOrd = 0;
       for (const innerIx of innerIxs) {
         if (innerIx.program_id !== a.program_id) continue;
+        const cpiOrd = shillbotCpiOrd;
+        shillbotCpiOrd += 1;
         const breaking = classifyLifecycleBreakingInstruction(innerIx.data);
         if (breaking !== null) {
           if (ignoreCreateTask && breaking === "create_task") continue;
@@ -2331,17 +2429,24 @@ function scanTxRangeForLifecycleBreak(
           }
           continue;
         }
-        if (checkTaskReopened) {
-          const verDec = decodeVerifyTaskInstruction(innerIx.data);
+        const verDec = decodeVerifyTaskInstruction(innerIx.data);
+        if (verDec !== null) {
           if (
-            verDec &&
-            verDec.score === 0n &&
+            checkTaskReopened &&
             innerIx.accounts.length >= 3 &&
             innerIx.accounts[0] === a.account &&
             innerIx.accounts[1] === globalStatePda
           ) {
-            breakingTopLevelIndexes.add(topLevelIdx);
+            if (verDec.score === 0n) {
+              breakingTopLevelIndexes.add(topLevelIdx);
+            } else {
+              verifyCpiTargets.add(`${topLevelIdx}:${cpiOrd}`);
+            }
           }
+          continue;
+        }
+        if (innerIx.accounts.includes(a.account)) {
+          otherTaskTargetingCpiTargets.add(`${topLevelIdx}:${cpiOrd}`);
         }
       }
     }
@@ -2379,24 +2484,44 @@ function scanTxRangeForLifecycleBreak(
       tc.task_id === expectedTaskId &&
       tc.client === a.client;
 
+    const isBreakingTaskReopened =
+      checkTaskReopened &&
+      tr !== null &&
+      tr.task_id === expectedTaskId;
+
     const isOtherBreakingEvent =
       (tf !== null && tf.task_id === expectedTaskId) ||
       (rc !== null && rc.task_id === expectedTaskId) ||
       (rcd !== null && rcd.task_id === expectedTaskId) ||
       (te !== null && te.task_id === expectedTaskId) ||
-      (er !== null && er.task_ids.includes(expectedTaskId)) ||
-      (tr !== null && tr.task_id === expectedTaskId);
+      (er !== null && er.task_ids.includes(expectedTaskId));
 
-    if (!isBreakingTaskCreated && !isOtherBreakingEvent) {
+    if (!isBreakingTaskCreated && !isBreakingTaskReopened && !isOtherBreakingEvent) {
       continue;
     }
 
     if (ev.depth === 1) {
-      if (breakingTopLevelIndexes.has(ev.topLevelIndex) || isBreakingTaskCreated) {
+      if (
+        isBreakingTaskCreated ||
+        (isBreakingTaskReopened &&
+          (verifyTopLevelIndexes.has(ev.topLevelIndex) ||
+            otherTaskTargetingTopLevelIndexes.has(ev.topLevelIndex))) ||
+        (isOtherBreakingEvent && otherTaskTargetingTopLevelIndexes.has(ev.topLevelIndex))
+      ) {
         return "pda_lifecycle_discontinuous";
       }
     } else if (hasInnerInstructions) {
-      if (breakingTopLevelIndexes.has(ev.topLevelIndex) || isBreakingTaskCreated) {
+      const cpiKey =
+        ev.cpiOrdinal !== undefined ? `${ev.topLevelIndex}:${ev.cpiOrdinal}` : null;
+      if (
+        isBreakingTaskCreated ||
+        (isBreakingTaskReopened &&
+          cpiKey !== null &&
+          (verifyCpiTargets.has(cpiKey) || otherTaskTargetingCpiTargets.has(cpiKey))) ||
+        (isOtherBreakingEvent &&
+          cpiKey !== null &&
+          otherTaskTargetingCpiTargets.has(cpiKey))
+      ) {
         return "pda_lifecycle_discontinuous";
       }
     } else {
@@ -2593,15 +2718,6 @@ async function verifyV2FinalizedTxAnchored(
     workSubmittedVerifiedAgent: verifyRes.workSubmittedVerifiedAgent,
   };
 
-  if (submitSig === verifySig && !verifyRes.workSubmittedVerifiedAgent) {
-    return { reason: "instruction_not_found" };
-  }
-  if (submitSig !== null && submitSig !== verifySig && verifyRes.workSubmittedVerifiedAgent) {
-    // verify_tx itself bundled a newer submit_work before verifyIxIndex, so any separate
-    // explicit submit_tx_signature is stale / from an earlier epoch (VOW-1).
-    return { reason: "pda_lifecycle_discontinuous" };
-  }
-
   let createVerified = false;
   let createSlot: number | null = null;
   let resolvedCreateSig: string | null = null;
@@ -2609,6 +2725,14 @@ async function verifyV2FinalizedTxAnchored(
 
   // Support single-tx create+verify edge case if present.
   if (txHasCreateTaskForAccount(fetchedVerify.tx, a.program_id, a.account)) {
+    // ISA-SDK-4 / VOW-PY-2 parity: When create_task for a.account is bundled inside verify_tx,
+    // any separate submit_tx_signature or create_tx_signature (!= verifySig) cannot belong to this lifecycle.
+    if (submitSig !== null && submitSig !== verifySig) {
+      return { reason: "tx_order_invalid" };
+    }
+    if (createSig !== null && createSig !== verifySig) {
+      return { reason: "pda_lifecycle_discontinuous" };
+    }
     const cr = validateCreateTransaction(a, fetchedVerify.tx, verifySlot, globalStatePda);
     if (!cr.ok) {
       return { reason: cr.reason };
@@ -2685,6 +2809,15 @@ async function verifyV2FinalizedTxAnchored(
     if (postVerifyBreak !== null) {
       return { reason: postVerifyBreak };
     }
+  }
+
+  if (submitSig === verifySig && !verifyRes.workSubmittedVerifiedAgent) {
+    return { reason: "instruction_not_found" };
+  }
+  if (submitSig !== null && submitSig !== verifySig && verifyRes.workSubmittedVerifiedAgent) {
+    // verify_tx itself bundled a newer submit_work before verifyIxIndex, so any separate
+    // explicit submit_tx_signature is stale / from an earlier epoch (VOW-1).
+    return { reason: "pda_lifecycle_discontinuous" };
   }
 
   // 2. Anchor `a.platform` and `a.content_hash` via `create_tx` (`TaskCreated`) and,

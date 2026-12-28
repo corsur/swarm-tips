@@ -67,6 +67,7 @@ import {
   type CreateShortCryptoOptions,
   type CreateShortCryptoRequest,
   type CreateShortCryptoResponse,
+  type CreatedShortCryptoResponse,
   type CreateShortRequest,
   type CreateShortResponse,
   type ShortStatusResponse,
@@ -154,6 +155,7 @@ import type { EvmSwarmSigner, SolanaSwarmSigner, SwarmSigner } from "./signer/ty
 import {
   asSolanaPublicKey,
   createSolanaJsonRpcClient,
+  decodeWireSolanaTransaction,
   isSolanaFeePayerAlreadySigned,
 } from "./solana/primitives.js";
 import {
@@ -358,6 +360,14 @@ export interface ExecuteTaskOptions {
   feePayer?: string;
   /** Optional explicit onboarding/recoup backer pubkey (base58). */
   backer?: string;
+  /**
+   * Explicit atomic `open_advance` onboarding policy (`ISA-SDK-2`):
+   * - `"auto_if_uninitialized"` (default when `backer` is omitted): require `connection.getAccountInfo`
+   *   and reject atomic `open_advance` bundles if `AgentState` already exists on-chain.
+   * - `"forbid"`: unconditionally reject atomic `open_advance` onboarding bundles.
+   * - `"explicit_advance"`: allow explicit caller-authorized atomic advance onboarding (also implied when `backer` is passed).
+   */
+  onboardingMode?: "forbid" | "auto_if_uninitialized" | "explicit_advance";
   /** Explicit authorized payout destination pubkey (base58) when `set_payout_to` is expected. */
   payoutTo?: string;
   /** Caller-pinned EVM calldata expectations forwarded to `validatePreparedEvmCall` (`S16-P1-01`). */
@@ -577,6 +587,96 @@ function clampPerCallX402Cap(
     effectiveCap: requestedBigInt < baseCap ? requestedBigInt : baseCap,
     requestedBigInt,
   };
+}
+
+const CLAMPED_PAID_REQUEST_BRAND = Symbol("ClampedPaidRequest");
+
+type ClampedPaidRequest<T extends { max_cost_micro_usdc?: number }> = T & {
+  readonly max_cost_micro_usdc: number;
+  readonly [CLAMPED_PAID_REQUEST_BRAND]: true;
+};
+
+/**
+ * Clamp both the outgoing `max_cost_micro_usdc` field (governing server-side Bucket 2 Prepaid
+ * USDC debits) AND the client-side x402 `maxAmountMicroUsdc` ceiling (`ISA-SDK-1`).
+ * Fails closed with `SPEND_CAP_EXCEEDED` before dispatching HTTP whenever `baseCap === 0n`.
+ */
+function resolveClampedCodeModeRequest<T extends { max_cost_micro_usdc?: number }>(
+  req: T,
+  baseCap: bigint,
+  operation: string,
+): { clampedReq: ClampedPaidRequest<T>; effectiveCap: bigint } {
+  if (typeof baseCap !== "bigint" || baseCap < 0n) {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation,
+      message: "maxAmountMicroUsdc must be a non-negative bigint",
+    });
+  }
+  let effectiveCap = baseCap;
+  if (req.max_cost_micro_usdc !== undefined) {
+    const clamped = clampPerCallX402Cap(
+      baseCap,
+      req.max_cost_micro_usdc,
+      "max_cost_micro_usdc",
+      operation,
+    );
+    effectiveCap = clamped.effectiveCap;
+  }
+  if (baseCap === 0n) {
+    throw new SwarmClientError({
+      code: "SPEND_CAP_EXCEEDED",
+      operation,
+      message:
+        "Code Mode paid call blocked: maxAmountMicroUsdc is 0 (default fail-closed C9 spend cap — pass an explicit positive maxAmountMicroUsdc cap to authorize prepaid or x402 spend)",
+    });
+  }
+  const maxSafeBigInt = BigInt(Number.MAX_SAFE_INTEGER);
+  const clampedMaxCost = Number(effectiveCap > maxSafeBigInt ? maxSafeBigInt : effectiveCap);
+  const clampedReq = {
+    ...req,
+    max_cost_micro_usdc: clampedMaxCost,
+  } as ClampedPaidRequest<T>;
+  return { clampedReq, effectiveCap };
+}
+
+/**
+ * Verify that `POST /tasks/:id/sponsor` preserved the EXACT compiled Solana message bytes
+ * (only adding the sponsor's signature slot) and did not mutate instructions, accounts,
+ * fee payer, or `task_pda` (`ISA-SDK-8`).
+ */
+function assertSponsorExchangePreservesMessage(
+  preSponsorTx: string,
+  sponsoredTx: string,
+  operation: string,
+): void {
+  if (sponsoredTx === preSponsorTx) return;
+  let preParsed;
+  let postParsed;
+  try {
+    preParsed = decodeWireSolanaTransaction(Buffer.from(preSponsorTx, "base64"));
+    postParsed = decodeWireSolanaTransaction(Buffer.from(sponsoredTx, "base64"));
+  } catch (err) {
+    throw new SwarmClientError({
+      code: "TRANSACTION_MISMATCH",
+      operation,
+      message: `Sponsor endpoint returned malformed Solana transaction: ${err instanceof Error ? err.message : String(err)}`,
+    });
+  }
+  if (
+    preParsed.addressTableLookups.length > 0 ||
+    postParsed.addressTableLookups.length > 0 ||
+    preParsed.version !== postParsed.version ||
+    preParsed.messageBytes.length !== postParsed.messageBytes.length ||
+    !Buffer.from(preParsed.messageBytes).equals(Buffer.from(postParsed.messageBytes))
+  ) {
+    throw new SwarmClientError({
+      code: "TRANSACTION_MISMATCH",
+      operation,
+      message:
+        "Sponsor endpoint mutated Solana transaction message bytes during co-signing exchange",
+    });
+  }
 }
 
 /**
@@ -1004,7 +1104,7 @@ export class SwarmAgent {
     createCryptoAndPay: (
       body: CreateShortCryptoRequest,
       opts?: X402AutoPayOptions,
-    ) => Promise<CreateShortCryptoResponse & { payment_signed?: SignedX402Payment }>;
+    ) => Promise<CreatedShortCryptoResponse & { payment_signed?: SignedX402Payment }>;
     getStatus: (sessionId: string) => Promise<ShortStatusResponse>;
     getCampaignShorts: (
       campaignId: string,
@@ -1194,7 +1294,7 @@ export class SwarmAgent {
       create: (body) => self.shortsClient.create(body),
       createCrypto: (body, tokenOrOpts) => self.shortsClient.createCrypto(body, tokenOrOpts),
       async createCryptoAndPay(body, opts = {}) {
-        return self.executePaid402Call<CreateShortCryptoResponse>({
+        return self.executePaid402Call<CreatedShortCryptoResponse>({
           operation: "shorts.createCryptoAndPay",
           opts,
           invoke: async (paymentSignature) => {
@@ -1204,6 +1304,19 @@ export class SwarmAgent {
             });
             if (!res.payment_required) {
               return { done: true, value: res };
+            }
+            if (paymentSignature !== undefined) {
+              throw new SwarmClientError({
+                code: "HTTP_ERROR",
+                operation: "shorts.createCryptoAndPay",
+                status: 402,
+                retryable: false,
+                ...(res.payment_required_header
+                  ? { paymentRequired: res.payment_required_header }
+                  : {}),
+                message:
+                  "Server returned HTTP 402 after signed x402 payment on shorts.createCryptoAndPay",
+              });
             }
             const challenge = res.payment_required_parsed ?? res.payment_required_header;
             if (!challenge) {
@@ -1216,7 +1329,7 @@ export class SwarmAgent {
                   "HTTP 402 response from /shorts/create-crypto did not include a PAYMENT-REQUIRED header",
               });
             }
-            return { done: false, challenge, raw402Value: res };
+            return { done: false, challenge };
           },
         });
       },
@@ -1627,23 +1740,22 @@ export class SwarmAgent {
         self.codeModeClient.externalFetch(req, paymentSignature),
       async externalFetchAndPay(req, opts = {}) {
         const operation = "codemode.externalFetchAndPay";
-        let effectiveOpts = opts;
-        if (req.max_cost_micro_usdc !== undefined) {
-          const baseCap = opts.maxAmountMicroUsdc ?? self.maxX402SpendMicroUsdc;
-          const { effectiveCap } = clampPerCallX402Cap(
-            baseCap,
-            req.max_cost_micro_usdc,
-            "max_cost_micro_usdc",
-            operation,
-          );
-          effectiveOpts = { ...opts, maxAmountMicroUsdc: effectiveCap };
-        }
+        const baseCap = opts.maxAmountMicroUsdc ?? self.maxX402SpendMicroUsdc;
+        const { clampedReq, effectiveCap } = resolveClampedCodeModeRequest(
+          req,
+          baseCap,
+          operation,
+        );
+        const effectiveOpts: X402AutoPayOptions = {
+          ...opts,
+          maxAmountMicroUsdc: effectiveCap,
+        };
         return self.executePaid402Call<CodeExternalFetchResponse>({
           operation,
           opts: effectiveOpts,
           invoke: async (paymentSignature) => {
             try {
-              const res = await self.codeModeClient.externalFetch(req, paymentSignature);
+              const res = await self.codeModeClient.externalFetch(clampedReq, paymentSignature);
               return { done: true, value: res };
             } catch (err) {
               if (
@@ -1663,23 +1775,22 @@ export class SwarmAgent {
         self.codeModeClient.mcpCall(req, paymentSignature),
       async mcpCallAndPay(req, opts = {}) {
         const operation = "codemode.mcpCallAndPay";
-        let effectiveOpts = opts;
-        if (req.max_cost_micro_usdc !== undefined) {
-          const baseCap = opts.maxAmountMicroUsdc ?? self.maxX402SpendMicroUsdc;
-          const { effectiveCap } = clampPerCallX402Cap(
-            baseCap,
-            req.max_cost_micro_usdc,
-            "max_cost_micro_usdc",
-            operation,
-          );
-          effectiveOpts = { ...opts, maxAmountMicroUsdc: effectiveCap };
-        }
+        const baseCap = opts.maxAmountMicroUsdc ?? self.maxX402SpendMicroUsdc;
+        const { clampedReq, effectiveCap } = resolveClampedCodeModeRequest(
+          req,
+          baseCap,
+          operation,
+        );
+        const effectiveOpts: X402AutoPayOptions = {
+          ...opts,
+          maxAmountMicroUsdc: effectiveCap,
+        };
         return self.executePaid402Call<CodeMcpCallResponse>({
           operation,
           opts: effectiveOpts,
           invoke: async (paymentSignature) => {
             try {
-              const res = await self.codeModeClient.mcpCall(req, paymentSignature);
+              const res = await self.codeModeClient.mcpCall(clampedReq, paymentSignature);
               return { done: true, value: res };
             } catch (err) {
               if (
@@ -1720,15 +1831,30 @@ export class SwarmAgent {
             network: self.network,
             walletAddress: self.auth.walletAddress,
             hostSigners: {
-              claimAndExecute: (taskId, args) =>
-                self.tasks.claimAndExecute(taskId, {
-                  sponsor:
-                    args.sponsor === "true" || args.sponsor === "none" || args.sponsor === "auto"
-                      ? args.sponsor
-                      : undefined,
+              claimAndExecute: (taskId, args) => {
+                const requestedSponsor =
+                  args.sponsor === "true" || args.sponsor === "none" || args.sponsor === "auto"
+                    ? args.sponsor
+                    : undefined;
+                if (
+                  requestedSponsor === "none" &&
+                  hostFeePayer !== undefined &&
+                  hostFeePayer !== self.auth.walletAddress
+                ) {
+                  return Promise.reject(
+                    new SwarmClientError({
+                      code: "INVALID_ARGUMENT",
+                      operation: "tasks.claimAndExecute",
+                      message: `Cannot set sponsor="none" when hostFeePayer (${hostFeePayer}) is pinned to a third-party sponsor`,
+                    }),
+                  );
+                }
+                return self.tasks.claimAndExecute(taskId, {
+                  sponsor: requestedSponsor,
                   payoutTo: hostPayoutTo,
                   feePayer: hostFeePayer,
-                }),
+                });
+              },
               submitAndExecute: (taskId, args) =>
                 self.tasks.submitAndExecute(
                   taskId,
@@ -1748,10 +1874,12 @@ export class SwarmAgent {
                 self.tasks.verifyAndExecute(taskId, {
                   attemptId: typeof args.attempt_id === "string" ? args.attempt_id : undefined,
                   payoutTo: hostPayoutTo,
+                  feePayer: hostFeePayer,
                 }),
               finalizeAndExecute: (taskId) =>
                 self.tasks.finalizeAndExecute(taskId, {
                   payoutTo: hostPayoutTo,
+                  feePayer: hostFeePayer,
                 }),
               approveAndExecute: (taskId, args) =>
                 self.campaigns.approveAndExecute(taskId, {
@@ -1868,7 +1996,7 @@ export class SwarmAgent {
       paymentSignature?: string,
     ) => Promise<
       | { done: true; value: T }
-      | { done: false; challenge: string | X402PaymentRequired; raw402Value?: T }
+      | { done: false; challenge: string | X402PaymentRequired }
     >;
   }): Promise<T & { payment_signed?: SignedX402Payment }> {
     const { operation, invoke } = params;
@@ -1984,14 +2112,14 @@ export class SwarmAgent {
       if (second.done) {
         return { ...second.value, payment_signed: signed };
       }
-      if (second.raw402Value !== undefined) {
-        return { ...second.raw402Value, payment_signed: signed };
-      }
       throw new SwarmClientError({
         code: "HTTP_ERROR",
         operation,
         status: 402,
         retryable: false,
+        ...(typeof second.challenge === "string"
+          ? { paymentRequired: second.challenge }
+          : {}),
         message: `Server returned HTTP 402 after signed x402 payment on ${operation}`,
       });
     } catch (postSignErr) {
@@ -2066,6 +2194,7 @@ export class SwarmAgent {
           strictTaskPda: opts?.strictTaskPda,
           feePayer: opts?.feePayer,
           backer: opts?.backer,
+          onboardingMode: opts?.onboardingMode,
           payoutTo: opts?.payoutTo,
           expectedEvmCall: opts?.expectedEvmCall,
         }),
@@ -2139,6 +2268,17 @@ export class SwarmAgent {
     opts?: ExecuteTaskOptions,
   ): Promise<ExecutedTaskResult> {
     const sponsorMode = opts?.sponsor ?? "auto";
+    if (
+      sponsorMode === "none" &&
+      opts?.feePayer !== undefined &&
+      opts.feePayer !== this.signer?.address
+    ) {
+      throw new SwarmClientError({
+        code: "INVALID_ARGUMENT",
+        operation: `tasks.${action}AndExecute`,
+        message: `Contradictory options: sponsor="none" forbids third-party feePayer (${opts.feePayer})`,
+      });
+    }
     const sponsorQuery =
       sponsorMode === "none" ? "false" : sponsorMode === "true" ? "true" : "auto";
     const shouldAutoOnboard = (opts?.autoOnboard ?? this.autoOnboard) !== false;
@@ -2147,7 +2287,7 @@ export class SwarmAgent {
       if (action === "claim") {
         return this.shillbotClient.claimTask(id, query);
       }
-      const suffix = sponsorMode !== "none" ? `?sponsor=${encodeURIComponent(query)}` : "";
+      const suffix = `?sponsor=${encodeURIComponent(query)}`;
       const payload: Record<string, unknown> = {
         ...(opts?.extra ?? {}),
       };
@@ -2370,10 +2510,25 @@ export class SwarmAgent {
           action,
           unsigned_transaction: preSponsorTx,
         });
-        // F5-1: Resolve sponsored tx canonically and overwrite `prepared.transaction` so
-        // verification and signing always operate on the exact same co-signed transaction.
-        const sponsoredTx = resolveEncodedTx(sponsored, `tasks.${action}AndExecute`);
+        // F5-1 + ISA-SDK-8: Resolve sponsored tx canonically, verify message-byte & task_pda
+        // invariance across the sponsor co-signing exchange, and overwrite `prepared.transaction`.
+        const operation = `tasks.${action}AndExecute`;
+        const sponsoredTx = resolveEncodedTx(sponsored, operation);
         const canonicalTx = sponsoredTx ?? preSponsorTx;
+        if (sponsoredTx !== undefined) {
+          assertSponsorExchangePreservesMessage(preSponsorTx, sponsoredTx, operation);
+        }
+        if (
+          sponsored.task_pda !== undefined &&
+          prepared.task_pda !== undefined &&
+          sponsored.task_pda !== prepared.task_pda
+        ) {
+          throw new SwarmClientError({
+            code: "TRANSACTION_MISMATCH",
+            operation,
+            message: `Sponsor endpoint mutated task_pda from ${prepared.task_pda} to ${sponsored.task_pda}`,
+          });
+        }
         const { co_signed_transaction: _prevCoSigned, ...basePrepared } = prepared;
         prepared = {
           ...basePrepared,
@@ -2385,7 +2540,9 @@ export class SwarmAgent {
         const nextPayoutTo = prepared.payout_to ?? prepared.required_payout_to;
         if (
           opts?.payoutTo === undefined &&
-          (nextPayoutTo !== prevPayoutTo || prepared.advance_backer !== prevBacker)
+          (canonicalTx !== preSponsorTx ||
+            nextPayoutTo !== prevPayoutTo ||
+            prepared.advance_backer !== prevBacker)
         ) {
           resolvedPayoutTo = undefined;
           payoutToResolved = false;
@@ -2558,6 +2715,7 @@ export class SwarmAgent {
       expectedEvmCall?: ExpectedEvmCallOptions;
       feePayer?: string;
       backer?: string;
+      onboardingMode?: "forbid" | "auto_if_uninitialized" | "explicit_advance";
       payoutTo?: string;
       payoutToResolved?: boolean;
       contentId?: string;
@@ -2723,6 +2881,7 @@ export class SwarmAgent {
       expectedEscrowLamports?: bigint;
       feePayer?: string;
       backer?: string;
+      onboardingMode?: "forbid" | "auto_if_uninitialized" | "explicit_advance";
       payoutTo?: string;
       payoutToResolved?: boolean;
       contentId?: string;
@@ -2773,27 +2932,44 @@ export class SwarmAgent {
       (createSolanaJsonRpcClient(this.rpcUrl, {
         fetch: this.fetchImpl,
       }) as unknown as Connection);
-    // S16-P1-05: Reject unsolicited atomic onboarding bundles on wallets that already have an
-    // initialized on-chain AgentState (prevents unsolicited open_advance / AdvanceDefaulted griefing).
-    if (
-      action === "verify" &&
-      opts.feePayer === undefined &&
-      opts.backer === undefined &&
-      opts.payoutTo === undefined &&
-      hasOpenAdvanceInstruction(preInspected) &&
-      typeof connection.getAccountInfo === "function"
-    ) {
-      const existingAgentState = await connection.getAccountInfo(
-        agentStatePda(asSolanaPublicKey(signer.address)),
-        "confirmed",
-      );
-      if (existingAgentState !== null && existingAgentState.lamports > 0) {
+    // S16-P1-05 + ISA-SDK-2: Reject unsolicited atomic onboarding bundles on wallets that already
+    // have an initialized on-chain AgentState (prevents unsolicited open_advance / AdvanceDefaulted
+    // griefing). Decoupled from `feePayer` and `payoutTo`: ONLY explicit `opts.backer` (or
+    // `onboardingMode === "explicit_advance"`) skips the AgentState check, and missing
+    // `connection.getAccountInfo` fails closed rather than silently skipping.
+    if (action === "verify" && hasOpenAdvanceInstruction(preInspected)) {
+      const onboardingMode =
+        opts.onboardingMode ??
+        (opts.backer !== undefined ? "explicit_advance" : "auto_if_uninitialized");
+      if (onboardingMode === "forbid") {
         throw new SwarmClientError({
           code: "TRANSACTION_MISMATCH",
           operation: "tasks.verifyAndExecute",
           message:
-            "Refusing unsolicited atomic onboarding bundle: wallet AgentState already exists on-chain",
+            'Refusing atomic open_advance onboarding bundle: onboardingMode is "forbid"',
         });
+      }
+      if (onboardingMode === "auto_if_uninitialized") {
+        if (typeof connection.getAccountInfo !== "function") {
+          throw new SwarmClientError({
+            code: "TRANSACTION_MISMATCH",
+            operation: "tasks.verifyAndExecute",
+            message:
+              "Refusing atomic open_advance onboarding bundle: RPC connection lacks getAccountInfo to verify AgentState does not exist",
+          });
+        }
+        const existingAgentState = await connection.getAccountInfo(
+          agentStatePda(asSolanaPublicKey(signer.address)),
+          "confirmed",
+        );
+        if (existingAgentState !== null && existingAgentState.lamports > 0) {
+          throw new SwarmClientError({
+            code: "TRANSACTION_MISMATCH",
+            operation: "tasks.verifyAndExecute",
+            message:
+              "Refusing unsolicited atomic onboarding bundle: wallet AgentState already exists on-chain",
+          });
+        }
       }
     }
 

@@ -43,10 +43,24 @@ async function main(): Promise<void> {
     return;
   }
   if (command === "verify") {
-    const result = verifyIntent(
-      String(value.transaction),
-      value.intent as unknown as TransactionIntent
-    );
+    if (
+      typeof value.transaction !== "string" ||
+      !value.transaction.trim() ||
+      !value.intent ||
+      typeof value.intent !== "object" ||
+      Array.isArray(value.intent)
+    ) {
+      throw new CliUsageError(
+        "swarm-tx verify requires JSON input with string `transaction` and object `intent`"
+      );
+    }
+    const intent = value.intent as unknown as TransactionIntent;
+    if (value.wallet !== undefined && String(value.wallet) !== intent.wallet) {
+      throw new Error(
+        `intent wallet "${String(intent.wallet)}" differs from expected wallet "${String(value.wallet)}"`
+      );
+    }
+    const result = verifyIntent(value.transaction, intent);
     process.stdout.write(
       `${JSON.stringify({ valid: true, inspection: result })}\n`
     );
