@@ -1910,7 +1910,10 @@ async function runUnitTests(): Promise<void> {
       const ymRoot = openByName.get("open-ym-su2-uniform-mass-gap");
       const ymMid = openByName.get("open-ym-sub-su2-weak-coupling-gap");
       const ymLeaf = openByName.get("open-ym-sub-su2-beta10-uniform-gap");
-      assert.ok(ymRoot && ymMid && ymLeaf, "missing Yang-Mills 3-level DAG entries");
+      assert.ok(
+        ymRoot && ymMid && ymLeaf,
+        "missing Yang-Mills 3-level DAG entries"
+      );
       const ymOrdered = orderCatalogParentsFirst([ymLeaf, ymMid, ymRoot]);
       assert.deepEqual(
         ymOrdered.map((e) => e.name),
@@ -1965,8 +1968,14 @@ async function runUnitTests(): Promise<void> {
       assert.equal(dag.stats.tracks, dag.tracks.length);
       assert.equal(dag.stats.total_nodes, dag.nodes.length);
       assert.equal(dag.stats.verified_edges, dag.edges.length);
-      assert.equal(dag.stats.conjunctive_equivalences, dag.conjunctive_groups.length);
-      assert.ok(dag.tracks.length >= 7, "expected at least 7 tracks in sublemma-dag.json");
+      assert.equal(
+        dag.stats.conjunctive_equivalences,
+        dag.conjunctive_groups.length
+      );
+      assert.ok(
+        dag.tracks.length >= 7,
+        "expected at least 7 tracks in sublemma-dag.json"
+      );
       assert.ok(
         dag.stats.open_frontier_nodes >= 40,
         `expected >= 40 open frontier nodes, got ${dag.stats.open_frontier_nodes}`
@@ -1989,7 +1998,10 @@ async function runUnitTests(): Promise<void> {
 
       for (const node of dag.nodes) {
         assert.ok(!nodeMap.has(node.slug), `duplicate DAG node ${node.slug}`);
-        assert.ok(trackIds.has(node.track_id), `DAG node ${node.slug} unknown track ${node.track_id}`);
+        assert.ok(
+          trackIds.has(node.track_id),
+          `DAG node ${node.slug} unknown track ${node.track_id}`
+        );
         nodeMap.set(node.slug, node);
         const entry = openByName.get(node.slug);
         assert.ok(entry, `DAG node ${node.slug} missing from catalog/open/`);
@@ -2004,8 +2016,15 @@ async function runUnitTests(): Promise<void> {
           `DAG node ${node.slug} statement_lean drifted from disk`
         );
         const pol = policyForDag.entries[node.slug];
-        assert.ok(pol, `DAG node ${node.slug} missing from mainnet-policy.json`);
-        assert.equal(node.status, pol.status, `DAG node ${node.slug} status drifted`);
+        assert.ok(
+          pol,
+          `DAG node ${node.slug} missing from mainnet-policy.json`
+        );
+        assert.equal(
+          node.status,
+          pol.status,
+          `DAG node ${node.slug} status drifted`
+        );
         if (node.role !== "foundation-rung") {
           assert.equal(
             pol.status,
@@ -2017,7 +2036,8 @@ async function runUnitTests(): Promise<void> {
             `retired/paused node ${node.slug} must not appear as open frontier in sublemma-dag.json`
           );
           assert.ok(
-            node.nonvacuous_path && fs.existsSync(path.join(REPO_ROOT, node.nonvacuous_path)),
+            node.nonvacuous_path &&
+              fs.existsSync(path.join(REPO_ROOT, node.nonvacuous_path)),
             `open DAG node ${node.slug} missing nonvacuous witness`
           );
           if (entry.declaredLeanPolicy === 4) {
@@ -2034,7 +2054,8 @@ async function runUnitTests(): Promise<void> {
         if (cached !== undefined) return cached;
         const base = path.basename(relPath);
         assert.ok(
-          relPath.startsWith("proofs/millennium-chains/") && reductionSet.has(base),
+          relPath.startsWith("proofs/millennium-chains/") &&
+            reductionSet.has(base),
           `DAG proof_file ${relPath} must be registered in REDUCTION_CHAIN_FILES`
         );
         const txt = fs.readFileSync(path.join(REPO_ROOT, relPath), "utf8");
@@ -2042,9 +2063,18 @@ async function runUnitTests(): Promise<void> {
         return txt;
       };
       for (const edge of dag.edges) {
-        assert.ok(nodeMap.has(edge.from), `edge ${edge.id} unknown from=${edge.from}`);
-        assert.ok(nodeMap.has(edge.to), `edge ${edge.id} unknown to=${edge.to}`);
-        assert.ok(trackIds.has(edge.track_id), `edge ${edge.id} unknown track=${edge.track_id}`);
+        assert.ok(
+          nodeMap.has(edge.from),
+          `edge ${edge.id} unknown from=${edge.from}`
+        );
+        assert.ok(
+          nodeMap.has(edge.to),
+          `edge ${edge.id} unknown to=${edge.to}`
+        );
+        assert.ok(
+          trackIds.has(edge.track_id),
+          `edge ${edge.id} unknown track=${edge.track_id}`
+        );
         const proofSrc = readProof(edge.proof_file);
         assert.ok(
           new RegExp(`\\btheorem\\s+${edge.proof_theorem}\\b`).test(proofSrc),
@@ -2055,9 +2085,15 @@ async function runUnitTests(): Promise<void> {
         adj.set(edge.from, list);
       }
       for (const grp of dag.conjunctive_groups) {
-        assert.ok(nodeMap.has(grp.parent), `conjunctive group ${grp.id} unknown parent`);
+        assert.ok(
+          nodeMap.has(grp.parent),
+          `conjunctive group ${grp.id} unknown parent`
+        );
         for (const c of grp.children) {
-          assert.ok(nodeMap.has(c), `conjunctive group ${grp.id} unknown child ${c}`);
+          assert.ok(
+            nodeMap.has(c),
+            `conjunctive group ${grp.id} unknown child ${c}`
+          );
         }
         const proofSrc = readProof(grp.proof_file);
         assert.ok(
@@ -2070,7 +2106,11 @@ async function runUnitTests(): Promise<void> {
         color.set(u, 1);
         for (const v of adj.get(u) ?? []) {
           const cv = color.get(v) ?? 0;
-          assert.notEqual(cv, 1, `Cycle detected in sublemma-dag.json at edge ${u} -> ${v}`);
+          assert.notEqual(
+            cv,
+            1,
+            `Cycle detected in sublemma-dag.json at edge ${u} -> ${v}`
+          );
           if (cv === 0) dfs(v);
         }
         color.set(u, 2);
@@ -2813,7 +2853,11 @@ async function runUnitTests(): Promise<void> {
       components: [
         ...liveScope.components.map((c) =>
           syntheticPreAuditIds.has(c.id)
-            ? { ...c, status: "pre_audit" as const, cash_bounty_eligible: false }
+            ? {
+                ...c,
+                status: "pre_audit" as const,
+                cash_bounty_eligible: false,
+              }
             : c
         ),
         ...(liveScope.components.some((c) => c.id === "aeneas-cert")
