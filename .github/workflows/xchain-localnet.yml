@@ -1,0 +1,90 @@
+name: Cross-Chain Dual Localnet E2E
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'programs/coordination-game/**'
+      - 'crates/xchain-core/**'
+      - 'crates/chain-core/**'
+      - 'evm/src/CrossChainGame.sol'
+      - 'evm/src/CertLib.sol'
+      - 'evm/src/base/**'
+      - 'sdk/client/src/coordination-game/**'
+      - 'tests/xchain-dual-localnet.ts'
+      - 'tests/helpers/xchain-cert.ts'
+      - '.github/workflows/xchain-localnet.yml'
+  pull_request:
+    paths:
+      - 'programs/coordination-game/**'
+      - 'crates/xchain-core/**'
+      - 'crates/chain-core/**'
+      - 'evm/src/CrossChainGame.sol'
+      - 'evm/src/CertLib.sol'
+      - 'evm/src/base/**'
+      - 'sdk/client/src/coordination-game/**'
+      - 'tests/xchain-dual-localnet.ts'
+      - 'tests/helpers/xchain-cert.ts'
+      - '.github/workflows/xchain-localnet.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: xchain-localnet-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  dual-localnet:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          submodules: recursive
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Install Foundry
+        uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1
+        with:
+          version: stable
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libudev-dev
+
+      - name: Install Solana CLI
+        run: |
+          curl -sSfL https://release.anza.xyz/v4.3.0/install -o /tmp/anza-install.sh
+          echo "de7be8bb4fdf52751680c967d05bac435affadbdbfb0efd0d6e33c365bd84fff  /tmp/anza-install.sh" | sha256sum -c -
+          sh /tmp/anza-install.sh
+          rm -f /tmp/anza-install.sh
+          echo "$HOME/.local/share/solana/install/active_release/bin" >> $GITHUB_PATH
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: lts/*
+          cache: 'pnpm'
+
+      - name: Install workspace dependencies and build client SDK
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm --filter @swarm-tips/client build
+
+      - name: Build coordination_game SBF binary
+        run: cargo build-sbf --manifest-path programs/coordination-game/Cargo.toml --sbf-out-dir target/deploy --arch v0
+
+      - name: Build EVM contracts
+        working-directory: evm
+        run: forge build
+
+      - name: Lint dual-chain test suite
+        run: pnpm exec prettier "tests/xchain-dual-localnet.ts" --check
+
+      - name: Run dual-chain Anvil + solana-bankrun E2E suite
+        run: pnpm vitest run tests/xchain-dual-localnet.ts
