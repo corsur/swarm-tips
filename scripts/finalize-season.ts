@@ -17,6 +17,7 @@
  * so does Solana's `finalize_tournament`.
  */
 
+import { keccak_256 } from "@noble/hashes/sha3.js";
 import { createHash } from "node:crypto";
 import { readFileSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -157,6 +158,13 @@ export interface SolanaSubmitResult {
   prizeSnapshot: bigint;
 }
 
+export interface EvmSubmitResult {
+  skipped: boolean;
+  hash?: `0x${string}`;
+  merkleRoot: string;
+  prizeWei: bigint;
+}
+
 export interface SeasonArtifact {
   chain: string;
   season: string;
@@ -195,7 +203,7 @@ export function parseArgs(argv: string[] = process.argv.slice(2)): Args {
   const chain = get("chain");
   if (!chain)
     throw new Error(
-      "--chain is required (solana | devnet | base_sepolia | base | ethereum)"
+      "--chain is required (solana | devnet | base_sepolia | base | ethereum | anvil | foundry)"
     );
   const season = get("season") ?? get("tournament");
   if (!season)
@@ -539,7 +547,6 @@ async function readEvmRecords(
 
 /** 4-byte selector for a Solidity signature. */
 function keccakSelector(sig: string): string {
-  const { keccak_256 } = require("@noble/hashes/sha3.js");
   return (
     "0x" +
     Buffer.from(keccak_256(Buffer.from(sig, "utf8")))
@@ -770,8 +777,10 @@ export async function submitSolanaFinalize(
   );
 }
 
-async function resolveViemChain(chainName: string) {
-  const { base, baseSepolia, mainnet, sepolia } = await import("viem/chains");
+export async function resolveViemChain(chainName: string, rpc?: string) {
+  const { base, baseSepolia, foundry, mainnet, sepolia } = await import(
+    "viem/chains"
+  );
   switch (chainName) {
     case "base":
       return base;
@@ -785,9 +794,46 @@ async function resolveViemChain(chainName: string) {
     case "ethereum-sepolia":
     case "sepolia":
       return sepolia;
+    case "anvil":
+    case "foundry": {
+      if (!rpc) return foundry;
+      let chainId: number = foundry.id;
+      try {
+        const res = await fetch(rpc, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "eth_chainId",
+            params: [],
+          }),
+        });
+        const json = (await res.json()) as { result?: string };
+        if (
+          typeof json.result === "string" &&
+          /^0x[0-9a-fA-F]+$/.test(json.result)
+        ) {
+          const parsed = Number.parseInt(json.result, 16);
+          if (Number.isSafeInteger(parsed) && parsed > 0) {
+            chainId = parsed;
+          }
+        }
+      } catch {
+        // Fall back to foundry.id (31337) when probing offline or before RPC startup.
+      }
+      return {
+        ...foundry,
+        id: chainId,
+        name: chainName === "anvil" ? "Anvil" : foundry.name,
+        rpcUrls: {
+          default: { http: [rpc] },
+        },
+      };
+    }
     default:
       throw new Error(
-        `Unsupported EVM chain "${chainName}" (expected base | base_sepolia | ethereum | ethereum_sepolia)`
+        `Unsupported EVM chain "${chainName}" (expected base | base_sepolia | ethereum | ethereum_sepolia | anvil | foundry)`
       );
   }
 }
@@ -796,6 +842,10 @@ async function resolveViemChain(chainName: string) {
  * Publish the root on-chain. A root is IMMUTABLE once published — finalizeSeason
  * reverts if the season is already finalized — so this runs only after the
  * artifact above has been written and can be inspected.
+ *
+ * Idempotent: if `seasons(season).finalized === true`, skips submitting on-chain
+ * and returns `{ skipped: true, merkleRoot, prizeWei }` (mirroring
+ * `submitSolanaFinalize`).
  *
  * `totalWei` is the sum actually distributed, never the pot: the split truncates
  * and a season must not promise more than it holds. The contract enforces the
@@ -809,18 +859,10 @@ async function submitEvmFinalize(
   season: bigint,
   root: string,
   totalWei: bigint
-): Promise<void> {
+): Promise<EvmSubmitResult> {
   const { createWalletClient, createPublicClient, http } = await import("viem");
   const { privateKeyToAccount } = await import("viem/accounts");
-  const viemChain = await resolveViemChain(chainName);
-
-  const raw = process.env.OWNER_KEY;
-  if (!raw) throw new Error("OWNER_KEY is required to sign finalizeSeason");
-  const owner = privateKeyToAccount(
-    (raw.trim().startsWith("0x")
-      ? raw.trim()
-      : `0x${raw.trim()}`) as `0x${string}`
-  );
+  const viemChain = await resolveViemChain(chainName, rpc);
 
   const abi = [
     {
@@ -852,6 +894,39 @@ async function submitEvmFinalize(
   ] as const;
 
   const pub = createPublicClient({ chain: viemChain, transport: http(rpc) });
+  const existing = (await pub.readContract({
+    address: contract as `0x${string}`,
+    abi,
+    functionName: "seasons",
+    args: [season],
+    authorizationList: undefined,
+  })) as readonly unknown[];
+  if (Boolean(existing[2])) {
+    const existingRoot = String(existing[3]);
+    const existingPrize = BigInt(String(existing[5]));
+    if (existingRoot.toLowerCase() !== root.toLowerCase()) {
+      console.warn(
+        `warning: season ${season} is already finalized on-chain with root ${existingRoot} (computed ${root})`
+      );
+    }
+    console.log(
+      `season ${season} already finalized on-chain (root=${existingRoot}, prizeWei=${existingPrize}) — skipping submit.`
+    );
+    return {
+      skipped: true,
+      merkleRoot: existingRoot,
+      prizeWei: existingPrize,
+    };
+  }
+
+  const raw = process.env.OWNER_KEY;
+  if (!raw) throw new Error("OWNER_KEY is required to sign finalizeSeason");
+  const owner = privateKeyToAccount(
+    (raw.trim().startsWith("0x")
+      ? raw.trim()
+      : `0x${raw.trim()}`) as `0x${string}`
+  );
+
   const wallet = createWalletClient({
     account: owner,
     chain: viemChain,
@@ -897,10 +972,16 @@ async function submitEvmFinalize(
       authorizationList: undefined,
     })) as readonly unknown[];
     if (String(s[3]).toLowerCase() === root.toLowerCase()) {
+      const prizeWei = BigInt(String(s[5]));
       console.log(
-        `  finalized: root on-chain matches, prizeWei ${String(s[5])}`
+        `  finalized: root on-chain matches, prizeWei ${String(prizeWei)}`
       );
-      return;
+      return {
+        skipped: false,
+        hash,
+        merkleRoot: String(s[3]),
+        prizeWei,
+      };
     }
     if (i >= 20)
       throw new Error(`on-chain root ${String(s[3])} != computed ${root}`);
@@ -945,6 +1026,7 @@ export async function runFinalizeSeason(
   result: SeasonResult;
   submitted: boolean;
   solanaSubmitResult?: SolanaSubmitResult;
+  evmSubmitResult?: EvmSubmitResult;
 }> {
   // Fail before touching a chain if this script has drifted from the contracts.
   const { minGames } = assertVectorParity();
@@ -953,7 +1035,7 @@ export async function runFinalizeSeason(
   const isSolana = args.chain === "solana" || args.chain === "devnet";
   const defaultEvmRpc = isSolana
     ? undefined
-    : (await resolveViemChain(args.chain)).rpcUrls.default.http[0];
+    : (await resolveViemChain(args.chain, args.rpc)).rpcUrls.default.http[0];
   const evmRpc = args.rpc ?? defaultEvmRpc ?? "https://sepolia.base.org";
   const solanaRpc = args.rpc ?? defaultSolanaRpcUrl(args.chain);
 
@@ -1028,7 +1110,7 @@ export async function runFinalizeSeason(
     };
   }
 
-  await submitEvmFinalize(
+  const evmSubmitResult = await submitEvmFinalize(
     args.chain,
     evmRpc,
     args.contract!,
@@ -1036,7 +1118,13 @@ export async function runFinalizeSeason(
     result.root,
     result.totalDistributed
   );
-  return { artifactPath, artifact, result, submitted: true };
+  return {
+    artifactPath,
+    artifact,
+    result,
+    submitted: !evmSubmitResult.skipped,
+    evmSubmitResult,
+  };
 }
 
 async function main() {
