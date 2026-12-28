@@ -624,6 +624,170 @@ contract CoordinationGameV4Test is Test {
         game.revealGuess(gRevealing, rB, bytes32(0));
         game.resolveTimeout(gRevealing);
     }
+
+    // ----- ISA-CHAIN-6: finalized seasons frozen when no newer open season --
+
+    function test_resolveAfterSeasonFinalizedWithoutNewSeasonRoutesToTreasuryAndFreezesRecords() public {
+        bytes32 rHomog = bytes32(uint256(2)); // LSB = 0 (homogeneous)
+        bytes32 mc = sha256(abi.encodePacked(rHomog));
+
+        // Play 4 completed games in Season 1 (strictly below MIN_GAMES_FOR_PAYOUT = 5).
+        for (uint256 i = 0; i < 4; i++) {
+            bytes32 gid = keccak256(abi.encode("isa6-pre", i));
+            vm.prank(alice);
+            game.createGame{value: STAKE}(gid, mc, _createSig(gid, alice, mc), alice);
+            vm.prank(bob);
+            game.joinGame{value: STAKE}(gid, bob, _joinSig(gid, bob));
+            bytes32 rA = bytes32((i + 1) * 2); // LSB = 0 (correct)
+            bytes32 rB = bytes32((i + 100) * 2 + 1); // LSB = 1 (wrong)
+            bytes32 cA = sha256(abi.encodePacked(rA));
+            bytes32 cB = sha256(abi.encodePacked(rB));
+            vm.prank(alice);
+            game.commitGuess(gid, cA);
+            vm.prank(bob);
+            game.commitGuess(gid, cB);
+            vm.prank(alice);
+            game.revealGuess(gid, rA, rHomog);
+            vm.prank(bob);
+            game.revealGuess(gid, rB, bytes32(0));
+        }
+
+        // Open two in-flight games in Season 1 just before Season 1 expires:
+        // (1) gTimeout will resolve via resolveTimeout (both forfeit: gain = 2 * STAKE).
+        // (2) gReveal will resolve via revealGuess (HOMOG_P1_CORRECT: gain = 2 * STAKE - STAKE/2).
+        vm.warp(block.timestamp + 365 days - 100);
+        bytes32 gTimeout = keccak256("isa6-in-flight-timeout");
+        bytes32 gReveal = keccak256("isa6-in-flight-reveal");
+
+        vm.prank(alice);
+        game.createGame{value: STAKE}(gTimeout, mc, _createSig(gTimeout, alice, mc), alice);
+        vm.prank(bob);
+        game.joinGame{value: STAKE}(gTimeout, bob, _joinSig(gTimeout, bob));
+
+        vm.prank(alice);
+        game.createGame{value: STAKE}(gReveal, mc, _createSig(gReveal, alice, mc), alice);
+        vm.prank(bob);
+        game.joinGame{value: STAKE}(gReveal, bob, _joinSig(gReveal, bob));
+        bytes32 rA5 = bytes32(uint256(200)); // LSB = 0 (correct)
+        bytes32 rB5 = bytes32(uint256(201)); // LSB = 1 (wrong)
+        bytes32 cA5 = sha256(abi.encodePacked(rA5));
+        bytes32 cB5 = sha256(abi.encodePacked(rB5));
+        vm.prank(alice);
+        game.commitGuess(gReveal, cA5);
+        vm.prank(bob);
+        game.commitGuess(gReveal, cB5);
+
+        // Season 1 ends and owner finalizes WITHOUT starting Season 2 (`currentSeasonId == 1`).
+        vm.warp(block.timestamp + 200);
+        (,,,, uint256 s1AccruedBefore,,) = game.seasons(1);
+        vm.prank(owner);
+        game.finalizeSeason(1, bytes32(uint256(1)), s1AccruedBefore);
+
+        (uint64 aWinsBefore, uint64 aGamesBefore,) = game.records(1, alice);
+        (uint64 bWinsBefore, uint64 bGamesBefore,) = game.records(1, bob);
+        assertEq(aGamesBefore, 4, "alice had 4 games at finalization");
+        assertEq(bGamesBefore, 4, "bob had 4 games at finalization");
+
+        // (1) Resolve gReveal via revealGuess while Season 1 is finalized and no Season 2 exists.
+        uint256 treasuryBeforeReveal = game.withdrawable(treasury);
+        vm.prank(alice);
+        game.revealGuess(gReveal, rA5, rHomog);
+        vm.prank(bob);
+        game.revealGuess(gReveal, rB5, bytes32(0));
+
+        uint256 revealGain = uint256(STAKE) * 2 - uint256(STAKE) / 2;
+        assertEq(
+            game.withdrawable(treasury),
+            treasuryBeforeReveal + revealGain,
+            "entire reveal forfeit (toTreasury + toPrize) routed directly to treasury"
+        );
+        (,,,, uint256 s1AccruedAfterReveal,,) = game.seasons(1);
+        assertEq(s1AccruedAfterReveal, s1AccruedBefore, "finalized season accruedWei must stay frozen");
+        (uint64 aWinsAfterReveal, uint64 aGamesAfterReveal,) = game.records(1, alice);
+        (uint64 bWinsAfterReveal, uint64 bGamesAfterReveal,) = game.records(1, bob);
+        assertEq(aWinsAfterReveal, aWinsBefore, "finalized alice wins frozen");
+        assertEq(aGamesAfterReveal, 4, "finalized alice games frozen (cannot cross MIN_GAMES_FOR_PAYOUT)");
+        assertEq(bWinsAfterReveal, bWinsBefore, "finalized bob wins frozen");
+        assertEq(bGamesAfterReveal, 4, "finalized bob games frozen");
+
+        // (2) Resolve gTimeout via resolveTimeout after commit window elapses.
+        uint256 treasuryBeforeTimeout = game.withdrawable(treasury);
+        vm.warp(block.timestamp + 3600);
+        game.resolveTimeout(gTimeout);
+
+        assertEq(
+            game.withdrawable(treasury),
+            treasuryBeforeTimeout + uint256(STAKE) * 2,
+            "entire timeout forfeit (toTreasury + toPrize) routed directly to treasury"
+        );
+        (,,,, uint256 s1AccruedAfterTimeout,,) = game.seasons(1);
+        assertEq(s1AccruedAfterTimeout, s1AccruedBefore, "finalized season accruedWei remains frozen after timeout");
+        (, uint64 aGamesFinal,) = game.records(1, alice);
+        (, uint64 bGamesFinal,) = game.records(1, bob);
+        assertEq(aGamesFinal, 4, "alice games still frozen");
+        assertEq(bGamesFinal, 4, "bob games still frozen");
+    }
+
+    // ----- ISA-CHAIN-7: session spend cap synchronized on direct debits & withdraw
+
+    function test_fullWithdrawZeroesUnusedSessionSpendCapAfterDirectPlay() public {
+        address sessionKey = address(0x5E55);
+        uint64 expiry = uint64(block.timestamp) + 7 days;
+        bytes32 mc = sha256(abi.encodePacked(bytes32(uint256(2))));
+
+        // 1) Alice opens a session and deposits 5 * STAKE into escrow.
+        vm.prank(alice);
+        game.openSessionAndDeposit{value: 5 * STAKE}(sessionKey, expiry, 0);
+        assertEq(game.withdrawable(alice), 5 * STAKE);
+        assertEq(game.sessionMaxSpendWei(alice), 5 * STAKE);
+        assertEq(game.sessionSpentWei(alice), 0);
+
+        // 2) Alice plays 4 games DIRECTLY from her primary wallet using escrow (`msg.value == 0`).
+        //    Each direct debit MUST clamp unused session cap to remaining `withdrawable[alice]`.
+        for (uint256 i = 0; i < 4; i++) {
+            bytes32 gid = keccak256(abi.encode("isa7-direct", i));
+            uint256 expectedRemaining = (4 - i) * STAKE;
+            vm.expectEmit(true, false, false, true, address(game));
+            emit CoordinationGameV4.SessionSpendCapUpdated(alice, expectedRemaining);
+            vm.prank(alice);
+            game.createGame(gid, mc, _createSig(gid, alice, mc), alice);
+            assertEq(game.withdrawable(alice), expectedRemaining);
+            assertEq(game.sessionMaxSpendWei(alice) - game.sessionSpentWei(alice), expectedRemaining);
+        }
+
+        // 3) Alice withdraws her remaining 1 * STAKE -> withdrawable == 0 and unused cap == 0.
+        vm.prank(alice);
+        game.withdraw();
+        assertEq(game.withdrawable(alice), 0);
+        assertLe(game.sessionMaxSpendWei(alice), game.sessionSpentWei(alice), "unused cap zeroed on full withdraw");
+
+        // 4) Even if Alice explicitly sets a larger spend cap (10 * STAKE) while holding 1 * STAKE,
+        //    calling withdraw() MUST zero the ENTIRE unused cap (not merely subtract `amount`).
+        vm.prank(alice);
+        game.deposit{value: STAKE}();
+        vm.prank(alice);
+        game.setSessionSpendCap(10 * STAKE);
+        assertEq(game.withdrawable(alice), STAKE);
+        assertEq(game.sessionMaxSpendWei(alice), 10 * STAKE);
+
+        vm.expectEmit(true, false, false, true, address(game));
+        emit CoordinationGameV4.SessionSpendCapUpdated(alice, 0);
+        vm.prank(alice);
+        game.withdraw();
+        assertEq(game.withdrawable(alice), 0);
+        assertEq(game.sessionMaxSpendWei(alice), 0, "full withdraw zeroes entire unused cap even when cap > balance");
+
+        // 5) Later, one of Alice's unjoined games cancels and refunds STAKE into withdrawable[alice].
+        //    Compromised sessionKey MUST NOT be able to spend the refunded balance via stale cap!
+        vm.warp(block.timestamp + 3601);
+        game.cancelPending(keccak256(abi.encode("isa7-direct", uint256(0))));
+        assertEq(game.withdrawable(alice), STAKE);
+
+        bytes32 drainId = keccak256("isa7-stale-cap-drain");
+        vm.prank(sessionKey);
+        vm.expectRevert(CoordinationGameV4.SessionSpendCapExceeded.selector);
+        game.createGame(drainId, mc, _createSig(drainId, alice, mc), alice);
+    }
 }
 
 /// Helper contract that observes `records` inside `receive()` during `_settle`

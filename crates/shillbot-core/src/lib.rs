@@ -1464,15 +1464,16 @@ pub fn apply_agent_completion_stats(
 }
 
 /// Pure check + state transition plan for `finalize_task`.
+///
+/// Exempt from `global.paused` (`ISA-CHAIN-3`, 100% parity with EVM
+/// `ShillbotEscrow.finalizeTask`) so pausing new protocol activity can never
+/// freeze settlement of already-verified tasks past their challenge window.
 pub fn plan_finalize(
     task: CoreTaskState,
-    global: CoreGlobalParams,
+    _global: CoreGlobalParams,
     now: i64,
     payout_recipient_valid: bool,
 ) -> Result<FinalizePlan, CoreError> {
-    if global.paused {
-        return Err(CoreError::ProtocolPaused);
-    }
     match task.status {
         TaskStatusCore::Verified => {}
         _ => return Err(CoreError::InvalidTaskState),
@@ -1509,15 +1510,16 @@ pub fn plan_finalize(
 }
 
 /// Pure check + state transition plan for `challenge_task`.
+///
+/// Exempt from `global.paused` (`ISA-CHAIN-3`, 100% parity with EVM
+/// `ShillbotEscrow.challengeTask`) so pausing the protocol can never silence
+/// disputes against fraudulent verifications during an open challenge window.
 pub fn plan_challenge(
     task: CoreTaskState,
     global: CoreGlobalParams,
     is_client_challenge: bool,
     now: i64,
 ) -> Result<ChallengePlan, CoreError> {
-    if global.paused {
-        return Err(CoreError::ProtocolPaused);
-    }
     match task.status {
         TaskStatusCore::Verified => {}
         _ => return Err(CoreError::InvalidTaskState),
@@ -1799,6 +1801,11 @@ pub fn plan_emergency_return(
 }
 
 /// Pure validation for `close_agent_state`.
+///
+/// Matches `ClientState` permanence once used (`ISA-CHAIN-4`): rejects closing
+/// whenever `agent.total_tasks_claimed != 0` so an agent can never close its
+/// `AgentState` PDA between `submit_work` and `verify_task*`/`resolve_challenge`
+/// to wipe `T1-07` strike cooldowns or permanent `total_challenges_lost` slashes.
 pub fn plan_close_agent_state(
     agent: CoreAgentState,
     caller_is_agent: bool,
@@ -1811,6 +1818,9 @@ pub fn plan_close_agent_state(
         return Err(CoreError::AgentStateHasActiveClaims);
     }
     if agent.total_challenges_lost != 0 {
+        return Err(CoreError::InvalidTaskState);
+    }
+    if agent.total_tasks_claimed != 0 {
         return Err(CoreError::InvalidTaskState);
     }
     validate_strike_cooldown(agent.last_strike_at, now)
@@ -1842,8 +1852,14 @@ pub fn plan_create_session(
 }
 
 #[cfg(test)]
+extern crate std;
+
+#[cfg(test)]
+#[allow(clippy::arithmetic_side_effects)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+    use std::vec;
 
     fn sample_global() -> CoreGlobalParams {
         CoreGlobalParams {
@@ -2740,7 +2756,8 @@ mod tests {
             Err(CoreError::SessionExpired)
         );
 
-        // Close agent state blocks active claims, lost challenges, active strike cooldown
+        // Close agent state blocks active claims, lost challenges, used agents (`ISA-CHAIN-4`),
+        // and active strike cooldown, while still allowing unused agents after cooldown expiry.
         let mut ag = fresh_agent();
         assert!(plan_close_agent_state(ag, true, now).is_ok());
         ag.claimed_count = 1;
@@ -2755,12 +2772,535 @@ mod tests {
             Err(CoreError::InvalidTaskState)
         );
         ag.total_challenges_lost = 0;
+        ag.total_tasks_claimed = 1;
+        assert_eq!(
+            plan_close_agent_state(ag, true, now),
+            Err(CoreError::InvalidTaskState)
+        );
+        ag.total_tasks_claimed = 0;
         ag.last_strike_at = now;
         assert_eq!(
             plan_close_agent_state(ag, true, now.checked_add(59).unwrap()),
             Err(CoreError::StrikeCooldownActive)
         );
         assert!(plan_close_agent_state(ag, true, now.checked_add(60).unwrap()).is_ok());
+    }
+
+    #[test]
+    fn isa_chain_3_finalize_and_challenge_succeed_while_protocol_paused() {
+        let mut g = sample_global();
+        let now = 1_700_000_000i64;
+        let verified_task = CoreTaskState {
+            status: TaskStatusCore::Verified,
+            platform: 9,
+            escrow_lamports: 10_000_000,
+            composite_score: MAX_SCORE,
+            payment_amount: 9_000_000,
+            fee_amount: 1_000_000,
+            deadline: now + 100_000,
+            submit_margin: 3_600,
+            claim_buffer: 14_400,
+            created_at: now - 10_000,
+            submitted_at: now - 5_000,
+            verified_at: now,
+            challenge_deadline: now + 86_400,
+            attestation_delay_override: 0,
+            challenge_window_override: 0,
+            verification_timeout_override: 0,
+            requires_approval: 0,
+            verification_kind: 0,
+            payout_route_kind: 0,
+            has_payout_override: false,
+        };
+
+        // Pause the entire protocol AND all platforms.
+        g.paused = true;
+        g.paused_platforms = u16::MAX;
+
+        // New intake / active-work transitions remain blocked while paused.
+        assert_eq!(
+            plan_create_task(
+                g,
+                fresh_client_rate(),
+                9,
+                true,
+                now + 50_000,
+                600,
+                1_200,
+                1_000_000,
+                0,
+                0,
+                0,
+                false,
+                0,
+                now,
+            ),
+            Err(CoreError::ProtocolPaused)
+        );
+
+        // ISA-CHAIN-3: `challenge_task` MUST succeed while paused during the open challenge window.
+        let ch = plan_challenge(verified_task, g, true, now + 100).unwrap();
+        assert_eq!(ch.next_task.status, TaskStatusCore::Disputed);
+        assert_eq!(ch.bond_inflow, 20_000_000);
+
+        // ISA-CHAIN-3: `finalize_task` MUST succeed while paused once the challenge window closes.
+        let fin =
+            plan_finalize(verified_task, g, verified_task.challenge_deadline + 1, true).unwrap();
+        assert_eq!(fin.next_task.status, TaskStatusCore::Finalized);
+        assert_eq!(fin.to_agent, 9_000_000);
+        assert_eq!(fin.to_treasury, 1_000_000);
+        assert_eq!(fin.to_client, 0);
+        assert_eq!(fin.escrow_released, 10_000_000);
+    }
+
+    #[test]
+    fn isa_chain_4_close_agent_state_blocked_after_claim_preventing_strike_and_challenge_wipe() {
+        let g = sample_global();
+        let now = 1_700_000_000i64;
+        let deadline = now + 50_000;
+
+        // Sequence A: claim -> submit (claimed_count drops 1 -> 0) -> attempt close_agent_state
+        // before verify_attested(score = 0) strike!
+        let oc = plan_create_task(
+            g,
+            fresh_client_rate(),
+            PLATFORM_ONCHAIN_ACTION,
+            true,
+            deadline,
+            600,
+            1_200,
+            MIN_CAMPAIGN_ESCROW_LAMPORTS,
+            60,
+            900,
+            0,
+            false,
+            VERIFICATION_KIND_DETERMINISTIC_ATTESTED,
+            now,
+        )
+        .unwrap()
+        .task;
+        let cl = plan_claim(oc, fresh_agent(), g, now, true).unwrap();
+        let sub = plan_submit(cl.next_task, cl.next_agent, g, 32, true, true, now + 10).unwrap();
+        assert_eq!(sub.next_agent.claimed_count, 0);
+        assert_eq!(sub.next_agent.total_tasks_claimed, 1);
+        assert_eq!(sub.next_agent.total_challenges_lost, 0);
+        assert_eq!(sub.next_agent.last_strike_at, 0);
+
+        // Attempting to close AgentState between submit_work and verify_task_attested(0) MUST fail!
+        assert_eq!(
+            plan_close_agent_state(sub.next_agent, true, now + 10),
+            Err(CoreError::InvalidTaskState)
+        );
+        // Verify score = 0 reopens task and agent preserves strike record.
+        let reopened =
+            plan_verify_attested(sub.next_task, g, 0, true, true, false, now + 70).unwrap();
+        assert!(reopened.reopened);
+
+        // Sequence B: claim -> submit -> verify -> challenge (Disputed) -> attempt close_agent_state
+        // before resolve_challenge(challenger_won = true) MUST also fail!
+        let ver =
+            plan_verify_attested(sub.next_task, g, MAX_SCORE, true, true, false, now + 70).unwrap();
+        let ch = plan_challenge(ver.next_task, g, true, now + 80).unwrap();
+        assert_eq!(ch.next_task.status, TaskStatusCore::Disputed);
+        assert_eq!(
+            plan_close_agent_state(sub.next_agent, true, now + 81),
+            Err(CoreError::InvalidTaskState)
+        );
+        let res = plan_resolve_challenge(
+            ch.next_task,
+            ch.challenge,
+            g,
+            true,
+            true,
+            true,
+            false,
+            now + 90,
+        )
+        .unwrap();
+        assert!(res.should_bump_challenges_lost);
+    }
+
+    #[derive(Debug, Clone)]
+    enum FuzzAction {
+        Advance(u32),
+        SetPaused(bool),
+        Create {
+            platform_kind: u8,
+            escrow: u64,
+            requires_approval: bool,
+        },
+        Claim {
+            bundled: bool,
+        },
+        Submit {
+            len: u64,
+        },
+        Approve,
+        Verify {
+            score: u64,
+            attested: bool,
+        },
+        AtomicM2 {
+            score: u64,
+        },
+        Challenge {
+            is_client: bool,
+        },
+        Resolve {
+            challenger_won: bool,
+        },
+        ResolveDefault,
+        Finalize,
+        Expire,
+        EmergencyReturn,
+        CloseAgent,
+    }
+
+    fn fuzz_action_strategy() -> impl Strategy<Value = FuzzAction> {
+        prop_oneof![
+            3 => (0u32..=1_300_000u32).prop_map(FuzzAction::Advance),
+            2 => any::<bool>().prop_map(FuzzAction::SetPaused),
+            3 => (
+                0u8..=2u8,
+                prop_oneof![Just(1_000_000u64), Just(5_000_000u64), 5_000_000u64..=50_000_000u64],
+                any::<bool>(),
+            )
+                .prop_map(|(platform_kind, escrow, requires_approval)| FuzzAction::Create {
+                    platform_kind,
+                    escrow,
+                    requires_approval,
+                }),
+            3 => any::<bool>().prop_map(|bundled| FuzzAction::Claim { bundled }),
+            3 => prop_oneof![Just(0u64), Just(32u64), Just(257u64)]
+                .prop_map(|len| FuzzAction::Submit { len }),
+            2 => Just(FuzzAction::Approve),
+            4 => (
+                prop_oneof![Just(0u64), Just(100_000u64), Just(600_000u64), Just(MAX_SCORE)],
+                any::<bool>(),
+            )
+                .prop_map(|(score, attested)| FuzzAction::Verify { score, attested }),
+            2 => prop_oneof![Just(0u64), Just(MAX_SCORE)]
+                .prop_map(|score| FuzzAction::AtomicM2 { score }),
+            3 => any::<bool>().prop_map(|is_client| FuzzAction::Challenge { is_client }),
+            2 => any::<bool>().prop_map(|challenger_won| FuzzAction::Resolve { challenger_won }),
+            2 => Just(FuzzAction::ResolveDefault),
+            3 => Just(FuzzAction::Finalize),
+            2 => Just(FuzzAction::Expire),
+            2 => Just(FuzzAction::EmergencyReturn),
+            3 => Just(FuzzAction::CloseAgent),
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(256))]
+
+        /// ISA-CHAIN-GAP-3 stateful `proptest` lifecycle fuzzer across all task/agent transitions:
+        /// 1. Exact escrow & challenge bond conservation (`escrow_in == live + escrow_out`).
+        /// 2. `ISA-CHAIN-3`: `global.paused == true` NEVER blocks `plan_finalize` or `plan_challenge`.
+        /// 3. `ISA-CHAIN-4`: `plan_close_agent_state` NEVER succeeds once `total_tasks_claimed > 0`,
+        ///    so pending strikes and challenge losses can never be wiped.
+        /// 4. Terminal task states (`Finalized | Resolved | Expired | EmergencyReturned`) are immutable.
+        #[test]
+        fn isa_chain_gap_3_proptest_stateful_task_and_agent_lifecycle_fuzzer(
+            actions in prop::collection::vec(fuzz_action_strategy(), 1..=32),
+        ) {
+            let mut g = sample_global();
+            let mut now = 1_700_000_000i64;
+            let mut agent = fresh_agent();
+            let mut client_rate = fresh_client_rate();
+            let mut task: Option<CoreTaskState> = None;
+            let mut challenge: Option<CoreChallengeState> = None;
+            let mut escrow_in = 0u128;
+            let mut escrow_out = 0u128;
+            let mut bond_in = 0u128;
+            let mut bond_out = 0u128;
+
+            let is_terminal = |st: TaskStatusCore| {
+                matches!(
+                    st,
+                    TaskStatusCore::Finalized
+                        | TaskStatusCore::Resolved
+                        | TaskStatusCore::Expired
+                        | TaskStatusCore::EmergencyReturned
+                )
+            };
+
+            for act in actions {
+                match act {
+                    FuzzAction::Advance(dt) => {
+                        now += i64::from(dt);
+                    }
+                    FuzzAction::SetPaused(p) => {
+                        g.paused = p;
+                    }
+                    FuzzAction::Create {
+                        platform_kind,
+                        escrow,
+                        requires_approval,
+                    } => {
+                        // Only spawn a new task if no live non-terminal task is tracked.
+                        if task.is_none_or(|t| is_terminal(t.status)) {
+                            let (platform, vkind, att_ovr, chal_ovr) = match platform_kind {
+                                0 => (9u8, VERIFICATION_KIND_ORACLE_METRICS, 0u32, 0u32),
+                                1 => (
+                                    PLATFORM_LEAN_PROOF,
+                                    VERIFICATION_KIND_DETERMINISTIC_ATTESTED,
+                                    0u32,
+                                    3_600u32,
+                                ),
+                                _ => (
+                                    PLATFORM_ONCHAIN_ACTION,
+                                    VERIFICATION_KIND_DETERMINISTIC_ATTESTED,
+                                    60u32,
+                                    900u32,
+                                ),
+                            };
+                            if let Ok(created) = plan_create_task(
+                                g,
+                                client_rate,
+                                platform,
+                                true,
+                                now + 100_000,
+                                600,
+                                1_200,
+                                escrow,
+                                att_ovr,
+                                chal_ovr,
+                                0,
+                                requires_approval,
+                                vkind,
+                                now,
+                            ) {
+                                client_rate = created.client_rate;
+                                escrow_in += u128::from(created.task.escrow_lamports);
+                                task = Some(created.task);
+                                challenge = None;
+                            }
+                        }
+                    }
+                    FuzzAction::Claim { bundled } => {
+                        if let Some(t) = task {
+                            if let Ok(cl) = plan_claim(t, agent, g, now, bundled) {
+                                prop_assert!(!is_terminal(t.status));
+                                task = Some(cl.next_task);
+                                agent = cl.next_agent;
+                            }
+                        }
+                    }
+                    FuzzAction::Submit { len } => {
+                        if let Some(t) = task {
+                            if let Ok(sub) = plan_submit(t, agent, g, len, true, true, now) {
+                                prop_assert!(!is_terminal(t.status));
+                                task = Some(sub.next_task);
+                                agent = sub.next_agent;
+                            }
+                        }
+                    }
+                    FuzzAction::Approve => {
+                        if let Some(t) = task {
+                            if let Ok(app) = plan_approve(t, true) {
+                                prop_assert!(!is_terminal(t.status));
+                                task = Some(app);
+                            }
+                        }
+                    }
+                    FuzzAction::Verify { score, attested } => {
+                        if let Some(t) = task {
+                            let res = if attested {
+                                plan_verify_attested(t, g, score, true, true, false, now)
+                            } else {
+                                plan_verify_oracle(t, g, score, true, true, false, now)
+                            };
+                            if let Ok(v) = res {
+                                prop_assert!(!is_terminal(t.status));
+                                if v.reopened {
+                                    agent.last_strike_at = now;
+                                }
+                                task = Some(v.next_task);
+                            }
+                        }
+                    }
+                    FuzzAction::AtomicM2 { score } => {
+                        if let Some(t) = task {
+                            if let Ok(m2) =
+                                plan_atomic_m2_verify(t, agent, g, 32, score, true, true, false, now)
+                            {
+                                prop_assert!(!is_terminal(t.status));
+                                task = Some(m2.next_task);
+                                agent = m2.next_agent;
+                            }
+                        }
+                    }
+                    FuzzAction::Challenge { is_client } => {
+                        if let Some(t) = task {
+                            let res = plan_challenge(t, g, is_client, now);
+                            if matches!(t.status, TaskStatusCore::Verified)
+                                && now < t.challenge_deadline
+                            {
+                                // ISA-CHAIN-3: pause MUST NEVER block challenge!
+                                prop_assert!(
+                                    res.is_ok(),
+                                    "challenge MUST succeed even when paused={}",
+                                    g.paused
+                                );
+                            }
+                            if let Ok(ch) = res {
+                                prop_assert!(!is_terminal(t.status));
+                                bond_in += u128::from(ch.bond_inflow);
+                                task = Some(ch.next_task);
+                                challenge = Some(ch.challenge);
+                            }
+                        }
+                    }
+                    FuzzAction::Resolve { challenger_won } => {
+                        if let (Some(t), Some(c)) = (task, challenge) {
+                            if let Ok(r) = plan_resolve_challenge(
+                                t,
+                                c,
+                                g,
+                                challenger_won,
+                                true,
+                                true,
+                                true,
+                                now,
+                            ) {
+                                prop_assert!(!is_terminal(t.status));
+                                prop_assert_eq!(
+                                    u128::from(r.escrow_to_agent)
+                                        + u128::from(r.escrow_to_treasury)
+                                        + u128::from(r.escrow_to_client),
+                                    u128::from(r.escrow_released)
+                                );
+                                prop_assert_eq!(
+                                    u128::from(r.bond_to_agent)
+                                        + u128::from(r.bond_to_treasury)
+                                        + u128::from(r.bond_to_challenger),
+                                    u128::from(r.bond_released)
+                                );
+                                escrow_out += u128::from(r.escrow_released);
+                                bond_out += u128::from(r.bond_released);
+                                if r.should_bump_challenges_lost {
+                                    agent.total_challenges_lost += 1;
+                                }
+                                if r.should_update_agent_stats {
+                                    agent = apply_agent_completion_stats(
+                                        agent,
+                                        r.escrow_to_agent,
+                                        t.composite_score,
+                                    )
+                                    .unwrap();
+                                }
+                                task = Some(r.next_task);
+                                challenge = Some(r.next_challenge);
+                            }
+                        }
+                    }
+                    FuzzAction::ResolveDefault => {
+                        if let (Some(t), Some(c)) = (task, challenge) {
+                            if let Ok(r) =
+                                plan_resolve_challenge_default(t, c, g, true, true, now)
+                            {
+                                prop_assert!(!is_terminal(t.status));
+                                escrow_out += u128::from(r.escrow_released);
+                                bond_out += u128::from(r.bond_released);
+                                if r.should_update_agent_stats {
+                                    agent = apply_agent_completion_stats(
+                                        agent,
+                                        r.escrow_to_agent,
+                                        t.composite_score,
+                                    )
+                                    .unwrap();
+                                }
+                                task = Some(r.next_task);
+                                challenge = Some(r.next_challenge);
+                            }
+                        }
+                    }
+                    FuzzAction::Finalize => {
+                        if let Some(t) = task {
+                            let res = plan_finalize(t, g, now, true);
+                            if matches!(t.status, TaskStatusCore::Verified)
+                                && now > t.challenge_deadline
+                            {
+                                // ISA-CHAIN-3: pause MUST NEVER block finalize!
+                                prop_assert!(
+                                    res.is_ok(),
+                                    "finalize MUST succeed even when paused={}",
+                                    g.paused
+                                );
+                            }
+                            if let Ok(fin) = res {
+                                prop_assert!(!is_terminal(t.status));
+                                prop_assert_eq!(
+                                    u128::from(fin.to_agent)
+                                        + u128::from(fin.to_treasury)
+                                        + u128::from(fin.to_client),
+                                    u128::from(fin.escrow_released)
+                                );
+                                escrow_out += u128::from(fin.escrow_released);
+                                if fin.should_update_agent_stats {
+                                    agent = apply_agent_completion_stats(
+                                        agent,
+                                        fin.to_agent,
+                                        t.composite_score,
+                                    )
+                                    .unwrap();
+                                }
+                                task = Some(fin.next_task);
+                            }
+                        }
+                    }
+                    FuzzAction::Expire => {
+                        if let Some(t) = task {
+                            if let Ok(ex) = plan_expire(t, g, now) {
+                                prop_assert!(!is_terminal(t.status));
+                                escrow_out += u128::from(ex.escrow_to_client);
+                                if ex.decrement_agent_claimed_count {
+                                    agent.claimed_count = agent.claimed_count.saturating_sub(1);
+                                }
+                                task = Some(ex.next_task);
+                            }
+                        }
+                    }
+                    FuzzAction::EmergencyReturn => {
+                        if let Some(t) = task {
+                            if let Ok(er) =
+                                plan_emergency_return(t, true, true, t.escrow_lamports)
+                            {
+                                prop_assert!(!is_terminal(t.status));
+                                escrow_out += u128::from(er.lamports_to_client);
+                                if er.decrement_agent_claimed_count {
+                                    agent.claimed_count = agent.claimed_count.saturating_sub(1);
+                                }
+                                task = Some(er.next_task);
+                            }
+                        }
+                    }
+                    FuzzAction::CloseAgent => {
+                        let res = plan_close_agent_state(agent, true, now);
+                        // ISA-CHAIN-4: once any task has ever been claimed, AgentState
+                        // MUST NEVER close (preventing strike/challenge-loss wipe).
+                        if agent.total_tasks_claimed > 0 {
+                            prop_assert!(res.is_err());
+                        } else if res.is_ok() {
+                            agent = fresh_agent();
+                        }
+                    }
+                }
+
+                // Exact escrow & bond conservation after EVERY step.
+                let live_escrow = match task {
+                    Some(t) if !is_terminal(t.status) => u128::from(t.escrow_lamports),
+                    _ => 0,
+                };
+                let live_bond = match challenge {
+                    Some(c) if !c.resolved => u128::from(c.bond_lamports),
+                    _ => 0,
+                };
+                prop_assert_eq!(live_escrow + escrow_out, escrow_in);
+                prop_assert_eq!(live_bond + bond_out, bond_in);
+            }
+        }
     }
 
     #[test]

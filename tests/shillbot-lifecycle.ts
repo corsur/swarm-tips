@@ -875,7 +875,7 @@ describe("shillbot-lifecycle (bankrun)", () => {
   // -------------------------------------------------------------------------
 
   describe("close_agent_state", () => {
-    it("creates AgentState via claim, submits to decrement, then closes", async () => {
+    it("ISA-CHAIN-4: keeps AgentState permanent once a task is claimed even after submitWork", async () => {
       const closeAgent = Keypair.generate();
       await fundAccount(provider, closeAgent.publicKey, 10 * LAMPORTS_PER_SOL);
 
@@ -883,7 +883,7 @@ describe("shillbot-lifecycle (bankrun)", () => {
       const now = Number(currentClock.unixTimestamp);
       const deadline = new BN(now + 86_400 * 60);
 
-      // Create and claim a task (creates AgentState with claimed_count=1)
+      // Create and claim a task (creates AgentState with claimed_count=1, total_tasks_claimed=1)
       const setup = await createTask(program, client, globalPda, deadline);
       await claimTask(program, closeAgent, setup.taskPda);
 
@@ -900,7 +900,7 @@ describe("shillbot-lifecycle (bankrun)", () => {
         "claimed_count should be 1 after claim"
       );
 
-      // Submit work (decrements claimed_count to 0)
+      // Submit work (decrements claimed_count to 0, while total_tasks_claimed stays 1)
       await submitWork(program, closeAgent, setup.taskPda, "close-agent-video");
 
       agentState = await program.account.agentState.fetch(closeAgentPda);
@@ -910,29 +910,37 @@ describe("shillbot-lifecycle (bankrun)", () => {
         "claimed_count should be 0 after submit"
       );
 
-      // Record agent balance before closing
-      const agentBalBefore = await getBalance(context, closeAgent.publicKey);
-
-      // Close agent state
-      await program.methods
-        .closeAgentState()
-        .accountsPartial({
-          agentState: closeAgentPda,
-          agent: closeAgent.publicKey,
-        })
-        .signers([closeAgent])
-        .rpc();
-
-      // AgentState account should be closed
-      const closedAccount = await context.banksClient.getAccount(closeAgentPda);
-      assert.isNull(closedAccount, "AgentState account should be closed");
-
-      // Agent should receive rent back
-      const agentBalAfter = await getBalance(context, closeAgent.publicKey);
-      assert.isTrue(
-        Number(agentBalAfter) > Number(agentBalBefore),
-        "Agent balance should increase from rent reclaim (minus tx fee)"
+      // ISA-CHAIN-4: closing AgentState between submit_work and verify_task/resolve_challenge
+      // must fail closed with InvalidTaskState so T1-07 strike cooldowns and challenge loss
+      // history cannot be wiped by close-and-recreate.
+      let closeErr: unknown = null;
+      try {
+        await program.methods
+          .closeAgentState()
+          .accountsPartial({
+            agentState: closeAgentPda,
+            agent: closeAgent.publicKey,
+          })
+          .signers([closeAgent])
+          .rpc();
+      } catch (err) {
+        closeErr = err;
+      }
+      assert.isNotNull(
+        closeErr,
+        "close_agent_state must reject once total_tasks_claimed > 0"
       );
+      assert.include(
+        String(closeErr),
+        "InvalidTaskState",
+        "close_agent_state must fail with InvalidTaskState"
+      );
+
+      // AgentState account remains live on-chain
+      const persistedAccount = await context.banksClient.getAccount(
+        closeAgentPda
+      );
+      assert.isNotNull(persistedAccount, "AgentState account must remain open");
     });
   });
 

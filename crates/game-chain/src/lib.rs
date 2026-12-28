@@ -29,5 +29,5 @@ pub use coordination::cert::{CertLegArg, MatchLiveCertArg, MatchLiveCertNoA, Out
 pub use coordination::instructions::xchain::CreateXMatchArgs;
 pub use coordination::state::{
     Game, GameState, GlobalConfig, PendingAuthority, TournamentFinalization, XChainMatch,
-    XChainStatus, XMatchShortfall, XPoolShortfall,
+    XChainStatus, XMatchShortfall, XPoolFundedCount, XPoolShortfall,
 };

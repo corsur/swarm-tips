@@ -575,6 +575,7 @@ contract CoordinationGameV4 is
         if (msg.value != 0) revert BadStake();
         uint256 bal = withdrawable[player];
         if (bal < amount) revert BadStake();
+        uint256 nextBal = bal - amount;
         // P1-10 (EVM-03): Bound hot session-key debits against `withdrawable[player]`
         // to the wallet's explicit spend cap so a compromised localStorage session key
         // cannot drain accumulated winnings or cancelled-game refunds.
@@ -582,10 +583,21 @@ contract CoordinationGameV4 is
             uint256 nextSpent = sessionSpentWei[player] + amount;
             if (nextSpent > sessionMaxSpendWei[player]) revert SessionSpendCapExceeded();
             sessionSpentWei[player] = nextSpent;
+        } else {
+            // ISA-CHAIN-7: When the player wallet itself debits `withdrawable[player]`,
+            // clamp unused session spend allowance so it never exceeds the remaining
+            // `withdrawable[player]` (`nextBal`).
+            uint256 maxSpend = sessionMaxSpendWei[player];
+            uint256 spent = sessionSpentWei[player];
+            if (maxSpend > spent && maxSpend - spent > nextBal) {
+                uint256 nextCap = spent + nextBal;
+                sessionMaxSpendWei[player] = nextCap;
+                emit SessionSpendCapUpdated(player, nextCap);
+            }
         }
         // Storage-only debit; no external call, so no reentrancy surface and no
         // CEI ordering concern. Checked arithmetic — `bal >= amount` above.
-        withdrawable[player] = bal - amount;
+        withdrawable[player] = nextBal;
     }
 
     /// @dev True iff `actor` may act for `player` — the wallet itself, or its
@@ -749,14 +761,22 @@ contract CoordinationGameV4 is
         if (seasons[sid].finalized && currentSeasonId != sid && !seasons[currentSeasonId].finalized) {
             sid = currentSeasonId;
         }
-        _accrueTo(sid, toPrize);
-        // Per-season record. p1Won/p2Won come from the SHARED core's
-        // outcome_to_wins and are NOT derivable from the amounts above:
-        // HOMOG_BOTH_CORRECT returns each player their own stake (zero net
-        // gain) and yet awards BOTH a win, because a win records a correct
-        // read of the opponent rather than a profit.
-        (bool p1Won, bool p2Won) = _winsFor(outcomeKind);
-        _recordResultFor(sid, g.player1, g.player2, p1Won, p2Won);
+        if (seasons[sid].finalized) {
+            // ISA-CHAIN-6: If the resolved season is still finalized (no newer
+            // open season exists), freeze finalized season `accruedWei` and
+            // `records[sid][player]` and route `toPrize` directly to `treasury`
+            // (matching Solana `utils.rs:285-336`).
+            toTreasury += toPrize;
+        } else {
+            _accrueTo(sid, toPrize);
+            // Per-season record. p1Won/p2Won come from the SHARED core's
+            // outcome_to_wins and are NOT derivable from the amounts above:
+            // HOMOG_BOTH_CORRECT returns each player their own stake (zero net
+            // gain) and yet awards BOTH a win, because a win records a correct
+            // read of the opponent rather than a profit.
+            (bool p1Won, bool p2Won) = _winsFor(outcomeKind);
+            _recordResultFor(sid, g.player1, g.player2, p1Won, p2Won);
+        }
         // The treasury stays on {_credit}: its share accrues deliberately and
         // is swept by the DAO, not delivered per game.
         if (toTreasury > 0) _credit(treasury, toTreasury);
@@ -856,19 +876,16 @@ contract CoordinationGameV4 is
     }
 
     /// @dev Synchronize per-player session spend allowance on withdrawals (both
-    ///      {withdraw} and {withdrawFor}): decrement any unused session budget
-    ///      (`sessionMaxSpendWei[to] - sessionSpentWei[to]`) by up to `amount`
-    ///      so withdrawing a staged deposit cannot leave stale session authority
-    ///      that later spends unrelated refunds or fallback winnings (MED-03).
-    function _beforeWithdraw(address to, uint256 amount) internal override {
-        uint256 maxSpend = sessionMaxSpendWei[to];
+    ///      {withdraw} and {withdrawFor}): since {_withdrawTo} always empties
+    ///      `withdrawable[to]` to 0, zero all remaining unused session budget
+    ///      (`sessionMaxSpendWei[to] = sessionSpentWei[to]`) so withdrawing
+    ///      cannot leave stale session authority that later spends unrelated
+    ///      refunds or fallback winnings (`MED-03` / `ISA-CHAIN-7`).
+    function _beforeWithdraw(address to, uint256) internal override {
         uint256 spent = sessionSpentWei[to];
-        if (maxSpend > spent) {
-            uint256 unused = maxSpend - spent;
-            uint256 reduction = amount < unused ? amount : unused;
-            uint256 nextCap = maxSpend - reduction;
-            sessionMaxSpendWei[to] = nextCap;
-            emit SessionSpendCapUpdated(to, nextCap);
+        if (sessionMaxSpendWei[to] > spent) {
+            sessionMaxSpendWei[to] = spent;
+            emit SessionSpendCapUpdated(to, spent);
         }
     }
 
