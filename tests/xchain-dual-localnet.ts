@@ -715,7 +715,12 @@ describe("cross-chain dual-localnet E2E (Anvil + solana-bankrun)", () => {
     const contractAfter = await publicClient.getBalance({
       address: evmProxyAddress,
     });
-    const gasPaid = receipt.gasUsed * receipt.effectiveGasPrice;
+    const rawReceipt = (await publicClient.request({
+      method: "eth_getTransactionReceipt",
+      params: [receipt.transactionHash],
+    })) as { l1Fee?: string | null } | null;
+    const l1Fee = rawReceipt?.l1Fee ? BigInt(rawReceipt.l1Fee) : 0n;
+    const gasPaid = receipt.gasUsed * receipt.effectiveGasPrice + l1Fee;
     assert.equal(
       playerEvmBefore - playerEvmAfter,
       STAKE_WEI + gasPaid,
