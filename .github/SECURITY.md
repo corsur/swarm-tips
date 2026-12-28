@@ -30,6 +30,7 @@ Canonical machine-readable allowlist: [`policies/bounty-scope.json`](../policies
 | `mcp-code-mode-gateway` | `services/mcp-server/src/code_mode.rs`, `services/mcp-server/src/code_mode_gateway.rs`, `services/mcp-server/src/code_mode_idempotency.rs`, `services/mcp-server/src/code_mode_matrix_tests.rs` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-27) | `8997938c` |
 | `lean-check-spec-wall` | `crates/lean-check/src/spec_wall.rs` | `solana:mainnet` | corsur (2026-12-26) | `c1eb1d82` |
 | `shillbot-escrow-evm` | `evm/src/ShillbotEscrow.sol` | `eip155:84532` | corsur (2026-12-27) | `4078eabb` |
+| `extension-programs-solana` | `programs/extension-registry`, `programs/extension-credit`, `crates/extension-credit-core` | `solana:mainnet`, `solana:devnet` | corsur (2026-12-26) | `c1eb1d82` |
 | `swarm-comms-neuralese` | `crates/swarm-comms` | — | corsur (2026-12-27) | `8997938c` |
 | `aeneas-cert` | `crates/aeneas-cert` | — | corsur (2026-12-26) | `85014b9c` |
 | `mcp-code-sandbox` | `crates/mcp-code-sandbox` | `solana:mainnet` | corsur (2026-12-26) | `c1eb1d82` |
@@ -48,7 +49,6 @@ Canonical machine-readable allowlist: [`policies/bounty-scope.json`](../policies
 | `sdk-client-networks` | `sdk/client/src/networks`, `sdk/client/src/cli/networks.ts` | Zero-Web3 pure-HTTP `@swarm-tips/client/networks` client, CLI, and client-side `e2ee_v1` encryption (`sdk/client/src/networks`, `sdk/client/src/cli/networks.ts`). Staged as pre_audit for PR #125 implicit-state remediations (ISA-SDK-6) pending post-merge audit_commit promotion. |
 | `sdk-client-vow` | `sdk/client/src/vow` | VOW v1/v2 on-chain verification subpath (`sdk/client/src/vow`). Staged as pre_audit for PR #125 implicit-state remediations (ISA-SDK-4, ISA-SDK-5) pending post-merge audit_commit promotion. |
 | `mcp-comms-http` | `services/mcp-server/src/comms.rs`, `services/mcp-server/src/comms_http.rs`, `services/mcp-server/src/comms_playground.rs` | Swarm Comms HTTP/WS rooms and playground vertical. Staged as pre_audit for PR #125 implicit-state remediations (ISA-MCP-6 linked-room member role sync) pending post-merge audit_commit promotion. |
-| `extension-programs-solana` | `programs/extension-registry`, `programs/extension-credit`, `crates/extension-credit-core` | Live Solana Mainnet and Devnet programs per Anchor.toml. Staged as pre_audit for Wave C ISA-CHAIN-GAP-4 stateful sequence fuzzer addition in crates/extension-credit-core pending post-merge audit_commit promotion. |
 | `vow-verifier-py` | `sdk/vow-verifier-py` | Standalone Python VOW v1/v2 reference verifier. Staged as pre_audit for PR #125 implicit-state remediations (ISA-SDK-4, ISA-SDK-5) pending post-merge audit_commit promotion. |
 
 ### Out of Scope (No Cash Bounties)

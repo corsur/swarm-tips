@@ -409,8 +409,8 @@
     {
       "id": "extension-programs-solana",
       "name": "Extension Registry & Extension Credit Programs",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
@@ -421,14 +421,14 @@
         "programs/extension-credit",
         "crates/extension-credit-core"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-26",
+      "audit_commit": "c1eb1d828a09e92a959cbe39b4590ee624fe56a9",
       "required_checks": [
         "extension-registry-program.yml",
         "extension-credit-program.yml"
       ],
-      "notes": "Live Solana Mainnet and Devnet programs per Anchor.toml. Staged as pre_audit for Wave C ISA-CHAIN-GAP-4 stateful sequence fuzzer addition in crates/extension-credit-core pending post-merge audit_commit promotion."
+      "notes": "Live Solana Mainnet and Devnet programs per Anchor.toml (H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j, Ec628D7GH3hwgnVf1gqrUh83qcZprYjmTzvtdHHEr7oh). Blind Protocol Engineer adversarial audit passed (0 blocking findings) and promoted to in_scope 2026-12-26."
     },
     {
       "id": "swarm-comms-neuralese",

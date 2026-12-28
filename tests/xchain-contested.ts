@@ -531,14 +531,57 @@ describe("coordination-game cross-chain contested (bankrun, harness)", () => {
       "late-mirrored loser forfeits stake to pool"
     );
 
-    // 2) Superseding a late-mirrored LoseAll with a higher-step WinAll within step-3's
-    // fixed global deadline (`<= D + 4*W`) caps to KeepStake (0 float drawn).
+    // 2) ISA-CHAIN-1: Superseding a late-mirrored LoseAll with a higher-step WinAll
+    //    (a) INSIDE step-3's normal fixed global deadline (`<= D + 4*W`) clears lateMirrorClaim
+    //        and preserves the honest winner's full WinAll payout (stake + tranche);
+    //    (b) PAST step-3's normal deadline (`D + 4*W + 1`, Branch C rebuttal) caps WinAll
+    //        to KeepStake (HomogBothCorrect, 0 float drawn).
+    const mInWindow = await lockMatch(ctx, {
+      seed: "clock-skew-late-mirror-in-window",
+      matchupCommitment: keccak256(enc("commit-late-mirror-in-window")),
+      player,
+    });
+    const step1EndInWin = Number(mInWindow.cert.matchDeadline) + 2 * CLAIM_WINDOW;
+    await ctx.rt.warpTo(step1EndInWin + 10);
+    const cpLoseInWin: Checkpoint = {
+      ...step1Checkpoint(mInWindow),
+      p1Commit: new Uint8Array(32),
+      p2Commit: keccak256(enc("p2c-inwin")),
+      firstCommitter: 2,
+    };
+    await openXclaim(ctx, mInWindow, cpLoseInWin);
+
+    const cpWinInWin: Checkpoint = {
+      ...step1Checkpoint(mInWindow),
+      stepCount: 3,
+      p1Commit: keccak256(enc("p1c-inwin")),
+      p2Commit: keccak256(enc("p2c-inwin")),
+      p1Guess: 1,
+      p2Guess: 255,
+      firstCommitter: 1, // TimeoutP1Wins (6) — inside stepEnd(3) -> uncapped WinAll
+    };
+    await supersedeXclaim(ctx, mInWindow, cpWinInWin);
+    const afterInWin = await ctx.rt.program.account.xChainMatch.fetch(
+      mInWindow.xmatchPda
+    );
+    assert.equal(
+      afterInWin.bestOutcomeKind,
+      6,
+      "ISA-CHAIN-1: in-window WinAll supersede must not be stripped by earlier late-mirror LoseAll"
+    );
+    assert.equal(
+      afterInWin.playerIsP1 & 0x04,
+      0,
+      "ISA-CHAIN-1: in-window supersede must clear LATE_MIRROR_CLAIM_FLAG"
+    );
+
     const mCap = await lockMatch(ctx, {
       seed: "clock-skew-late-mirror-cap",
       matchupCommitment: keccak256(enc("commit-late-mirror-2")),
       player,
     });
     const step1EndCap = Number(mCap.cert.matchDeadline) + 2 * CLAIM_WINDOW;
+    const step3EndCap = Number(mCap.cert.matchDeadline) + 4 * CLAIM_WINDOW;
     await ctx.rt.warpTo(step1EndCap + 10);
     const cpCapLose: Checkpoint = {
       ...step1Checkpoint(mCap),
@@ -548,6 +591,8 @@ describe("coordination-game cross-chain contested (bankrun, harness)", () => {
     };
     await openXclaim(ctx, mCap, cpCapLose);
 
+    // Warp strictly PAST step-3's normal deadline (`D + 4*W + 1`, Branch C rebuttal).
+    await ctx.rt.warpTo(step3EndCap + 1);
     const cpHigherWin: Checkpoint = {
       ...step1Checkpoint(mCap),
       stepCount: 3,
@@ -555,7 +600,7 @@ describe("coordination-game cross-chain contested (bankrun, harness)", () => {
       p2Commit: keccak256(enc("p2c-cap")),
       p1Guess: 1,
       p2Guess: 255,
-      firstCommitter: 1, // TimeoutP1Wins (WinAll for P1) -> must cap to HomogBothCorrect (0)
+      firstCommitter: 1, // TimeoutP1Wins (WinAll for P1) -> Branch C caps to HomogBothCorrect (0)
     };
     await supersedeXclaim(ctx, mCap, cpHigherWin);
     const afterCap = await ctx.rt.program.account.xChainMatch.fetch(
@@ -564,7 +609,7 @@ describe("coordination-game cross-chain contested (bankrun, harness)", () => {
     assert.equal(
       afterCap.bestOutcomeKind,
       0,
-      "WinAll supersede on late mirror must cap to HomogBothCorrect (KeepStake)"
+      "Branch C late WinAll rebuttal on late mirror must cap to HomogBothCorrect (KeepStake)"
     );
 
     await ctx.rt.warpTo(Number(afterCap.claimWindowEnd) + 1);

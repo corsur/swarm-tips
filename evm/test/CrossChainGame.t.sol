@@ -1477,7 +1477,9 @@ contract CrossChainGameTest is Test {
         game.supersedeClaim(certC, cpHigherWin, _cpSigs(cpHigherWin));
         (,,,,,,,,,,,, uint64 afterSupersedeEnd,,, uint8 cappedOutcome,) = game.matches(idCap);
         assertEq(afterSupersedeEnd, settleOpenC, "claimWindowEnd stays fixed at D + 8*W");
-        assertEq(cappedOutcome, CertLib.HOMOG_BOTH_CORRECT, "Branch C WinAll supersede on late mirror capped to KeepStake");
+        assertEq(
+            cappedOutcome, CertLib.HOMOG_BOTH_CORRECT, "Branch C WinAll supersede on late mirror capped to KeepStake"
+        );
         assertTrue(game.lateMirrorClaim(idCap), "Branch C keeps lateMirrorClaim set");
 
         uint256 playerBefore = player.balance + game.withdrawable(player);

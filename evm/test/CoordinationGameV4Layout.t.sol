@@ -161,7 +161,9 @@ contract CoordinationGameV4LayoutTest is Test {
         address wallet = address(0xBEEF);
 
         // Slot 57: sessionOwner
-        vm.store(address(game), keccak256(abi.encode(sessionKey, SLOT_SESSION_OWNER)), bytes32(uint256(uint160(wallet))));
+        vm.store(
+            address(game), keccak256(abi.encode(sessionKey, SLOT_SESSION_OWNER)), bytes32(uint256(uint160(wallet)))
+        );
         assertEq(game.sessionOwner(sessionKey), wallet, "sessionOwner must remain at slot 57");
 
         // Slot 58: gameSeasonId

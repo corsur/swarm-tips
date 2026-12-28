@@ -733,9 +733,7 @@ contract CoordinationGameV4InvariantTest is Test {
             if (sk == address(0)) continue;
             if (block.timestamp < exp) {
                 assertEq(
-                    game.sessionOwner(sk),
-                    wallets[i],
-                    "active unexpired session must map back through sessionOwner[sk]"
+                    game.sessionOwner(sk), wallets[i], "active unexpired session must map back through sessionOwner[sk]"
                 );
             } else if (game.sessionOwner(sk) != wallets[i]) {
                 assertGe(block.timestamp, exp, "reassigned sessionKey must only leave an expired prior entry");

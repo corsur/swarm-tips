@@ -523,7 +523,8 @@ contract Handler is Test {
         if (openMatches.length == 0) return;
         idx = bound(idx, 0, openMatches.length - 1);
         bytes32 id = openMatches[idx];
-        (CrossChainGame.Status status,,,,, bool localEq, bool counterEq,,,, uint64 matchDeadline,,,,,,) = game.matches(id);
+        (CrossChainGame.Status status,,,,, bool localEq, bool counterEq,,,, uint64 matchDeadline,,,,,,) =
+            game.matches(id);
         MatchMeta memory mm = meta[id];
         uint256 disputeEnd = uint256(matchDeadline) + 7 * uint256(mm.claimWindowSecs);
         if (status != CrossChainGame.Status.Locked && status != CrossChainGame.Status.Claiming) return;
@@ -1338,7 +1339,11 @@ contract CrossChainGameTwoLegHandler is Test {
         CertLib.Checkpoint memory cpB = _checkpointFor(cm, ld, step, bytes32(uint256(404)));
         uint256 localPk = onA ? P1_SESSION_PK : P2_SESSION_PK;
         target.proveLocalEquivocation(
-            cm.id, cpA, cpB, _sign(localPk, CertLib.checkpointDigest(cpA)), _sign(localPk, CertLib.checkpointDigest(cpB))
+            cm.id,
+            cpA,
+            cpB,
+            _sign(localPk, CertLib.checkpointDigest(cpA)),
+            _sign(localPk, CertLib.checkpointDigest(cpB))
         );
         if (onA) cm.pubP1Eq = true;
         else cm.pubP2Eq = true;
@@ -1505,7 +1510,9 @@ contract CrossChainGameTwoLegHandler is Test {
 
         if (st == CrossChainGame.Status.Locked) {
             if (nowTs <= stepEnd) {
-                target.openClaim(cert, cp, _liveSigsFor(ld, targetIsA), _cpSigsFor(CertLib.checkpointDigest(cp), targetIsA));
+                target.openClaim(
+                    cert, cp, _liveSigsFor(ld, targetIsA), _cpSigsFor(CertLib.checkpointDigest(cp), targetIsA)
+                );
             } else if (_isLoseAll(rawOut, targetIsA)) {
                 uint256 sPlus2 = uint256(cm.matchDeadline) + (uint256(cm.pubMaxStep) + 2) * uint256(W);
                 uint256 lateCap = sPlus2 < uint256(cm.matchDeadline) + 6 * uint256(W)
@@ -1720,31 +1727,49 @@ contract CrossChainGameTwoLegInvariantTest is Test {
 
         CrossChainGame implA = new CrossChainGame();
         legA = CrossChainGame(
-            payable(
-                address(
+            payable(address(
                     new ERC1967Proxy(
                         address(implA),
                         abi.encodeCall(
                             CrossChainGame.initialize,
-                            (tag, ownerAInit, vm.addr(0xA11CE), treasuryA, 5000, 0.0025 ether, 0.005 ether, 100 ether, 3600, 900)
+                            (
+                                tag,
+                                ownerAInit,
+                                vm.addr(0xA11CE),
+                                treasuryA,
+                                5000,
+                                0.0025 ether,
+                                0.005 ether,
+                                100 ether,
+                                3600,
+                                900
+                            )
                         )
                     )
-                )
-            )
+                ))
         );
         CrossChainGame implB = new CrossChainGame();
         legB = CrossChainGame(
-            payable(
-                address(
+            payable(address(
                     new ERC1967Proxy(
                         address(implB),
                         abi.encodeCall(
                             CrossChainGame.initialize,
-                            (tag, ownerBInit, vm.addr(0xA11CE), treasuryB, 5000, 0.0025 ether, 0.005 ether, 100 ether, 3600, 900)
+                            (
+                                tag,
+                                ownerBInit,
+                                vm.addr(0xA11CE),
+                                treasuryB,
+                                5000,
+                                0.0025 ether,
+                                0.005 ether,
+                                100 ether,
+                                3600,
+                                900
+                            )
                         )
                     )
-                )
-            )
+                ))
         );
 
         vm.deal(ownerAInit, 100 ether);
@@ -1801,7 +1826,10 @@ contract CrossChainGameTwoLegInvariantTest is Test {
         for (uint256 i = 0; i < n; i++) {
             bytes32 id = handler.matchIds(i);
             (CrossChainGame.Status stA,,,, bool isP1A,,, uint128 stakeA,,,,,,,, uint8 outA,) = legA.matches(id);
-            if (stA == CrossChainGame.Status.Funded || stA == CrossChainGame.Status.Locked || stA == CrossChainGame.Status.Claiming) {
+            if (
+                stA == CrossChainGame.Status.Funded || stA == CrossChainGame.Status.Locked
+                    || stA == CrossChainGame.Status.Claiming
+            ) {
                 liveStakesA += stakeA;
             }
             if (legA.lateMirrorClaim(id)) {
@@ -1810,7 +1838,10 @@ contract CrossChainGameTwoLegInvariantTest is Test {
             }
 
             (CrossChainGame.Status stB,,,, bool isP1B,,, uint128 stakeB,,,,,,,, uint8 outB,) = legB.matches(id);
-            if (stB == CrossChainGame.Status.Funded || stB == CrossChainGame.Status.Locked || stB == CrossChainGame.Status.Claiming) {
+            if (
+                stB == CrossChainGame.Status.Funded || stB == CrossChainGame.Status.Locked
+                    || stB == CrossChainGame.Status.Claiming
+            ) {
                 liveStakesB += stakeB;
             }
             if (legB.lateMirrorClaim(id)) {
