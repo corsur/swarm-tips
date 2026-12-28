@@ -930,6 +930,14 @@ export const FRONTIER_TASK_CONFIG: Record<string, FrontierTaskMeta> = {
     escrowLamports: 250_000_000,
     cta: `Millennium P vs NP [Parent]: Prove super-linear omega(n) B2 circuit lower bound for NP-complete 3-Colorability ${SPDX_CTA_NOTE}`,
   },
+  "open-pnp-3col-b2-5n": {
+    escrowLamports: 160_000_000,
+    parentSlug: "open-pnp-3col-superlinear-b2",
+    parentSubgoalIndex: 2,
+    embargoHours: 0,
+    parentLinkVisibility: "public",
+    cta: `Millennium P vs NP [Level 1 -> Superlinear B2]: Prove >= 5n B2 circuit lower bound for 3-Colorability (bridges omega(n) and 4n) ${SPDX_CTA_NOTE}`,
+  },
   "open-pnp-3col-b2-4n": {
     escrowLamports: 120_000_000,
     parentSlug: "open-pnp-3col-superlinear-b2",
@@ -937,6 +945,14 @@ export const FRONTIER_TASK_CONFIG: Record<string, FrontierTaskMeta> = {
     embargoHours: 0,
     parentLinkVisibility: "public",
     cta: `Millennium P vs NP [Child 0]: Break 3.5n B2 world record -> prove >= 4n B2 circuit lower bound for 3-Colorability ${SPDX_CTA_NOTE}`,
+  },
+  "open-pnp-3col-u2-7n": {
+    escrowLamports: 140_000_000,
+    parentSlug: "open-pnp-3col-superlinear-b2",
+    parentSubgoalIndex: 3,
+    embargoHours: 0,
+    parentLinkVisibility: "public",
+    cta: `Millennium P vs NP [Level 1 -> Superlinear B2]: Prove >= 7n U2 De Morgan circuit lower bound for 3-Colorability (bridges omega(n) and 6n) ${SPDX_CTA_NOTE}`,
   },
   "open-pnp-3col-u2-6n": {
     escrowLamports: 100_000_000,
@@ -949,6 +965,130 @@ export const FRONTIER_TASK_CONFIG: Record<string, FrontierTaskMeta> = {
   "open-bsd-congruent-three-primes-567": {
     escrowLamports: 120_000_000,
     cta: `Millennium BSD (Policy 4, next frontier after semiprimes): Prove universal 3-prime congruent number slice p*q*r = 5, 6, 7 (mod 8) ${SPDX_CTA_NOTE}`,
+  },
+  "open-bsd-congruent-four-primes-567": {
+    escrowLamports: 140_000_000,
+    parentSlug: "millennium-bsd-congruent-squarefree",
+    parentSubgoalIndex: 1,
+    embargoHours: 0,
+    parentLinkVisibility: "public",
+    cta: `Millennium BSD [Level 1 -> Squarefree Apex]: Prove universal 4-prime congruent number slice p*q*r*s = 5, 6, 7 (mod 8) ${SPDX_CTA_NOTE}`,
+  },
+  "open-bsd-congruent-three-primes-mod8-5": {
+    escrowLamports: 60_000_000,
+    parentSlug: "open-bsd-congruent-three-primes-567",
+    parentSubgoalIndex: 0,
+    embargoHours: 0,
+    parentLinkVisibility: "public",
+    cta: `Millennium BSD [Conjunctive Part 1/3 -> omega=3]: Prove universal 3-prime congruent slice p*q*r = 5 (mod 8) ${SPDX_CTA_NOTE}`,
+  },
+  "open-bsd-congruent-three-primes-mod8-6": {
+    escrowLamports: 60_000_000,
+    parentSlug: "open-bsd-congruent-three-primes-567",
+    parentSubgoalIndex: 1,
+    embargoHours: 0,
+    parentLinkVisibility: "public",
+    cta: `Millennium BSD [Conjunctive Part 2/3 -> omega=3]: Prove universal 3-prime congruent slice 2*q*r = 6 (mod 8) ${SPDX_CTA_NOTE}`,
+  },
+  "open-bsd-congruent-three-primes-mod8-7": {
+    escrowLamports: 60_000_000,
+    parentSlug: "open-bsd-congruent-three-primes-567",
+    parentSubgoalIndex: 2,
+    embargoHours: 0,
+    parentLinkVisibility: "public",
+    cta: `Millennium BSD [Conjunctive Part 3/3 -> omega=3]: Prove universal 3-prime congruent slice p*q*r = 7 (mod 8) ${SPDX_CTA_NOTE}`,
+  },
+  "open-ym-su2-uniform-mass-gap": {
+    escrowLamports: 250_000_000,
+    cta: `Millennium Yang-Mills Mass Gap [Parent]: Uniform exponential decay of connected plaquette correlations on 4D SU(2) Wilson lattice for all beta > 0 ${SPDX_CTA_NOTE}`,
+  },
+  "open-ym-sub-su2-weak-coupling-gap": {
+    escrowLamports: 150_000_000,
+    parentSlug: "open-ym-su2-uniform-mass-gap",
+    parentSubgoalIndex: 0,
+    embargoHours: 0,
+    parentLinkVisibility: "public",
+    cta: `Millennium Yang-Mills [Level 1 -> SU(2) Uniform Gap]: Uniform exponential decay across weak coupling beta >= 4 on 4D SU(2) Wilson lattice ${SPDX_CTA_NOTE}`,
+  },
+  "open-ym-sub-su2-beta10-uniform-gap": {
+    escrowLamports: 100_000_000,
+    parentSlug: "open-ym-sub-su2-weak-coupling-gap",
+    parentSubgoalIndex: 0,
+    embargoHours: 0,
+    parentLinkVisibility: "public",
+    cta: `Millennium Yang-Mills [Level 2 -> Weak Coupling]: Uniform exponential decay at fixed beta = 10 across all L >= 4 on 4D SU(2) Wilson lattice ${SPDX_CTA_NOTE}`,
+  },
+  "open-qpcp-sqrt-depth-nlts": {
+    escrowLamports: 200_000_000,
+    cta: `Quantum PCP Beyond-NLTS [Parent]: Polynomial Omega(sqrt(n)) low-energy circuit depth for constant-locality frustration-free projector Hamiltonians ${SPDX_CTA_NOTE}`,
+  },
+  "open-qpcp-superlog-depth-nlts": {
+    escrowLamports: 120_000_000,
+    parentSlug: "open-qpcp-sqrt-depth-nlts",
+    parentSubgoalIndex: 0,
+    embargoHours: 0,
+    parentLinkVisibility: "public",
+    cta: `Quantum PCP Beyond-NLTS [Level 1 -> Sqrt Depth]: Super-logarithmic Omega((log n)^2) low-energy circuit depth breaking the 2^d light-cone barrier ${SPDX_CTA_NOTE}`,
+  },
+  "open-alggeom-planar-jacobian": {
+    escrowLamports: 180_000_000,
+    cta: `Algebraic Geometry [Parent, Prove-or-Disprove]: Planar Jacobian Conjecture (n = 2, Keller 1939; open after Alpoge Jul 2026 disproof of n >= 3) ${SPDX_CTA_NOTE}`,
+  },
+  "open-alggeom-planar-jacobian-deg200": {
+    escrowLamports: 100_000_000,
+    parentSlug: "open-alggeom-planar-jacobian",
+    parentSubgoalIndex: 0,
+    embargoHours: 0,
+    parentLinkVisibility: "public",
+    cta: `Algebraic Geometry [Level 1 -> Planar Jacobian, Prove-or-Disprove]: Normalized unit-Jacobian planar polynomial maps of degree <= 200 ${SPDX_CTA_NOTE}`,
+  },
+  "open-alggeom-planar-jacobian-deg150": {
+    escrowLamports: 75_000_000,
+    parentSlug: "open-alggeom-planar-jacobian-deg200",
+    parentSubgoalIndex: 0,
+    embargoHours: 0,
+    parentLinkVisibility: "public",
+    cta: `Algebraic Geometry [Level 2 -> Planar Jacobian deg <= 200, Prove-or-Disprove]: Normalized unit-Jacobian planar polynomial maps of degree <= 150 ${SPDX_CTA_NOTE}`,
+  },
+  "open-collatz-sub-no-nontrivial-cycles": {
+    escrowLamports: 80_000_000,
+    parentSlug: "collatz",
+    parentSubgoalIndex: 0,
+    embargoHours: 0,
+    parentLinkVisibility: "public",
+    cta: `Collatz Conjecture [Conjunctive Half 1/2 -> Collatz]: Prove every periodic positive Collatz orbit reaches 1 (no nontrivial cycles) ${SPDX_CTA_NOTE}`,
+  },
+  "open-collatz-sub-all-orbits-bounded": {
+    escrowLamports: 80_000_000,
+    parentSlug: "collatz",
+    parentSubgoalIndex: 1,
+    embargoHours: 0,
+    parentLinkVisibility: "public",
+    cta: `Collatz Conjecture [Conjunctive Half 2/2 -> Collatz]: Prove every positive Collatz orbit is bounded (no divergent trajectories) ${SPDX_CTA_NOTE}`,
+  },
+  "open-twin-primes-sub-gap-le-6": {
+    escrowLamports: 100_000_000,
+    parentSlug: "twin-primes",
+    parentSubgoalIndex: 0,
+    embargoHours: 0,
+    parentLinkVisibility: "public",
+    cta: `Twin Primes [Level 1 -> Twin Primes]: Prove unconditionally infinitely many prime pairs with gap <= 6 (below Dec 2026 H_1 <= 168 record) ${SPDX_CTA_NOTE}`,
+  },
+  "open-twin-primes-sub-gap-le-12": {
+    escrowLamports: 80_000_000,
+    parentSlug: "open-twin-primes-sub-gap-le-6",
+    parentSubgoalIndex: 0,
+    embargoHours: 0,
+    parentLinkVisibility: "public",
+    cta: `Twin Primes [Level 2 -> Prime Gaps <= 6]: Prove unconditionally infinitely many prime pairs with gap <= 12 (below Dec 2026 H_1 <= 168 record) ${SPDX_CTA_NOTE}`,
+  },
+  "open-goldbach-sub-asymptotic": {
+    escrowLamports: 80_000_000,
+    parentSlug: "goldbach",
+    parentSubgoalIndex: 0,
+    embargoHours: 0,
+    parentLinkVisibility: "public",
+    cta: `Goldbach Conjecture [Level 1 -> Strong Goldbach]: Prove asymptotic binary Goldbach for all sufficiently large even integers ${SPDX_CTA_NOTE}`,
   },
   "open-erdos-30-sidon-epsilon": {
     escrowLamports: 150_000_000,
@@ -982,6 +1122,14 @@ export const FRONTIER_TASK_CONFIG: Record<string, FrontierTaskMeta> = {
     escrowLamports: 60_000_000,
     cta: `Philosophy [Distributive Justice, Prove-or-Disprove]: Complete EFX allocation existence for 4 strictly positive additive agents over arbitrary m goods ${SPDX_CTA_NOTE}`,
   },
+  "bidir-phil-efx-sub-seven-eighths": {
+    escrowLamports: 45_000_000,
+    parentSlug: "bidir-phil-efx-four-agents",
+    parentSubgoalIndex: 1,
+    embargoHours: 0,
+    parentLinkVisibility: "public",
+    cta: `Philosophy [Distributive Justice, Child 1 -> EFX 4 Agents, Prove-or-Disprove]: Complete (7/8)-EFX existence for 4 strictly positive additive agents over arbitrary m goods ${SPDX_CTA_NOTE}`,
+  },
   "bidir-phil-efx-sub-three-quarters": {
     escrowLamports: 35_000_000,
     parentSlug: "bidir-phil-efx-four-agents",
@@ -993,6 +1141,14 @@ export const FRONTIER_TASK_CONFIG: Record<string, FrontierTaskMeta> = {
   "bidir-phil-condorcet-winning-set-4": {
     escrowLamports: 60_000_000,
     cta: `Philosophy [Democratic Theory, Prove-or-Disprove]: Condorcet dimension 4 vs 5 — does every finite strict-preference election admit a Condorcet winning set of size <= 4? ${SPDX_CTA_NOTE}`,
+  },
+  "bidir-phil-condorcet-sub-four-alpha-505": {
+    escrowLamports: 45_000_000,
+    parentSlug: "bidir-phil-condorcet-winning-set-4",
+    parentSubgoalIndex: 1,
+    embargoHours: 0,
+    parentLinkVisibility: "public",
+    cta: `Philosophy [Democratic Theory, Child 1 -> Condorcet Dim 4, Prove-or-Disprove]: Does every finite strict-preference election admit a 0.505-approximate Condorcet winning set of size <= 4? ${SPDX_CTA_NOTE}`,
   },
   "bidir-phil-condorcet-sub-four-alpha-51": {
     escrowLamports: 35_000_000,
@@ -1009,6 +1165,14 @@ export const FRONTIER_TASK_CONFIG: Record<string, FrontierTaskMeta> = {
   "bidir-phys-zauner-sic-povm": {
     escrowLamports: 75_000_000,
     cta: `Theoretical Physics & QBism [Quantum Foundations, Prove-or-Disprove]: Zauner's Conjecture (1999) — does a SIC-POVM exist in C^d for every d >= 2? ${SPDX_CTA_NOTE}`,
+  },
+  "bidir-phys-zauner-sub-infinitely-many-primes": {
+    escrowLamports: 55_000_000,
+    parentSlug: "bidir-phys-zauner-sic-povm",
+    parentSubgoalIndex: 1,
+    embargoHours: 0,
+    parentLinkVisibility: "public",
+    cta: `Theoretical Physics & QBism [Quantum Foundations, Child 1 -> Zauner, Prove-or-Disprove]: Does a SIC-POVM exist in C^p for infinitely many prime dimensions p? ${SPDX_CTA_NOTE}`,
   },
   "bidir-phys-zauner-sub-infinitely-many": {
     escrowLamports: 45_000_000,
@@ -1030,9 +1194,25 @@ export const FRONTIER_TASK_CONFIG: Record<string, FrontierTaskMeta> = {
     parentLinkVisibility: "public",
     cta: `Theoretical Physics [Quantum Contextuality, Child 0 -> Kochen-Specker 3D, Prove-or-Disprove]: Prove no 3D Kochen-Specker vector system has <= 27 rays or exhibit one ${SPDX_CTA_NOTE}`,
   },
+  "bidir-phys-kochen-specker-3d-sub-le25": {
+    escrowLamports: 30_000_000,
+    parentSlug: "bidir-phys-kochen-specker-3d-lt31",
+    parentSubgoalIndex: 1,
+    embargoHours: 0,
+    parentLinkVisibility: "public",
+    cta: `Theoretical Physics [Quantum Contextuality, Child 1 -> Kochen-Specker 3D, Prove-or-Disprove]: Prove no 3D Kochen-Specker vector system has <= 25 rays (strictly above Nov 2026 >= 25 lower bound) or exhibit one ${SPDX_CTA_NOTE}`,
+  },
   "bidir-phys-smale-6th-planar-6body": {
     escrowLamports: 75_000_000,
     cta: `Theoretical Physics [Classical Mechanics, Prove-or-Disprove]: Smale's 6th Problem — finiteness of planar 6-body Newtonian central configurations for all positive masses ${SPDX_CTA_NOTE}`,
+  },
+  "bidir-phys-smale-6th-sub-four-equal-plus-two": {
+    escrowLamports: 50_000_000,
+    parentSlug: "bidir-phys-smale-6th-planar-6body",
+    parentSubgoalIndex: 1,
+    embargoHours: 0,
+    parentLinkVisibility: "public",
+    cta: `Theoretical Physics [Classical Mechanics, Child 1 -> Smale's 6th N=6, Prove-or-Disprove]: Finiteness of planar 6-body central configurations on the (1,1,1,1,mu1,mu2) positive-mass family ${SPDX_CTA_NOTE}`,
   },
   "bidir-phys-smale-6th-sub-five-equal-plus-one": {
     escrowLamports: 40_000_000,
@@ -1074,14 +1254,20 @@ export const MAX_VERIFIED_FRONTIER_BENCHMARK_ESCROW_LAMPORTS = 50_000_000;
 export const REDUCTION_CHAIN_FILES = [
   "rh_lagarias_chain.lean",
   "bsd_congruent_chain.lean",
+  "bsd_frontier_decompositions.lean",
   "rh_analytic_chain.lean",
   "pnp_circuit_foundations_chain.lean",
+  "pnp_frontier_decompositions.lean",
   "rh_pi1_metamathematics_chain.lean",
   "bool_fourier_chain.lean",
   "quantum_info_chain.lean",
+  "quantum_pcp_decompositions.lean",
   "navier_stokes_chain.lean",
   "protocol_math_chain.lean",
   "frontier_conjecture_decompositions.lean",
+  "number_theory_frontier_decompositions.lean",
+  "yang_mills_lattice_chain.lean",
+  "planar_jacobian_chain.lean",
 ];
 
 export interface CatalogEntry {
@@ -4173,16 +4359,36 @@ async function existingOpenTaskMap(
 export function orderCatalogParentsFirst(
   entries: CatalogEntry[]
 ): CatalogEntry[] {
-  const parents: CatalogEntry[] = [];
-  const children: CatalogEntry[] = [];
-  for (const e of entries) {
-    if (e.parentSlug) {
-      children.push(e);
-    } else {
-      parents.push(e);
+  const byName = new Map(entries.map((e) => [e.name, e]));
+  const depthMemo = new Map<string, number>();
+  const visiting = new Set<string>();
+  const getDepth = (entry: CatalogEntry): number => {
+    const cached = depthMemo.get(entry.name);
+    if (cached !== undefined) return cached;
+    if (!entry.parentSlug) {
+      depthMemo.set(entry.name, 0);
+      return 0;
     }
-  }
-  return [...parents, ...children];
+    const parent = byName.get(entry.parentSlug);
+    if (!parent) {
+      depthMemo.set(entry.name, 1);
+      return 1;
+    }
+    if (visiting.has(entry.name)) {
+      throw new Error(
+        `[SUB-BOUNTY GUARD] Cycle detected in parentSlug chain at '${entry.name}'`
+      );
+    }
+    visiting.add(entry.name);
+    const d = 1 + getDepth(parent);
+    visiting.delete(entry.name);
+    depthMemo.set(entry.name, d);
+    return d;
+  };
+  return entries
+    .map((entry, idx) => ({ entry, depth: getDepth(entry), idx }))
+    .sort((a, b) => a.depth - b.depth || a.idx - b.idx)
+    .map((x) => x.entry);
 }
 
 export interface SubBountyOverrides {

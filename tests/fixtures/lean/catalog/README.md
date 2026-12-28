@@ -32,13 +32,7 @@ Statements posted as on-chain LeanProof campaigns (`lean_policy: 2`). Two kinds:
 
 ## Do NOT post (not faithfully stateable)
 
-P vs NP, Navier–Stokes existence/smoothness, the Hodge conjecture, Yang–Mills
-mass gap. These require formalizing objects (Turing machines + polynomial-time,
-PDE regularity, Hodge classes, quantum field theories) whose faithful Lean
-statement is itself an open research problem — a mis-statement would let a
-technicality-proof drain the bounty. Riemann Hypothesis is the exception: mathlib
-carries a vetted `RiemannHypothesis` def, so we cite it directly (if its import
-elaborates under the cap; otherwise it stays here as deferred).
+Continuous-spacetime PDE regularity for 3D Navier–Stokes (currently paused pending external blowup review) and the general Rational Hodge Conjecture for dimension `g ≥ 6` (which awaits canonical singular cohomology and algebraic cycle class maps in Mathlib — note that abelian fourfolds were resolved by Markman in 2025/2026) remain deferred so no technicality-proof can drain a bounty. By contrast, discrete/algebraic formulations that ARE faithfully stateable directly in Mathlib — including 4D `SU(2)` Wilson lattice Yang–Mills mass gap, explicit `B₂`/`U₂` Boolean circuit lower bounds for 3-Colorability, BSD congruent numbers (`ω = 3, 4`), Beyond-NLTS Quantum PCP circuit depth, and the Planar Jacobian Conjecture (`n = 2`, open after Alpöge's July 2026 disproof of `n ≥ 3`) — live in the canonical Open Coalition Sublemma DAG (`tests/fixtures/lean/catalog/sublemma-dag.json`) with machine-checked zero-`sorry` reduction proofs in `proofs/millennium-chains/`.
 
 ## Provenance (per statement)
 
@@ -81,3 +75,27 @@ elaborates under the cap; otherwise it stays here as deferred).
 | open/bidir-phys-smale-6th-planar-6body.lean                    | Physics [Classical Mechanics]          | Bidirectional: Smale's 6th Problem finiteness of planar 6-body central configurations (`m_i > 0`)                                |
 | open/bidir-phys-smale-6th-sub-five-equal-plus-one.lean         | Physics [Child 0 → Smale's 6th N=6]    | Bidirectional Accord v2 child: Smale's 6th finiteness on the `(1,1,1,1,1,μ)` positive-mass family                                |
 | open/benchmark-rh-alpoge-v6.lean                               | Frontier Benchmark [Policy v6]         | Canonical Mathlib `RiemannHypothesis` (`lean4:v4.35.0`, `export-kernel` benchmark for Alpöge/Sernau proof; capped `<= 0.05 SOL`) |
+| open/bidir-phys-smale-6th-sub-four-equal-plus-two.lean         | Physics [L1 → Smale's 6th N=6]         | Bidirectional Accord v2 L1: Smale's 6th finiteness on `(1,1,1,1,μ₁,μ₂)` positive-mass family                                     |
+| open/bidir-phil-efx-sub-seven-eighths.lean                     | Philosophy [L1 → EFX 4 Agents]         | Bidirectional Accord v2 L1: complete `(7/8)`-EFX existence for 4 additive agents                                                 |
+| open/bidir-phil-condorcet-sub-four-alpha-505.lean              | Philosophy [L1 → Condorcet Dim 4]      | Bidirectional Accord v2 L1: `0.505`-approximate Condorcet winning set of size `≤ 4`                                              |
+| open/bidir-phys-kochen-specker-3d-sub-le25.lean                | Physics [L2 → Kochen–Specker 3D]       | Bidirectional Accord v2 L2: no 3D Kochen–Specker vector system with `≤ 25` rays (above Nov 2026 `≥ 25` bound)                    |
+| open/bidir-phys-zauner-sub-infinitely-many-primes.lean         | Physics [L1 → Zauner SIC-POVM]         | Bidirectional Accord v2 L1: SIC-POVMs in infinitely many prime dimensions `p`                                                    |
+| open/open-bsd-congruent-four-primes-567.lean                   | Millennium BSD [L1 → ω=4]              | Universal 4-prime congruent-number slice `p·q·r·s ≡ 5, 6, 7 (mod 8)`                                                             |
+| open/open-bsd-congruent-three-primes-mod8-5.lean               | Millennium BSD [Part 1/3 → ω=3]        | Exact conjunctive mod-8 residue-5 slice of `ω = 3` BSD congruent numbers                                                         |
+| open/open-bsd-congruent-three-primes-mod8-6.lean               | Millennium BSD [Part 2/3 → ω=3]        | Exact conjunctive mod-8 residue-6 slice (`2·q·r ≡ 6 mod 8`) of `ω = 3` BSD congruent numbers                                     |
+| open/open-bsd-congruent-three-primes-mod8-7.lean               | Millennium BSD [Part 3/3 → ω=3]        | Exact conjunctive mod-8 residue-7 slice of `ω = 3` BSD congruent numbers                                                         |
+| open/open-pnp-3col-b2-5n.lean                                  | Millennium P vs NP [L1 → B₂ 5n]        | Intermediate `≥ 5n` `B₂` Boolean circuit lower bound for 3-Colorability                                                          |
+| open/open-pnp-3col-u2-7n.lean                                  | Millennium P vs NP [L1 → U₂ 7n]        | Intermediate `≥ 7n` `U₂` De Morgan Boolean circuit lower bound for 3-Colorability                                                |
+| open/open-ym-su2-uniform-mass-gap.lean                         | Millennium Yang–Mills [Parent]         | 4D `SU(2)` Wilson lattice uniform mass gap across all `β > 0` and `L ≥ 4` (exact Haar probability measure)                       |
+| open/open-ym-sub-su2-weak-coupling-gap.lean                    | Millennium Yang–Mills [L1 → β ≥ 4]     | Weak-coupling (`β ≥ 4`) uniform mass gap on 4D `SU(2)` Wilson lattice                                                            |
+| open/open-ym-sub-su2-beta10-uniform-gap.lean                   | Millennium Yang–Mills [L2 → β = 10]    | Fixed weak-coupling (`β = 10`) uniform mass gap on 4D `SU(2)` Wilson lattice                                                     |
+| open/open-qpcp-sqrt-depth-nlts.lean                            | Quantum PCP [Parent → Ω(√n)]           | Polynomial `Ω(√n)` low-energy circuit depth for frustration-free `q`-local Hamiltonians                                          |
+| open/open-qpcp-superlog-depth-nlts.lean                        | Quantum PCP [L1 → Ω(log² n)]           | Super-logarithmic `Ω((log n)²)` low-energy circuit depth breaking the `2^d` light-cone barrier                                   |
+| open/open-alggeom-planar-jacobian.lean                         | Algebraic Geometry [Parent, n = 2]     | Bidirectional Planar Jacobian Conjecture (`n = 2`, Keller 1939; open post-Jul 2026 disproof of `n ≥ 3`)                          |
+| open/open-alggeom-planar-jacobian-deg200.lean                  | Algebraic Geometry [L1 → deg ≤ 200]    | Bidirectional normalized unit-Jacobian planar polynomial maps of degree `≤ 200`                                                  |
+| open/open-alggeom-planar-jacobian-deg150.lean                  | Algebraic Geometry [L2 → deg ≤ 150]    | Bidirectional normalized unit-Jacobian planar polynomial maps of degree `≤ 150`                                                  |
+| open/open-collatz-sub-no-nontrivial-cycles.lean                | Number Theory [Half 1/2 → Collatz]     | Exact conjunctive half: every periodic positive Collatz orbit reaches `1`                                                        |
+| open/open-collatz-sub-all-orbits-bounded.lean                  | Number Theory [Half 2/2 → Collatz]     | Exact conjunctive half: every positive Collatz orbit is bounded                                                                  |
+| open/open-twin-primes-sub-gap-le-6.lean                        | Number Theory [L1 → Twin Primes]       | Unconditional infinitely many prime pairs with gap `≤ 6` (below Dec 2026 `H₁ ≤ 168` record)                                      |
+| open/open-twin-primes-sub-gap-le-12.lean                       | Number Theory [L2 → Gap ≤ 6]           | Unconditional infinitely many prime pairs with gap `≤ 12` (below Dec 2026 `H₁ ≤ 168` record)                                     |
+| open/open-goldbach-sub-asymptotic.lean                         | Number Theory [L1 → Goldbach]          | Asymptotic binary Goldbach conjecture (`∃ N₀, ∀ even n ≥ N₀`)                                                                    |
