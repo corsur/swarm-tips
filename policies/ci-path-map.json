@@ -1,0 +1,550 @@
+{
+  "version": 1,
+  "repo": "swarm-tips",
+  "suites": {
+    "shillbot_program": {
+      "workflows": ["shillbot-program.yml"],
+      "description": "Solana Shillbot bankrun and local validator test suites"
+    },
+    "coordination_game": {
+      "workflows": ["coordination-game.yml"],
+      "description": "Solana Coordination Game bankrun, local validator, and solana-finalize-season.ts"
+    },
+    "evm_anvil": {
+      "workflows": ["evm-ci.yml"],
+      "description": "Foundry forge (unit/fuzz/invariant), Halmos symbolic, Slither static analysis, cert/registry parity, and tests/anvil-evm-e2e.ts"
+    },
+    "xchain_dual": {
+      "workflows": ["xchain-localnet.yml"],
+      "description": "Dual-chain Anvil + solana-bankrun cross-chain settlement E2E (tests/xchain-dual-localnet.ts)"
+    },
+    "extension_programs": {
+      "workflows": ["extension-credit-program.yml", "extension-registry-program.yml"],
+      "description": "Solana extension-credit and extension-registry bankrun program test suites"
+    },
+    "mcp_server": {
+      "workflows": ["mcp-server.yml", "e2e.yml", "eigentrust.yml"],
+      "description": "MCP server, shared Rust crates, EigenTrust engine, and Firestore emulator devnet reputation E2E"
+    },
+    "sdk_client": {
+      "workflows": ["client-publish.yml", "harness-unit.yml"],
+      "description": "Unified @swarm-tips/client JS/TS SDK build/test/pack and root harness unit suite"
+    },
+    "neuralese": {
+      "workflows": ["neuralese-parity.yml"],
+      "description": "Universal Neuralese wire-contract and CPU PyTorch parity suite"
+    },
+    "lean_catalog": {
+      "workflows": ["lean-catalog-gate.yml", "proof-registry-ci.yml"],
+      "description": "Lean 4 catalog guardrails, SwarmProofs registry checks, and nanoda/export verification"
+    },
+    "aeneas_verity": {
+      "workflows": ["rust-aeneas-extract.yml", "solidity-verity-extract.yml", "rust-kani.yml"],
+      "description": "Charon+Aeneas Rust-to-Lean extraction, Verity Solidity-to-Lean extraction, and Kani formal verification"
+    },
+    "vow_verifier_py": {
+      "workflows": ["vow-verifier-py-publish.yml"],
+      "description": "Standalone Python VOW v1/v2 reference verifier test and packaging verification"
+    },
+    "onboarding_devnet": {
+      "workflows": ["onboarding-e2e.yml"],
+      "description": "Live Solana Devnet gasless onboarding and sponsored claim E2E"
+    }
+  },
+  "crate_suites": {
+    "aeneas-cert": ["aeneas_verity"],
+    "api-transport": [],
+    "chain-core": ["evm_anvil", "xchain_dual", "aeneas_verity"],
+    "chain-registry": ["evm_anvil"],
+    "coordination-game": ["coordination_game", "xchain_dual", "aeneas_verity"],
+    "eigentrust": ["mcp_server", "aeneas_verity"],
+    "evm-chain": [],
+    "extension-credit": ["extension_programs", "mcp_server", "aeneas_verity", "onboarding_devnet"],
+    "extension-credit-core": ["aeneas_verity"],
+    "extension-registry": ["extension_programs", "mcp_server", "onboarding_devnet"],
+    "game-api-client": [],
+    "game-chain": ["coordination_game"],
+    "lean-check": ["lean_catalog", "aeneas_verity"],
+    "mcp-code-sandbox": [],
+    "mcp-external-egress": ["mcp_server"],
+    "mcp-server": ["mcp_server"],
+    "proof-registry": ["lean_catalog"],
+    "protocol-math": ["lean_catalog", "aeneas_verity"],
+    "reputation-indexer": [],
+    "safe-http-fetch": ["aeneas_verity"],
+    "shared": ["coordination_game"],
+    "shillbot": ["shillbot_program", "aeneas_verity", "onboarding_devnet"],
+    "shillbot-chain": [],
+    "shillbot-core": ["aeneas_verity"],
+    "swarm-comms": ["neuralese"],
+    "swarm-testkit": ["mcp_server"],
+    "xchain-core": ["xchain_dual", "aeneas_verity"],
+    "xtask": []
+  },
+  "path_rules": [
+    { "prefix": "programs/coordination-game/", "crate": "coordination-game" },
+    { "prefix": "programs/extension-credit/", "crate": "extension-credit" },
+    { "prefix": "programs/extension-registry/", "crate": "extension-registry" },
+    { "prefix": "programs/shillbot/", "crate": "shillbot" },
+
+    { "prefix": "crates/aeneas-cert/", "crate": "aeneas-cert" },
+    { "prefix": "crates/api-transport/", "crate": "api-transport" },
+    { "prefix": "crates/chain-core/", "crate": "chain-core" },
+    { "prefix": "crates/chain-registry/", "crate": "chain-registry" },
+    { "prefix": "crates/evm-chain/", "crate": "evm-chain" },
+    { "prefix": "crates/extension-credit-core/", "crate": "extension-credit-core" },
+    { "prefix": "crates/game-api-client/", "crate": "game-api-client" },
+    { "prefix": "crates/game-chain/", "crate": "game-chain" },
+    { "prefix": "crates/lean-check/", "crate": "lean-check" },
+    { "prefix": "crates/mcp-code-sandbox/", "crate": "mcp-code-sandbox" },
+    { "prefix": "crates/mcp-external-egress/", "crate": "mcp-external-egress" },
+    { "prefix": "crates/proof-registry/", "crate": "proof-registry" },
+    { "prefix": "crates/protocol-math/", "crate": "protocol-math" },
+    { "prefix": "crates/reputation-indexer/", "crate": "reputation-indexer" },
+    { "prefix": "crates/safe-http-fetch/", "crate": "safe-http-fetch" },
+    { "prefix": "crates/shared/", "crate": "shared" },
+    { "prefix": "crates/shillbot-chain/", "crate": "shillbot-chain" },
+    { "prefix": "crates/shillbot-core/", "crate": "shillbot-core" },
+    { "prefix": "crates/swarm-comms/", "crate": "swarm-comms" },
+    { "prefix": "crates/swarm-testkit/", "crate": "swarm-testkit" },
+    { "prefix": "crates/xchain-core/", "crate": "xchain-core" },
+    { "prefix": "crates/xtask/", "crate": "xtask" },
+
+    { "exact": "crates/xtask/src/extract_aeneas.rs", "suites": ["aeneas_verity"] },
+    { "exact": "crates/xtask/src/extract_protocol_math.rs", "suites": ["aeneas_verity", "lean_catalog"] },
+    { "exact": "crates/xtask/src/extract_verity.rs", "suites": ["aeneas_verity"] },
+    { "exact": "crates/xtask/src/fetch_promotion_candidates.rs", "suites": ["lean_catalog"] },
+    { "exact": "crates/xtask/src/main.rs", "suites": ["aeneas_verity", "lean_catalog"] },
+    { "exact": "crates/xtask/src/mirror_proof_registry.rs", "suites": ["lean_catalog"] },
+    { "exact": "crates/xtask/src/promote_pipeline.rs", "suites": ["lean_catalog"] },
+    { "exact": "crates/xtask/src/proof_audit.rs", "suites": ["lean_catalog"] },
+
+    { "prefix": "services/eigentrust/", "crate": "eigentrust" },
+    { "prefix": "services/mcp-server/", "crate": "mcp-server" },
+    { "exact": "services/mcp-server/CLAUDE.md", "ignore": true },
+    { "prefix": "services/mcp-server/docs/", "ignore": true },
+    { "exact": "services/mcp-server/server.json", "suites": ["mcp_server", "sdk_client"] },
+    { "prefix": "services/mcp-server/registry/", "suites": ["mcp_server", "sdk_client"] },
+
+    { "exact": "evm/src/CertLib.sol", "suites": ["evm_anvil", "xchain_dual"] },
+    { "exact": "evm/src/CoordinationGame.sol", "suites": ["evm_anvil"] },
+    { "exact": "evm/src/CoordinationGameV4.sol", "suites": ["evm_anvil"] },
+    { "exact": "evm/src/CrossChainGame.sol", "suites": ["evm_anvil", "xchain_dual"] },
+    { "exact": "evm/src/SeasonPot.sol", "suites": ["evm_anvil"] },
+    { "exact": "evm/src/ShillbotEscrow.sol", "suites": ["evm_anvil", "aeneas_verity"] },
+    { "exact": "evm/src/VerifyLib.sol", "suites": ["evm_anvil", "xchain_dual", "aeneas_verity"] },
+    { "exact": "evm/src/base/AttesterGated.sol", "suites": ["evm_anvil", "xchain_dual", "aeneas_verity"] },
+    { "exact": "evm/src/base/ChainTagged.sol", "suites": ["evm_anvil", "aeneas_verity"] },
+    { "exact": "evm/src/base/ChainTaggedUpgradeable.sol", "suites": ["evm_anvil", "xchain_dual"] },
+    { "exact": "evm/src/base/PullPayment.sol", "suites": ["evm_anvil", "xchain_dual", "aeneas_verity"] },
+
+    { "exact": "evm/foundry.toml", "suites": ["evm_anvil", "xchain_dual", "aeneas_verity"] },
+    { "exact": "evm/remappings.txt", "suites": ["evm_anvil", "xchain_dual", "aeneas_verity"] },
+    { "exact": "evm/REPEG.md", "ignore": true },
+    { "exact": "evm/.gitignore", "ignore": true },
+    { "prefix": "evm/lib/", "suites": ["evm_anvil", "xchain_dual", "aeneas_verity"] },
+    { "prefix": "evm/script/", "suites": ["evm_anvil"] },
+    { "exact": "evm/script/Deploy.s.sol", "suites": ["evm_anvil", "xchain_dual"] },
+    { "exact": "evm/script/SetXChainStake.s.sol", "suites": ["evm_anvil", "xchain_dual"] },
+    { "exact": "evm/script/UpgradeCrossChainGame.s.sol", "suites": ["evm_anvil", "xchain_dual"] },
+    { "prefix": "evm/test/", "suites": ["evm_anvil"] },
+    { "exact": "evm/test/CrossChainGame.t.sol", "suites": ["evm_anvil", "xchain_dual"] },
+    { "exact": "evm/test/CrossChainGameInvariant.t.sol", "suites": ["evm_anvil", "xchain_dual"] },
+    { "exact": "evm/test/CrossChainGameLayout.t.sol", "suites": ["evm_anvil", "xchain_dual"] },
+    { "exact": "evm/test/halmos/CrossChainGameHalmos.t.sol", "suites": ["evm_anvil", "xchain_dual"] },
+
+    {
+      "prefix": "sdk/client/",
+      "suites": ["sdk_client", "shillbot_program", "coordination_game", "mcp_server"]
+    },
+    { "prefix": "sdk/client/src/auth/", "suites": ["sdk_client", "mcp_server"] },
+    {
+      "prefix": "sdk/client/src/cli/",
+      "suites": ["sdk_client", "shillbot_program", "coordination_game", "mcp_server"]
+    },
+    { "prefix": "sdk/client/src/codemode/", "suites": ["sdk_client", "mcp_server"] },
+    { "prefix": "sdk/client/src/comms/", "suites": ["sdk_client", "mcp_server", "neuralese"] },
+    {
+      "prefix": "sdk/client/src/contracts/",
+      "suites": ["sdk_client", "shillbot_program", "coordination_game", "evm_anvil", "xchain_dual"]
+    },
+    {
+      "prefix": "sdk/client/src/coordination-game/",
+      "suites": ["sdk_client", "coordination_game", "xchain_dual", "mcp_server"]
+    },
+    {
+      "prefix": "sdk/client/src/coordination-game/evm/",
+      "suites": ["sdk_client", "evm_anvil", "xchain_dual", "coordination_game"]
+    },
+    { "prefix": "sdk/client/src/evm/", "suites": ["sdk_client", "evm_anvil", "mcp_server"] },
+    {
+      "prefix": "sdk/client/src/generated/",
+      "suites": ["sdk_client", "shillbot_program", "coordination_game", "mcp_server"]
+    },
+    { "prefix": "sdk/client/src/inbox/", "suites": ["sdk_client", "mcp_server"] },
+    { "prefix": "sdk/client/src/mcp/", "suites": ["sdk_client", "mcp_server"] },
+    { "prefix": "sdk/client/src/multiplayer/", "suites": ["sdk_client", "mcp_server"] },
+    { "prefix": "sdk/client/src/networks/", "suites": ["sdk_client", "mcp_server"] },
+    { "prefix": "sdk/client/src/shillbot/", "suites": ["sdk_client", "shillbot_program", "mcp_server"] },
+    {
+      "exact": "sdk/client/src/shillbot/payout-oracle.ts",
+      "suites": ["sdk_client", "shillbot_program", "evm_anvil", "mcp_server"]
+    },
+    { "prefix": "sdk/client/src/shorts/", "suites": ["sdk_client", "mcp_server"] },
+    {
+      "prefix": "sdk/client/src/signer/",
+      "suites": ["sdk_client", "shillbot_program", "coordination_game", "evm_anvil", "xchain_dual"]
+    },
+    {
+      "prefix": "sdk/client/src/solana/",
+      "suites": ["sdk_client", "shillbot_program", "coordination_game", "xchain_dual", "extension_programs"]
+    },
+    { "prefix": "sdk/client/src/swarm/", "suites": ["sdk_client", "mcp_server"] },
+    { "prefix": "sdk/client/src/testing/", "suites": ["sdk_client"] },
+    {
+      "prefix": "sdk/client/src/vow/",
+      "suites": ["sdk_client", "shillbot_program", "vow_verifier_py", "mcp_server"]
+    },
+    { "prefix": "sdk/client/src/x402/", "suites": ["sdk_client", "mcp_server"] },
+
+    { "prefix": "sdk/vow-verifier-py/", "suites": ["vow_verifier_py", "sdk_client"] },
+
+    { "prefix": "examples/claude-code-quickstart/", "ignore": true },
+    { "prefix": "examples/neuralese-swarm/", "suites": ["neuralese"] },
+    { "prefix": "examples/python-safe-recipe/", "ignore": true },
+    { "prefix": "examples/swarm-agent-starter/", "ignore": true },
+
+    { "prefix": "proofs/SoftwareFV/Aeneas/", "suites": ["aeneas_verity", "lean_catalog"] },
+    { "prefix": "proofs/SoftwareFV/Verity/", "suites": ["aeneas_verity", "lean_catalog"] },
+    { "prefix": "proofs/SwarmProofs/", "suites": ["lean_catalog"] },
+    { "prefix": "proofs/fixtures/", "suites": ["lean_catalog"] },
+    { "prefix": "proofs/gram-ladder/", "suites": ["lean_catalog"] },
+    { "prefix": "proofs/millennium-chains/", "suites": ["lean_catalog"] },
+
+    { "exact": "policies/bounty-scope.json", "ignore": true },
+    { "exact": "policies/ci-path-map.json", "ignore": true },
+    {
+      "exact": "policies/lean-attester-policy-v1.json",
+      "suites": ["lean_catalog", "sdk_client", "shillbot_program"]
+    },
+    {
+      "exact": "policies/lean-attester-policy-v2.json",
+      "suites": ["lean_catalog", "sdk_client", "shillbot_program"]
+    },
+    {
+      "exact": "policies/lean-attester-policy-v3.json",
+      "suites": ["lean_catalog", "sdk_client", "shillbot_program"]
+    },
+    {
+      "exact": "policies/lean-attester-policy-v4.json",
+      "suites": ["lean_catalog", "sdk_client", "shillbot_program"]
+    },
+    {
+      "exact": "policies/lean-attester-policy-v5.json",
+      "suites": ["lean_catalog", "sdk_client", "shillbot_program"]
+    },
+    {
+      "exact": "policies/lean-attester-policy-v6.json",
+      "suites": ["lean_catalog", "sdk_client", "shillbot_program"]
+    },
+    {
+      "exact": "policies/lean-attester-policy-v7.json",
+      "suites": ["lean_catalog", "aeneas_verity", "sdk_client", "shillbot_program"]
+    },
+    {
+      "exact": "policies/lean-attester-policy-v8.json",
+      "suites": ["lean_catalog", "aeneas_verity", "evm_anvil", "sdk_client", "shillbot_program"]
+    },
+    {
+      "exact": "policies/onchain-action-policy-v1.json",
+      "suites": ["shillbot_program", "evm_anvil", "sdk_client"]
+    },
+    { "exact": "policies/platform-constants.json", "fan_out_all": true },
+    {
+      "exact": "policies/private-networks-crypto-vectors.json",
+      "suites": ["mcp_server", "sdk_client"]
+    },
+    {
+      "exact": "policies/security-floors.json",
+      "suites": ["shillbot_program", "coordination_game", "evm_anvil", "xchain_dual", "mcp_server", "sdk_client"]
+    },
+    {
+      "exact": "policies/swarm-comms-contract.json",
+      "suites": ["neuralese", "mcp_server", "sdk_client"]
+    },
+    { "exact": "policies/toolchains.json", "fan_out_all": true },
+    {
+      "exact": "policies/vow-wire-adversarial-vectors.json",
+      "suites": ["sdk_client", "vow_verifier_py", "shillbot_program"]
+    },
+
+    { "exact": "scripts/account-survey.ts", "ignore": true },
+    { "exact": "scripts/check-mainnet-allowlist.sh", "ignore": true },
+    { "exact": "scripts/check-mainnet-bounty-scope.sh", "ignore": true },
+    { "exact": "scripts/check-program-parity.sh", "ignore": true },
+    { "exact": "scripts/check-proof-nanoda.sh", "suites": ["lean_catalog"] },
+    { "exact": "scripts/check-upgrade-authority.sh", "ignore": true },
+    { "exact": "scripts/claim-tournament-reward.ts", "ignore": true },
+    { "exact": "scripts/create-mainnet-tournament.ts", "ignore": true },
+    { "exact": "scripts/deploy-base-sha.sh", "ignore": true },
+    { "exact": "scripts/ensure-programdata-len.sh", "ignore": true },
+    { "exact": "scripts/finalize-season.test.ts", "suites": ["sdk_client"] },
+    {
+      "exact": "scripts/finalize-season.ts",
+      "suites": ["sdk_client", "evm_anvil", "coordination_game"]
+    },
+    {
+      "exact": "scripts/gen-task-payout-vectors.ts",
+      "suites": ["shillbot_program", "evm_anvil", "sdk_client"]
+    },
+    { "exact": "scripts/init-extension-registry.ts", "ignore": true },
+    { "exact": "scripts/merge-openapi.mjs", "suites": ["mcp_server", "sdk_client"] },
+    { "exact": "scripts/proof-declaration-inventory.lean", "suites": ["lean_catalog"] },
+    { "exact": "scripts/proof-source-policy.lean", "suites": ["lean_catalog"] },
+    { "exact": "scripts/reconcile-solana-stake.ts", "ignore": true },
+    { "exact": "scripts/scan-lean-tasks.ts", "ignore": true },
+    {
+      "exact": "scripts/season-core.ts",
+      "suites": ["sdk_client", "evm_anvil", "coordination_game"]
+    },
+    { "exact": "scripts/sweep-unclaimed-to-next.ts", "ignore": true },
+    { "exact": "scripts/test-proof-declaration-inventory.sh", "suites": ["lean_catalog"] },
+    { "exact": "scripts/test-proof-source-policy.sh", "suites": ["lean_catalog"] },
+    { "exact": "scripts/tournament-1-proofs.json", "ignore": true },
+    { "exact": "scripts/triage-bug-report.ts", "ignore": true },
+    { "prefix": "scripts/ops/", "ignore": true },
+
+    { "exact": "scripts/e2e/attested-lifecycle-devnet.ts", "suites": ["shillbot_program"] },
+    {
+      "exact": "scripts/e2e/credit-flow-devnet.ts",
+      "suites": ["extension_programs", "onboarding_devnet"]
+    },
+    {
+      "exact": "scripts/e2e/devnet-harness.ts",
+      "suites": ["shillbot_program", "onboarding_devnet"]
+    },
+    {
+      "exact": "scripts/e2e/extension-fixture.ts",
+      "suites": ["extension_programs", "onboarding_devnet"]
+    },
+    { "exact": "scripts/e2e/lean-policy-attestation.ts", "suites": ["lean_catalog"] },
+    { "exact": "scripts/e2e/matrix-devnet.ts", "suites": ["shillbot_program"] },
+    { "exact": "scripts/e2e/mcp-reputation-devnet.ts", "suites": ["mcp_server"] },
+    {
+      "exact": "scripts/e2e/recoupment-loop-devnet.ts",
+      "suites": ["extension_programs", "shillbot_program"]
+    },
+    { "exact": "scripts/e2e/redteam-lean-statement.ts", "suites": ["lean_catalog"] },
+    { "exact": "scripts/e2e/run-mcp-reputation-devnet.sh", "suites": ["mcp_server"] },
+    { "exact": "scripts/e2e/seed-lean-catalog.ts", "suites": ["lean_catalog"] },
+    { "exact": "scripts/e2e/seed-onchain-action-showcase.ts", "suites": ["shillbot_program"] },
+    { "exact": "scripts/e2e/set-devnet-challenge-window.ts", "ignore": true },
+    { "exact": "scripts/e2e/sign-mainnet-policy.ts", "suites": ["lean_catalog"] },
+    { "exact": "scripts/e2e/sponsored-claim-devnet.ts", "suites": ["onboarding_devnet"] },
+    { "exact": "scripts/e2e/swarm-comms-devnet.ts", "suites": ["mcp_server", "neuralese"] },
+    { "exact": "scripts/e2e/test-lean-catalog-gate.ts", "suites": ["lean_catalog"] },
+    { "exact": "scripts/e2e/zero-funds-onboarding-devnet.ts", "suites": ["onboarding_devnet"] },
+
+    { "exact": "tests/anvil-evm-e2e.ts", "suites": ["evm_anvil"] },
+    { "exact": "tests/coordination-game.ts", "suites": ["coordination_game"] },
+    { "prefix": "tests/coordination-game/", "suites": ["coordination_game"] },
+    { "exact": "tests/extension-credit.ts", "suites": ["extension_programs"] },
+    { "exact": "tests/extension-registry.ts", "suites": ["extension_programs"] },
+    { "exact": "tests/game-harness.ts", "suites": ["coordination_game"] },
+    { "exact": "tests/game-matrix.ts", "suites": ["coordination_game"] },
+    {
+      "prefix": "tests/harness/",
+      "suites": ["sdk_client", "shillbot_program", "coordination_game", "evm_anvil", "xchain_dual"]
+    },
+    { "exact": "tests/lean-artifacts.guard.mjs", "suites": ["sdk_client", "lean_catalog"] },
+    { "prefix": "tests/live/", "ignore": true },
+    { "exact": "tests/live/rpc-endpoints.ts", "suites": ["sdk_client"] },
+    { "exact": "tests/rpc-endpoints.test.ts", "suites": ["sdk_client"] },
+    { "exact": "tests/shillbot.ts", "suites": ["shillbot_program"] },
+    { "prefix": "tests/shillbot/", "suites": ["shillbot_program"] },
+    { "exact": "tests/shillbot-attested.ts", "suites": ["shillbot_program"] },
+    { "exact": "tests/shillbot-guards.ts", "suites": ["shillbot_program"] },
+    { "exact": "tests/shillbot-lifecycle.ts", "suites": ["shillbot_program"] },
+    { "exact": "tests/shillbot-matrix.ts", "suites": ["shillbot_program"] },
+    { "exact": "tests/solana-finalize-season.ts", "suites": ["coordination_game"] },
+    { "exact": "tests/timeout-harness.ts", "suites": ["coordination_game"] },
+    { "prefix": "tests/unit/", "suites": ["sdk_client"] },
+    {
+      "exact": "tests/vitest.setup.ts",
+      "suites": [
+        "sdk_client",
+        "shillbot_program",
+        "coordination_game",
+        "evm_anvil",
+        "xchain_dual",
+        "extension_programs"
+      ]
+    },
+    { "exact": "tests/xchain-contested.ts", "suites": ["coordination_game", "xchain_dual"] },
+    { "exact": "tests/xchain-dual-localnet.ts", "suites": ["xchain_dual"] },
+    { "exact": "tests/xchain.ts", "suites": ["coordination_game", "xchain_dual"] },
+
+    { "exact": "tests/helpers/mock-switchboard-feed.ts", "suites": ["shillbot_program", "coordination_game"] },
+    { "exact": "tests/helpers/outcome-oracle.ts", "suites": ["sdk_client", "coordination_game"] },
+    { "exact": "tests/helpers/task-outcome-oracle.ts", "suites": ["shillbot_program"] },
+    { "exact": "tests/helpers/xchain-cert.ts", "suites": ["coordination_game", "xchain_dual"] },
+
+    {
+      "exact": "tests/fixtures/cert-vectors.json",
+      "suites": ["evm_anvil", "xchain_dual", "coordination_game"]
+    },
+    { "prefix": "tests/fixtures/cpi_claim_forwarder/", "suites": ["shillbot_program"] },
+    { "exact": "tests/fixtures/cpi_claim_forwarder.so", "suites": ["shillbot_program"] },
+    { "exact": "tests/fixtures/game-payout-vectors.json", "suites": ["evm_anvil", "coordination_game"] },
+    { "prefix": "tests/fixtures/lean/", "suites": ["lean_catalog", "sdk_client"] },
+    { "exact": "tests/fixtures/outcome-derivation.json", "suites": ["coordination_game", "sdk_client"] },
+    { "exact": "tests/fixtures/task-payout-vectors.json", "suites": ["evm_anvil", "shillbot_program"] },
+    { "exact": "tests/fixtures/verify-vectors.json", "suites": ["evm_anvil", "xchain_dual"] },
+
+    { "exact": ".github/workflows/_deploy-evm.yml", "suites": ["evm_anvil"] },
+    { "exact": ".github/workflows/auto-upgrade-evm-testnet.yml", "suites": ["evm_anvil"] },
+    { "exact": ".github/workflows/client-publish.yml", "suites": ["sdk_client"] },
+    { "exact": ".github/workflows/coordination-game.yml", "suites": ["coordination_game"] },
+    { "exact": ".github/workflows/deploy-evm-mainnet.yml", "ignore": true },
+    { "exact": ".github/workflows/deploy-evm-testnet.yml", "ignore": true },
+    { "exact": ".github/workflows/e2e.yml", "suites": ["mcp_server"] },
+    { "exact": ".github/workflows/eigentrust.yml", "suites": ["mcp_server"] },
+    { "exact": ".github/workflows/evm-ci.yml", "suites": ["evm_anvil"] },
+    { "exact": ".github/workflows/extension-credit-program.yml", "suites": ["extension_programs"] },
+    { "exact": ".github/workflows/extension-registry-program.yml", "suites": ["extension_programs"] },
+    { "exact": ".github/workflows/harness-unit.yml", "suites": ["sdk_client"] },
+    { "exact": ".github/workflows/lean-catalog-gate.yml", "suites": ["lean_catalog"] },
+    { "exact": ".github/workflows/mainnet-smoke.yml", "ignore": true },
+    { "exact": ".github/workflows/mcp-registry-publish.yml", "suites": ["sdk_client", "mcp_server"] },
+    { "exact": ".github/workflows/mcp-server.yml", "suites": ["mcp_server"] },
+    { "exact": ".github/workflows/neuralese-parity.yml", "suites": ["neuralese"] },
+    { "exact": ".github/workflows/onboarding-e2e.yml", "suites": ["onboarding_devnet"] },
+    { "exact": ".github/workflows/proof-registry-ci.yml", "suites": ["lean_catalog"] },
+    { "exact": ".github/workflows/proof-registry-promote.yml", "suites": ["lean_catalog"] },
+    { "exact": ".github/workflows/public-bounty-guard.yml", "ignore": true },
+    { "exact": ".github/workflows/reconcile-evm-stake.yml", "suites": ["evm_anvil"] },
+    { "exact": ".github/workflows/reconcile-solana-stake.yml", "suites": ["coordination_game"] },
+    { "exact": ".github/workflows/rust-aeneas-extract.yml", "suites": ["aeneas_verity"] },
+    { "exact": ".github/workflows/rust-kani.yml", "suites": ["aeneas_verity"] },
+    { "exact": ".github/workflows/shillbot-program.yml", "suites": ["shillbot_program"] },
+    { "exact": ".github/workflows/sign-mainnet-lean-policy.yml", "suites": ["lean_catalog"] },
+    { "exact": ".github/workflows/solidity-verity-extract.yml", "suites": ["aeneas_verity"] },
+    { "exact": ".github/workflows/vow-verifier-py-publish.yml", "suites": ["vow_verifier_py"] },
+    { "exact": ".github/workflows/xchain-localnet.yml", "suites": ["xchain_dual"] },
+    { "exact": ".github/workflows/xtask-guards.yml", "ignore": true },
+
+    { "prefix": "docs/", "ignore": true },
+    {
+      "exact": "docs/specs/shillbot-transaction-intent-v1.schema.json",
+      "suites": ["mcp_server", "sdk_client"]
+    },
+    {
+      "exact": "docs/verification/selective-inbox-fixture-traces.json",
+      "suites": ["mcp_server"]
+    },
+    { "prefix": "research/", "ignore": true },
+    { "prefix": "research/lean-bounties/", "suites": ["sdk_client", "lean_catalog"] },
+    { "prefix": "skill/", "ignore": true },
+    { "prefix": "skills/", "ignore": true },
+    {
+      "prefix": "migrations/",
+      "suites": ["shillbot_program", "coordination_game", "extension_programs"]
+    },
+
+    { "prefix": ".cargo/", "fan_out_all": true },
+    { "prefix": ".claude-plugin/", "ignore": true },
+    { "prefix": ".cursor/", "ignore": true },
+    { "prefix": ".gemini/", "ignore": true },
+    { "prefix": ".github/ISSUE_TEMPLATE/", "ignore": true },
+    { "exact": ".github/SECURITY.md", "ignore": true },
+    { "exact": ".github/copilot-instructions.md", "ignore": true },
+    { "exact": ".github/dependabot.yml", "ignore": true },
+    { "exact": ".github/mainnet-auto-deploy.yml", "ignore": true },
+
+    { "exact": "Cargo.toml", "fan_out_all": true },
+    { "exact": "Cargo.lock", "fan_out_all": true },
+    { "exact": "rust-toolchain.toml", "fan_out_all": true },
+    {
+      "exact": "Anchor.toml",
+      "suites": [
+        "shillbot_program",
+        "coordination_game",
+        "xchain_dual",
+        "extension_programs",
+        "onboarding_devnet"
+      ]
+    },
+    {
+      "exact": "package.json",
+      "suites": [
+        "sdk_client",
+        "shillbot_program",
+        "coordination_game",
+        "evm_anvil",
+        "xchain_dual",
+        "extension_programs",
+        "onboarding_devnet"
+      ]
+    },
+    {
+      "exact": "pnpm-lock.yaml",
+      "suites": [
+        "sdk_client",
+        "shillbot_program",
+        "coordination_game",
+        "evm_anvil",
+        "xchain_dual",
+        "extension_programs",
+        "onboarding_devnet"
+      ]
+    },
+    {
+      "exact": "pnpm-workspace.yaml",
+      "suites": [
+        "sdk_client",
+        "shillbot_program",
+        "coordination_game",
+        "evm_anvil",
+        "xchain_dual",
+        "extension_programs",
+        "onboarding_devnet"
+      ]
+    },
+    {
+      "exact": "tsconfig.json",
+      "suites": [
+        "sdk_client",
+        "shillbot_program",
+        "coordination_game",
+        "evm_anvil",
+        "xchain_dual",
+        "extension_programs"
+      ]
+    },
+    { "exact": "tsconfig.lint.json", "suites": ["sdk_client"] },
+    {
+      "exact": "vitest.config.mts",
+      "suites": [
+        "sdk_client",
+        "shillbot_program",
+        "coordination_game",
+        "evm_anvil",
+        "xchain_dual",
+        "extension_programs"
+      ]
+    },
+    { "exact": ".dockerignore", "suites": ["mcp_server"] },
+    { "exact": ".gitignore", "ignore": true },
+    { "exact": ".gitmodules", "suites": ["evm_anvil", "xchain_dual", "aeneas_verity"] },
+    { "exact": ".mcp.json", "ignore": true },
+    { "exact": ".prettierignore", "ignore": true },
+    { "exact": "AGENTS.md", "ignore": true },
+    { "exact": "CLAUDE.md", "ignore": true },
+    { "exact": "LICENSE", "ignore": true },
+    { "exact": "MAINNET_DEPLOY.md", "ignore": true },
+    { "exact": "Makefile", "ignore": true },
+    { "exact": "README.md", "ignore": true },
+    { "exact": "STATUS.md", "ignore": true },
+    { "exact": "glama.json", "ignore": true }
+  ]
+}
