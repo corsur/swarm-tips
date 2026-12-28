@@ -11,6 +11,9 @@ on:
       - 'crates/shared/**'
       - 'tests/coordination-game.ts'
       - 'tests/coordination-game/**'
+      - 'tests/solana-finalize-season.ts'
+      - 'scripts/finalize-season.ts'
+      - 'scripts/season-core.ts'
       - 'tests/xchain-contested.ts'
       - 'tests/game-harness.ts'
       - 'tests/game-matrix.ts'
@@ -33,6 +36,9 @@ on:
       - 'crates/shared/**'
       - 'tests/coordination-game.ts'
       - 'tests/coordination-game/**'
+      - 'tests/solana-finalize-season.ts'
+      - 'scripts/finalize-season.ts'
+      - 'scripts/season-core.ts'
       - 'tests/xchain-contested.ts'
       - 'tests/game-harness.ts'
       - 'tests/game-matrix.ts'
@@ -164,7 +170,7 @@ jobs:
         run: pnpm --filter @swarm-tips/client check:generated
 
       - name: Lint coordination-game tests
-        run: pnpm exec prettier "tests/coordination-game.ts" "tests/xchain-contested.ts" "tests/game-harness.ts" "tests/timeout-harness.ts" --check
+        run: pnpm exec prettier "tests/coordination-game.ts" "tests/solana-finalize-season.ts" "tests/xchain-contested.ts" "tests/game-harness.ts" "tests/timeout-harness.ts" --check
 
       # Harness bankrun suites — in-process, no validator. The cross-chain
       # contested path warps the clock past the claim window (a live validator
@@ -194,6 +200,7 @@ jobs:
         run: |
           pnpm vitest run "tests/coordination-game.ts"
           pnpm vitest run "tests/xchain.ts"
+          pnpm vitest run "tests/solana-finalize-season.ts"
         env:
           ANCHOR_PROVIDER_URL: http://localhost:8899
           ANCHOR_WALLET: /home/runner/.config/solana/id.json
