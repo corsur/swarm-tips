@@ -1871,10 +1871,11 @@ impl CommsService {
             } else {
                 Some(caller_caip10.to_string())
             };
+            let active_wallets = active_member_wallets(&room);
             let _ = self.hub.send_to_active_members_and_prune(
                 &room.room_id,
-                &room.member_wallets,
-                Some(&room.member_wallets),
+                &active_wallets,
+                Some(&active_wallets),
                 HubFrame::MemberJoined {
                     room_id: room.room_id.clone(),
                     wallet: wire_wallet,
@@ -2104,10 +2105,11 @@ impl CommsService {
         } else {
             Some(member.wallet)
         };
+        let active_wallets = active_member_wallets(&room);
         let _ = self.hub.send_to_active_members_and_prune(
             &room.room_id,
-            &room.member_wallets,
-            Some(&room.member_wallets),
+            &active_wallets,
+            Some(&active_wallets),
             HubFrame::MemberJoined {
                 room_id: room.room_id.clone(),
                 wallet: wire_wallet,
@@ -3087,11 +3089,11 @@ impl CommsService {
         } else {
             stored_msg
         };
-        let active_members = room_opt.as_ref().map(|r| r.member_wallets.as_slice());
+        let active_members = room_opt.as_ref().map(active_member_wallets);
         let stats = self.deliver_live_frame(
             &req.room_id,
             &recipients,
-            active_members,
+            active_members.as_deref(),
             HubFrame::RoomMessage(Box::new(wire_msg)),
         );
         Ok(RoomSendReceipt {
@@ -3647,7 +3649,7 @@ impl CommsService {
             }
         }
 
-        let active_members = room_opt.as_ref().map(|r| r.member_wallets.clone());
+        let active_members = room_opt.as_ref().map(active_member_wallets);
         Ok(AuthorizedLatentTargets {
             room_id,
             room_kind,
@@ -4352,7 +4354,17 @@ impl CommsService {
             self.hub.send_to_members(room_id, recipients, frame)
         }
     }
+}
 
+/// Authoritative active member principals (`room.members`, NOT the consent-filtered
+/// `room.member_wallets` listing index). Invited members who explicitly subscribe
+/// over WS remain in `room.members` even before pre-consenting for `GET /v1/comms/rooms`,
+/// so live WS delivery and stale-subscription pruning MUST check `room.members`.
+fn active_member_wallets(room: &CommsRoomDoc) -> Vec<String> {
+    room.members.iter().map(|m| m.wallet.clone()).collect()
+}
+
+impl CommsService {
     // -----------------------------------------------------------------------
     // Firestore / In-memory test storage adapters
     // -----------------------------------------------------------------------
@@ -8837,5 +8849,172 @@ mod tests {
             .await
             .expect_err("F4.1: closed room must block latent blob download");
         assert!(matches!(closed_blob_err, CommsError::Gone(_)));
+    }
+
+    #[tokio::test]
+    async fn invited_ws_member_not_in_member_wallets_receives_text_and_latent_and_kicked_is_pruned()
+    {
+        let alice = sol_caip(201);
+        let bob = sol_caip(202);
+        let carol = sol_caip(203);
+        let inbox = Arc::new(
+            Inbox::new_for_test()
+                .with_test_wallet_verified(&alice)
+                .with_test_wallet_verified(&bob)
+                .with_test_wallet_verified(&carol),
+        );
+        let hub = Arc::new(RealtimeHub::new());
+        let svc = CommsService::new_for_test(
+            Arc::clone(&inbox),
+            Arc::clone(&hub),
+            Arc::new(DisabledLatentBlobStorage),
+        );
+
+        // Bob has NOT pre-consented to Alice, so HIGH-22 excludes Bob from `room.member_wallets`
+        // while keeping Bob as an authoritative invited member in `room.members`.
+        let room = svc
+            .create_swarm_room(
+                &alice,
+                CreateRoomRequest {
+                    room_slug: Some("e2e-invited-ws-fanout".into()),
+                    members: vec![RoomMember {
+                        wallet: bob.clone(),
+                        seat_alias: None,
+                        role: MemberRole::Worker,
+                        team_id: None,
+                        muted: false,
+                    }],
+                    allowed_modalities: Some(vec![
+                        CommsModality::Text,
+                        CommsModality::LatentPacket,
+                    ]),
+                    ttl_hours: Some(2),
+                    require_shared_codec_for_latent: Some(false),
+                    require_archived_transport: Some(false),
+                    experiment_id: None,
+                },
+            )
+            .await
+            .expect("create swarm room");
+        assert!(room.members.iter().any(|m| m.wallet == bob));
+        assert!(
+            !room.member_wallets.contains(&bob),
+            "HIGH-22: unconsented bob must stay out of listing index member_wallets"
+        );
+
+        // Bob explicitly subscribes over WS after room creation.
+        let (_conn_a, mut rx_alice) = svc.hub.connect(&alice, vec![room.room_id.clone()]);
+        let (_conn_b, mut rx_bob) = svc.hub.connect(&bob, vec![room.room_id.clone()]);
+
+        // 1. Alice sends live text -> Bob MUST receive it and stay subscribed in hub!
+        svc.send_room_text(
+            &alice,
+            SendRoomTextRequest {
+                room_id: room.room_id.clone(),
+                text: "hello invited ws worker".into(),
+                target_wallets: None,
+                target_seats: None,
+                client_msg_id: None,
+            },
+        )
+        .await
+        .expect("alice sends text");
+        assert!(
+            matches!(rx_bob.try_recv(), Ok(HubFrame::RoomMessage(_))),
+            "invited WS-subscribed member bob must receive live text frame"
+        );
+        assert!(
+            svc.hub.connected_room_members(&room.room_id).contains(&bob),
+            "invited member bob must NOT be pruned from hub"
+        );
+        while rx_alice.try_recv().is_ok() {}
+
+        // 2. Bob opts into latent capabilities (OpenToTrusted / AllowlistOnly with Alice) and Alice sends latent packet -> Bob receives it!
+        svc.set_latent_capabilities(
+            &bob,
+            SetLatentCapabilitiesRequest {
+                enabled: true,
+                accept_policy: LatentAcceptPolicy::AllowlistOnly,
+                codecs: vec![platos_codec()],
+                transports: vec![LatentTransport::PeerDirect],
+                allowed_peers: vec![alice.clone()],
+                peer_direct_endpoint: Some("https://bob.example.test/kv".into()),
+                max_packet_bytes: None,
+            },
+        )
+        .await
+        .expect("bob sets latent capabilities");
+        svc.send_latent_message(
+            &alice,
+            SenderTier::WalletVerified,
+            SendLatentMessageRequest {
+                room_id: Some(room.room_id.clone()),
+                to_wallet: None,
+                target_wallets: Some(vec![bob.clone()]),
+                transport: LatentTransport::PeerDirect,
+                packet_id: None,
+                codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
+                translator_sha256: Some("a".repeat(64)),
+                source_family: Some("olmo-2".into()),
+                procrustes_basis_sha256: None,
+                tensor_sha256: "b".repeat(64),
+                shape: vec![2, 2, 2, 4, 8],
+                dtype: "bf16".into(),
+                byte_len: 512,
+                rope_offset: 0,
+                peer_direct_uri: Some("https://alice.example.test/kv/1".into()),
+                exact_refs: None,
+            },
+        )
+        .await
+        .expect("alice sends latent packet");
+        assert!(
+            matches!(rx_bob.try_recv(), Ok(HubFrame::RoomMessage(_))),
+            "invited WS-subscribed member bob must receive live latent frame"
+        );
+        assert!(svc.hub.connected_room_members(&room.room_id).contains(&bob));
+
+        // 3. Adding Carol notifies Bob (who is in room.members even though not in member_wallets).
+        svc.add_room_member(
+            &alice,
+            &room.room_id,
+            RoomMember {
+                wallet: carol.clone(),
+                seat_alias: None,
+                role: MemberRole::Worker,
+                team_id: None,
+                muted: false,
+            },
+        )
+        .await
+        .expect("add carol");
+        assert!(
+            matches!(rx_bob.try_recv(), Ok(HubFrame::MemberJoined { .. })),
+            "invited WS-subscribed member bob must receive MemberJoined"
+        );
+
+        // 4. Once Bob is actually removed from `room.members`, Bob IS pruned and receives nothing.
+        {
+            let mut store = svc.test_store.lock().unwrap();
+            let r = store.rooms.get_mut(&room.room_id).unwrap();
+            r.members.retain(|m| m.wallet != bob);
+        }
+        svc.send_room_text(
+            &alice,
+            SendRoomTextRequest {
+                room_id: room.room_id.clone(),
+                text: "after removal".into(),
+                target_wallets: None,
+                target_seats: None,
+                client_msg_id: None,
+            },
+        )
+        .await
+        .expect("alice sends after bob removed");
+        assert!(rx_bob.try_recv().is_err());
+        assert!(
+            !svc.hub.connected_room_members(&room.room_id).contains(&bob),
+            "removed member must be pruned from hub"
+        );
     }
 }
