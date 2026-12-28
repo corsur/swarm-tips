@@ -36,6 +36,7 @@ export default defineConfig({
         : [
             "tests/coordination-game.ts",
             "tests/shillbot.ts",
+            "tests/solana-finalize-season.ts",
             "tests/xchain.ts",
           ]),
       "tests/vitest.setup.ts",
