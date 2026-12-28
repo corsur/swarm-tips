@@ -8,6 +8,7 @@
 
 import { HttpClient, type FetchLike } from "../http.js";
 import {
+  canonicalNetworkCaip10,
   decryptPayloadV1,
   encryptPayloadV1,
   epochManifestMessage,
@@ -319,6 +320,35 @@ export interface SwarmNetworksClientOptions {
   /** Optional `X-Inbox-Session` header provider. */
   getInboxSession?: () => Promise<string | undefined> | string | undefined;
   fetch?: FetchLike;
+}
+
+function resolveEncryptEpochKey(params: {
+  epochKey32: Uint8Array | VerifiedEpochKey;
+  netId: string;
+  epoch: number;
+  senderCaip10: string;
+}): Uint8Array {
+  if (!isVerifiedEpochKey(params.epochKey32)) {
+    return params.epochKey32;
+  }
+  const verifiedKey = params.epochKey32;
+  if (verifiedKey.netId !== params.netId) {
+    throw new Error(
+      `VerifiedEpochKey netId mismatch: key bound to "${verifiedKey.netId}", got "${params.netId}"`,
+    );
+  }
+  if (verifiedKey.epoch !== params.epoch) {
+    throw new Error(
+      `VerifiedEpochKey epoch mismatch: key bound to epoch ${verifiedKey.epoch}, got epoch ${params.epoch}`,
+    );
+  }
+  const canonicalSender = canonicalNetworkCaip10(params.senderCaip10);
+  if (!verifiedKey.members.has(canonicalSender)) {
+    throw new Error(
+      `Sender ${canonicalSender} is not a verified member of epoch ${verifiedKey.epoch}`,
+    );
+  }
+  return verifiedKey.key32;
 }
 
 export class SwarmNetworksClient {
@@ -796,14 +826,12 @@ export class SwarmNetworksClient {
     /** AAD binding version (`2` default binds `reply_to` and omits `deliveryKey` so peers can always decrypt). */
     aadVersion?: 1 | 2;
   }): Promise<NetworkEntryView> {
+    const rawKey32 = resolveEncryptEpochKey(params);
     const channel = params.channel ?? "general";
     const deliveryKey = params.deliveryKey?.trim() ? params.deliveryKey.trim() : undefined;
     const replyTo = params.replyTo?.trim() ? params.replyTo.trim() : undefined;
     const aadVersion: 1 | 2 = params.aadVersion ?? 2;
     const itemId = aadVersion === 2 ? `reply:${replyTo ?? ""}` : (deliveryKey ?? "");
-    const rawKey32 = isVerifiedEpochKey(params.epochKey32)
-      ? params.epochKey32.key32
-      : params.epochKey32;
     const env = await encryptPayloadV1({
       epochKey32: rawKey32,
       netId: params.netId,
@@ -934,6 +962,7 @@ export class SwarmNetworksClient {
     /** AAD binding version (`2` default binds CAS version anti-rollback; pass `1` explicitly for legacy unversioned writes). */
     aadVersion?: 1 | 2;
   }): Promise<NetworkKvEntry> {
+    const rawKey32 = resolveEncryptEpochKey(params);
     const aadVersion: 1 | 2 = params.aadVersion ?? 2;
     let expectedVersion = params.expectedVersion;
     if (expectedVersion === undefined && aadVersion === 2) {
@@ -955,9 +984,6 @@ export class SwarmNetworksClient {
     }
     const itemId =
       aadVersion === 2 ? `${params.key}@v${(expectedVersion ?? 0) + 1}` : params.key;
-    const rawKey32 = isVerifiedEpochKey(params.epochKey32)
-      ? params.epochKey32.key32
-      : params.epochKey32;
     const env = await encryptPayloadV1({
       epochKey32: rawKey32,
       netId: params.netId,

@@ -364,7 +364,8 @@ function resolveAllowedAdminsForE2ee(
   flags: Map<string, string | boolean>,
   detail: NetworkDetailResponse,
   stderr: { write: (chunk: string) => boolean },
-): string[] {
+  pinned?: PinnedNetworkState,
+): { allowedAdmins: string[]; explicit: boolean } {
   const raw = strFlag(flags, "--allowed-admins");
   if (raw !== undefined) {
     const parsed = csvList(raw);
@@ -373,24 +374,46 @@ function resolveAllowedAdminsForE2ee(
         "--allowed-admins requires at least one comma-separated wallet or CAIP-10 address.",
       );
     }
-    return Array.from(
-      new Set(
-        parsed.map((w) => {
-          try {
-            return canonicalNetworkCaip10(w);
-          } catch (err) {
-            throw new CliUsageError(
-              `Invalid wallet in --allowed-admins ("${w}"): ${err instanceof Error ? err.message : String(err)}`,
-            );
-          }
-        }),
+    return {
+      allowedAdmins: Array.from(
+        new Set(
+          parsed.map((w) => {
+            try {
+              return canonicalNetworkCaip10(w);
+            } catch (err) {
+              throw new CliUsageError(
+                `Invalid wallet in --allowed-admins ("${w}"): ${err instanceof Error ? err.message : String(err)}`,
+              );
+            }
+          }),
+        ),
       ),
-    );
+      explicit: true,
+    };
+  }
+  if (pinned?.allowedAdmins && pinned.allowedAdmins.length > 0) {
+    return {
+      allowedAdmins: Array.from(
+        new Set(
+          pinned.allowedAdmins.map((w) => {
+            try {
+              return canonicalNetworkCaip10(w);
+            } catch {
+              return w;
+            }
+          }),
+        ),
+      ),
+      explicit: false,
+    };
   }
   stderr.write(
     "Warning: --allowed-admins not specified; falling back to server-listed network owner/admins for e2ee_v1 epoch verification. Pass --allowed-admins <caip10,...> to pin trusted admins locally against a compromised server.\n",
   );
-  return allowedAdminsFromDetail(detail);
+  return {
+    allowedAdmins: allowedAdminsFromDetail(detail),
+    explicit: false,
+  };
 }
 
 async function unwrapEpochKeyWithLocalKeys(params: {
@@ -622,9 +645,9 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
         : {}),
     });
     if (res.network.privacy_mode === "e2ee_v1") {
+      // Pin privacyMode locally without advancing minEpoch from unverified server fields.
       persistPinnedNetworkState(flags, env, res.network.net_id, {
         privacyMode: "e2ee_v1",
-        minEpoch: Math.max(res.network.key_epoch ?? 0, res.network.min_write_epoch ?? 0),
       });
     }
     writeOutput(res);
@@ -702,9 +725,9 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
         : {}),
     });
     if (res.network.privacy_mode === "e2ee_v1") {
+      // Pin privacyMode locally without advancing minEpoch from unverified server fields.
       persistPinnedNetworkState(flags, env, res.network.net_id, {
         privacyMode: "e2ee_v1",
-        minEpoch: Math.max(res.network.key_epoch ?? 0, res.network.min_write_epoch ?? 0),
       });
     }
     writeOutput(res);
@@ -811,17 +834,31 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
         );
       }
       const myCaip10 = canonicalNetworkCaip10(signer.address);
+      const effectivePinned =
+        pinned ?? (Object.hasOwn(keys.pinnedNetworks, netId) ? keys.pinnedNetworks[netId] : undefined);
+      const { allowedAdmins, explicit: explicitAllowedAdmins } = resolveAllowedAdminsForE2ee(
+        flags,
+        netDetail,
+        ctx.stderr,
+        effectivePinned,
+      );
+      if (netDetail.network.privacy_mode === "e2ee_v1") {
+        persistPinnedNetworkState(flags, env, netId, {
+          privacyMode: "e2ee_v1",
+        });
+      }
       const verifiedKey = await unwrapEpochKeyWithLocalKeys({
         agent,
         netId,
         epoch,
         myCaip10,
-        allowedAdmins: resolveAllowedAdminsForE2ee(flags, netDetail, ctx.stderr),
+        allowedAdmins,
         keys,
       });
       persistPinnedNetworkState(flags, env, netId, {
         privacyMode: "e2ee_v1",
-        minEpoch: Math.max(epoch, netDetail.network.min_write_epoch ?? 0),
+        minEpoch: verifiedKey.epoch,
+        ...(explicitAllowedAdmins ? { allowedAdmins } : {}),
       });
       const tags = csvList(strFlag(flags, "--tags"));
       const res = await agent.networks.client.publishEncryptedEntry({
@@ -928,18 +965,26 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
       );
     }
     const myCaip10 = canonicalNetworkCaip10(myWallet);
-    const allowedAdmins = resolveAllowedAdminsForE2ee(flags, netDetail, ctx.stderr);
+    const effectivePinned =
+      pinned ?? (Object.hasOwn(keys.pinnedNetworks, netId) ? keys.pinnedNetworks[netId] : undefined);
+    const { allowedAdmins, explicit: explicitAllowedAdmins } = resolveAllowedAdminsForE2ee(
+      flags,
+      netDetail,
+      ctx.stderr,
+      effectivePinned,
+    );
     const effectiveMinEpochCandidate = allowHistoricalEpoch
       ? (minEpoch ?? 0)
-      : Math.max(minEpoch ?? 0, netDetail.network.min_write_epoch ?? 0, pinned?.minEpoch ?? 0);
+      : Math.max(minEpoch ?? 0, netDetail.network.min_write_epoch ?? 0, effectivePinned?.minEpoch ?? 0);
     const effectiveMinEpoch = effectiveMinEpochCandidate >= 1 ? effectiveMinEpochCandidate : undefined;
     if (netDetail.network.privacy_mode === "e2ee_v1") {
+      // Pin privacyMode locally without advancing minEpoch from unverified server fields.
       persistPinnedNetworkState(flags, env, netId, {
         privacyMode: "e2ee_v1",
-        minEpoch: Math.max(netDetail.network.min_write_epoch ?? 0, netDetail.network.key_epoch ?? 0),
       });
     }
     const epochCache = new Map<number, Promise<VerifiedEpochKey>>();
+    let maxVerifiedEpoch = 0;
     const decryptedEntries = await Promise.all(
       page.entries.map(async (entry) => {
         try {
@@ -965,6 +1010,9 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
             keys,
             cache: epochCache,
           });
+          if (verifiedKey.epoch > maxVerifiedEpoch) {
+            maxVerifiedEpoch = verifiedKey.epoch;
+          }
           const decrypted = await agent.networks.client.decryptEntryWithMetadata({
             entry,
             expectedNetId: netId,
@@ -996,6 +1044,13 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
         }
       }),
     );
+    if (maxVerifiedEpoch > 0) {
+      persistPinnedNetworkState(flags, env, netId, {
+        privacyMode: "e2ee_v1",
+        minEpoch: maxVerifiedEpoch,
+        ...(explicitAllowedAdmins ? { allowedAdmins } : {}),
+      });
+    }
     writeOutput({ ...page, entries: decryptedEntries });
     return 0;
   }
@@ -1066,19 +1121,28 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
         );
       }
       const myCaip10 = canonicalNetworkCaip10(myWallet);
-      const allowedAdmins = resolveAllowedAdminsForE2ee(flags, netDetail, ctx.stderr);
+      const effectivePinned =
+        pinned ??
+        (Object.hasOwn(localKeys.pinnedNetworks, netId) ? localKeys.pinnedNetworks[netId] : undefined);
+      const { allowedAdmins, explicit: explicitAllowedAdmins } = resolveAllowedAdminsForE2ee(
+        flags,
+        netDetail,
+        ctx.stderr,
+        effectivePinned,
+      );
       const effectiveMinEpochCandidate = allowHistoricalEpoch
         ? (minEpoch ?? 0)
-        : Math.max(minEpoch ?? 0, netDetail.network.min_write_epoch ?? 0, pinned?.minEpoch ?? 0);
+        : Math.max(minEpoch ?? 0, netDetail.network.min_write_epoch ?? 0, effectivePinned?.minEpoch ?? 0);
       const effectiveMinEpoch = effectiveMinEpochCandidate >= 1 ? effectiveMinEpochCandidate : undefined;
       if (netDetail.network.privacy_mode === "e2ee_v1") {
+        // Pin privacyMode locally without advancing minEpoch from unverified server fields.
         persistPinnedNetworkState(flags, env, netId, {
           privacyMode: "e2ee_v1",
-          minEpoch: Math.max(netDetail.network.min_write_epoch ?? 0, netDetail.network.key_epoch ?? 0),
         });
       }
       const requestedKeys = new Set(keysArg);
       const epochCache = new Map<number, Promise<VerifiedEpochKey>>();
+      let maxVerifiedEpoch = 0;
       const decryptedEntries = await Promise.all(
         res.entries.map(async (entry) => {
           try {
@@ -1109,6 +1173,9 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
               keys: localKeys,
               cache: epochCache,
             });
+            if (verifiedKey.epoch > maxVerifiedEpoch) {
+              maxVerifiedEpoch = verifiedKey.epoch;
+            }
             const decrypted = await agent.networks.client.decryptKvEntryWithMetadata({
               netId,
               expectedKey: entry.key,
@@ -1140,6 +1207,13 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
           }
         }),
       );
+      if (maxVerifiedEpoch > 0) {
+        persistPinnedNetworkState(flags, env, netId, {
+          privacyMode: "e2ee_v1",
+          minEpoch: maxVerifiedEpoch,
+          ...(explicitAllowedAdmins ? { allowedAdmins } : {}),
+        });
+      }
       writeOutput({ ...res, entries: decryptedEntries });
       return 0;
     }
@@ -1183,17 +1257,34 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
           );
         }
         const myCaip10 = canonicalNetworkCaip10(signer.address);
+        const effectivePinned =
+          pinned ??
+          (Object.hasOwn(localKeys.pinnedNetworks, netId)
+            ? localKeys.pinnedNetworks[netId]
+            : undefined);
+        const { allowedAdmins, explicit: explicitAllowedAdmins } = resolveAllowedAdminsForE2ee(
+          flags,
+          netDetail,
+          ctx.stderr,
+          effectivePinned,
+        );
+        if (netDetail.network.privacy_mode === "e2ee_v1") {
+          persistPinnedNetworkState(flags, env, netId, {
+            privacyMode: "e2ee_v1",
+          });
+        }
         const verifiedKey = await unwrapEpochKeyWithLocalKeys({
           agent,
           netId,
           epoch,
           myCaip10,
-          allowedAdmins: resolveAllowedAdminsForE2ee(flags, netDetail, ctx.stderr),
+          allowedAdmins,
           keys: localKeys,
         });
         persistPinnedNetworkState(flags, env, netId, {
           privacyMode: "e2ee_v1",
-          minEpoch: Math.max(epoch, netDetail.network.min_write_epoch ?? 0),
+          minEpoch: verifiedKey.epoch,
+          ...(explicitAllowedAdmins ? { allowedAdmins } : {}),
         });
         const tags = csvList(strFlag(flags, "--tags"));
         writeOutput(
@@ -1423,7 +1514,7 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
       memberWallets = detail.members.map((m) => m.wallet);
     }
     const adminCaip10 = canonicalNetworkCaip10(signer.address);
-    const { bundle, skippedMembers } = await agent.networks.client.rotateAndPublishEpoch({
+    const { verifiedEpochKey, bundle, skippedMembers } = await agent.networks.client.rotateAndPublishEpoch({
       netId,
       adminCaip10,
       nextEpoch,
@@ -1433,7 +1524,7 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
     });
     persistPinnedNetworkState(flags, env, netId, {
       privacyMode: "e2ee_v1",
-      minEpoch: bundle.epoch,
+      minEpoch: verifiedEpochKey.epoch,
     });
     writeOutput({
       rotated: true,

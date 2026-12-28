@@ -641,6 +641,56 @@ function resolveClampedCodeModeRequest<T extends { max_cost_micro_usdc?: number 
 }
 
 /**
+ * Enforce C9 spend cap (`maxX402SpendMicroUsdc`) on `codemode.execute` whenever
+ * `req.allow_external_egress === true`. Fails closed with `SPEND_CAP_EXCEEDED`
+ * before dispatching HTTP when the effective cap is `0n`, and clamps/populates
+ * `req.max_external_cost_micro_usdc` so the server cannot fall back to its
+ * default `50_000` micro-USDC allowance.
+ */
+function resolveClampedCodeExecuteRequest(
+  req: CodeExecuteRequest,
+  baseCap: bigint,
+  operation: string,
+): CodeExecuteRequest {
+  if (req.allow_external_egress !== true) {
+    return req;
+  }
+  if (typeof baseCap !== "bigint" || baseCap < 0n) {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation,
+      message: "maxAmountMicroUsdc must be a non-negative bigint",
+    });
+  }
+  let effectiveCap = baseCap;
+  if (req.max_external_cost_micro_usdc !== undefined) {
+    const clamped = clampPerCallX402Cap(
+      baseCap,
+      req.max_external_cost_micro_usdc,
+      "max_external_cost_micro_usdc",
+      operation,
+    );
+    effectiveCap = clamped.effectiveCap;
+  }
+  if (baseCap === 0n || effectiveCap === 0n) {
+    throw new SwarmClientError({
+      code: "SPEND_CAP_EXCEEDED",
+      operation,
+      message:
+        "Code Mode execute with allow_external_egress=true blocked: effective spend cap is 0 (default fail-closed C9 spend cap — pass an explicit positive maxX402SpendMicroUsdc / --max-spend-usdc cap to authorize external egress spend)",
+    });
+  }
+  const maxSafeBigInt = BigInt(Number.MAX_SAFE_INTEGER);
+  const clampedMaxExternalCost = Number(
+    effectiveCap > maxSafeBigInt ? maxSafeBigInt : effectiveCap,
+  );
+  return {
+    ...req,
+    max_external_cost_micro_usdc: clampedMaxExternalCost,
+  };
+}
+
+/**
  * Verify that `POST /tasks/:id/sponsor` preserved the EXACT compiled Solana message bytes
  * (only adding the sponsor's signature slot) and did not mutate instructions, accounts,
  * fee payer, or `task_pda` (`ISA-SDK-8`).
@@ -1129,7 +1179,10 @@ export class SwarmAgent {
     batchRead: (
       callsOrRequest: readonly BatchReadCall[] | CodeBatchReadRequest,
     ) => Promise<CodeBatchReadResponse>;
-    execute: (req: CodeExecuteRequest) => Promise<CodeExecuteResponse>;
+    execute: (
+      req: CodeExecuteRequest,
+      opts?: { maxAmountMicroUsdc?: bigint },
+    ) => Promise<CodeExecuteResponse>;
     externalFetch: (
       req: CodeExternalFetchRequest,
       paymentSignature?: string,
@@ -1735,7 +1788,14 @@ export class SwarmAgent {
       remoteSearch: (req) => self.codeModeClient.search(req),
       listExternalProviders: () => self.codeModeClient.listExternalProviders(),
       batchRead: (callsOrReq) => self.codeModeClient.batchRead(callsOrReq),
-      execute: (req) => self.codeModeClient.execute(req),
+      execute: async (req, opts = {}) => {
+        const clampedReq = resolveClampedCodeExecuteRequest(
+          req,
+          opts.maxAmountMicroUsdc ?? self.maxX402SpendMicroUsdc,
+          "codemode.execute",
+        );
+        return self.codeModeClient.execute(clampedReq);
+      },
       externalFetch: (req, paymentSignature) =>
         self.codeModeClient.externalFetch(req, paymentSignature),
       async externalFetchAndPay(req, opts = {}) {

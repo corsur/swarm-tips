@@ -3036,7 +3036,7 @@ def test_isa_sdk_4_and_5_shared_vow_v2_adversarial_vectors():
     )
     doc = json.loads(vectors_path.read_text(encoding="utf-8"))
     v2_vectors = doc["vow_v2_adversarial_vectors"]
-    assert len(v2_vectors) >= 8
+    assert len(v2_vectors) >= 15
 
     for vec in v2_vectors:
         att = vec["attestation"]

@@ -1019,12 +1019,19 @@ async function verifyV2LivePda(
     };
   }
 
+  const expectedTaskId = BigInt(a.task_id);
   let checkedVerifyTx = false;
   let verifySlot: number | null = null;
   let fetchedVerifyTx: NormalizedSolanaTx | null = null;
   let verifyResOk:
     | Extract<ReturnType<typeof validateVerifyTransaction>, { ok: true }>
     | null = null;
+  let createVerified = false;
+  let createSlot: number | null = null;
+  let resolvedCreateSig: string | null = null;
+  let resolvedCreateIxIndex = -1;
+  let fetchedCreateTx: NormalizedSolanaTx | null = null;
+
   if (verifySig) {
     const fetched = await fetchTxOrPruned(rpc, verifySig, "confirmed");
     if (!fetched.ok) {
@@ -1034,31 +1041,98 @@ async function verifyV2LivePda(
     if (!verifyRes.ok) {
       return { reason: verifyRes.reason };
     }
-    const postVerifyBreak = scanTxRangeForLifecycleBreak(
-      fetched.tx,
-      a,
-      BigInt(a.task_id),
-      globalStatePda,
-      {
-        minTopLevel: verifyRes.verifyIxIndex,
-        maxTopLevelExclusive: fetched.tx.parsed.instructions.length,
-        skipTopLevelIndex: verifyRes.verifyIxIndex,
-        checkTaskReopened: true,
-      },
-    );
-    if (postVerifyBreak !== null) {
-      return { reason: postVerifyBreak };
-    }
     verifySlot = fetched.tx.slot;
     fetchedVerifyTx = fetched.tx;
     verifyResOk = verifyRes;
+
+    if (txHasCreateTaskForAccount(fetched.tx, a.program_id, a.account)) {
+      if (submitSig !== null && submitSig !== verifySig) {
+        return { reason: "tx_order_invalid" };
+      }
+      if (createSig !== null && createSig !== verifySig) {
+        return { reason: "pda_lifecycle_discontinuous" };
+      }
+      const cr = validateCreateTransaction(a, fetched.tx, verifySlot, globalStatePda);
+      if (!cr.ok) {
+        return { reason: cr.reason };
+      }
+      if (!(cr.createIxIndex < verifyRes.verifyIxIndex)) {
+        return { reason: "tx_order_invalid" };
+      }
+      const preVerifySameTxBreak = scanTxRangeForLifecycleBreak(
+        fetched.tx,
+        a,
+        expectedTaskId,
+        globalStatePda,
+        {
+          minTopLevel: cr.createIxIndex,
+          maxTopLevelExclusive: verifyRes.verifyIxIndex,
+          skipTopLevelIndex: cr.createIxIndex,
+          checkTaskReopened: false,
+        },
+      );
+      if (preVerifySameTxBreak !== null) {
+        return { reason: preVerifySameTxBreak };
+      }
+      const postVerifySameTxBreak = scanTxRangeForLifecycleBreak(
+        fetched.tx,
+        a,
+        expectedTaskId,
+        globalStatePda,
+        {
+          minTopLevel: verifyRes.verifyIxIndex,
+          maxTopLevelExclusive: fetched.tx.parsed.instructions.length,
+          skipTopLevelIndex: verifyRes.verifyIxIndex,
+          checkTaskReopened: true,
+        },
+      );
+      if (postVerifySameTxBreak !== null) {
+        return { reason: postVerifySameTxBreak };
+      }
+      createVerified = true;
+      createSlot = verifySlot;
+      resolvedCreateSig = verifySig;
+      resolvedCreateIxIndex = cr.createIxIndex;
+      fetchedCreateTx = fetched.tx;
+      checks.create_slot = verifySlot;
+    } else {
+      const preVerifyBreak = scanTxRangeForLifecycleBreak(
+        fetched.tx,
+        a,
+        expectedTaskId,
+        globalStatePda,
+        {
+          minTopLevel: 0,
+          maxTopLevelExclusive: verifyRes.verifyIxIndex,
+          checkTaskReopened: false,
+        },
+      );
+      if (preVerifyBreak !== null) {
+        return { reason: preVerifyBreak };
+      }
+      const postVerifyBreak = scanTxRangeForLifecycleBreak(
+        fetched.tx,
+        a,
+        expectedTaskId,
+        globalStatePda,
+        {
+          minTopLevel: verifyRes.verifyIxIndex,
+          maxTopLevelExclusive: fetched.tx.parsed.instructions.length,
+          skipTopLevelIndex: verifyRes.verifyIxIndex,
+          checkTaskReopened: true,
+        },
+      );
+      if (postVerifyBreak !== null) {
+        return { reason: postVerifyBreak };
+      }
+    }
+
     checks.verify_slot = verifySlot;
     checks.verify_tx_verified = true;
     checkedVerifyTx = true;
   }
 
-  let createSlot: number | null = null;
-  if (createSig) {
+  if (createSig && !createVerified) {
     if (verifySig && createSig === verifySig && fetchedVerifyTx && verifyResOk) {
       const cr = validateCreateTransaction(a, fetchedVerifyTx, verifySlot!, globalStatePda);
       if (!cr.ok) {
@@ -1067,7 +1141,11 @@ async function verifyV2LivePda(
       if (!(cr.createIxIndex < verifyResOk.verifyIxIndex)) {
         return { reason: "tx_order_invalid" };
       }
+      createVerified = true;
       createSlot = verifySlot;
+      resolvedCreateSig = verifySig;
+      resolvedCreateIxIndex = cr.createIxIndex;
+      fetchedCreateTx = fetchedVerifyTx;
       checks.create_slot = verifySlot!;
     } else {
       const fetchedCreate = await fetchTxOrPruned(rpc, createSig, "confirmed");
@@ -1083,7 +1161,26 @@ async function verifyV2LivePda(
       if (!cr.ok) {
         return { reason: cr.reason };
       }
+      const createTxBreak = scanTxRangeForLifecycleBreak(
+        fetchedCreate.tx,
+        a,
+        expectedTaskId,
+        globalStatePda,
+        {
+          minTopLevel: cr.createIxIndex,
+          maxTopLevelExclusive: fetchedCreate.tx.parsed.instructions.length,
+          skipTopLevelIndex: cr.createIxIndex,
+          checkTaskReopened: false,
+        },
+      );
+      if (createTxBreak !== null) {
+        return { reason: createTxBreak };
+      }
+      createVerified = true;
       createSlot = fetchedCreate.tx.slot;
+      resolvedCreateSig = createSig;
+      resolvedCreateIxIndex = cr.createIxIndex;
+      fetchedCreateTx = fetchedCreate.tx;
       checks.create_slot = createSlot;
     }
   }
@@ -1094,25 +1191,47 @@ async function verifyV2LivePda(
         return { reason: "instruction_not_found" };
       }
     } else {
-      if (verifySig && createSig === verifySig) {
+      if (verifySig && resolvedCreateSig === verifySig) {
         return { reason: "tx_order_invalid" };
       }
       if (verifyResOk && verifyResOk.workSubmittedVerifiedAgent) {
         return { reason: "pda_lifecycle_discontinuous" };
       }
-      const fetchedSubmit = await fetchTxOrPruned(rpc, submitSig, "confirmed");
-      if (!fetchedSubmit.ok) {
-        return { reason: fetchedSubmit.reason, hint: fetchedSubmit.hint };
+      let submitTx: NormalizedSolanaTx;
+      if (resolvedCreateSig !== null && submitSig === resolvedCreateSig && fetchedCreateTx) {
+        submitTx = fetchedCreateTx;
+      } else {
+        const fetchedSubmit = await fetchTxOrPruned(rpc, submitSig, "confirmed");
+        if (!fetchedSubmit.ok) {
+          return { reason: fetchedSubmit.reason, hint: fetchedSubmit.hint };
+        }
+        submitTx = fetchedSubmit.tx;
       }
       const subRes = validateSubmitTransaction(
         a,
-        fetchedSubmit.tx,
+        submitTx,
         createSlot,
-        verifySlot ?? fetchedSubmit.tx.slot,
+        verifySlot ?? submitTx.slot,
         globalStatePda,
       );
       if (!subRes.ok) {
         return { reason: subRes.reason };
+      }
+      if (resolvedCreateSig !== null && submitSig === resolvedCreateSig) {
+        if (!(resolvedCreateIxIndex < subRes.submitIxIndex)) {
+          return { reason: "tx_order_invalid" };
+        }
+      } else {
+        const submitTxBreak = scanTxRangeForLifecycleBreak(
+          submitTx,
+          a,
+          expectedTaskId,
+          globalStatePda,
+          { checkTaskReopened: false },
+        );
+        if (submitTxBreak !== null) {
+          return { reason: submitTxBreak };
+        }
       }
     }
   }

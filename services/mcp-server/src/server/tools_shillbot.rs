@@ -1249,6 +1249,16 @@ impl SwarmTipsMcp {
             );
         }
         let unsigned_transaction = args.unsigned_transaction.as_deref().unwrap_or_default();
+        let caller_tx = shillbot_chain::decode_base64(unsigned_transaction)
+            .map_err(|error| invalid_input(&error.to_string()))?;
+        if matches!(
+            &caller_tx.message,
+            solana_sdk::message::VersionedMessage::V0(m) if !m.address_table_lookups.is_empty()
+        ) {
+            return Err(invalid_input(
+                "address lookup tables are not allowed in sponsored Shillbot transactions",
+            ));
+        }
         let response = orchestrator
             .sponsor_transaction(
                 normalize_task_id(&args.task_id),
@@ -1262,7 +1272,10 @@ impl SwarmTipsMcp {
         let unsigned_tx = response.transaction.as_deref().ok_or_else(|| {
             invalid_input("sponsor response omitted the partially signed transaction")
         })?;
-        let task_pda = response
+        let sponsored_tx = shillbot_chain::decode_base64(unsigned_tx)
+            .map_err(|error| invalid_input(&error.to_string()))?;
+        verify_sponsor_message_invariance(&caller_tx, &sponsored_tx)?;
+        let response_task_pda = response
             .task_pda
             .as_deref()
             .ok_or_else(|| invalid_input("sponsor response omitted task PDA"))?;
@@ -1270,6 +1283,8 @@ impl SwarmTipsMcp {
             .get_task_details(normalize_task_id(&args.task_id), network)
             .await
             .map_err(|error| to_mcp_error(&error))?;
+        let task_pda =
+            resolve_authoritative_task_pda(task.task_pda.as_deref(), Some(response_task_pda))?;
         let action = if args.action == "claim" {
             shillbot_chain::Action::Claim
         } else {
@@ -1694,8 +1709,9 @@ pub(super) async fn execute_shillbot_submit_work(
 }
 
 /// Strict task PDA reconciliation (`ISA-MCP-8`): never allow an untrusted
-/// caller-supplied `args.task_pda` to override the authoritative `task.task_pda`
-/// fetched for `args.task_id`. Rejects mismatches with `INVALID_PARAMS`.
+/// caller-supplied `args.task_pda` or sponsor-returned `response.task_pda` to
+/// override the authoritative `task.task_pda` fetched for `args.task_id`.
+/// Rejects mismatches with `INVALID_PARAMS`.
 pub(super) fn resolve_authoritative_task_pda<'a>(
     authoritative: Option<&'a str>,
     caller_supplied: Option<&'a str>,
@@ -1712,6 +1728,59 @@ pub(super) fn resolve_authoritative_task_pda<'a>(
             "task has no on-chain PDA; task_pda is required",
         )),
     }
+}
+
+/// Enforce strict message-byte invariance between the caller's locally built
+/// `unsigned_transaction` and the sponsor endpoint's partially signed response
+/// in `shillbot_sponsor_tx` step 2.
+///
+/// The sponsor endpoint may ONLY populate its fee-payer signature slot — it
+/// must never attach address lookup tables, change the message version (Legacy
+/// vs V0), alter any serialized message bytes (instructions, accounts,
+/// `task_pda`, `content_id`, or `set_payout_to`), or corrupt the signature
+/// slot count.
+pub(super) fn verify_sponsor_message_invariance(
+    caller_tx: &solana_sdk::transaction::VersionedTransaction,
+    sponsored_tx: &solana_sdk::transaction::VersionedTransaction,
+) -> Result<(), McpError> {
+    use solana_sdk::message::VersionedMessage;
+
+    if matches!(&caller_tx.message, VersionedMessage::V0(m) if !m.address_table_lookups.is_empty())
+        || matches!(
+            &sponsored_tx.message,
+            VersionedMessage::V0(m) if !m.address_table_lookups.is_empty()
+        )
+    {
+        return Err(invalid_input(
+            "address lookup tables are not allowed in sponsored Shillbot transactions",
+        ));
+    }
+
+    let same_version = matches!(
+        (&caller_tx.message, &sponsored_tx.message),
+        (VersionedMessage::Legacy(_), VersionedMessage::Legacy(_))
+            | (VersionedMessage::V0(_), VersionedMessage::V0(_))
+    );
+    if !same_version {
+        return Err(invalid_input(
+            "sponsor response altered transaction message version",
+        ));
+    }
+
+    if sponsored_tx.message.serialize() != caller_tx.message.serialize() {
+        return Err(invalid_input(
+            "sponsor response altered transaction message bytes",
+        ));
+    }
+
+    let num_req = usize::from(caller_tx.message.header().num_required_signatures);
+    if sponsored_tx.signatures.len() != num_req {
+        return Err(invalid_input(
+            "sponsor response returned invalid signature slot count",
+        ));
+    }
+
+    Ok(())
 }
 
 /// Resolve a self-funded transaction's [`PayoutRoutingPolicy`] strictly against

@@ -2498,3 +2498,467 @@ async fn isa_mcp_7_check_match_rejects_committed_and_resolved_and_join_queue_ws_
         "matched"
     );
 }
+
+#[tokio::test]
+async fn blind_audit_adopt_persisted_match_reconciles_jwt_tournament_and_network() {
+    use base64::Engine as _;
+    use solana_sdk::{hash::Hash, signature::Keypair, signer::Signer};
+    use wiremock::matchers::{header, method, path, query_param};
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    let p1_fresh = Keypair::new();
+    let p1_stale = Keypair::new();
+    let matchmaker = Keypair::new();
+    let authority = Keypair::new().pubkey();
+    let treasury = Keypair::new().pubkey();
+    let fresh_wallet = p1_fresh.pubkey().to_string();
+    let stale_wallet = p1_stale.pubkey().to_string();
+
+    let (global_config_pda, _) = game_chain::pda::global_config_pda();
+    let (game_counter_pda, _) = game_chain::pda::game_counter_pda();
+    let gc_b64 = base64::engine::general_purpose::STANDARD.encode(encode_test_global_config_bytes(
+        &authority,
+        &matchmaker.pubkey(),
+        &treasury,
+        50_000_000,
+    ));
+    let counter_b64 =
+        base64::engine::general_purpose::STANDARD.encode(encode_test_game_counter_bytes(732));
+
+    struct DevnetRpc {
+        global_config_pda: String,
+        game_counter_pda: String,
+        gc_b64: String,
+        counter_b64: String,
+    }
+    impl Respond for DevnetRpc {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let method = body["method"].as_str().unwrap_or_default();
+            let id = body["id"].clone();
+            match method {
+                "getLatestBlockhash" => {
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": {
+                            "context": { "slot": 100 },
+                            "value": {
+                                "blockhash": Hash::new_unique().to_string(),
+                                "lastValidBlockHeight": 200u64
+                            }
+                        }
+                    }))
+                }
+                "getAccountInfo" => {
+                    let pubkey = body["params"][0].as_str().unwrap_or_default();
+                    let data_b64 = if pubkey == self.global_config_pda {
+                        Some(self.gc_b64.clone())
+                    } else if pubkey == self.game_counter_pda {
+                        Some(self.counter_b64.clone())
+                    } else {
+                        None
+                    };
+                    let value = data_b64.map(|d| {
+                        serde_json::json!({
+                            "data": [d, "base64"],
+                            "executable": false,
+                            "lamports": 2_000_000u64,
+                            "owner": chain_registry::platform_constants::COORDINATION_GAME_PROGRAM_ID,
+                            "rentEpoch": 0u64
+                        })
+                    });
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "context": { "slot": 100 }, "value": value }
+                    }))
+                }
+                _ => ResponseTemplate::new(400),
+            }
+        }
+    }
+
+    // Mainnet RPC returns HTTP 500 on every call, proving adopted devnet matches
+    // route strictly to devnet_rpc and NEVER fall back to mainnet_rpc!
+    let mainnet_rpc = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&mainnet_rpc)
+        .await;
+
+    let devnet_rpc = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(DevnetRpc {
+            global_config_pda: global_config_pda.to_string(),
+            game_counter_pda: game_counter_pda.to_string(),
+            gc_b64,
+            counter_b64,
+        })
+        .mount(&devnet_rpc)
+        .await;
+
+    let mock_api = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/games/cosign"))
+        .and(query_param("network", "devnet"))
+        .and(header("authorization", "Bearer pod-a-fresh-jwt"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "signature": base64::engine::general_purpose::STANDARD.encode([3u8; 64])
+        })))
+        .expect(1)
+        .mount(&mock_api)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/games/cosign"))
+        .and(query_param("network", "devnet"))
+        .and(header("authorization", "Bearer pod-a-new-jwt"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "signature": base64::engine::general_purpose::STANDARD.encode([4u8; 64])
+        })))
+        .expect(1)
+        .mount(&mock_api)
+        .await;
+
+    let shared_store = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let pod_b = GameSessionManager::new_for_test(mock_api.uri(), mainnet_rpc.uri())
+        .with_network_rpc_urls(mainnet_rpc.uri(), devnet_rpc.uri())
+        .with_test_persisted_store(Arc::clone(&shared_store));
+
+    // (a) Fresh `Connected` pod (`jwt: ""`, `tournament_id: None`, `network: None`)
+    //     adopting Pod A's persisted `Queued` match -> reconciles jwt/tournament/network
+    //     and persists cleanly without bricking Pod A's Firestore doc!
+    shared_store.lock().unwrap().insert(
+        fresh_wallet.clone(),
+        PersistedGameSession {
+            wallet: fresh_wallet.clone(),
+            jwt: "pod-a-fresh-jwt".into(),
+            state: "queued".into(),
+            game_id: None,
+            tournament_id: Some(1003),
+            session_id: Some("sess-fresh-adopt".into()),
+            role: Some(0),
+            matchup_commitment: Some("11".repeat(32)),
+            commit_preimage_hex: None,
+            game_ready: None,
+            reveal_data: None,
+            network: Some("devnet".into()),
+            committed_cluster: None,
+            updated_at: firestore::FirestoreTimestamp(chrono::Utc::now()),
+        },
+    );
+    let fresh_session = Arc::new(Mutex::new(GameSession {
+        wallet: fresh_wallet.clone(),
+        jwt: String::new(),
+        state: GameSessionState::Connected,
+        game_id: None,
+        tournament_id: None,
+        session_id: None,
+        role: None,
+        chat_buffer: Vec::new(),
+        match_found: None,
+        matchup_commitment: None,
+        commit_preimage: None,
+        game_ready: None,
+        reveal_data: None,
+        network: None,
+        committed_cluster: None,
+    }));
+    pod_b
+        .sessions
+        .write()
+        .await
+        .insert(fresh_wallet.clone(), Arc::clone(&fresh_session));
+
+    let fresh_status = pod_b
+        .check_match(&fresh_wallet)
+        .await
+        .expect("fresh Connected pod adopting persisted Queued match must succeed");
+    assert_eq!(fresh_status.status, "needs_signature");
+    assert_eq!(fresh_status.game_id, Some(732));
+    {
+        let s = fresh_session.lock().await;
+        assert_eq!(s.jwt, "pod-a-fresh-jwt");
+        assert_eq!(s.tournament_id, Some(1003));
+        assert_eq!(s.network.as_deref(), Some("devnet"));
+        assert_eq!(s.state, GameSessionState::Matched);
+        assert_eq!(s.game_id, Some(732));
+    }
+    {
+        let store = shared_store.lock().unwrap();
+        let doc = store.get(&fresh_wallet).expect("persisted fresh doc");
+        assert_eq!(doc.jwt, "pod-a-fresh-jwt");
+        assert_eq!(doc.tournament_id, Some(1003));
+        assert_eq!(doc.network.as_deref(), Some("devnet"));
+        assert_eq!(doc.state, "matched");
+        assert_eq!(doc.game_id, Some(732));
+    }
+
+    // (b) Stale prior-game `Connected` pod (`tournament_id: Some(1)`,
+    //     `network: Some("mainnet")`, `jwt: "stale-old-jwt"`) adopting Pod A's
+    //     persisted `Queued` match (`tournament_id: Some(1007)`,
+    //     `network: Some("devnet")`, `jwt: "pod-a-new-jwt"`) -> persisted
+    //     cluster/tournament/JWT/commitment all win!
+    shared_store.lock().unwrap().insert(
+        stale_wallet.clone(),
+        PersistedGameSession {
+            wallet: stale_wallet.clone(),
+            jwt: "pod-a-new-jwt".into(),
+            state: "queued".into(),
+            game_id: None,
+            tournament_id: Some(1007),
+            session_id: Some("sess-stale-adopt".into()),
+            role: Some(0),
+            matchup_commitment: Some("22".repeat(32)),
+            commit_preimage_hex: None,
+            game_ready: None,
+            reveal_data: None,
+            network: Some("devnet".into()),
+            committed_cluster: None,
+            updated_at: firestore::FirestoreTimestamp(chrono::Utc::now()),
+        },
+    );
+    let stale_session = Arc::new(Mutex::new(GameSession {
+        wallet: stale_wallet.clone(),
+        jwt: "stale-old-jwt".into(),
+        state: GameSessionState::Connected,
+        game_id: Some(111),
+        tournament_id: Some(1),
+        session_id: None,
+        role: None,
+        chat_buffer: vec!["stale-chat".into()],
+        match_found: None,
+        matchup_commitment: Some("99".repeat(32)),
+        commit_preimage: None,
+        game_ready: Some(111),
+        reveal_data: Some("88".repeat(32)),
+        network: Some("mainnet".into()),
+        committed_cluster: None,
+    }));
+    pod_b
+        .sessions
+        .write()
+        .await
+        .insert(stale_wallet.clone(), Arc::clone(&stale_session));
+
+    let stale_status = pod_b
+        .check_match(&stale_wallet)
+        .await
+        .expect("stale prior-game Connected pod adopting persisted Queued match must succeed");
+    assert_eq!(stale_status.status, "needs_signature");
+    assert_eq!(stale_status.game_id, Some(732));
+    {
+        let s = stale_session.lock().await;
+        assert_eq!(s.jwt, "pod-a-new-jwt");
+        assert_eq!(s.tournament_id, Some(1007));
+        assert_eq!(s.network.as_deref(), Some("devnet"));
+        assert_eq!(
+            s.matchup_commitment.as_deref(),
+            Some("22".repeat(32).as_str())
+        );
+        assert_eq!(s.game_ready, None);
+        assert!(s.chat_buffer.is_empty());
+        assert_eq!(s.reveal_data, None);
+        assert_eq!(s.state, GameSessionState::Matched);
+        assert_eq!(s.game_id, Some(732));
+    }
+    {
+        let store = shared_store.lock().unwrap();
+        let doc = store.get(&stale_wallet).expect("persisted stale doc");
+        assert_eq!(doc.jwt, "pod-a-new-jwt");
+        assert_eq!(doc.tournament_id, Some(1007));
+        assert_eq!(doc.network.as_deref(), Some("devnet"));
+        assert_eq!(
+            doc.matchup_commitment.as_deref(),
+            Some("22".repeat(32).as_str())
+        );
+        assert_eq!(doc.game_ready, None);
+        assert_eq!(doc.state, "matched");
+        assert_eq!(doc.game_id, Some(732));
+    }
+
+    assert!(
+        mainnet_rpc.received_requests().await.unwrap().is_empty(),
+        "reconciled devnet matches must never hit mainnet RPC"
+    );
+
+    // (c) Stale prior-game devnet `Connected` pod adopting a default-mainnet
+    //     (`network: None`) persisted match clears stale `"devnet"` to `None`.
+    let mut devnet_stale = GameSession {
+        wallet: "WalletMainnetSwitch".into(),
+        jwt: "old-devnet-jwt".into(),
+        state: GameSessionState::Connected,
+        game_id: Some(50),
+        tournament_id: Some(1003),
+        session_id: None,
+        role: None,
+        chat_buffer: Vec::new(),
+        match_found: None,
+        matchup_commitment: None,
+        commit_preimage: None,
+        game_ready: Some(50),
+        reveal_data: None,
+        network: Some("devnet".into()),
+        committed_cluster: None,
+    };
+    let mainnet_persisted = PersistedGameSession {
+        wallet: "WalletMainnetSwitch".into(),
+        jwt: "new-mainnet-jwt".into(),
+        state: "queued".into(),
+        game_id: None,
+        tournament_id: Some(3),
+        session_id: Some("sess-mainnet".into()),
+        role: Some(1),
+        matchup_commitment: None,
+        commit_preimage_hex: None,
+        game_ready: None,
+        reveal_data: None,
+        network: None,
+        committed_cluster: None,
+        updated_at: firestore::FirestoreTimestamp(chrono::Utc::now()),
+    };
+    assert!(adopt_persisted_match(&mut devnet_stale, &mainnet_persisted));
+    assert_eq!(devnet_stale.jwt, "new-mainnet-jwt");
+    assert_eq!(devnet_stale.tournament_id, Some(3));
+    assert_eq!(devnet_stale.network, None);
+    assert_eq!(devnet_stale.game_id, None);
+    assert_eq!(devnet_stale.game_ready, None);
+}
+
+#[tokio::test]
+async fn blind_audit_committed_cluster_respected_by_restore_and_get_result() {
+    use base64::Engine as _;
+    use solana_sdk::{signature::Keypair, signer::Signer};
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, Request, Respond, ResponseTemplate};
+
+    let p1 = Keypair::new();
+    let p2 = Keypair::new().pubkey();
+    let wallet = p1.pubkey().to_string();
+    let preimage = [0xCDu8; 32];
+    let (game_732_pda, _) = game_chain::pda::game_pda(732);
+    let revealing_game_b64 = base64::engine::general_purpose::STANDARD.encode(
+        encode_test_game_account_bytes(732, 3, &p1.pubkey(), &p2, 3), // 3 = Revealing
+    );
+
+    struct RestoreClusterRpc {
+        game_732_pda: String,
+        game_b64: Option<String>,
+    }
+    impl Respond for RestoreClusterRpc {
+        fn respond(&self, req: &Request) -> ResponseTemplate {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap_or_default();
+            let method = body["method"].as_str().unwrap_or_default();
+            let id = body["id"].clone();
+            match method {
+                "getBalance" => ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "context": { "slot": 100 }, "value": 500_000_000u64 }
+                })),
+                "getAccountInfo" => {
+                    let pubkey = body["params"][0].as_str().unwrap_or_default();
+                    let data_b64 = if pubkey == self.game_732_pda {
+                        self.game_b64.clone()
+                    } else {
+                        None
+                    };
+                    let value = data_b64.map(|d| {
+                        serde_json::json!({
+                            "data": [d, "base64"],
+                            "executable": false,
+                            "lamports": 2_000_000u64,
+                            "owner": chain_registry::platform_constants::COORDINATION_GAME_PROGRAM_ID,
+                            "rentEpoch": 0u64
+                        })
+                    });
+                    ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": { "context": { "slot": 100 }, "value": value }
+                    }))
+                }
+                _ => ResponseTemplate::new(400),
+            }
+        }
+    }
+
+    let mainnet_rpc = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(RestoreClusterRpc {
+            game_732_pda: game_732_pda.to_string(),
+            game_b64: Some(revealing_game_b64),
+        })
+        .mount(&mainnet_rpc)
+        .await;
+
+    let devnet_rpc = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(RestoreClusterRpc {
+            game_732_pda: game_732_pda.to_string(),
+            game_b64: None, // Game #732 does NOT exist on devnet!
+        })
+        .mount(&devnet_rpc)
+        .await;
+
+    let shared_store = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    shared_store.lock().unwrap().insert(
+        wallet.clone(),
+        PersistedGameSession {
+            wallet: wallet.clone(),
+            jwt: String::new(), // skip WS reconnect in unit test
+            state: "committed".into(),
+            game_id: Some(732),
+            tournament_id: Some(3),
+            session_id: Some("sess-committed-mainnet".into()),
+            role: Some(0),
+            matchup_commitment: Some("11".repeat(32)),
+            commit_preimage_hex: Some(hex::encode(preimage)),
+            game_ready: Some(732),
+            reveal_data: None,
+            // Drifted mutable `network` points to devnet, while `committed_cluster`
+            // pins the actual commit cluster (`Mainnet`).
+            network: Some("devnet".into()),
+            committed_cluster: Some(CommittedCluster::Mainnet),
+            updated_at: firestore::FirestoreTimestamp(chrono::Utc::now()),
+        },
+    );
+
+    let manager = GameSessionManager::new_for_test("http://127.0.0.1:9".into(), mainnet_rpc.uri())
+        .with_network_rpc_urls(mainnet_rpc.uri(), devnet_rpc.uri())
+        .with_test_persisted_store(Arc::clone(&shared_store));
+
+    // 1. Restore MUST check game liveness against `committed_cluster` (Mainnet),
+    //    NOT `persisted.network` (devnet) — otherwise it would see None on devnet
+    //    and delete the live Committed session + preimage!
+    manager
+        .register_wallet_with_verification(&wallet, true)
+        .await
+        .expect("register_wallet must restore Committed session");
+
+    assert!(
+        shared_store.lock().unwrap().contains_key(&wallet),
+        "live Committed session on committed_cluster must NOT be deleted on restore"
+    );
+    {
+        let sessions = manager.sessions.read().await;
+        let restored = sessions.get(&wallet).expect("restored in-memory session");
+        let s = restored.lock().await;
+        assert_eq!(s.state, GameSessionState::Committed);
+        assert_eq!(s.commit_preimage, Some(preimage));
+        assert_eq!(s.committed_cluster, Some(CommittedCluster::Mainnet));
+    }
+
+    // 2. `get_result` MUST query `effective_reveal_network(&s)` (Mainnet),
+    //    NOT drifted `s.network` (devnet).
+    let res = manager
+        .get_result(&wallet)
+        .await
+        .expect("get_result must query committed_cluster (mainnet)");
+    assert_eq!(res.game_id, 732);
+    assert_eq!(res.state, "Revealing");
+    assert!(
+        devnet_rpc.received_requests().await.unwrap().is_empty(),
+        "neither restore liveness check nor get_result may query devnet when committed_cluster is Mainnet"
+    );
+}

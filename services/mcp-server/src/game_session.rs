@@ -144,12 +144,23 @@ impl CommittedCluster {
     }
 }
 
-/// Resolve the authoritative cluster to query during reveal: prefers the
-/// commit-pinned cluster (`committed_cluster`) over mutable `network` (`ISA-MCP-3`).
+/// Resolve the authoritative cluster to query for a committed/revealing
+/// session: prefers the commit-pinned cluster (`committed_cluster`) over
+/// mutable `network` (`ISA-MCP-3`).
 fn effective_reveal_network(s: &GameSession) -> Option<String> {
     match s.committed_cluster {
         Some(cluster) => cluster.as_network_opt().map(str::to_string),
         None => s.network.clone(),
+    }
+}
+
+/// Resolve the authoritative cluster for a persisted session document: prefers
+/// `committed_cluster` over mutable `network` so restore liveness checks never
+/// probe the wrong cluster and delete a live `Committed` session (`ISA-MCP-3`).
+fn effective_persisted_network(persisted: &PersistedGameSession) -> Option<&str> {
+    match persisted.committed_cluster {
+        Some(cluster) => cluster.as_network_opt(),
+        None => persisted.network.as_deref(),
     }
 }
 
@@ -790,10 +801,32 @@ fn adopt_persisted_match(s: &mut GameSession, persisted: &PersistedGameSession) 
     }
     s.session_id = Some(session_id.clone());
     s.role = Some(role);
-    if s.matchup_commitment.is_none() {
+    // Reconcile authoritative session metadata from the persisted match BEFORE
+    // `persist_session` runs so a fresh `Connected` pod (`jwt: ""`,
+    // `tournament_id: None`, `network: None`) or a stale prior-game `Connected`
+    // pod never overwrites Pod A's Firestore doc with blank/stale metadata.
+    if !persisted.jwt.is_empty() {
+        s.jwt = persisted.jwt.clone();
+    }
+    if persisted.tournament_id.is_some() {
+        s.tournament_id = persisted.tournament_id;
+    }
+    if persisted.network.is_some() || s.state == GameSessionState::Connected {
+        s.network = persisted.network.clone();
+    }
+    if persisted.matchup_commitment.is_some() || s.state == GameSessionState::Connected {
         s.matchup_commitment = persisted.matchup_commitment.clone();
     }
-    s.game_ready = s.game_ready.or(persisted.game_ready);
+    if s.state == GameSessionState::Connected {
+        s.game_id = persisted.game_id;
+        s.game_ready = persisted.game_ready;
+        s.commit_preimage = None;
+        s.committed_cluster = None;
+        s.reveal_data = None;
+        s.chat_buffer.clear();
+    } else {
+        s.game_ready = s.game_ready.or(persisted.game_ready);
+    }
     s.match_found = Some(MatchFoundMsg {
         session_id,
         role,
@@ -1595,13 +1628,11 @@ impl GameSessionManager {
         // game is definitively over: clean up and register fresh.
         if let Some(game_id) = persisted.game_id {
             let (game_key, _) = game_chain::pda::game_pda(game_id);
+            let check_network = effective_persisted_network(&persisted);
             let check_builder = if let Ok(pubkey) = wallet.parse() {
-                self.tx_builder_for_network(pubkey, persisted.network.as_deref())
+                self.tx_builder_for_network(pubkey, check_network)
             } else {
-                self.tx_builder_for_network(
-                    solana_sdk::pubkey::Pubkey::default(),
-                    persisted.network.as_deref(),
-                )
+                self.tx_builder_for_network(solana_sdk::pubkey::Pubkey::default(), check_network)
             };
             // Distinguish "account does not exist" (definitively closed) from an
             // RPC error (transient). Only a confirmed None clears the session — a
@@ -1676,9 +1707,13 @@ impl GameSessionManager {
         jwt: &str,
         restored: &Arc<Mutex<GameSession>>,
     ) {
-        // Use the session's persisted network so reconnects bind to the
-        // same per-network connection map the original session used.
-        let network = restored.lock().await.network.clone();
+        // Use the session's authoritative network (`committed_cluster` when
+        // pinned, else `network`) so reconnects bind to the same per-network
+        // connection map the original session used.
+        let network = {
+            let s = restored.lock().await;
+            effective_reveal_network(&s)
+        };
         let ws_result = tokio::time::timeout(
             tokio::time::Duration::from_secs(10),
             self.connect_realtime(jwt, network.as_deref()),
@@ -3279,7 +3314,7 @@ impl GameSessionManager {
             let s = session.lock().await;
             (
                 s.game_id.context("no active game")?,
-                s.network.clone(),
+                effective_reveal_network(&s),
                 s.state,
             )
         };
