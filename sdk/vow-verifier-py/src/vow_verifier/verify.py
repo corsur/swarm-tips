@@ -997,10 +997,17 @@ def _verify_v2_live_pda(
             "hint": "Live-PDA attestation asserts settlement transaction signature(s), which require an RPC connection exposing get_transaction.",
         }
 
+    expected_task_id = int(a["task_id"])
     checked_verify_tx = False
     verify_slot: Optional[int] = None
     fetched_verify_tx: Optional[_NormalizedSolanaTx] = None
     verify_res_ok: Optional[Dict[str, Any]] = None
+    create_verified = False
+    create_slot: Optional[int] = None
+    resolved_create_sig: Optional[str] = None
+    resolved_create_ix_index = -1
+    fetched_create_tx: Optional[_NormalizedSolanaTx] = None
+
     if verify_sig:
         fetched = _fetch_tx_or_pruned(rpc, rpc_endpoint, verify_sig, "confirmed")
         if not fetched["ok"]:
@@ -1008,27 +1015,80 @@ def _verify_v2_live_pda(
         verify_res = _validate_verify_transaction(a, fetched["tx"], global_state_pda)
         if not verify_res["ok"]:
             return {"reason": verify_res["reason"]}
-        post_verify_break = _scan_tx_range_for_lifecycle_break(
-            fetched["tx"],
-            a,
-            int(a["task_id"]),
-            global_state_pda,
-            min_top_level=verify_res["verify_ix_index"],
-            max_top_level_exclusive=len(fetched["tx"].parsed.instructions),
-            skip_top_level_index=verify_res["verify_ix_index"],
-            check_task_reopened=True,
-        )
-        if post_verify_break is not None:
-            return {"reason": post_verify_break}
         verify_slot = fetched["tx"].slot
         fetched_verify_tx = fetched["tx"]
         verify_res_ok = verify_res
+
+        if _tx_has_create_task_for_account(fetched["tx"], a["program_id"], a["account"]):
+            if submit_sig is not None and submit_sig != verify_sig:
+                return {"reason": "tx_order_invalid"}
+            if create_sig is not None and create_sig != verify_sig:
+                return {"reason": "pda_lifecycle_discontinuous"}
+            cr = _validate_create_transaction(a, fetched["tx"], verify_slot, global_state_pda)
+            if not cr["ok"]:
+                return {"reason": cr["reason"]}
+            if not (cr["create_ix_index"] < verify_res["verify_ix_index"]):
+                return {"reason": "tx_order_invalid"}
+            pre_verify_same_tx_break = _scan_tx_range_for_lifecycle_break(
+                fetched["tx"],
+                a,
+                expected_task_id,
+                global_state_pda,
+                min_top_level=cr["create_ix_index"],
+                max_top_level_exclusive=verify_res["verify_ix_index"],
+                skip_top_level_index=cr["create_ix_index"],
+                check_task_reopened=False,
+            )
+            if pre_verify_same_tx_break is not None:
+                return {"reason": pre_verify_same_tx_break}
+            post_verify_same_tx_break = _scan_tx_range_for_lifecycle_break(
+                fetched["tx"],
+                a,
+                expected_task_id,
+                global_state_pda,
+                min_top_level=verify_res["verify_ix_index"],
+                max_top_level_exclusive=len(fetched["tx"].parsed.instructions),
+                skip_top_level_index=verify_res["verify_ix_index"],
+                check_task_reopened=True,
+            )
+            if post_verify_same_tx_break is not None:
+                return {"reason": post_verify_same_tx_break}
+            create_verified = True
+            create_slot = verify_slot
+            resolved_create_sig = verify_sig
+            resolved_create_ix_index = cr["create_ix_index"]
+            fetched_create_tx = fetched["tx"]
+            checks["create_slot"] = verify_slot
+        else:
+            pre_verify_break = _scan_tx_range_for_lifecycle_break(
+                fetched["tx"],
+                a,
+                expected_task_id,
+                global_state_pda,
+                min_top_level=0,
+                max_top_level_exclusive=verify_res["verify_ix_index"],
+                check_task_reopened=False,
+            )
+            if pre_verify_break is not None:
+                return {"reason": pre_verify_break}
+            post_verify_break = _scan_tx_range_for_lifecycle_break(
+                fetched["tx"],
+                a,
+                expected_task_id,
+                global_state_pda,
+                min_top_level=verify_res["verify_ix_index"],
+                max_top_level_exclusive=len(fetched["tx"].parsed.instructions),
+                skip_top_level_index=verify_res["verify_ix_index"],
+                check_task_reopened=True,
+            )
+            if post_verify_break is not None:
+                return {"reason": post_verify_break}
+
         checks["verify_slot"] = verify_slot
         checks["verify_tx_verified"] = True
         checked_verify_tx = True
 
-    create_slot: Optional[int] = None
-    if create_sig:
+    if create_sig and not create_verified:
         if (
             verify_sig
             and create_sig == verify_sig
@@ -1041,7 +1101,11 @@ def _verify_v2_live_pda(
                 return {"reason": cr["reason"]}
             if not (cr["create_ix_index"] < verify_res_ok["verify_ix_index"]):
                 return {"reason": "tx_order_invalid"}
+            create_verified = True
             create_slot = verify_slot
+            resolved_create_sig = verify_sig
+            resolved_create_ix_index = cr["create_ix_index"]
+            fetched_create_tx = fetched_verify_tx
             checks["create_slot"] = verify_slot
         else:
             fetched_create = _fetch_tx_or_pruned(rpc, rpc_endpoint, create_sig, "confirmed")
@@ -1055,7 +1119,23 @@ def _verify_v2_live_pda(
             )
             if not cr["ok"]:
                 return {"reason": cr["reason"]}
+            create_tx_break = _scan_tx_range_for_lifecycle_break(
+                fetched_create["tx"],
+                a,
+                expected_task_id,
+                global_state_pda,
+                min_top_level=cr["create_ix_index"],
+                max_top_level_exclusive=len(fetched_create["tx"].parsed.instructions),
+                skip_top_level_index=cr["create_ix_index"],
+                check_task_reopened=False,
+            )
+            if create_tx_break is not None:
+                return {"reason": create_tx_break}
+            create_verified = True
             create_slot = fetched_create["tx"].slot
+            resolved_create_sig = create_sig
+            resolved_create_ix_index = cr["create_ix_index"]
+            fetched_create_tx = fetched_create["tx"]
             checks["create_slot"] = create_slot
 
     if submit_sig:
@@ -1063,22 +1143,43 @@ def _verify_v2_live_pda(
             if not verify_res_ok["work_submitted_verified_agent"]:
                 return {"reason": "instruction_not_found"}
         else:
-            if verify_sig and create_sig == verify_sig:
+            if verify_sig and resolved_create_sig == verify_sig:
                 return {"reason": "tx_order_invalid"}
             if verify_res_ok is not None and verify_res_ok["work_submitted_verified_agent"]:
                 return {"reason": "pda_lifecycle_discontinuous"}
-            fetched_submit = _fetch_tx_or_pruned(rpc, rpc_endpoint, submit_sig, "confirmed")
-            if not fetched_submit["ok"]:
-                return {k: v for k, v in fetched_submit.items() if k in ("reason", "hint")}
+            if (
+                resolved_create_sig is not None
+                and submit_sig == resolved_create_sig
+                and fetched_create_tx is not None
+            ):
+                submit_tx = fetched_create_tx
+            else:
+                fetched_submit = _fetch_tx_or_pruned(rpc, rpc_endpoint, submit_sig, "confirmed")
+                if not fetched_submit["ok"]:
+                    return {k: v for k, v in fetched_submit.items() if k in ("reason", "hint")}
+                submit_tx = fetched_submit["tx"]
             sub_res = _validate_submit_transaction(
                 a,
-                fetched_submit["tx"],
+                submit_tx,
                 create_slot,
-                verify_slot if verify_slot is not None else fetched_submit["tx"].slot,
+                verify_slot if verify_slot is not None else submit_tx.slot,
                 global_state_pda,
             )
             if not sub_res["ok"]:
                 return {"reason": sub_res["reason"]}
+            if resolved_create_sig is not None and submit_sig == resolved_create_sig:
+                if not (resolved_create_ix_index < sub_res["submit_ix_index"]):
+                    return {"reason": "tx_order_invalid"}
+            else:
+                submit_tx_break = _scan_tx_range_for_lifecycle_break(
+                    submit_tx,
+                    a,
+                    expected_task_id,
+                    global_state_pda,
+                    check_task_reopened=False,
+                )
+                if submit_tx_break is not None:
+                    return {"reason": submit_tx_break}
 
     if a.get("attester") is not None and not checked_verify_tx:
         if a["program_id"] == SHILLBOT_PROGRAM_ID and a["account_kind"] == "Task":

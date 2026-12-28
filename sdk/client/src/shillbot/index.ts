@@ -730,6 +730,9 @@ const VALID_SHILLBOT_ACTIONS = new Set<Action>([
 ]);
 
 function parseStrictDecimalU64(value: unknown, fieldName: string): bigint {
+  if (typeof value === "number" && !Number.isSafeInteger(value)) {
+    throw new Error(`intent argument ${fieldName} must be a safe non-negative integer`);
+  }
   if (typeof value !== "string" && typeof value !== "number") {
     throw new Error(`intent argument ${fieldName} must be a non-negative integer`);
   }
@@ -745,6 +748,9 @@ function parseStrictDecimalU64(value: unknown, fieldName: string): bigint {
 }
 
 function parseStrictDecimalI64(value: unknown, fieldName: string): bigint {
+  if (typeof value === "number" && !Number.isSafeInteger(value)) {
+    throw new Error(`intent argument ${fieldName} must be a safe integer`);
+  }
   if (typeof value !== "string" && typeof value !== "number") {
     throw new Error(`intent argument ${fieldName} must be an integer`);
   }
@@ -757,6 +763,27 @@ function parseStrictDecimalI64(value: unknown, fieldName: string): bigint {
     throw new Error(`intent argument ${fieldName} out of i64 range`);
   }
   return parsed;
+}
+
+function parseStrictUnsignedInt(value: unknown, fieldName: string, max: number): number {
+  if (typeof value === "number") {
+    if (!Number.isSafeInteger(value) || value < 0 || value > max) {
+      throw new Error(`intent argument ${fieldName} must be an integer in 0..${max}`);
+    }
+    return value;
+  }
+  if (typeof value === "string") {
+    const str = value.trim();
+    if (!/^\d+$/.test(str)) {
+      throw new Error(`intent argument ${fieldName} must be a non-negative decimal integer`);
+    }
+    const parsed = Number(str);
+    if (!Number.isSafeInteger(parsed) || parsed < 0 || parsed > max) {
+      throw new Error(`intent argument ${fieldName} out of range 0..${max}`);
+    }
+    return parsed;
+  }
+  throw new Error(`intent argument ${fieldName} must be a non-negative integer`);
 }
 
 export function verifyIntent(
@@ -895,8 +922,8 @@ export function verifyIntent(
   // Wire-derived cross-checks for action-specific arguments and companion instructions.
   let wireEscrowLamports: bigint | undefined;
   if (intent.action === "create") {
-    if (ixData.length < 81) {
-      throw new Error("create_task instruction data is truncated");
+    if (ixData.length !== 95) {
+      throw new Error("create_task instruction data length invalid");
     }
     const wireNonce = ixView.getBigUint64(8, true);
     wireEscrowLamports = ixView.getBigUint64(16, true);
@@ -915,8 +942,11 @@ export function verifyIntent(
       }
     }
     if (intent.arguments.contentHash !== undefined) {
+      if (typeof intent.arguments.contentHash !== "string") {
+        throw new Error("create intent contentHash must be a hex string");
+      }
       const wireContentHash = ixData.subarray(24, 56).toString("hex");
-      if (String(intent.arguments.contentHash).toLowerCase() !== wireContentHash) {
+      if (intent.arguments.contentHash.toLowerCase() !== wireContentHash) {
         throw new Error("create intent contentHash differs from wire instruction");
       }
     }
@@ -942,9 +972,67 @@ export function verifyIntent(
       }
     }
     if (intent.arguments.platform !== undefined) {
+      const argPlatform = parseStrictUnsignedInt(intent.arguments.platform, "platform", 0xff);
       const wirePlatform = ixData[80];
-      if (Number(intent.arguments.platform) !== wirePlatform) {
+      if (argPlatform !== wirePlatform) {
         throw new Error("create intent platform differs from wire instruction");
+      }
+    }
+    const wireAttestationDelayOverride = ixView.getUint32(81, true);
+    const wireChallengeWindowOverride = ixView.getUint32(85, true);
+    const wireVerificationTimeoutOverride = ixView.getUint32(89, true);
+    const wireRequiresApprovalByte = ixData[93];
+    if (wireRequiresApprovalByte !== 0 && wireRequiresApprovalByte !== 1) {
+      throw new Error("create_task instruction requires_approval byte is not a valid boolean");
+    }
+    const wireRequiresApproval = wireRequiresApprovalByte === 1;
+    const wireVerificationKind = ixData[94];
+    if (intent.arguments.attestationDelayOverride !== undefined) {
+      const argDelay = parseStrictUnsignedInt(
+        intent.arguments.attestationDelayOverride,
+        "attestationDelayOverride",
+        0xffff_ffff
+      );
+      if (argDelay !== wireAttestationDelayOverride) {
+        throw new Error("create intent attestationDelayOverride differs from wire instruction");
+      }
+    }
+    if (intent.arguments.challengeWindowOverride !== undefined) {
+      const argChallenge = parseStrictUnsignedInt(
+        intent.arguments.challengeWindowOverride,
+        "challengeWindowOverride",
+        0xffff_ffff
+      );
+      if (argChallenge !== wireChallengeWindowOverride) {
+        throw new Error("create intent challengeWindowOverride differs from wire instruction");
+      }
+    }
+    if (intent.arguments.verificationTimeoutOverride !== undefined) {
+      const argTimeout = parseStrictUnsignedInt(
+        intent.arguments.verificationTimeoutOverride,
+        "verificationTimeoutOverride",
+        0xffff_ffff
+      );
+      if (argTimeout !== wireVerificationTimeoutOverride) {
+        throw new Error("create intent verificationTimeoutOverride differs from wire instruction");
+      }
+    }
+    if (intent.arguments.requiresApproval !== undefined) {
+      if (
+        typeof intent.arguments.requiresApproval !== "boolean" ||
+        intent.arguments.requiresApproval !== wireRequiresApproval
+      ) {
+        throw new Error("create intent requiresApproval differs from wire instruction");
+      }
+    }
+    if (intent.arguments.verificationKind !== undefined) {
+      const argKind = parseStrictUnsignedInt(
+        intent.arguments.verificationKind,
+        "verificationKind",
+        0xff
+      );
+      if (argKind !== wireVerificationKind) {
+        throw new Error("create intent verificationKind differs from wire instruction");
       }
     }
   } else if (intent.action === "verify") {
@@ -960,43 +1048,88 @@ export function verifyIntent(
       }
     }
     if (intent.arguments.verificationHash !== undefined) {
-      if (String(intent.arguments.verificationHash).toLowerCase() !== wireHash) {
+      if (
+        typeof intent.arguments.verificationHash !== "string" ||
+        intent.arguments.verificationHash.toLowerCase() !== wireHash
+      ) {
         throw new Error("verify intent verificationHash differs from wire instruction");
       }
     }
   } else if (intent.action === "finalize") {
-    const hasRouteAndRecoup = inspected.instructions.some((ix) => {
+    const routeAndRecoupIx = inspected.instructions.find((ix) => {
       if (ix.program_id !== EXTENSION_CREDIT_PROGRAM_ID.toBase58()) return false;
       const d = Buffer.from(ix.data_base64, "base64");
       return d.length >= 8 && d.subarray(0, 8).equals(routeAndRecoupDiscriminator());
     });
-    if (hasRouteAndRecoup && !rawRecoupBacker) {
-      throw new Error("finalize intent omits arguments.recoupBacker for wire route_and_recoup instruction");
+    const hasRouteAndRecoup = routeAndRecoupIx !== undefined;
+    if (hasRouteAndRecoup) {
+      if (!rawRecoupBacker) {
+        throw new Error(
+          "finalize intent omits arguments.recoupBacker for wire route_and_recoup instruction"
+        );
+      }
+      if (
+        typeof intent.arguments.recoupBacker !== "string" ||
+        routeAndRecoupIx.accounts[1] !== intent.arguments.recoupBacker
+      ) {
+        throw new Error(
+          "finalize intent arguments.recoupBacker differs from wire route_and_recoup instruction"
+        );
+      }
+      if (intent.arguments.recoupRecipient !== undefined) {
+        if (
+          typeof intent.arguments.recoupRecipient !== "string" ||
+          routeAndRecoupIx.accounts[2] !== intent.arguments.recoupRecipient
+        ) {
+          throw new Error(
+            "finalize intent arguments.recoupRecipient differs from wire route_and_recoup instruction"
+          );
+        }
+      }
+    } else {
+      if (intent.arguments.recoupBacker !== undefined) {
+        throw new Error(
+          "finalize intent includes spurious arguments.recoupBacker without wire route_and_recoup instruction"
+        );
+      }
+      if (intent.arguments.recoupRecipient !== undefined) {
+        throw new Error(
+          "finalize intent includes spurious arguments.recoupRecipient without wire route_and_recoup instruction"
+        );
+      }
     }
-    if (
-      typeof intent.arguments.agent === "string" &&
-      lifecycle[0].accounts[2] !== intent.arguments.agent
-    ) {
-      throw new Error("finalize intent arguments.agent differs from wire instruction");
+    if (intent.arguments.agent !== undefined) {
+      if (
+        typeof intent.arguments.agent !== "string" ||
+        lifecycle[0].accounts[2] !== intent.arguments.agent
+      ) {
+        throw new Error("finalize intent arguments.agent differs from wire instruction");
+      }
     }
-    if (
-      typeof intent.arguments.client === "string" &&
-      lifecycle[0].accounts[3] !== intent.arguments.client
-    ) {
-      throw new Error("finalize intent arguments.client differs from wire instruction");
+    if (intent.arguments.client !== undefined) {
+      if (
+        typeof intent.arguments.client !== "string" ||
+        lifecycle[0].accounts[3] !== intent.arguments.client
+      ) {
+        throw new Error("finalize intent arguments.client differs from wire instruction");
+      }
     }
-    if (
-      typeof intent.arguments.treasury === "string" &&
-      lifecycle[0].accounts[4] !== intent.arguments.treasury
-    ) {
-      throw new Error("finalize intent arguments.treasury differs from wire instruction");
+    if (intent.arguments.treasury !== undefined) {
+      if (
+        typeof intent.arguments.treasury !== "string" ||
+        lifecycle[0].accounts[4] !== intent.arguments.treasury
+      ) {
+        throw new Error("finalize intent arguments.treasury differs from wire instruction");
+      }
     }
   } else if (intent.action === "expire") {
-    if (
-      typeof intent.arguments.client === "string" &&
-      lifecycle[0].accounts[2] !== intent.arguments.client
-    ) {
-      throw new Error("expire intent arguments.client differs from wire instruction");
+    if (intent.arguments.client !== undefined) {
+      if (
+        typeof intent.arguments.client !== "string" ||
+        lifecycle[0].accounts[2] !== intent.arguments.client
+      ) {
+        throw new Error("expire intent arguments.client differs from wire instruction");
+      }
     }
   }
 

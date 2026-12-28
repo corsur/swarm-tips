@@ -5291,3 +5291,406 @@ async fn p2_08_upstream_404_403_409_map_to_semantic_errors_not_internal_reconcil
         );
     }
 }
+
+#[tokio::test]
+async fn blind_audit_shillbot_sponsor_tx_step2_enforces_message_invariance_and_authoritative_task_pda(
+) {
+    use base64::Engine;
+    use solana_sdk::{
+        hash::Hash,
+        message::{v0, AddressLookupTableAccount, Message, VersionedMessage},
+        pubkey::Pubkey,
+        signature::{Keypair, Signature},
+        signer::Signer,
+        transaction::VersionedTransaction,
+    };
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let secret = "test-blind-audit-sponsor-step2-secret-32b";
+    let agent_kp = Keypair::new();
+    let sponsor_kp = Keypair::new();
+    let client = Keypair::new().pubkey();
+    let task_a = shillbot_chain::task_pda(301, &client);
+    let task_b = shillbot_chain::task_pda(302, &client);
+    let agent_wallet = agent_kp.pubkey().to_string();
+    let agent_verified = crate::session_binding::VerifiedWallet::new_for_test(&agent_wallet);
+    let bearer = crate::jwt::mint_user_jwt(&agent_verified, secret).expect("mint jwt");
+
+    let build_unsigned_v0 = |ixs: &[solana_sdk::instruction::Instruction]| -> VersionedTransaction {
+        let msg = VersionedMessage::V0(
+            v0::Message::try_compile(&sponsor_kp.pubkey(), ixs, &[], Hash::new_unique())
+                .expect("compile v0 msg"),
+        );
+        let num_req = usize::from(msg.header().num_required_signatures);
+        VersionedTransaction {
+            signatures: vec![Signature::default(); num_req],
+            message: msg,
+        }
+    };
+    let encode_tx = |tx: &VersionedTransaction| -> String {
+        base64::engine::general_purpose::STANDARD
+            .encode(bincode::serialize(tx).expect("serialize tx"))
+    };
+    let sponsor_cosign_exact = |unsigned: &VersionedTransaction| -> VersionedTransaction {
+        let mut signed = unsigned.clone();
+        let msg_bytes = signed.message.serialize();
+        signed.signatures[0] = sponsor_kp.sign_message(&msg_bytes);
+        signed
+    };
+
+    let caller_claim_a = build_unsigned_v0(&[shillbot_chain::claim_task_instruction(
+        agent_kp.pubkey(),
+        task_a,
+    )]);
+    let caller_claim_a_b64 = encode_tx(&caller_claim_a);
+    let sponsor_valid_claim_a_b64 = encode_tx(&sponsor_cosign_exact(&caller_claim_a));
+
+    // Mutated tx #1: sponsor swaps task_a -> task_b in claim_task instruction.
+    let mutated_task_b_claim = sponsor_cosign_exact(&build_unsigned_v0(&[
+        shillbot_chain::claim_task_instruction(agent_kp.pubkey(), task_b),
+    ]));
+    let mutated_task_b_claim_b64 = encode_tx(&mutated_task_b_claim);
+
+    // Mutated tx #2: sponsor injects set_payout_to into caller's claim_task tx.
+    let adv_pda = shillbot_chain::advance_pda(&sponsor_kp.pubkey(), &agent_kp.pubkey());
+    let mutated_payout_claim = sponsor_cosign_exact(&build_unsigned_v0(&[
+        shillbot_chain::claim_task_instruction(agent_kp.pubkey(), task_a),
+        shillbot_chain::set_payout_to_instruction(agent_kp.pubkey(), task_a, adv_pda),
+    ]));
+    let mutated_payout_claim_b64 = encode_tx(&mutated_payout_claim);
+
+    // Mutated tx #3: caller builds Legacy tx, sponsor returns V0 tx (version change).
+    let legacy_msg = VersionedMessage::Legacy(Message::new_with_blockhash(
+        &[shillbot_chain::claim_task_instruction(
+            agent_kp.pubkey(),
+            task_a,
+        )],
+        Some(&sponsor_kp.pubkey()),
+        &Hash::new_unique(),
+    ));
+    let caller_legacy_claim = VersionedTransaction {
+        signatures: vec![
+            Signature::default();
+            usize::from(legacy_msg.header().num_required_signatures)
+        ],
+        message: legacy_msg,
+    };
+    let caller_legacy_claim_b64 = encode_tx(&caller_legacy_claim);
+
+    // Mutated tx #4: V0 tx carrying an Address Lookup Table (ALT).
+    let alt_account = AddressLookupTableAccount {
+        key: Pubkey::new_unique(),
+        addresses: vec![task_a],
+    };
+    let alt_msg = VersionedMessage::V0(
+        v0::Message::try_compile(
+            &sponsor_kp.pubkey(),
+            &[shillbot_chain::claim_task_instruction(
+                agent_kp.pubkey(),
+                task_a,
+            )],
+            &[alt_account],
+            Hash::new_unique(),
+        )
+        .expect("compile alt v0 msg"),
+    );
+    assert!(
+        matches!(&alt_msg, VersionedMessage::V0(m) if !m.address_table_lookups.is_empty()),
+        "precondition: ALT lookup entry must be present"
+    );
+    let alt_tx = VersionedTransaction {
+        signatures: vec![
+            Signature::default();
+            usize::from(alt_msg.header().num_required_signatures)
+        ],
+        message: alt_msg,
+    };
+    let alt_tx_b64 = encode_tx(&alt_tx);
+
+    // Submit happy path + content_id mutation.
+    let caller_submit_a = build_unsigned_v0(&[shillbot_chain::submit_work_instruction(
+        agent_kp.pubkey(),
+        task_a,
+        b"cid-good".to_vec(),
+    )]);
+    let caller_submit_a_b64 = encode_tx(&caller_submit_a);
+    let sponsor_valid_submit_a_b64 = encode_tx(&sponsor_cosign_exact(&caller_submit_a));
+    let mutated_submit_cid = sponsor_cosign_exact(&build_unsigned_v0(&[
+        shillbot_chain::submit_work_instruction(agent_kp.pubkey(), task_a, b"cid-evil".to_vec()),
+    ]));
+    let mutated_submit_cid_b64 = encode_tx(&mutated_submit_cid);
+
+    let mock_orch = MockServer::start().await;
+
+    // Authoritative task details for all test task IDs pin task_pda == task_a.
+    for (tid, cid) in [
+        ("camp:ok-claim", None),
+        ("camp:ok-submit", Some("cid-good")),
+        ("camp:mut-task", None),
+        ("camp:mut-payout", None),
+        ("camp:mut-cid", Some("cid-good")),
+        ("camp:swap-pda", None),
+        ("camp:mut-ver", None),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(format!("/tasks/{tid}")))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "task_id": tid,
+                "state": "open",
+                "platform": 5,
+                "task_pda": task_a.to_string(),
+                "content_id": cid,
+            })))
+            .mount(&mock_orch)
+            .await;
+    }
+
+    // Sponsor endpoints for each scenario:
+    Mock::given(method("POST"))
+        .and(path("/tasks/camp:mut-task/sponsor"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "message": "ok",
+            "task_id": "camp:mut-task",
+            "task_pda": task_b.to_string(),
+            "transaction": mutated_task_b_claim_b64,
+        })))
+        .expect(1)
+        .mount(&mock_orch)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/tasks/camp:mut-payout/sponsor"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "message": "ok",
+            "task_id": "camp:mut-payout",
+            "task_pda": task_a.to_string(),
+            "transaction": mutated_payout_claim_b64,
+            "payout_to": adv_pda.to_string(),
+            "advance_backer": sponsor_kp.pubkey().to_string(),
+        })))
+        .expect(1)
+        .mount(&mock_orch)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/tasks/camp:mut-cid/sponsor"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "message": "ok",
+            "task_id": "camp:mut-cid",
+            "task_pda": task_a.to_string(),
+            "transaction": mutated_submit_cid_b64,
+        })))
+        .expect(1)
+        .mount(&mock_orch)
+        .await;
+    // Byte-exact message targeting task_a, but sponsor swaps response.task_pda to task_b!
+    Mock::given(method("POST"))
+        .and(path("/tasks/camp:swap-pda/sponsor"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "message": "ok",
+            "task_id": "camp:swap-pda",
+            "task_pda": task_b.to_string(),
+            "transaction": sponsor_valid_claim_a_b64,
+        })))
+        .expect(1)
+        .mount(&mock_orch)
+        .await;
+    // Caller sends Legacy tx, sponsor returns V0 tx.
+    Mock::given(method("POST"))
+        .and(path("/tasks/camp:mut-ver/sponsor"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "message": "ok",
+            "task_id": "camp:mut-ver",
+            "task_pda": task_a.to_string(),
+            "transaction": sponsor_valid_claim_a_b64,
+        })))
+        .expect(1)
+        .mount(&mock_orch)
+        .await;
+    // Happy path (claim): sponsor ONLY populates fee-payer signature, message bytes identical.
+    Mock::given(method("POST"))
+        .and(path("/tasks/camp:ok-claim/sponsor"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "message": "ok",
+            "task_id": "camp:ok-claim",
+            "task_pda": task_a.to_string(),
+            "transaction": sponsor_valid_claim_a_b64,
+        })))
+        .expect(1)
+        .mount(&mock_orch)
+        .await;
+    // Happy path (submit): sponsor ONLY populates fee-payer signature, message bytes identical.
+    Mock::given(method("POST"))
+        .and(path("/tasks/camp:ok-submit/sponsor"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "message": "ok",
+            "task_id": "camp:ok-submit",
+            "task_pda": task_a.to_string(),
+            "transaction": sponsor_valid_submit_a_b64,
+        })))
+        .expect(1)
+        .mount(&mock_orch)
+        .await;
+
+    let inbox = Arc::new(crate::inbox::Inbox::new_for_test());
+    let comms = Arc::new(crate::comms::CommsService::new_for_test(
+        Arc::clone(&inbox),
+        Arc::new(swarm_comms::RealtimeHub::new()),
+        Arc::new(swarm_comms::DisabledLatentBlobStorage),
+    ));
+    let shared = Arc::new(SharedState {
+        orchestrator: OrchestratorProxy::new(mock_orch.uri(), mock_orch.uri()),
+        game_api: GameApiProxy::new("http://127.0.0.1:9".into()).expect("game_api proxy"),
+        solana_rpc_url: "http://127.0.0.1:9".into(),
+        solana_rpc_url_mainnet: "http://127.0.0.1:9".into(),
+        solana_rpc_url_devnet: "http://127.0.0.1:9".into(),
+        rpc_client: reqwest::Client::new(),
+        game_sessions: Arc::new(GameSessionManager::new_for_test(
+            "http://127.0.0.1:9".into(),
+            "http://127.0.0.1:9".into(),
+        )),
+        session_binding: Arc::new(
+            McpSessionBinding::new_in_memory_for_test().with_jwt_secret(Some(secret.into())),
+        ),
+        listings: Arc::new(ListingsState::new_for_test()),
+        discovery: None,
+        inbox: Arc::clone(&inbox),
+        comms: Arc::clone(&comms),
+        networks: Arc::new(crate::networks::PrivateNetworkService::new_for_test(
+            Arc::clone(&inbox),
+            Arc::clone(&comms),
+            Arc::clone(comms.hub()),
+        )),
+        inbox_seed_wallets: std::collections::HashSet::new(),
+        show_testnet_tools: false,
+        oracle_keypair: None,
+        // Registers sponsor_kp as a trusted sponsor in `trusted_shillbot_backers()`.
+        oracle_authority_pubkey: Some(sponsor_kp.pubkey().to_string()),
+        jwt_secret: Some(secret.into()),
+        code_mode_limiters: Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
+    });
+    let mcp = SwarmTipsMcp::new(shared, crate::surfaces::Surface::Shillbot);
+    let bearer_parts = || {
+        http::Request::builder()
+            .header(http::header::AUTHORIZATION, format!("Bearer {bearer}"))
+            .body(())
+            .expect("request builds")
+            .into_parts()
+            .0
+    };
+
+    // (a) Adversarial rejections: all MUST fail with ErrorCode::INVALID_PARAMS.
+    for (label, task_id, action, unsigned_b64, expected_substr) in [
+        (
+            "sponsor swaps task_pda in claim instruction",
+            "camp:mut-task",
+            "claim",
+            caller_claim_a_b64.as_str(),
+            "altered transaction message bytes",
+        ),
+        (
+            "sponsor injects set_payout_to instruction",
+            "camp:mut-payout",
+            "claim",
+            caller_claim_a_b64.as_str(),
+            "altered transaction message bytes",
+        ),
+        (
+            "sponsor mutates submit content_id",
+            "camp:mut-cid",
+            "submit",
+            caller_submit_a_b64.as_str(),
+            "altered transaction message bytes",
+        ),
+        (
+            "sponsor swaps response.task_pda against authoritative task.task_pda",
+            "camp:swap-pda",
+            "claim",
+            caller_claim_a_b64.as_str(),
+            "does not match",
+        ),
+        (
+            "sponsor alters message version Legacy -> V0",
+            "camp:mut-ver",
+            "claim",
+            caller_legacy_claim_b64.as_str(),
+            "altered transaction message version",
+        ),
+        (
+            "V0 transaction with address lookup tables",
+            "camp:ok-claim",
+            "claim",
+            alt_tx_b64.as_str(),
+            "address lookup tables",
+        ),
+    ] {
+        let err = mcp
+            .shillbot_sponsor_tx(
+                Parameters(ShillbotSponsorTxArgs {
+                    task_id: task_id.into(),
+                    action: action.into(),
+                    unsigned_transaction: Some(unsigned_b64.into()),
+                    content_id: None,
+                    network: Some("devnet".into()),
+                }),
+                Extension(bearer_parts()),
+            )
+            .await
+            .expect_err(&format!("{label} must be rejected"));
+        assert_eq!(
+            err.code,
+            rmcp::model::ErrorCode::INVALID_PARAMS,
+            "{label}: expected INVALID_PARAMS, got {:?}",
+            err
+        );
+        assert!(
+            err.message.contains(expected_substr),
+            "{label}: expected message containing `{expected_substr}`, got `{}`",
+            err.message
+        );
+    }
+
+    // (b) Direct unit check: sponsored tx carrying ALT is also rejected by helper.
+    assert_eq!(
+        verify_sponsor_message_invariance(&caller_claim_a, &alt_tx)
+            .expect_err("ALT in sponsored tx must fail")
+            .code,
+        rmcp::model::ErrorCode::INVALID_PARAMS
+    );
+
+    // (c) Happy paths: sponsor adds ONLY its fee-payer signature with identical message bytes.
+    let ok_claim = mcp
+        .shillbot_sponsor_tx(
+            Parameters(ShillbotSponsorTxArgs {
+                task_id: "camp:ok-claim".into(),
+                action: "claim".into(),
+                unsigned_transaction: Some(caller_claim_a_b64),
+                content_id: None,
+                network: Some("devnet".into()),
+            }),
+            Extension(bearer_parts()),
+        )
+        .await
+        .expect("exact-message fee-payer-only sponsored claim must succeed");
+    let claim_json = ok_claim.structured_content.expect("structured_content");
+    assert_eq!(claim_json["action"], "claim");
+    assert_eq!(claim_json["task_pda"], task_a.to_string());
+    assert_eq!(claim_json["unsigned_tx"], sponsor_valid_claim_a_b64);
+
+    let ok_submit = mcp
+        .shillbot_sponsor_tx(
+            Parameters(ShillbotSponsorTxArgs {
+                task_id: "camp:ok-submit".into(),
+                action: "submit".into(),
+                unsigned_transaction: Some(caller_submit_a_b64),
+                content_id: None,
+                network: Some("devnet".into()),
+            }),
+            Extension(bearer_parts()),
+        )
+        .await
+        .expect("exact-message fee-payer-only sponsored submit must succeed");
+    let submit_json = ok_submit.structured_content.expect("structured_content");
+    assert_eq!(submit_json["action"], "submit");
+    assert_eq!(submit_json["task_pda"], task_a.to_string());
+    assert_eq!(submit_json["unsigned_tx"], sponsor_valid_submit_a_b64);
+}
