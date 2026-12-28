@@ -230,6 +230,10 @@ pub mod coordination_game {
         instructions::xchain::init_xpool_shortfall(ctx)
     }
 
+    pub fn init_xpool_funded_count(ctx: Context<InitXPoolFundedCount>) -> Result<()> {
+        instructions::xchain::init_xpool_funded_count(ctx)
+    }
+
     pub fn init_xmatch_shortfall(ctx: Context<InitXMatchShortfall>) -> Result<()> {
         instructions::xchain::init_xmatch_shortfall(ctx)
     }
@@ -268,8 +272,8 @@ pub mod coordination_game {
         instructions::xchain::set_xlock_operator(ctx, lock_operator)
     }
 
-    pub fn create_xmatch(
-        ctx: Context<CreateXMatch>,
+    pub fn create_xmatch<'info>(
+        ctx: Context<'_, '_, '_, 'info, CreateXMatch<'info>>,
         match_id: [u8; 32],
         args: instructions::xchain::CreateXMatchArgs,
     ) -> Result<()> {

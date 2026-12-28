@@ -592,10 +592,11 @@ contract CrossChainGame is
         emit ClaimOpened(cert.matchId, m.bestOutcomeKind, m.claimWindowEnd);
     }
 
-    /// @dev Caps a `WinAll` outcome to `HOMOG_BOTH_CORRECT` (`KeepStake`) when
-    ///      a match entered `Claiming` via the late cross-leg mirror window.
-    ///      Guarantees zero operator-float draw on late mirrors while letting
-    ///      an honest player recover 100% of their stake against stale claims.
+    /// @dev Caps a `WinAll` outcome to `HOMOG_BOTH_CORRECT` (`KeepStake`) for
+    ///      late rebuttals past `stepEnd(cp.stepCount)` on a `lateMirrorClaim`
+    ///      leg (Branch C of `supersedeClaim`). Guarantees zero operator-float
+    ///      draw on late rebuttals while letting an honest player recover 100%
+    ///      of their stake against stale claims.
     function _capLateMirrorOutcome(bytes32 matchId, uint8 outcomeKind, bool localIsP1) private view returns (uint8) {
         if (lateMirrorClaim[matchId] && _classify(outcomeKind, localIsP1) == Result.WinAll) {
             return CertLib.HOMOG_BOTH_CORRECT;
@@ -714,7 +715,10 @@ contract CrossChainGame is
 
     /// @notice Replace the best claim with a strictly more complete checkpoint
     ///         (reveals supersede commits) under the unified 8-window global schedule:
-    ///         - Inside `<= D + (stepCount + 1) * W`: any valid checkpoint is accepted.
+    ///         - Inside `<= D + (stepCount + 1) * W`: any valid checkpoint is accepted
+    ///           uncapped and clears `lateMirrorClaim[matchId] = false` (ISA-CHAIN-1),
+    ///           so a prior lower-step late mirror cannot strip an honest winner's
+    ///           timely `WinAll` while the opposite leg still has `W - S > S` to mirror.
     ///         - Past `D + (stepCount + 1) * W` (up to `_disputeCloseDeadline = D + 7 * W`):
     ///           - Branch A (F-01): `WinAll -> non-WinAll` downgrade is accepted up to
     ///             `D + 7 * W` so an opposite-leg terminal/timeout checkpoint can always
@@ -744,17 +748,25 @@ contract CrossChainGame is
         _verifyCheckpoint(cert, cp, cpSigs);
         _verifyMatchupBinding(cp, cert.matchupCommitment);
 
-        uint8 capped = _capLateMirrorOutcome(cert.matchId, CertLib.deriveClaimOutcome(cp), m.playerIsP1);
+        uint8 rawOutcome = CertLib.deriveClaimOutcome(cp);
+        uint8 nextOutcome = rawOutcome;
         uint64 stepEnd = _stepClaimDeadline(m.matchDeadline, cert.claimWindowSecs, cp.stepCount);
-        Result prevResult = _classify(m.bestOutcomeKind, m.playerIsP1);
-        Result newResult = _classify(capped, m.playerIsP1);
-        bool isWinAllDowngrade = (prevResult == Result.WinAll && newResult != Result.WinAll);
 
-        if (block.timestamp > stepEnd) {
+        if (block.timestamp <= stepEnd) {
+            // ISA-CHAIN-1: In-window step-k supersede is accepted uncapped and
+            // clears `lateMirrorClaim` so an earlier lower-step late mirror
+            // cannot poison an honest winner's timely `WinAll`, while keeping
+            // `lateMirrorClaim[id] => bestOutcome != WinAll` intact.
+            lateMirrorClaim[cert.matchId] = false;
+        } else {
+            Result prevResult = _classify(m.bestOutcomeKind, m.playerIsP1);
+            Result rawResult = _classify(rawOutcome, m.playerIsP1);
+            bool isWinAllDowngrade = (prevResult == Result.WinAll && rawResult != Result.WinAll);
+
             if (isWinAllDowngrade) {
                 // Branch A (F-01 / N2): WinAll -> non-WinAll downgrade allowed up
                 // to _effectiveDisputeCloseDeadline (already checked above).
-            } else if (newResult == Result.LoseAll) {
+            } else if (rawResult == Result.LoseAll) {
                 // Branch B (N2): Late-mirror LoseAll supersede capped at
                 // _effectiveLateMirrorOpenDeadline(m, W, cp.stepCount).
                 if (block.timestamp > _effectiveLateMirrorOpenDeadline(m, cert.claimWindowSecs, cp.stepCount)) {
@@ -763,10 +775,11 @@ contract CrossChainGame is
                 lateMirrorClaim[cert.matchId] = true;
             } else if (lateMirrorClaim[cert.matchId]) {
                 // Branch C (F-03 / N2): Rebuttal on a late-mirrored leg allowed
-                // up to _effectiveRebuttalCloseDeadline(m, W).
+                // up to _effectiveRebuttalCloseDeadline(m, W), capping WinAll -> KeepStake.
                 if (block.timestamp > _effectiveRebuttalCloseDeadline(m, cert.claimWindowSecs)) {
                     revert DeadlinePassed();
                 }
+                nextOutcome = _capLateMirrorOutcome(cert.matchId, rawOutcome, m.playerIsP1);
             } else {
                 // Branch D: No late supersede allowed.
                 revert DeadlinePassed();
@@ -774,7 +787,7 @@ contract CrossChainGame is
         }
 
         m.bestStepCount = cp.stepCount;
-        m.bestOutcomeKind = capped;
+        m.bestOutcomeKind = nextOutcome;
         emit ClaimSuperseded(cert.matchId, cp.stepCount, m.bestOutcomeKind);
     }
 
@@ -821,10 +834,15 @@ contract CrossChainGame is
         m.counterEquivocated = true;
         m.status = Status.Claiming;
         // Verdict from flags only — order-independent, never read from the
-        // current claim outcome.
+        // current claim outcome. ISA-CHAIN-1: do not cap under `lateMirrorClaim`
+        // and clear the flag; `submitEquivocationProof` closes at
+        // `_effectiveDisputeCloseDeadline` (`D + 7*W` / `claimWindowEnd - W`),
+        // preserving a full `W - S > S` window for deadline-free
+        // `proveLocalEquivocation` on the opposite leg before `settleClaim`.
         bool localEq = m.localEquivocated || localEquivocated[cert.matchId];
         uint8 eqOutcome = _equivocationOutcome(m.playerIsP1, localEq, m.counterEquivocated);
-        m.bestOutcomeKind = _capLateMirrorOutcome(cert.matchId, eqOutcome, m.playerIsP1);
+        lateMirrorClaim[cert.matchId] = false;
+        m.bestOutcomeKind = eqOutcome;
         m.bestStepCount = type(uint8).max; // equivocation verdict is final
         emit EquivocationProven(cert.matchId, signerA, m.bestOutcomeKind);
     }
@@ -1301,10 +1319,12 @@ contract CrossChainGame is
     ///         place so UUPS upgrades never shift slot 15 `lateMirrorClaim` or `__gap`).
     mapping(bytes32 => bool) public claimExtended;
 
-    /// @notice Appended per-match flag set when `openClaim` enters `Claiming` inside
-    ///         the post-step-window cross-leg mirror window (`LoseAll` only).
-    ///         Caps any later `supersedeClaim`/`submitEquivocationProof` outcome so
-    ///         a late-mirrored leg can never consume operator float (`tranche`).
+    /// @notice Appended per-match flag set when `openClaim` or Branch B
+    ///         `supersedeClaim` enters/updates `Claiming` inside a post-step
+    ///         cross-leg mirror window (`LoseAll` only). Caps late-rebuttal
+    ///         Branch C supersedes (`> stepEnd`) to `KeepStake`, and is cleared
+    ///         on in-window supersedes (`<= stepEnd`) or counter-equivocation
+    ///         proofs (`ISA-CHAIN-1`).
     mapping(bytes32 => bool) public lateMirrorClaim;
 
     /// @notice Appended per-match flag (slot 16) set when an `isOperator` mirror-lock

@@ -69,6 +69,10 @@ pub const LATE_MIRROR_CLAIM_FLAG: u8 = 0x04;
 /// Bit 3 of `XChainMatch::player_is_p1`: operator mirror-lock clamped `tranche_lamports`
 /// to `pool.free_lamports` to preserve solvency without reverting `PoolInsufficient` (`F-P0-02`).
 pub const MIRROR_LOCK_CLAMPED_FLAG: u8 = 0x08;
+/// Bit 4 of `XChainMatch::player_is_p1`: `create_xmatch` incremented the companion
+/// `XPoolFundedCount` PDA (`ISA-CHAIN-5`), so `lock_xtranche` / `refund_xmatch_nocert`
+/// MUST atomically decrement it when leaving `Funded`.
+pub const FUNDED_COUNT_TRACKED_FLAG: u8 = 0x10;
 
 /// Cross-chain match lifecycle status mirroring `state::xchain::XChainStatus` byte-for-byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -267,6 +271,11 @@ pub fn set_late_mirror_claim_flag(flags: u8) -> u8 {
     flags | LATE_MIRROR_CLAIM_FLAG
 }
 
+/// Clears bit 2 (`LATE_MIRROR_CLAIM_FLAG`) without disturbing any other flag bits (`ISA-CHAIN-1`).
+pub const fn clear_late_mirror_claim_flag(flags: u8) -> u8 {
+    flags & !LATE_MIRROR_CLAIM_FLAG
+}
+
 /// Returns `true` iff bit 3 (`MIRROR_LOCK_CLAMPED_FLAG`) is set.
 pub fn flag_is_mirror_lock_clamped(flags: u8) -> bool {
     (flags & MIRROR_LOCK_CLAMPED_FLAG) != 0
@@ -275,6 +284,21 @@ pub fn flag_is_mirror_lock_clamped(flags: u8) -> bool {
 /// Sets bit 3 (`MIRROR_LOCK_CLAMPED_FLAG`) without disturbing any other flag bits.
 pub fn set_mirror_lock_clamped_flag(flags: u8) -> u8 {
     flags | MIRROR_LOCK_CLAMPED_FLAG
+}
+
+/// Returns `true` iff bit 4 (`FUNDED_COUNT_TRACKED_FLAG`) is set (`ISA-CHAIN-5`).
+pub fn flag_is_funded_count_tracked(flags: u8) -> bool {
+    (flags & FUNDED_COUNT_TRACKED_FLAG) != 0
+}
+
+/// Sets bit 4 (`FUNDED_COUNT_TRACKED_FLAG`) without disturbing any other flag bits.
+pub fn set_funded_count_tracked_flag(flags: u8) -> u8 {
+    flags | FUNDED_COUNT_TRACKED_FLAG
+}
+
+/// Clears bit 4 (`FUNDED_COUNT_TRACKED_FLAG`) without disturbing any other flag bits.
+pub const fn clear_funded_count_tracked_flag(flags: u8) -> u8 {
+    flags & !FUNDED_COUNT_TRACKED_FLAG
 }
 
 // ---------------------------------------------------------------------------
@@ -1319,21 +1343,27 @@ pub fn plan_claim_xshortfall(
     })
 }
 
-/// Validates and plans an authority-gated `update_xpool_config` transition (`CHAIN-6`).
+/// Validates and plans an authority-gated `update_xpool_config` transition (`CHAIN-6` / `ISA-CHAIN-5`).
 ///
 /// Safety invariants preserved across live matches (since fixed-layout 211-byte
 /// `XChainMatch` accounts do not snapshot pool timing parameters):
 /// 1. `max_claim_window_secs` and `skew_margin_secs` are immutable after pool
 ///    initialization so live `refund_xmatch_nocert` (`CRIT-2`), `lock_xtranche`
 ///    (`CHAIN-4`), and `refund_xmatch_timeout` (`SF1`) deadlines can never shift.
-/// 2. Rotating `operator_signer` or lowering `max_tranche_lamports` requires pool
-///    quiescence (`pool.locked_lamports == 0 && pool_shortfall.total_pending_shortfall_lamports == 0`)
-///    so in-flight locked/clamped matches can never have their certs invalidated.
-/// 3. Raising `max_tranche_lamports` (or rotating only the SOL `operator` hot wallet)
-///    is monotone-safe and permitted while matches are active.
+/// 2. When `daily_window` is provided, enforces `max_tranche_lamports <= daily_tranche_cap`
+///    so raising `max_tranche_lamports` can never violate the M6 rolling daily cap invariant.
+/// 3. Rotating `operator_signer` or lowering `max_tranche_lamports` requires full pool
+///    quiescence (`pool.locked_lamports == 0 && pool_shortfall.total_pending_shortfall_lamports == 0
+///    && funded_match_count == 0`) so neither live `Funded` nor `Locked`/clamped matches
+///    can have their certs invalidated or be orphaned into risk-free `refund_xmatch_nocert`.
+/// 4. Raising `max_tranche_lamports` (within `daily_tranche_cap`) or rotating only the SOL
+///    `operator` hot wallet is monotone-safe and permitted while matches are active.
+#[allow(clippy::too_many_arguments)]
 pub fn plan_update_xpool_config(
     pool: CoreXPool,
     pool_shortfall: CoreXPoolShortfall,
+    daily_window: Option<DailyTrancheWindow>,
+    funded_match_count: u64,
     operator_signer_changed: bool,
     max_tranche_lamports: u64,
     max_claim_window_secs: u32,
@@ -1352,10 +1382,17 @@ pub fn plan_update_xpool_config(
     {
         return Err(XChainCoreError::BadConfig);
     }
+    if let Some(w) = daily_window {
+        if max_tranche_lamports > w.daily_tranche_cap {
+            return Err(XChainCoreError::BadConfig);
+        }
+    }
     let requires_quiescence =
         operator_signer_changed || max_tranche_lamports < pool.max_tranche_lamports;
     if requires_quiescence
-        && (pool.locked_lamports > 0 || pool_shortfall.total_pending_shortfall_lamports > 0)
+        && (pool.locked_lamports > 0
+            || pool_shortfall.total_pending_shortfall_lamports > 0
+            || funded_match_count > 0)
     {
         return Err(XChainCoreError::BadConfig);
     }
@@ -1486,12 +1523,13 @@ pub fn plan_daily_tranche_rollover_operator(
 /// to `pool.locked_lamports`, enforcing `max_tranche_lamports`, pool solvency, optional
 /// rolling daily tranche cap/window rollover, `2 * skew_margin_secs < claim_window_secs <= max_claim_window_secs`,
 /// and W2-CRIT-1 split lock window / CRIT-2 lock-vs-refundNoCert deadline separation:
-/// - If `is_operator` (`F-P0-02` / `S02-P0-01`): exclusive mirror-lock grace window
-///   `(fund_deadline - 2*skew, fund_deadline]`, enforcing `now <= m.fund_deadline` and
-///   `now < m.match_deadline`, exempt from `DailyTrancheCapExceeded` (saturating-added
-///   into window) and exempt from `PoolInsufficient` (clamping `effective_tranche` to
-///   `pool.free_lamports` and setting `MIRROR_LOCK_CLAMPED_FLAG` when clamped so pool
-///   solvency `free + locked` is strictly conserved while blocking risk-free `refundNoCert`).
+/// - If `is_operator` (`F-P0-02` / `S02-P0-01` / `ISA-CHAIN-2`): exclusive mirror-lock
+///   grace window `(fund_deadline - 2*skew, fund_deadline]`, enforcing `now <= m.fund_deadline`
+///   and `now < m.match_deadline`. ONLY inside `in_exclusive_mirror_window` is the operator
+///   exempt from `DailyTrancheCapExceeded` (saturating-added into window) and `PoolInsufficient`
+///   (clamping `effective_tranche` to `pool.free_lamports` and setting `MIRROR_LOCK_CLAMPED_FLAG`);
+///   outside the exclusive mirror window, operator locks strictly enforce both `daily_tranche_cap`
+///   and `pool.free_lamports` (100% parity with EVM `CrossChainGame.sol:447`).
 /// - Otherwise (`!is_operator`): enforces `check_quote_freshness`, `now <= m.fund_deadline`,
 ///   `now + 2 * pool.skew_margin_secs <= m.fund_deadline`,
 ///   `quote_timestamp + quote_max_age_secs <= m.fund_deadline`, `now < m.match_deadline`,
@@ -1563,7 +1601,7 @@ pub fn plan_lock_tranche(
     }
     let next_daily_window = match daily_window {
         Some(w) => {
-            if is_operator {
+            if is_operator && in_exclusive_mirror_window {
                 Some(plan_daily_tranche_rollover_operator(
                     w,
                     effective_tranche,
@@ -1647,17 +1685,20 @@ pub fn plan_open_xclaim(
 /// Advances an active `Claiming` match with a strictly higher verified checkpoint step
 /// (`best_step_count < step_count <= TERMINAL_STEP_COUNT`) within the unified 8-window
 /// fixed global schedule (byte-for-byte parity with EVM `CrossChainGame.supersedeClaim`):
-/// - Normal window (`now <= step_claim_deadline(D, W, k)` = `D + (k + 1) * W`): any valid step.
+/// - Normal window (`now <= step_claim_deadline(D, W, k)` = `D + (k + 1) * W`): any valid step,
+///   uncapped (`raw_outcome`), clearing `LATE_MIRROR_CLAIM_FLAG` (`ISA-CHAIN-1`) so a prior
+///   permissionless lower-step late-mirror claim can never poison an honest in-window `WinAll`.
 /// - Past `step_end` (`now > D + (k + 1) * W`, always bounded by `dispute_close_deadline` `D + 7 * W`):
 ///   - Branch A (F-01 — `WinAll -> non-WinAll` downgrade): allowed up to `D + 7 * W` so watchtowers
 ///     can always mirror an opposite-leg non-`WinAll` outcome (even a `D + 6 * W` late-mirror rebuttal)
 ///     onto a `WinAll` leg with zero float drain.
-///   - Branch B (Late-mirror `LoseAll` supersede): capped at `late_mirror_open_deadline(D, W, k)`
+///   - Branch B (Late-mirror `LoseAll` supersede): capped at `effective_late_mirror_open_deadline(m, k)`
 ///     (`min(D + (k + 2) * W, D + 6 * W)`) and sets `LATE_MIRROR_CLAIM_FLAG`, guaranteeing `k = 3`
 ///     closes at `D + 5 * W` with a full `[D + 5 * W, D + 6 * W]` rebuttal window.
 ///   - Branch C (F-03 — Rebuttal on `late_mirror_claim == true`): allowed up to
-///     `late_mirror_rebuttal_deadline(D, W)` (`D + 6 * W`); `capped` is already guaranteed non-`WinAll`
-///     and leaves `[D + 6 * W, D + 7 * W]` for watchtower mirroring via Branch A.
+///     `effective_rebuttal_close_deadline(m)` (`D + 6 * W` on 8W, `D + 5 * W` on 7W);
+///     caps `WinAll` via `cap_late_mirror_outcome(true, ...)` so late rebuttals past `step_end`
+///     can never draw operator float and leave `[D + 6 * W, D + 7 * W]` for watchtower mirroring.
 ///   - Branch D: otherwise returns `Err(XChainCoreError::DeadlinePassed)`.
 pub fn plan_supersede_xclaim(
     m: CoreXMatch,
@@ -1675,39 +1716,40 @@ pub fn plan_supersede_xclaim(
         cp.first_committer,
         cp.matchup_type,
     );
-    let capped = cap_late_mirror_outcome(
-        flag_is_late_mirror_claim(next.flags),
-        raw_outcome,
-        local_is_p1,
-    );
     let step_end = step_claim_deadline(next.match_deadline, next.claim_window_secs, cp.step_count)?;
     let prev_outcome =
         outcome_from_u8(next.best_outcome_kind).ok_or(XChainCoreError::BadOutcome)?;
-    let is_win_all_downgrade =
-        is_xleg_win_all(prev_outcome, local_is_p1) && !is_xleg_win_all(capped, local_is_p1);
-    let new_is_lose_all = is_xleg_lose_all(capped, local_is_p1);
-    if now > step_end {
+    let final_outcome = if now <= step_end {
+        next.flags = clear_late_mirror_claim_flag(next.flags);
+        raw_outcome
+    } else {
+        let is_win_all_downgrade = is_xleg_win_all(prev_outcome, local_is_p1)
+            && !is_xleg_win_all(raw_outcome, local_is_p1);
+        let new_is_lose_all = is_xleg_lose_all(raw_outcome, local_is_p1);
         if is_win_all_downgrade {
             // Branch A (F-01 / N2): allowed up to `effective_dispute_close_deadline(m)`
             // (`min(m.claim_window_end - W, D + 7 * W)`), already enforced by
             // `validate_supersede_window`.
+            raw_outcome
         } else if new_is_lose_all {
             let late_end = effective_late_mirror_open_deadline(next, cp.step_count)?;
             if now > late_end {
                 return Err(XChainCoreError::DeadlinePassed);
             }
             next.flags = set_late_mirror_claim_flag(next.flags);
+            raw_outcome
         } else if flag_is_late_mirror_claim(next.flags) {
             let rebuttal_end = effective_rebuttal_close_deadline(next)?;
             if now > rebuttal_end {
                 return Err(XChainCoreError::DeadlinePassed);
             }
+            cap_late_mirror_outcome(true, raw_outcome, local_is_p1)
         } else {
             return Err(XChainCoreError::DeadlinePassed);
         }
-    }
+    };
     next.best_step_count = cp.step_count;
-    next.best_outcome_kind = outcome_to_u8(capped);
+    next.best_outcome_kind = outcome_to_u8(final_outcome);
     Ok(next)
 }
 
@@ -1715,6 +1757,8 @@ pub fn plan_supersede_xclaim(
 /// up to `effective_dispute_close_deadline(m)` (`min(m.claim_window_end - W, D + 7 * W)`, N2),
 /// preserving a full `W - S > S` watchtower window to submit `prove_local_equivocation` on
 /// the opposite leg before `settle_xclaim` opens at `m.claim_window_end + 1`.
+/// Clears `LATE_MIRROR_CLAIM_FLAG` (`ISA-CHAIN-1`) and preserves uncapped `raw` verdict so
+/// prior late-mirror claims cannot strip equivocation slash profit from an honest player.
 /// Rejects out-of-range steps (`> TERMINAL_STEP_COUNT`).
 pub fn plan_counter_equivocation(
     m: CoreXMatch,
@@ -1738,8 +1782,8 @@ pub fn plan_counter_equivocation(
     next.status = XMatchStatusCore::Claiming;
     let local_is_p1 = flag_is_p1(next.flags);
     let raw = equivocation_outcome(local_is_p1, next.local_equivocated, true);
-    let capped = cap_late_mirror_outcome(flag_is_late_mirror_claim(next.flags), raw, local_is_p1);
-    next.best_outcome_kind = outcome_to_u8(capped);
+    next.flags = clear_late_mirror_claim_flag(next.flags);
+    next.best_outcome_kind = outcome_to_u8(raw);
     next.best_step_count = EQUIVOCATION_FINAL_STEP;
     Ok(next)
 }
@@ -2643,29 +2687,47 @@ mod tests {
             outcome_to_u8(XOutcomeCore::TimeoutP2Wins)
         );
 
-        // Superseding with a terminal WinAll (HeteroP1Wins) is capped to HomogBothCorrect (0 float drawn),
-        // accepted up to late_mirror_rebuttal_deadline (23600 = D + 6*W, F-03), and rejected at 23601!
-        let sup = plan_supersede_xclaim(opened, cp(4, 1, 0, 1, 1), late_step1_ts + 10).unwrap();
+        // ISA-CHAIN-1: Superseding with a terminal WinAll (HeteroP1Wins) WITHIN step 4's
+        // normal window (`now <= step_claim_deadline(2_000, 3_600, 4) = 20_000`) MUST NOT
+        // be capped and MUST clear `LATE_MIRROR_CLAIM_FLAG`, so a lower-step late-mirror
+        // claim cannot poison an honest in-window winner.
+        let sup_in_window =
+            plan_supersede_xclaim(opened, cp(4, 1, 0, 1, 1), late_step1_ts + 10).unwrap();
         assert_eq!(
-            sup.best_outcome_kind,
+            sup_in_window.best_outcome_kind,
+            outcome_to_u8(XOutcomeCore::HeteroP1Wins)
+        );
+        assert!(!flag_is_late_mirror_claim(sup_in_window.flags));
+
+        // Past step 4's normal window (`now > 20_000`), Branch C rebuttal on a late-mirror
+        // claim STILL caps WinAll to HomogBothCorrect (0 float drawn), preserves
+        // `LATE_MIRROR_CLAIM_FLAG`, is accepted up to `late_mirror_rebuttal_deadline`
+        // (23_600 = D + 6*W, F-03), and is rejected at 23_601!
+        let sup_rebuttal_start = plan_supersede_xclaim(opened, cp(4, 1, 0, 1, 1), 20_001).unwrap();
+        assert_eq!(
+            sup_rebuttal_start.best_outcome_kind,
             outcome_to_u8(XOutcomeCore::HomogBothCorrect)
         );
+        assert!(flag_is_late_mirror_claim(sup_rebuttal_start.flags));
         let sup_rebuttal = plan_supersede_xclaim(opened, cp(4, 1, 0, 1, 1), 23_600).unwrap();
         assert_eq!(
             sup_rebuttal.best_outcome_kind,
             outcome_to_u8(XOutcomeCore::HomogBothCorrect)
         );
+        assert!(flag_is_late_mirror_claim(sup_rebuttal.flags));
         assert_eq!(
             plan_supersede_xclaim(opened, cp(4, 1, 0, 1, 1), 23_601),
             Err(XChainCoreError::DeadlinePassed)
         );
 
-        // Counter-equivocation on a late-mirror claim is ALSO capped to HomogBothCorrect (and bounded by 27200).
+        // ISA-CHAIN-1: Counter-equivocation (bounded by effective_dispute_close_deadline = 27_200)
+        // clears `LATE_MIRROR_CLAIM_FLAG` and preserves uncapped WinAll (`TimeoutP1Wins`).
         let eq = plan_counter_equivocation(opened, 1, 1, true, late_step1_ts + 10).unwrap();
         assert_eq!(
             eq.best_outcome_kind,
-            outcome_to_u8(XOutcomeCore::HomogBothCorrect)
+            outcome_to_u8(XOutcomeCore::TimeoutP1Wins)
         );
+        assert!(!flag_is_late_mirror_claim(eq.flags));
 
         // Past refund timeout opens_at, even LoseAll cannot open a late-mirror claim.
         let opens_at = compute_refund_timeout_opens_at(
@@ -4033,42 +4095,64 @@ mod tests {
             total_shortfall_lamports: 0,
             total_pending_shortfall_lamports: 0,
         };
+        let dw = DailyTrancheWindow {
+            daily_tranche_cap: 250_000_000,
+            window_start: 1_000,
+            locked_in_window: 0,
+            window_secs: TRANCHE_WINDOW_SECS,
+        };
 
         // Mutating max_claim_window_secs or skew_margin_secs is ALWAYS rejected (even when quiet)
         // to preserve CRIT-2 / CHAIN-4 / SF1 invariants across live matches.
         assert_eq!(
-            plan_update_xpool_config(pool, sf_clear, false, 100_000_000, 3_500, 900),
+            plan_update_xpool_config(pool, sf_clear, Some(dw), 0, false, 100_000_000, 3_500, 900),
             Err(XChainCoreError::BadConfig)
         );
         assert_eq!(
-            plan_update_xpool_config(pool, sf_clear, false, 100_000_000, 3_600, 800),
+            plan_update_xpool_config(pool, sf_clear, Some(dw), 0, false, 100_000_000, 3_600, 800),
             Err(XChainCoreError::BadConfig)
         );
         assert_eq!(
-            plan_update_xpool_config(pool, sf_clear, false, 100_000_000, 7_200, 900),
+            plan_update_xpool_config(pool, sf_clear, Some(dw), 0, false, 100_000_000, 7_200, 900),
             Err(XChainCoreError::BadConfig)
         );
         assert_eq!(
-            plan_update_xpool_config(pool, sf_clear, false, 100_000_000, 3_600, 1_200),
+            plan_update_xpool_config(
+                pool,
+                sf_clear,
+                Some(dw),
+                0,
+                false,
+                100_000_000,
+                3_600,
+                1_200
+            ),
             Err(XChainCoreError::BadConfig)
         );
 
         // With locked_lamports > 0: operator_signer rotation and lowering max_tranche_lamports
-        // are rejected, while raising max_tranche_lamports (or keeping same) succeeds.
+        // are rejected, while raising max_tranche_lamports (within daily_tranche_cap) succeeds.
         let mut busy = pool;
         busy.locked_lamports = 20_000_000;
         assert_eq!(
-            plan_update_xpool_config(busy, sf_clear, true, 100_000_000, 3_600, 900),
+            plan_update_xpool_config(busy, sf_clear, Some(dw), 0, true, 100_000_000, 3_600, 900),
             Err(XChainCoreError::BadConfig)
         );
         assert_eq!(
-            plan_update_xpool_config(busy, sf_clear, false, 50_000_000, 3_600, 900),
+            plan_update_xpool_config(busy, sf_clear, Some(dw), 0, false, 50_000_000, 3_600, 900),
             Err(XChainCoreError::BadConfig)
         );
-        let raised = plan_update_xpool_config(busy, sf_clear, false, 200_000_000, 3_600, 900)
-            .expect("raising max_tranche while busy is monotone-safe");
+        let raised =
+            plan_update_xpool_config(busy, sf_clear, Some(dw), 0, false, 200_000_000, 3_600, 900)
+                .expect("raising max_tranche within daily_tranche_cap while busy is monotone-safe");
         assert_eq!(raised.max_tranche_lamports, 200_000_000);
         assert_eq!(raised.locked_lamports, 20_000_000);
+
+        // ISA-CHAIN-5: raising max_tranche_lamports above daily_tranche_cap is rejected.
+        assert_eq!(
+            plan_update_xpool_config(busy, sf_clear, Some(dw), 0, false, 250_000_001, 3_600, 900),
+            Err(XChainCoreError::BadConfig)
+        );
 
         // With pending clamped shortfall > 0 (even if locked_lamports == 0): quiescence still blocks.
         let sf_pending = CoreXPoolShortfall {
@@ -4076,18 +4160,42 @@ mod tests {
             total_pending_shortfall_lamports: 10_000_000,
         };
         assert_eq!(
-            plan_update_xpool_config(pool, sf_pending, true, 100_000_000, 3_600, 900),
+            plan_update_xpool_config(pool, sf_pending, Some(dw), 0, true, 100_000_000, 3_600, 900),
             Err(XChainCoreError::BadConfig)
         );
         assert_eq!(
-            plan_update_xpool_config(pool, sf_pending, false, 50_000_000, 3_600, 900),
+            plan_update_xpool_config(pool, sf_pending, Some(dw), 0, false, 50_000_000, 3_600, 900),
             Err(XChainCoreError::BadConfig)
         );
 
-        // When quiet (`locked == 0 && pending_shortfall == 0`): both signer rotation and lowering
-        // max_tranche succeed while preserving free_lamports and timing params.
-        let rotated = plan_update_xpool_config(pool, sf_clear, true, 50_000_000, 3_600, 900)
-            .expect("quiet rotation succeeds");
+        // ISA-CHAIN-5: live Funded matches (`funded_match_count > 0`) block signer rotation
+        // and max_tranche reduction even when locked_lamports == 0 and pending_shortfall == 0!
+        assert_eq!(
+            plan_update_xpool_config(pool, sf_clear, Some(dw), 1, true, 100_000_000, 3_600, 900),
+            Err(XChainCoreError::BadConfig)
+        );
+        assert_eq!(
+            plan_update_xpool_config(pool, sf_clear, Some(dw), 1, false, 50_000_000, 3_600, 900),
+            Err(XChainCoreError::BadConfig)
+        );
+        // Raising max_tranche within daily cap remains monotone-safe even with Funded matches.
+        assert!(plan_update_xpool_config(
+            pool,
+            sf_clear,
+            Some(dw),
+            1,
+            false,
+            200_000_000,
+            3_600,
+            900
+        )
+        .is_ok());
+
+        // When fully quiet (`locked == 0 && pending_shortfall == 0 && funded_match_count == 0`):
+        // both signer rotation and lowering max_tranche succeed while preserving free_lamports.
+        let rotated =
+            plan_update_xpool_config(pool, sf_clear, Some(dw), 0, true, 50_000_000, 3_600, 900)
+                .expect("quiet rotation succeeds");
         assert_eq!(rotated.max_tranche_lamports, 50_000_000);
         assert_eq!(rotated.free_lamports, 500_000_000);
         assert_eq!(rotated.max_claim_window_secs, 3_600);
@@ -4646,5 +4754,800 @@ mod tests {
             plan_create_xmatch(true, 50_000_000, i64::MAX - 5, i64::MAX, i64::MAX - 10),
             Err(XChainCoreError::ArithmeticOverflow)
         );
+    }
+
+    #[test]
+    fn isa_chain_1_late_mirror_poisoning_does_not_strip_in_window_win_all_or_equivocation() {
+        // Reproduces ISA-CHAIN-1 attack trace:
+        // D = 2000, W = 3600:
+        // step 1 ends D+2W=9200, step 2 ends D+3W=12800, step 3 ends D+4W=16400,
+        // step 4 ends D+5W=20000, rebuttal closes D+6W=23600, dispute closes D+7W=27200,
+        // settle opens > D+8W=30800.
+        let (leg_a, pool_a) = locked_match_and_pool(true); // local is P1
+        let d = leg_a.match_deadline;
+        let w = leg_a.claim_window_secs as i64;
+        let pool_bal = pool_a.free_lamports + pool_a.locked_lamports + RENT_FLOOR;
+        let match_bal = leg_a.stake_lamports + RENT_FLOOR;
+
+        // 1) Poisoning via Branch B late-mirror supersede (`cp2 -> cp3` LoseAll at D+4W+1)
+        //    OR direct late-mirror open (`cp1` LoseAll at D+2W+1):
+        let cp1_lose_p1 = cp(1, 255, 255, 2, 255); // TimeoutP2Wins (LoseAll for P1)
+        let cp2_forfeit = cp(2, 255, 255, 1, 255); // TimeoutBothForfeit
+        let cp3_lose_p1 = cp(3, 255, 1, 1, 255); // TimeoutP2Wins (LoseAll for P1)
+        let cp4_win_p1 = cp(4, 1, 0, 1, 1); // HeteroP1Wins (WinAll for P1)
+
+        // Attack A: attacker opens late-mirror cp1 (LoseAll) at D+2W+1 -> sets LATE_MIRROR_CLAIM_FLAG.
+        let poisoned_open = plan_open_xclaim(leg_a, pool_a, cp1_lose_p1, d + 2 * w + 1).unwrap();
+        assert!(flag_is_late_mirror_claim(poisoned_open.flags));
+        assert_eq!(
+            poisoned_open.best_outcome_kind,
+            outcome_to_u8(XOutcomeCore::TimeoutP2Wins)
+        );
+
+        // Honest P1 submits cp4 (WinAll) in-window at D+2W+2 AND at exact boundary D+5W:
+        // MUST clear LATE_MIRROR_CLAIM_FLAG, keep HeteroP1Wins uncapped, and pay stake + tranche!
+        for ts in [d + 2 * w + 2, d + 5 * w] {
+            let rebut = plan_supersede_xclaim(poisoned_open, cp4_win_p1, ts).unwrap();
+            assert!(!flag_is_late_mirror_claim(rebut.flags));
+            assert_eq!(
+                rebut.best_outcome_kind,
+                outcome_to_u8(XOutcomeCore::HeteroP1Wins)
+            );
+            let settled = plan_settle_xclaim(
+                rebut,
+                pool_a,
+                d + 8 * w + 1,
+                5_000,
+                false,
+                pool_bal,
+                RENT_FLOOR,
+                match_bal,
+                RENT_FLOOR,
+            )
+            .unwrap();
+            assert_eq!(
+                settled.split.to_player,
+                leg_a.stake_lamports + leg_a.tranche_lamports
+            );
+            assert!(settled.local_player_won);
+        }
+
+        // Branch C past step-4 deadline (`D+5W+1` ..= `D+6W`): STILL caps WinAll -> HomogBothCorrect
+        // and preserves LATE_MIRROR_CLAIM_FLAG!
+        let late_rebut = plan_supersede_xclaim(poisoned_open, cp4_win_p1, d + 5 * w + 1).unwrap();
+        assert!(flag_is_late_mirror_claim(late_rebut.flags));
+        assert_eq!(
+            late_rebut.best_outcome_kind,
+            outcome_to_u8(XOutcomeCore::HomogBothCorrect)
+        );
+
+        // Attack B: attacker opens cp2 in-window (`D+3W`) then files Branch B late-mirror cp3 (LoseAll)
+        // at `D+4W+1` (`<= D+5W`), setting `LATE_MIRROR_CLAIM_FLAG`. Honest P1 files cp4 at `D+4W+2`
+        // (`<= D+5W`): MUST clear flag and preserve uncapped `HeteroP1Wins`!
+        let open_cp2 = plan_open_xclaim(leg_a, pool_a, cp2_forfeit, d + 3 * w).unwrap();
+        let poisoned_branch_b =
+            plan_supersede_xclaim(open_cp2, cp3_lose_p1, d + 4 * w + 1).unwrap();
+        assert!(flag_is_late_mirror_claim(poisoned_branch_b.flags));
+        let rebut_b = plan_supersede_xclaim(poisoned_branch_b, cp4_win_p1, d + 4 * w + 2).unwrap();
+        assert!(!flag_is_late_mirror_claim(rebut_b.flags));
+        assert_eq!(
+            rebut_b.best_outcome_kind,
+            outcome_to_u8(XOutcomeCore::HeteroP1Wins)
+        );
+
+        // Attack C: attacker poisons via late-mirror cp1 or Branch B cp3, then honest P1 submits
+        // counterparty equivocation proof at any `t <= D + 7*W`: MUST clear flag and award uncapped WinAll!
+        for poisoned in [poisoned_open, poisoned_branch_b] {
+            for eq_ts in [d + 4 * w + 2, d + 7 * w] {
+                let eq = plan_counter_equivocation(poisoned, 2, 2, true, eq_ts).unwrap();
+                assert!(!flag_is_late_mirror_claim(eq.flags));
+                assert_eq!(
+                    eq.best_outcome_kind,
+                    outcome_to_u8(XOutcomeCore::TimeoutP1Wins)
+                );
+                let settled = plan_settle_xclaim(
+                    eq,
+                    pool_a,
+                    d + 8 * w + 1,
+                    5_000,
+                    false,
+                    pool_bal,
+                    RENT_FLOOR,
+                    match_bal,
+                    RENT_FLOOR,
+                )
+                .unwrap();
+                assert_eq!(
+                    settled.split.to_player,
+                    leg_a.stake_lamports + leg_a.tranche_lamports
+                );
+            }
+        }
+
+        // Verify `clear_late_mirror_claim_flag` preserves every other flag bit (p1, extended, clamped, tracked).
+        let all_bits = PLAYER_IS_P1_MASK
+            | CLAIM_EXTENDED_FLAG
+            | LATE_MIRROR_CLAIM_FLAG
+            | MIRROR_LOCK_CLAMPED_FLAG
+            | FUNDED_COUNT_TRACKED_FLAG;
+        let cleared = clear_late_mirror_claim_flag(all_bits);
+        assert!(!flag_is_late_mirror_claim(cleared));
+        assert!(flag_is_p1(cleared));
+        assert!(flag_claim_extended(cleared));
+        assert!(flag_is_mirror_lock_clamped(cleared));
+        assert!(flag_is_funded_count_tracked(cleared));
+    }
+
+    #[test]
+    fn isa_chain_2_operator_enforces_daily_tranche_cap_outside_exclusive_mirror_window() {
+        let mut pool = sample_pool();
+        pool.free_lamports = 500_000_000;
+        pool.skew_margin_secs = 900; // 2*skew = 1_800
+        let m = plan_create_xmatch(true, 20_000_000, 10_000, 20_000, 5_000).unwrap();
+
+        let tight_window = DailyTrancheWindow {
+            daily_tranche_cap: 50_000_000,
+            window_start: 5_000,
+            locked_in_window: 20_000_000, // 30M remaining headroom
+            window_secs: TRANCHE_WINDOW_SECS,
+        };
+
+        // Outside exclusive mirror window (`now <= fund_deadline - 2*skew = 8_200`):
+        // operator requesting 40M (> 30M headroom) MUST fail with DailyTrancheCapExceeded!
+        assert_eq!(
+            plan_lock_tranche(
+                m,
+                pool,
+                Some(tight_window),
+                40_000_000,
+                3_600,
+                5_000,
+                60,
+                5_000,
+                true,
+            ),
+            Err(XChainCoreError::DailyTrancheCapExceeded)
+        );
+        assert_eq!(
+            plan_lock_tranche(
+                m,
+                pool,
+                Some(tight_window),
+                40_000_000,
+                3_600,
+                8_200,
+                60,
+                8_200,
+                true,
+            ),
+            Err(XChainCoreError::DailyTrancheCapExceeded)
+        );
+
+        // Within cap outside exclusive mirror window (30M <= 30M headroom): operator succeeds.
+        let ok_within_cap = plan_lock_tranche(
+            m,
+            pool,
+            Some(tight_window),
+            30_000_000,
+            3_600,
+            8_200,
+            60,
+            8_200,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            ok_within_cap.daily_window.unwrap().locked_in_window,
+            50_000_000
+        );
+
+        // Inside exclusive mirror window (`now = 8_201 > 8_200`): operator mirror-lock is exempt
+        // from daily cap and saturating-adds into locked_in_window.
+        let ok_mirror = plan_lock_tranche(
+            m,
+            pool,
+            Some(tight_window),
+            40_000_000,
+            3_600,
+            5_000,
+            60,
+            8_201,
+            true,
+        )
+        .unwrap();
+        assert_eq!(ok_mirror.daily_window.unwrap().locked_in_window, 60_000_000);
+    }
+
+    #[test]
+    fn isa_chain_gap_1_stateful_two_leg_coupled_sequence_fuzzer() {
+        // Deterministic SplitMix64 PRNG (zero extra crate deps, --locked safe).
+        struct Rng(u64);
+        impl Rng {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+            fn range_u64(&mut self, lo: u64, hi_excl: u64) -> u64 {
+                lo + (self.next_u64() % (hi_excl - lo))
+            }
+            fn range_i64(&mut self, lo: i64, hi_incl: i64) -> i64 {
+                let span = (hi_incl - lo + 1) as u64;
+                lo + (self.next_u64() % span) as i64
+            }
+            fn coin(&mut self) -> bool {
+                (self.next_u64() & 1) == 1
+            }
+        }
+
+        let mut rng = Rng(0x15a_c4a1_0001_u64);
+
+        // Part 1: Coupled 2-leg randomized dispute & settlement fuzzer under clock skew ±S.
+        // Models honest watchtower mirroring of accepted checkpoints/equivocations within
+        // total cross-chain arrival delta <= S < W/2 (on both 8W and 7W pre-upgrade matches).
+        for _case in 0..300 {
+            let skew = [300u32, 600, 900][rng.range_u64(0, 3) as usize];
+            let w_secs = 2 * skew + [60u32, 600, 1_800, 3_600][rng.range_u64(0, 4) as usize];
+            let max_w = w_secs + [0u32, 1_200][rng.range_u64(0, 2) as usize];
+            let stake = rng.range_u64(10_000_000, 50_000_001);
+            let tranche = rng.range_u64(5_000_000, 40_000_001);
+            let max_tranche = tranche + rng.range_u64(0, 40_000_001);
+            let daily_cap = max_tranche + rng.range_u64(0, 50_000_001);
+
+            let mut pool_a = plan_initialize_xpool(max_tranche, max_w, skew).unwrap();
+            pool_a = plan_pool_deposit(pool_a, 500_000_000).unwrap();
+            let mut pool_b = plan_initialize_xpool(max_tranche, max_w, skew).unwrap();
+            pool_b = plan_pool_deposit(pool_b, 500_000_000).unwrap();
+            let sf_clear = CoreXPoolShortfall {
+                total_shortfall_lamports: 0,
+                total_pending_shortfall_lamports: 0,
+            };
+
+            let t0 = 10_000i64;
+            let fund_deadline = t0 + 3 * (skew as i64) + 600;
+            let match_deadline = fund_deadline + 600;
+            let mut leg_a =
+                plan_create_xmatch(true, stake, fund_deadline, match_deadline, t0).unwrap();
+            let mut leg_b =
+                plan_create_xmatch(false, stake, fund_deadline, match_deadline, t0).unwrap();
+            let mut funded_count_a = 1u64;
+
+            // ISA-CHAIN-5 check: while Funded match exists, rotating signer or lowering max_tranche MUST fail.
+            let dw_a = DailyTrancheWindow {
+                daily_tranche_cap: daily_cap,
+                window_start: t0,
+                locked_in_window: 0,
+                window_secs: TRANCHE_WINDOW_SECS,
+            };
+            assert_eq!(
+                plan_update_xpool_config(
+                    pool_a,
+                    sf_clear,
+                    Some(dw_a),
+                    funded_count_a,
+                    true,
+                    max_tranche,
+                    max_w,
+                    skew,
+                ),
+                Err(XChainCoreError::BadConfig)
+            );
+            if max_tranche > 1 {
+                assert_eq!(
+                    plan_update_xpool_config(
+                        pool_a,
+                        sf_clear,
+                        Some(dw_a),
+                        funded_count_a,
+                        false,
+                        max_tranche - 1,
+                        max_w,
+                        skew,
+                    ),
+                    Err(XChainCoreError::BadConfig)
+                );
+            }
+            // Raising max_tranche above daily_cap MUST fail.
+            assert_eq!(
+                plan_update_xpool_config(
+                    pool_a,
+                    sf_clear,
+                    Some(dw_a),
+                    funded_count_a,
+                    false,
+                    daily_cap + 1,
+                    max_w,
+                    skew,
+                ),
+                Err(XChainCoreError::BadConfig)
+            );
+
+            // ISA-CHAIN-2 check: operator outside exclusive mirror window MUST enforce daily_tranche_cap.
+            let exhausted_dw = DailyTrancheWindow {
+                daily_tranche_cap: max_tranche,
+                window_start: t0,
+                locked_in_window: max_tranche.saturating_sub(tranche).saturating_add(1),
+                window_secs: TRANCHE_WINDOW_SECS,
+            };
+            let outside_mirror_ts = fund_deadline - 2 * (skew as i64);
+            assert_eq!(
+                plan_lock_tranche(
+                    leg_a,
+                    pool_a,
+                    Some(exhausted_dw),
+                    tranche,
+                    w_secs,
+                    t0 as u64,
+                    (fund_deadline - t0) as u32,
+                    outside_mirror_ts,
+                    true,
+                ),
+                Err(XChainCoreError::DailyTrancheCapExceeded)
+            );
+
+            // Lock both legs cleanly.
+            let lock_a = plan_lock_tranche(
+                leg_a,
+                pool_a,
+                Some(dw_a),
+                tranche,
+                w_secs,
+                t0 as u64,
+                (fund_deadline - t0) as u32,
+                t0 + 10,
+                rng.coin(),
+            )
+            .unwrap();
+            leg_a = lock_a.xmatch;
+            pool_a = lock_a.pool;
+            funded_count_a -= 1;
+            assert_eq!(funded_count_a, 0);
+
+            let lock_b = plan_lock_tranche(
+                leg_b,
+                pool_b,
+                Some(dw_a),
+                tranche,
+                w_secs,
+                t0 as u64,
+                (fund_deadline - t0) as u32,
+                t0 + 10,
+                rng.coin(),
+            )
+            .unwrap();
+            leg_b = lock_b.xmatch;
+            pool_b = lock_b.pool;
+
+            // Exercise both 8W post-upgrade and 7W pre-upgrade matches.
+            let legacy_7w = rng.coin();
+            if legacy_7w {
+                let cwe = match_deadline + 7 * (w_secs as i64);
+                leg_a.claim_window_end = cwe;
+                leg_b.claim_window_end = cwe;
+            }
+
+            // Build a single consistent game transcript (steps 0..=4).
+            let first = if rng.coin() { 1u8 } else { 2u8 };
+            let p1_g = rng.range_u64(0, 2) as u8;
+            let p2_g = rng.range_u64(0, 2) as u8;
+            let matchup = rng.range_u64(0, 2) as u8;
+            let p1_reveals_first = rng.coin();
+            let transcript = [
+                cp(0, GUESS_UNREVEALED, GUESS_UNREVEALED, 255, 255),
+                cp(1, GUESS_UNREVEALED, GUESS_UNREVEALED, first, 255),
+                cp(2, GUESS_UNREVEALED, GUESS_UNREVEALED, first, 255),
+                if p1_reveals_first {
+                    cp(3, p1_g, GUESS_UNREVEALED, first, matchup)
+                } else {
+                    cp(3, GUESS_UNREVEALED, p2_g, first, matchup)
+                },
+                cp(4, p1_g, p2_g, first, matchup),
+            ];
+            let p1_equivocated = rng.range_u64(0, 5) == 0;
+            let p2_equivocated = rng.range_u64(0, 5) == 0;
+            let clock_delta_b = rng.range_i64(-(skew as i64), skew as i64);
+            let mut t_a = match_deadline;
+            let mut leg_a_win_all_settled = false;
+            let mut leg_b_win_all_settled = false;
+            let mut leg_a_lose_all_settled = false;
+            let mut leg_b_lose_all_settled = false;
+
+            let mirror_cp_to_leg =
+                |target: &mut CoreXMatch, pool: CoreXPool, c: CoreCheckpoint, ts: i64| {
+                    if matches!(target.status, XMatchStatusCore::Locked) {
+                        if let Ok(n) = plan_open_xclaim(*target, pool, c, ts) {
+                            *target = n;
+                        }
+                    } else if matches!(target.status, XMatchStatusCore::Claiming) {
+                        if let Ok(n) = plan_supersede_xclaim(*target, c, ts) {
+                            *target = n;
+                        }
+                    }
+                };
+
+            let max_end = leg_a.claim_window_end + 3 * (skew as i64) + 100;
+            for _step in 0..24 {
+                t_a = (t_a + rng.range_i64(0, (w_secs as i64) / 2 + 10)).min(max_end);
+                let t_b = t_a + clock_delta_b;
+                let mirror_delay = rng.range_i64(0, (skew as i64).min((w_secs as i64) / 2 - 1));
+
+                let act = rng.range_u64(0, 8);
+                let on_a = rng.coin();
+                let k = rng.range_u64(0, 5) as usize;
+                let c = transcript[k];
+
+                match act {
+                    0 | 1 => {
+                        // open_xclaim on chosen leg, mirrored to opposite leg by honest watchtower
+                        if on_a {
+                            if let Ok(n) = plan_open_xclaim(leg_a, pool_a, c, t_a) {
+                                leg_a = n;
+                                mirror_cp_to_leg(&mut leg_b, pool_b, c, t_b + mirror_delay);
+                            }
+                        } else if let Ok(n) = plan_open_xclaim(leg_b, pool_b, c, t_b) {
+                            leg_b = n;
+                            mirror_cp_to_leg(&mut leg_a, pool_a, c, t_a + mirror_delay);
+                        }
+                    }
+                    2 | 3 => {
+                        // supersede_xclaim on chosen leg, mirrored to opposite leg
+                        if on_a {
+                            if let Ok(n) = plan_supersede_xclaim(leg_a, c, t_a) {
+                                leg_a = n;
+                                mirror_cp_to_leg(&mut leg_b, pool_b, c, t_b + mirror_delay);
+                            }
+                        } else if let Ok(n) = plan_supersede_xclaim(leg_b, c, t_b) {
+                            leg_b = n;
+                            mirror_cp_to_leg(&mut leg_a, pool_a, c, t_a + mirror_delay);
+                        }
+                    }
+                    4 => {
+                        // counterparty equivocation (only if counterparty actually equivocated),
+                        // mirrored as deadline-free local equivocation on the opposite leg!
+                        if on_a && p2_equivocated {
+                            if let Ok(n) = plan_counter_equivocation(leg_a, 2, 2, true, t_a) {
+                                leg_a = n;
+                                if let Ok(nb) = plan_local_equivocation(leg_b, 2, 2, true) {
+                                    leg_b = nb;
+                                }
+                            }
+                        } else if !on_a && p1_equivocated {
+                            if let Ok(n) = plan_counter_equivocation(leg_b, 2, 2, true, t_b) {
+                                leg_b = n;
+                                if let Ok(na) = plan_local_equivocation(leg_a, 2, 2, true) {
+                                    leg_a = na;
+                                }
+                            }
+                        }
+                    }
+                    5 => {
+                        // terminal settle_xmatch on chosen leg, mirrored via cp4/terminal to opposite
+                        let term_out = derive_claim_outcome(
+                            4,
+                            transcript[4].p1_guess,
+                            transcript[4].p2_guess,
+                            transcript[4].first_committer,
+                            transcript[4].matchup_type,
+                        );
+                        let term_u8 = outcome_to_u8(term_out);
+                        if on_a {
+                            if let Ok(s) = plan_settle_xmatch(
+                                leg_a,
+                                pool_a,
+                                term_u8,
+                                4,
+                                t_a,
+                                5_000,
+                                false,
+                                pool_a.free_lamports + pool_a.locked_lamports + RENT_FLOOR,
+                                RENT_FLOOR,
+                                stake + RENT_FLOOR,
+                                RENT_FLOOR,
+                            ) {
+                                leg_a = s.xmatch;
+                                pool_a = s.pool;
+                                leg_a_win_all_settled = is_xleg_win_all(s.outcome, true);
+                                leg_a_lose_all_settled = is_xleg_lose_all(s.outcome, true);
+                                if let Ok(sb) = plan_settle_xmatch(
+                                    leg_b,
+                                    pool_b,
+                                    term_u8,
+                                    4,
+                                    t_b + mirror_delay,
+                                    5_000,
+                                    false,
+                                    pool_b.free_lamports + pool_b.locked_lamports + RENT_FLOOR,
+                                    RENT_FLOOR,
+                                    stake + RENT_FLOOR,
+                                    RENT_FLOOR,
+                                ) {
+                                    leg_b = sb.xmatch;
+                                    pool_b = sb.pool;
+                                    leg_b_win_all_settled = is_xleg_win_all(sb.outcome, false);
+                                    leg_b_lose_all_settled = is_xleg_lose_all(sb.outcome, false);
+                                } else {
+                                    mirror_cp_to_leg(
+                                        &mut leg_b,
+                                        pool_b,
+                                        transcript[4],
+                                        t_b + mirror_delay,
+                                    );
+                                }
+                            }
+                        } else if let Ok(s) = plan_settle_xmatch(
+                            leg_b,
+                            pool_b,
+                            term_u8,
+                            4,
+                            t_b,
+                            5_000,
+                            false,
+                            pool_b.free_lamports + pool_b.locked_lamports + RENT_FLOOR,
+                            RENT_FLOOR,
+                            stake + RENT_FLOOR,
+                            RENT_FLOOR,
+                        ) {
+                            leg_b = s.xmatch;
+                            pool_b = s.pool;
+                            leg_b_win_all_settled = is_xleg_win_all(s.outcome, false);
+                            leg_b_lose_all_settled = is_xleg_lose_all(s.outcome, false);
+                            if let Ok(sa) = plan_settle_xmatch(
+                                leg_a,
+                                pool_a,
+                                term_u8,
+                                4,
+                                t_a + mirror_delay,
+                                5_000,
+                                false,
+                                pool_a.free_lamports + pool_a.locked_lamports + RENT_FLOOR,
+                                RENT_FLOOR,
+                                stake + RENT_FLOOR,
+                                RENT_FLOOR,
+                            ) {
+                                leg_a = sa.xmatch;
+                                pool_a = sa.pool;
+                                leg_a_win_all_settled = is_xleg_win_all(sa.outcome, true);
+                                leg_a_lose_all_settled = is_xleg_lose_all(sa.outcome, true);
+                            } else {
+                                mirror_cp_to_leg(
+                                    &mut leg_a,
+                                    pool_a,
+                                    transcript[4],
+                                    t_a + mirror_delay,
+                                );
+                            }
+                        }
+                    }
+                    6 => {
+                        // settle_xclaim on chosen leg
+                        if on_a {
+                            if let Ok(s) = plan_settle_xclaim(
+                                leg_a,
+                                pool_a,
+                                t_a,
+                                5_000,
+                                false,
+                                pool_a.free_lamports + pool_a.locked_lamports + RENT_FLOOR,
+                                RENT_FLOOR,
+                                stake + RENT_FLOOR,
+                                RENT_FLOOR,
+                            ) {
+                                leg_a = s.xmatch;
+                                pool_a = s.pool;
+                                leg_a_win_all_settled = is_xleg_win_all(s.outcome, true);
+                                leg_a_lose_all_settled = is_xleg_lose_all(s.outcome, true);
+                            }
+                        } else if let Ok(s) = plan_settle_xclaim(
+                            leg_b,
+                            pool_b,
+                            t_b,
+                            5_000,
+                            false,
+                            pool_b.free_lamports + pool_b.locked_lamports + RENT_FLOOR,
+                            RENT_FLOOR,
+                            stake + RENT_FLOOR,
+                            RENT_FLOOR,
+                        ) {
+                            leg_b = s.xmatch;
+                            pool_b = s.pool;
+                            leg_b_win_all_settled = is_xleg_win_all(s.outcome, false);
+                            leg_b_lose_all_settled = is_xleg_lose_all(s.outcome, false);
+                        }
+                    }
+                    _ => {
+                        // refund_xmatch(Timeout) on chosen leg
+                        if on_a {
+                            if let Ok(r) = plan_refund_xmatch(
+                                leg_a,
+                                pool_a,
+                                RefundKindCore::Timeout,
+                                t_a,
+                                pool_a.free_lamports + pool_a.locked_lamports + RENT_FLOOR,
+                                RENT_FLOOR,
+                                stake + RENT_FLOOR,
+                                RENT_FLOOR,
+                            ) {
+                                leg_a = r.xmatch;
+                                pool_a = r.pool;
+                            }
+                        } else if let Ok(r) = plan_refund_xmatch(
+                            leg_b,
+                            pool_b,
+                            RefundKindCore::Timeout,
+                            t_b,
+                            pool_b.free_lamports + pool_b.locked_lamports + RENT_FLOOR,
+                            RENT_FLOOR,
+                            stake + RENT_FLOOR,
+                            RENT_FLOOR,
+                        ) {
+                            leg_b = r.xmatch;
+                            pool_b = r.pool;
+                        }
+                    }
+                }
+
+                // Invariant (1): `LATE_MIRROR_CLAIM_FLAG == true` NEVER holds a `WinAll` outcome!
+                if matches!(leg_a.status, XMatchStatusCore::Claiming)
+                    && flag_is_late_mirror_claim(leg_a.flags)
+                {
+                    let out = outcome_from_u8(leg_a.best_outcome_kind).unwrap();
+                    assert!(
+                        !is_xleg_win_all(out, true),
+                        "late_mirror_claim leg A must never hold WinAll"
+                    );
+                }
+                if matches!(leg_b.status, XMatchStatusCore::Claiming)
+                    && flag_is_late_mirror_claim(leg_b.flags)
+                {
+                    let out = outcome_from_u8(leg_b.best_outcome_kind).unwrap();
+                    assert!(
+                        !is_xleg_win_all(out, false),
+                        "late_mirror_claim leg B must never hold WinAll"
+                    );
+                }
+                // Invariant (2): BOTH legs can NEVER settle WinAll simultaneously!
+                assert!(
+                    !(leg_a_win_all_settled && leg_b_win_all_settled),
+                    "2-leg float conservation violated: both legs settled WinAll!"
+                );
+            }
+
+            // Force final settlement of any still-Claiming legs at t_final > claim_window_end.
+            let t_final = leg_a.claim_window_end + 10;
+            if matches!(leg_a.status, XMatchStatusCore::Claiming) {
+                let s = plan_settle_xclaim(
+                    leg_a,
+                    pool_a,
+                    t_final,
+                    5_000,
+                    false,
+                    pool_a.free_lamports + pool_a.locked_lamports + RENT_FLOOR,
+                    RENT_FLOOR,
+                    stake + RENT_FLOOR,
+                    RENT_FLOOR,
+                )
+                .unwrap();
+                leg_a = s.xmatch;
+                pool_a = s.pool;
+                leg_a_win_all_settled = is_xleg_win_all(s.outcome, true);
+                leg_a_lose_all_settled = is_xleg_lose_all(s.outcome, true);
+            }
+            if matches!(leg_b.status, XMatchStatusCore::Claiming) {
+                let s = plan_settle_xclaim(
+                    leg_b,
+                    pool_b,
+                    t_final,
+                    5_000,
+                    false,
+                    pool_b.free_lamports + pool_b.locked_lamports + RENT_FLOOR,
+                    RENT_FLOOR,
+                    stake + RENT_FLOOR,
+                    RENT_FLOOR,
+                )
+                .unwrap();
+                leg_b = s.xmatch;
+                pool_b = s.pool;
+                leg_b_win_all_settled = is_xleg_win_all(s.outcome, false);
+                leg_b_lose_all_settled = is_xleg_lose_all(s.outcome, false);
+            }
+
+            // Final coupled float-conservation check:
+            if can_close_xmatch(leg_a.status) {
+                assert_eq!(pool_a.locked_lamports, 0);
+            }
+            if can_close_xmatch(leg_b.status) {
+                assert_eq!(pool_b.locked_lamports, 0);
+            }
+            assert!(!(leg_a_win_all_settled && leg_b_win_all_settled));
+            if leg_a_win_all_settled {
+                assert!(
+                    leg_b_lose_all_settled,
+                    "Leg A WinAll MUST pair with Leg B LoseAll under honest mirroring (status_b={:?}, best_b={})",
+                    leg_b.status,
+                    leg_b.best_outcome_kind
+                );
+            }
+            if leg_b_win_all_settled {
+                assert!(
+                    leg_a_lose_all_settled,
+                    "Leg B WinAll MUST pair with Leg A LoseAll under honest mirroring (status_a={:?}, best_a={})",
+                    leg_a.status,
+                    leg_a.best_outcome_kind
+                );
+            }
+        }
+
+        // Part 2: Randomized ISA-CHAIN-1 honest-winner liveness fuzzer across all
+        // k_poison < k_rebut pairs in 0..=4 for both P1 and P2.
+        for _ in 0..200 {
+            let local_is_p1 = rng.coin();
+            let (m, pool) = locked_match_and_pool(local_is_p1);
+            let d = m.match_deadline;
+
+            // Choose poisoning step k_poison in {1, 3} (the LoseAll non-terminal steps).
+            let poison_step = if rng.coin() { 1u8 } else { 3u8 };
+            let poison_cp = if poison_step == 1 {
+                cp(1, 255, 255, if local_is_p1 { 2 } else { 1 }, 255)
+            } else if local_is_p1 {
+                cp(3, 255, 1, 1, 255)
+            } else {
+                cp(3, 1, 255, 1, 255)
+            };
+            let poison_start =
+                step_claim_deadline(d, m.claim_window_secs, poison_step).unwrap() + 1;
+            let poison_end = effective_late_mirror_open_deadline(m, poison_step).unwrap();
+            let poison_ts = rng.range_i64(poison_start, poison_end);
+            let poisoned = plan_open_xclaim(m, pool, poison_cp, poison_ts).unwrap();
+            assert!(flag_is_late_mirror_claim(poisoned.flags));
+
+            // Honest rebuttal step k_rebut > poison_step yielding WinAll:
+            let rebut_step = if poison_step == 1 && rng.coin() {
+                3u8
+            } else {
+                4u8
+            };
+            let rebut_cp = if rebut_step == 3 {
+                if local_is_p1 {
+                    cp(3, 1, 255, 1, 255)
+                } else {
+                    cp(3, 255, 1, 1, 255)
+                }
+            } else if local_is_p1 {
+                cp(4, 1, 0, 1, 1)
+            } else {
+                cp(4, 0, 1, 1, 1)
+            };
+            let rebut_end = step_claim_deadline(d, m.claim_window_secs, rebut_step).unwrap();
+            if poison_ts <= rebut_end {
+                let in_win_ts = rng.range_i64(poison_ts, rebut_end);
+                let res = plan_supersede_xclaim(poisoned, rebut_cp, in_win_ts).unwrap();
+                assert!(!flag_is_late_mirror_claim(res.flags));
+                let out = outcome_from_u8(res.best_outcome_kind).unwrap();
+                assert!(
+                    is_xleg_win_all(out, local_is_p1),
+                    "in-window supersede MUST yield uncapped WinAll"
+                );
+            }
+            // Past rebut_end up to effective_rebuttal_close_deadline: MUST cap to KeepStake!
+            let late_rebut_end = effective_rebuttal_close_deadline(poisoned).unwrap();
+            if rebut_end < late_rebut_end {
+                let late_ts = rng.range_i64(rebut_end + 1, late_rebut_end);
+                let res_late = plan_supersede_xclaim(poisoned, rebut_cp, late_ts).unwrap();
+                assert!(flag_is_late_mirror_claim(res_late.flags));
+                assert_eq!(
+                    res_late.best_outcome_kind,
+                    outcome_to_u8(XOutcomeCore::HomogBothCorrect)
+                );
+            }
+            // Counter-equivocation at any ts <= effective_dispute_close_deadline: uncapped WinAll!
+            let disp_end = effective_dispute_close_deadline(poisoned).unwrap();
+            let eq_ts = rng.range_i64(poison_ts, disp_end);
+            let eq = plan_counter_equivocation(poisoned, 2, 2, true, eq_ts).unwrap();
+            assert!(!flag_is_late_mirror_claim(eq.flags));
+            let eq_out = outcome_from_u8(eq.best_outcome_kind).unwrap();
+            assert!(is_xleg_win_all(eq_out, local_is_p1));
+        }
     }
 }

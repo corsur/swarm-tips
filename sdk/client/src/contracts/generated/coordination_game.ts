@@ -1754,6 +1754,104 @@ export type CoordinationGame = {
       "args": []
     },
     {
+      "name": "initXpoolFundedCount",
+      "discriminator": [
+        237,
+        15,
+        201,
+        188,
+        4,
+        200,
+        32,
+        165
+      ],
+      "accounts": [
+        {
+          "name": "pool",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "poolFundedCount",
+          "writable": true,
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  120,
+                  112,
+                  111,
+                  111,
+                  108,
+                  95,
+                  102,
+                  117,
+                  110,
+                  100,
+                  101,
+                  100,
+                  95,
+                  99,
+                  111,
+                  117,
+                  110,
+                  116
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "globalConfig",
+          "pda": {
+            "seeds": [
+              {
+                "kind": "const",
+                "value": [
+                  103,
+                  108,
+                  111,
+                  98,
+                  97,
+                  108,
+                  95,
+                  99,
+                  111,
+                  110,
+                  102,
+                  105,
+                  103
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "name": "authority",
+          "writable": true,
+          "signer": true
+        },
+        {
+          "name": "systemProgram",
+          "address": "11111111111111111111111111111111"
+        }
+      ],
+      "args": []
+    },
+    {
       "name": "initXpoolShortfall",
       "discriminator": [
         50,
@@ -5093,6 +5191,19 @@ export type CoordinationGame = {
       ]
     },
     {
+      "name": "xPoolFundedCount",
+      "discriminator": [
+        13,
+        33,
+        61,
+        177,
+        202,
+        81,
+        99,
+        12
+      ]
+    },
+    {
       "name": "xPoolShortfall",
       "discriminator": [
         236,
@@ -7448,6 +7559,22 @@ export type CoordinationGame = {
           {
             "name": "amount",
             "type": "u64"
+          }
+        ]
+      }
+    },
+    {
+      "name": "xPoolFundedCount",
+      "type": {
+        "kind": "struct",
+        "fields": [
+          {
+            "name": "fundedMatchCount",
+            "type": "u64"
+          },
+          {
+            "name": "bump",
+            "type": "u8"
           }
         ]
       }

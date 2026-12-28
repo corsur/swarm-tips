@@ -473,6 +473,14 @@ impl GameTxBuilder {
         self.build_unsigned(&[ix]).await
     }
 
+    /// Build the unsigned `init_xpool_funded_count` transaction — one-time
+    /// authority-funded setup of the singleton `XPoolFundedCount` companion PDA
+    /// (`["xpool_funded_count"]`, `ISA-CHAIN-5` / `MEDIUM-2`).
+    pub async fn build_init_xpool_funded_count(&self) -> Result<UnsignedTx> {
+        let ix = instructions::build_init_xpool_funded_count(&self.player);
+        self.build_unsigned(&[ix]).await
+    }
+
     /// Build the unsigned `xpool_withdraw` transaction — operator withdrawal
     /// from free float balance (requires zero owed and pending shortfalls).
     pub async fn build_xpool_withdraw(&self, amount: u64) -> Result<UnsignedTx> {

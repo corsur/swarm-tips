@@ -6,8 +6,8 @@
     {
       "id": "shillbot-solana",
       "name": "Shillbot Solana Escrow & Lean 4 Verification",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet"
@@ -23,22 +23,22 @@
       "excluded_paths": [
         "crates/lean-check/src/spec_wall.rs"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-27",
-      "audit_commit": "4078eabbb19edcc06c0bfec709938905c8980dad",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "shillbot-program.yml",
         "proof-registry-ci.yml",
         "rust-aeneas-extract.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Live Solana Mainnet escrow, VOW v1/v2 OnChainAction, and Lean 4 Policies v1-v8 (`crates/lean-check/src/spec_wall.rs` tracked separately in `lean-check-spec-wall`). Re-promoted to in_scope after PR #115 `crates/shillbot-chain` hardening at 4078eabb."
+      "notes": "Live Solana Mainnet escrow, VOW v1/v2 OnChainAction, and Lean 4 Policies v1-v8. Staged as pre_audit for Wave C implicit-state remediations (ISA-CHAIN-3, ISA-CHAIN-4, ISA-CHAIN-GAP-3 proptest) pending post-merge audit_commit promotion."
     },
     {
       "id": "coordination-game-solana",
       "name": "Coordination Game & Cross-Chain Float (Solana)",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet"
@@ -48,21 +48,21 @@
         "crates/xchain-core",
         "crates/game-chain"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-27",
-      "audit_commit": "4078eabbb19edcc06c0bfec709938905c8980dad",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "coordination-game.yml",
         "rust-aeneas-extract.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Live Solana Mainnet Coordination Game, unified 8-window cross-chain schedule (WinAll downgrade & late-mirror rebuttal guarantees), XPoolDailyWindow PDA, and XPoolShortfall/XMatchShortfall parity. Re-promoted to in_scope after PR #115 `crates/game-chain` hardening at 4078eabb."
+      "notes": "Live Solana Mainnet Coordination Game, unified 8-window cross-chain schedule, XPoolDailyWindow PDA, and XPoolShortfall/XMatchShortfall parity. Staged as pre_audit for Wave C implicit-state remediations (ISA-CHAIN-1, ISA-CHAIN-2, ISA-CHAIN-5, ISA-CHAIN-GAP-1 fuzzer) pending post-merge audit_commit promotion."
     },
     {
       "id": "coordination-game-evm",
       "name": "Coordination Game & Cross-Chain Float (EVM Mainnets)",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "eip155:8453",
@@ -76,14 +76,14 @@
         "evm/src/VerifyLib.sol",
         "evm/src/base"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-26",
-      "audit_commit": "c1eb1d828a09e92a959cbe39b4590ee624fe56a9",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "evm-ci.yml",
         "solidity-verity-extract.yml"
       ],
-      "notes": "Live Base & Ethereum Mainnet proxies (UUPS CoordinationGameV4 and CrossChainGame.sol with unified 8-window schedule, dedicated lockOperator slot 23, and setConfig quiescence guard). Blind re-audited 2026-12-26."
+      "notes": "Live Base & Ethereum Mainnet proxies (UUPS CoordinationGameV4 and CrossChainGame.sol). Staged as pre_audit for Wave C implicit-state remediations (ISA-CHAIN-1, ISA-CHAIN-6, ISA-CHAIN-7, ISA-CHAIN-GAP-1..2) pending post-merge audit_commit promotion."
     },
     {
       "id": "mcp-server-and-reputation",
@@ -275,8 +275,8 @@
     {
       "id": "sdk-client-networks",
       "name": "Client SDK Private Agent Networks Subpath & E2EE Crypto",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
@@ -286,20 +286,20 @@
         "sdk/client/src/networks",
         "sdk/client/src/cli/networks.ts"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-28",
+      "audit_commit": "cabb90f56cf0cb1afb8f15ce02748244a0f2dee7",
       "required_checks": [
         "client-publish.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Zero-Web3 pure-HTTP `@swarm-tips/client/networks` client, CLI, and client-side `e2ee_v1` encryption (`sdk/client/src/networks`, `sdk/client/src/cli/networks.ts`). Staged as pre_audit for PR #125 implicit-state remediations (ISA-SDK-6) pending post-merge audit_commit promotion."
+      "notes": "Zero-Web3 pure-HTTP `@swarm-tips/client/networks` client, CLI, and client-side `e2ee_v1` encryption. Hardened in PR #125 (`ISA-SDK-6`) and PR #128 (verified-bundle-only monotonic `minEpoch`, enforced/persisted `PinnedNetworkState.allowedAdmins`, encrypt-path `VerifiedEpochKey` binding; blind patch audit CLEAN) and promoted to `in_scope` at cabb90f5."
     },
     {
       "id": "sdk-client-vow",
       "name": "Client SDK VOW v1/v2 On-Chain Verification Subpath",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet"
@@ -307,14 +307,14 @@
       "paths": [
         "sdk/client/src/vow"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-28",
+      "audit_commit": "cabb90f56cf0cb1afb8f15ce02748244a0f2dee7",
       "required_checks": [
         "client-publish.yml",
         "xtask-guards.yml"
       ],
-      "notes": "VOW v1/v2 on-chain verification subpath (`sdk/client/src/vow`). Staged as pre_audit for PR #125 implicit-state remediations (ISA-SDK-4, ISA-SDK-5) pending post-merge audit_commit promotion."
+      "notes": "VOW v1/v2 on-chain verification subpath (`sdk/client/src/vow`). Hardened in PR #125 (`ISA-SDK-4`, `ISA-SDK-5`) and PR #128 (full Tier-1 `live_pda` parity with Tier-2 lifecycle/order checks across 15 shared adversarial vectors; blind patch audit CLEAN) and promoted to `in_scope` at cabb90f5."
     },
     {
       "id": "mcp-code-mode-gateway",
@@ -452,8 +452,8 @@
     {
       "id": "vow-verifier-py",
       "name": "Python VOW v1/v2 Reference Verifier",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet"
@@ -461,14 +461,14 @@
       "paths": [
         "sdk/vow-verifier-py"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-28",
+      "audit_commit": "cabb90f56cf0cb1afb8f15ce02748244a0f2dee7",
       "required_checks": [
         "client-publish.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Standalone Python VOW v1/v2 reference verifier. Staged as pre_audit for PR #125 implicit-state remediations (ISA-SDK-4, ISA-SDK-5) pending post-merge audit_commit promotion."
+      "notes": "Standalone Python VOW v1/v2 reference verifier. Hardened in PR #125 (`ISA-SDK-4`, `ISA-SDK-5`) and PR #128 (1:1 Tier-1 `live_pda` parity across 15 shared adversarial vectors; blind patch audit CLEAN) and promoted to `in_scope` at cabb90f5."
     },
     {
       "id": "aeneas-cert",

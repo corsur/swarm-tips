@@ -127,6 +127,7 @@ impl XChainMatch {
     pub const CLAIM_EXTENDED_FLAG: u8 = xchain_core::CLAIM_EXTENDED_FLAG;
     pub const LATE_MIRROR_CLAIM_FLAG: u8 = xchain_core::LATE_MIRROR_CLAIM_FLAG;
     pub const MIRROR_LOCK_CLAMPED_FLAG: u8 = xchain_core::MIRROR_LOCK_CLAMPED_FLAG;
+    pub const FUNDED_COUNT_TRACKED_FLAG: u8 = xchain_core::FUNDED_COUNT_TRACKED_FLAG;
 
     pub fn is_p1(&self) -> bool {
         xchain_core::flag_is_p1(self.player_is_p1)
@@ -150,6 +151,18 @@ impl XChainMatch {
 
     pub fn is_mirror_lock_clamped(&self) -> bool {
         xchain_core::flag_is_mirror_lock_clamped(self.player_is_p1)
+    }
+
+    pub fn is_funded_count_tracked(&self) -> bool {
+        xchain_core::flag_is_funded_count_tracked(self.player_is_p1)
+    }
+
+    pub fn set_funded_count_tracked(&mut self) {
+        self.player_is_p1 = xchain_core::set_funded_count_tracked_flag(self.player_is_p1);
+    }
+
+    pub fn clear_funded_count_tracked(&mut self) {
+        self.player_is_p1 = xchain_core::clear_funded_count_tracked_flag(self.player_is_p1);
     }
 
     pub(crate) fn to_core(&self) -> xchain_core::CoreXMatch {
@@ -369,6 +382,27 @@ impl XMatchShortfall {
         self.pending_shortfall_lamports = core.pending_shortfall_lamports;
         self.owed_shortfall_lamports = core.owed_shortfall_lamports;
     }
+}
+
+/// Companion PDA tracking the count of live `Funded` cross-chain matches
+/// created with funded-count tracking enabled (`ISA-CHAIN-5`). Stored as a
+/// sibling PDA so live 93-byte `XPayoutPool` accounts need zero migration.
+///
+/// Seeds: `["xpool_funded_count"]`
+#[account]
+pub struct XPoolFundedCount {
+    /// Number of live tracked `Funded` matches awaiting `lock_xtranche` or
+    /// `refund_xmatch_nocert`. Blocks quiescence-requiring `update_xpool_config`
+    /// rotations (`operator_signer` change or `max_tranche_lamports` reduction)
+    /// while `> 0`.
+    pub funded_match_count: u64,
+    pub bump: u8,
+}
+
+impl XPoolFundedCount {
+    pub const SPACE: usize = 8 // discriminator
+        + 8 // funded_match_count
+        + 1; // bump
 }
 
 #[cfg(test)]
