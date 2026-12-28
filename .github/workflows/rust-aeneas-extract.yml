@@ -86,7 +86,7 @@ jobs:
         run: git diff --exit-code Cargo.lock proofs/SoftwareFV
 
   aeneas-cert-soundness:
-    name: Lean 4 Typecheck AeneasCertSoundness
+    name: Lean 4 Typecheck Aeneas Soundness Proofs
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -101,11 +101,17 @@ jobs:
           build: false
           test: false
 
-      - name: Fetch Mathlib cache and typecheck AeneasCert + AeneasCertSoundness
+      - name: Fetch Mathlib cache and typecheck all Aeneas soundness proofs
         working-directory: proofs/SoftwareFV/Aeneas
         run: |
           lake exe cache get
-          lake build AeneasCert AeneasCertSoundness
+          lake build \
+            AeneasCert AeneasCertSoundness \
+            ProtocolMath ProtocolMathSoundness \
+            ChainCoreGame ChainCoreGameSoundness \
+            ExtensionCreditCore ExtensionCreditCoreSoundness \
+            ShillbotCore ShillbotCoreSoundness \
+            XchainCore XchainCoreSoundness
 
       - name: Reject manifest or source drift
         run: git diff --exit-code proofs/SoftwareFV
