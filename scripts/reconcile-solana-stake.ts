@@ -330,6 +330,53 @@ async function main(): Promise<void> {
       }
       console.log(`  initialized xpool_shortfall (${sfSig.slice(0, 16)}…)`);
     }
+
+    // --- step 5: ensure XPoolFundedCount companion PDA exists (ISA-CHAIN-5) -
+    const [xpoolFundedCount] = PublicKey.findProgramAddressSync(
+      [Buffer.from("xpool_funded_count")],
+      PROGRAM_ID
+    );
+    const fundedCountInfo = await connection.getAccountInfo(xpoolFundedCount);
+    if (fundedCountInfo && fundedCountInfo.data.length === 17) {
+      console.log(
+        `  xpool_funded_count: already initialized (${xpoolFundedCount.toBase58()})`
+      );
+    } else {
+      console.log(
+        `  xpool_funded_count: MISSING (${xpoolFundedCount.toBase58()}) — required for Funded-match quiescence guard on update_xpool_config (ISA-CHAIN-5)`
+      );
+      if (!apply) {
+        console.log(
+          "  (read-only run — pass --apply to initialize xpool_funded_count)"
+        );
+        process.exit(1);
+      }
+      const fcSig = await (
+        program as never as {
+          methods: {
+            initXpoolFundedCount: () => {
+              accounts: (a: unknown) => { rpc: () => Promise<string> };
+            };
+          };
+        }
+      ).methods
+        .initXpoolFundedCount()
+        .accounts({
+          pool: xpool,
+          poolFundedCount: xpoolFundedCount,
+          globalConfig,
+          authority: authority.publicKey,
+          systemProgram: SystemProgram.programId,
+        })
+        .rpc();
+      const verifyFc = await connection.getAccountInfo(xpoolFundedCount);
+      if (!verifyFc || verifyFc.data.length !== 17) {
+        throw new Error(
+          "init_xpool_funded_count did not create 17-byte XPoolFundedCount PDA"
+        );
+      }
+      console.log(`  initialized xpool_funded_count (${fcSig.slice(0, 16)}…)`);
+    }
   }
 }
 
