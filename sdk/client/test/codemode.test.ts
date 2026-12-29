@@ -54,12 +54,12 @@ function makeMemoryIo(fetchImpl?: typeof fetch) {
 describe("Generated Code Mode bindings & single-source tier quotas", () => {
   it("matches exact MCP tool counts across all three surfaces and includes reputation & credit declarations", () => {
     expect(CODEMODE_TOOL_COUNTS).toEqual({
-      all: 99,
-      swarm: 61,
-      shillbot: 27,
+      all: 103,
+      swarm: 65,
+      shillbot: 31,
       game: 39,
     });
-    expect(CODEMODE_TOOLS.length).toBe(99);
+    expect(CODEMODE_TOOLS.length).toBe(103);
     expect(SWARM_CODEMODE_DTS).toContain("declare const swarm:");
     expect(SWARM_CODEMODE_DTS).toContain("readonly tools: readonly string[];");
     expect(SWARM_CODEMODE_DTS).toContain("call<K extends keyof SwarmToolMap>");
@@ -547,7 +547,7 @@ describe("CLI swarm code subcommands", () => {
     expect(dtsExit).toBe(0);
     const dtsJson = JSON.parse(dtsIo.stdout) as { surface: string; tool_count: number; dts: string };
     expect(dtsJson.surface).toBe("shillbot");
-    expect(dtsJson.tool_count).toBe(27);
+    expect(dtsJson.tool_count).toBe(31);
     expect(dtsJson.dts).toContain("declare const swarm:");
     expect(failFetch).not.toHaveBeenCalled();
   });

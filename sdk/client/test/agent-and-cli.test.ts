@@ -4453,7 +4453,7 @@ describe("Phase 0A: M2 Open-Competition 1-tx verify bundles, $0 off-chain submit
         commands: Array<{ name: string; group: string; summary: string; subcommands: string[] }>;
       };
       expect(parsedHelp.version).toMatch(/^\d+\.\d+\.\d+/);
-      expect(parsedHelp.commands.length).toBe(24);
+      expect(parsedHelp.commands.length).toBe(25);
       const fvEntry = parsedHelp.commands.find((c) => c.name === "fv");
       expect(fvEntry?.subcommands).toEqual(["policies"]);
       const codeEntry = parsedHelp.commands.find((c) => c.name === "code");

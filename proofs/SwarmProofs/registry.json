@@ -27,16 +27,29 @@
       },
       "frozen_library_modules": {
         "SwarmProofs.Chains.BSD.Defs.V1": "sha256:c2c3edf31528a5287c992f26b010140c99dd10536ec1cd7527041545222e704d",
+        "SwarmProofs.Chains.BSD.Defs.V2": "sha256:eb5f71ccc6750215e87c4b65b792c1e15aa4715ea25cff0b6fbcc1d17858e437",
         "SwarmProofs.Chains.BoolFourier.Defs.V1": "sha256:c2dc1cb8e6f53729d1a47bb6bac2156d1c411c0b2ddb19526347e685bf467c09",
+        "SwarmProofs.Chains.BoolFourier.Defs.V2": "sha256:be1a4ad7d4e2bcacee9a8acc8e5de66b26d993c9d37f3db1b6da71b4926fcf7d",
+        "SwarmProofs.Chains.BoundedGaps.Defs.V1": "sha256:02df10911fa63b8b18f17678b90d8dd305c7459ea96a1d324100454e19f03d5f",
         "SwarmProofs.Chains.Circuits.Defs.V1": "sha256:00cd43b77425913085d1a1d8ab6d2664c5857ee7495a5c1b5b89e798ceef667d",
+        "SwarmProofs.Chains.Collatz.Defs.V1": "sha256:b81c786fa4aef72849c76a47f81fd0a9b72cb83ca5599608f2e0610aa39db2f6",
+        "SwarmProofs.Chains.Condorcet.Defs.V1": "sha256:91b2c6e661078cfc8eef4c08b579f96b317121fc80a76765b39435d5bd885310",
+        "SwarmProofs.Chains.EFX.Defs.V1": "sha256:49058c05550d2c6f411b4b43a6293a9b38a717c58a0d548cff977e03e074df15",
+        "SwarmProofs.Chains.KRW.Defs.V1": "sha256:f2e791fb26406cd6191ae0a7940d983a9ea13474579cbab344660c2b4832ac00",
+        "SwarmProofs.Chains.KochenSpecker.Defs.V1": "sha256:b6ea5e3c3cb622e2e5888f43c435d303c7e310219a95b45b81328f351619c322",
         "SwarmProofs.Chains.NavierStokes.Defs.V1": "sha256:74ee21968d313a9d67b8900f478a0da591c0ad38565eab01915637e8d17489ed",
+        "SwarmProofs.Chains.PlanarJacobian.Defs.V1": "sha256:c2aadd1b560f8cad00289fbbb3786da97a63245e0a6b98836d74eb95a07f9a02",
         "SwarmProofs.Chains.ProtocolMath.Defs.V1": "sha256:b262371196d872e244cd60b44dabfd3654f10a247ad75226e85bc9d55bb40e5c",
         "SwarmProofs.Chains.ProtocolMath.Defs.V2": "sha256:c2ed0edefe871ee8ab937cc96b09b5605f74163c8fcdd0f26ba1a899f724fdf2",
         "SwarmProofs.Chains.ProtocolMath.Defs.V3": "sha256:065e96fe21d41b9fd0c6bce132bb46b901332e3df0d55cf40cd67e7ef03b0b5f",
         "SwarmProofs.Chains.ProtocolMath.Defs.V4": "sha256:8c247b9cd0df7aafeba32913078d8690b2b9abefd2d196ad920fa469953b8bf8",
+        "SwarmProofs.Chains.QuantumCircuits.Defs.V1": "sha256:14ebff6c3668bd953aec3ecfd94e46b158401743801023b3b466dc79067e6883",
         "SwarmProofs.Chains.QuantumInfo.Defs.V1": "sha256:9b0d768bdd78bdc3e84efa900022b1c94e6e0a8aef3f84b57e7d19dc471ee8b4",
         "SwarmProofs.Chains.RHAnalytic.Defs.V1": "sha256:5777771ee0a643240cb1f6d84994658c0008dd04ea32ae665c560a48329dfbe6",
-        "SwarmProofs.Chains.RHLagarias.Defs.V1": "sha256:c590bd97d7b40f604c9a258c6f2c9197ab64d24036cea0ecee34b91efa873300"
+        "SwarmProofs.Chains.RHLagarias.Defs.V1": "sha256:c590bd97d7b40f604c9a258c6f2c9197ab64d24036cea0ecee34b91efa873300",
+        "SwarmProofs.Chains.Smale.Defs.V1": "sha256:9734cb8a446a377b1cf1e199d2ce09360417b350e868bac612d679f824179c0b",
+        "SwarmProofs.Chains.YangMills.Defs.V1": "sha256:f9a4631b9ab3acff1e16a41930376d11c54a7a18185d6aacde4a7c1865887703",
+        "SwarmProofs.Chains.Zauner.Defs.V1": "sha256:c40bcbe22559fc88a6de0f9bcd1b820f6965e1d54d101c9c64a092326c17c463"
       }
     }
   ],

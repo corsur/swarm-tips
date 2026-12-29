@@ -186,6 +186,7 @@ impl SwarmTipsMcp {
         router.merge(Self::multiplayer_router());
         router.merge(Self::inbox_router());
         router.merge(Self::networks_router());
+        router.merge(Self::dag_router());
         router
     }
 }
@@ -678,7 +679,7 @@ fn with_standard_metadata(mut tool: Tool) -> Tool {
 /// -32603 with the thiserror category prefix — one vocabulary for "the call
 /// didn't produce the thing you asked for" instead of the four shapes the
 /// tool-surface review found.
-pub(super) fn to_mcp_error(err: &McpServiceError) -> McpError {
+pub(crate) fn to_mcp_error(err: &McpServiceError) -> McpError {
     match err {
         McpServiceError::InvalidInput(msg) => McpError::invalid_params(msg.clone(), None),
         McpServiceError::Busy(msg) => McpError::internal_error(

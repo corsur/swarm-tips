@@ -643,6 +643,62 @@
         "signature": "3Ym1NNG5uj6UY138Fjnc3Sas6PV8r63xZHGU2awxiwVWsEExarBPwCG2jUn8NK2UDj3CBQSATUFFYzAwjvaFPD1o"
       }
     },
+    "chain-bg-1-admissible-5tuple": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "5e670f85c69dce6c7983ca694b673be70058a11ec40c9c201d7a2222e82a5296",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-bg-1-admissible-5tuple.nonvacuous.lean",
+      "reason": "Known finite arithmetic verification (Maynard 2015 / Polymath8b): admissible 5-tuple (0, 2, 6, 8, 12) of diameter 12; already proved zero-sorry in proofs/millennium-chains/bounded_gaps_upward_chain.lean."
+    },
+    "chain-bg-2-maynard-m5-gt-2": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "0cbcc96d3a771cc003e2003d40d2a55193af0e828f887554abb9aa487a9ca3c5",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-bg-2-maynard-m5-gt-2.nonvacuous.lean",
+      "reason": "Published theorem (Maynard 2015, Ann. of Math. 181, Prop. 4.3 / Polymath8b): variational sieve bound M_5 > 2 on the standard 5-simplex."
+    },
+    "chain-bg-3-maynard-tao-sieve-engine": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "c820b4fafe0750b6c239ab49fdc87c8cc68a9d4d209cefbe986a772234ea8e30",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-bg-3-maynard-tao-sieve-engine.nonvacuous.lean",
+      "reason": "Published theorem (Maynard 2015, Ann. of Math. 181; Tao 2013; Polymath8b 2014): Maynard-Tao / Polymath8b enveloping sieve engine converting level of distribution and variational bound into bounded prime gaps."
+    },
+    "chain-bg-c1-bombieri-vinogradov": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "0f8bdb25e36940f00feea57ea6710d35e85184b6ad77455dd7180b4d88e81b13",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-bg-c1-bombieri-vinogradov.nonvacuous.lean",
+      "reason": "Published theorem (Bombieri 1965; A. I. Vinogradov 1965): primes in arithmetic progressions have unconditional level of distribution theta = 1/2."
+    },
+    "chain-bg-c2a-admissible-50tuple-246": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "5b29c58e5ab88c356577ffe71dca4e2e35766d63aca5f425110baa877242422a",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-bg-c2a-admissible-50tuple-246.nonvacuous.lean",
+      "reason": "Published theorem (Engelsma 2013 / Polymath8b 2014): existence of an admissible 50-tuple of diameter <= 246."
+    },
+    "chain-bg-c3a-polymath-m50-eps-gt-4": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "1fdc5f912986124768ab56eec7c42c30d29905be5083474a777ba6bfa0864211",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-bg-c3a-polymath-m50-eps-gt-4.nonvacuous.lean",
+      "reason": "Published theorem (Polymath8b 2014, Res. Math. Sci. 1:12): M_50^{[eps]} > 4 on the epsilon-enlarged simplex (note M_50 < 4 on the standard simplex)."
+    },
+    "chain-bg-c4-prime-gap-le-246": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "2c09feb90757bc014e22233d48233fb6cf20bef907c38116a3725ff83afcd345",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-bg-c4-prime-gap-le-246.nonvacuous.lean",
+      "reason": "Published theorem (Polymath8b 2014; formalized in Lean 4 by AxiomProver Aug 2026; surpassed by Stadlmann 240 and Song-Yue Dec 2026 H_1 <= 168): liminf (p_{n+1} - p_n) <= 246."
+    },
     "chain-bool-fourier-1-parseval-poincare-bonami": {
       "status": "published-theorem",
       "statement_sha256": "ef86fc9fafe7d262cd034fbe22581ae22936eadb81945e8f9fcffe8460bb5251",
@@ -678,10 +734,142 @@
       "statement_sha256": "6c0be328e49feebc4847b99cc373011bf2551cfd4fd7a2c755371abb1a27d6a6",
       "reason": "Published theorem (Heegner 1952 / Monsky 1990); blocked on Mainnet."
     },
-    "chain-bsd-4-congruent-semiprimes-567": {
+    "chain-bsd-3b-monsky-2p": {
       "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "5a33c29894e869cb94abbb3ad10ed1095010749ddba28e309733adeafc47f115",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-bsd-3b-monsky-2p.nonvacuous.lean",
+      "reason": "Published theorem (Monsky 1990, Math. Z. 204): every integer 2*q with prime q = 3 or 7 (mod 8) is a congruent number."
+    },
+    "chain-bsd-4-congruent-semiprimes-567": {
+      "status": "open-problem",
+      "lean_policy": 4,
       "statement_sha256": "54d2794df816641921310b7bc5dd6dcabc8beba70a8ba4ba0d3725dee66df3a9",
-      "reason": "Published theorem (Monsky / Tian congruent semiprime families); blocked on Mainnet."
+      "open_problem_ref": "https://www.claymath.org/millennium/birch-and-swinnerton-dyer-conjecture/",
+      "world_record": "Reclassified open (Dec 2026): Monsky (1990) and Tian (2014) proved omega(n) = 2 semiprimes whenever Monsky 2-Selmer rank s_2(p*q) = 1, leaving open the exact s_2 = 3 Legendre-split semiprime cases {p, q} = {1, 5} or {1, 7} (mod 8) with Legendre symbol (p/q) = +1.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-bsd-4-congruent-semiprimes-567.nonvacuous.lean"
+    },
+    "chain-bsd-m1-monsky-parity": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "b9e04b6a12434d603e3377e4f01f72184a5c1f8c387a7bc94110a49b3c1f6a87",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-bsd-m1-monsky-parity.nonvacuous.lean",
+      "reason": "Published theorem (Monsky 1990, Math. Z. 204): Monsky ZMod 2 2-Selmer rank parity theorem for squarefree n = 5, 6, 7 (mod 8)."
+    },
+    "chain-bsd-m2-two-descent-rank-zero": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "9c9d2ca4d60d3ec8f03ec185f9b824fba5894ca282ea8ed9f15f06697b2b813e",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-bsd-m2-two-descent-rank-zero.nonvacuous.lean",
+      "reason": "Published classical theorem (2-descent on E_n : y^2 = x^3 - n^2 x): Monsky 2-Selmer rank 0 implies rank(E_n(Q)) = 0 and n is non-congruent."
+    },
+    "chain-bsd-m3-omega2-selmer1-classification": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "d5a3e9e2f55e6d1629959ef6fe907b24dee43e3ac7707aec25df3a89c6da7753",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-bsd-m3-omega2-selmer1-classification.nonvacuous.lean",
+      "reason": "Published theorem (Monsky 1990 / Feng 1996): exact omega(n) = 2 Monsky 2-Selmer classification showing s_2(p*q) = 1 outside the Legendre-split {1,5}/{1,7} with (p/q) = +1 s_2 = 3 cases."
+    },
+    "chain-bsd-m4-selmer1-implies-congruent": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "b1de84d81a42e42ac7873ac37418f9dfd265bb0996cca0ebd0d95496b6f9321e",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-bsd-m4-selmer1-implies-congruent.nonvacuous.lean",
+      "reason": "Published theorem (Tian 2014, Camb. J. Math. 2; Tian-Yuan-Zhang 2017): every squarefree positive integer with 2-Selmer rank 1 is a congruent number via Heegner points."
+    },
+    "chain-collatz-1-tao-log-density": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "e1800dafd8eb27227bb32dae3b60a39850e64bf12f1d3188cb0d8502289c1691",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-collatz-1-tao-log-density.nonvacuous.lean",
+      "reason": "Published theorem (Terence Tao 2022, Forum Math. Pi 10, e12): almost all Collatz orbits in logarithmic density attain almost bounded values."
+    },
+    "chain-condorcet-1-minimax-and-fractional": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "62fab6db48132ec6bbe47d66f348fde3f74550c61d68ee6f41bae8e0f2a15ceb",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-condorcet-1-minimax-and-fractional.nonvacuous.lean",
+      "reason": "Published theorem (Kreweras 1965; Fishburn 1984): existence of a maximal lottery (minimax fractional Condorcet winner) for every finite election."
+    },
+    "chain-condorcet-2-els-log-and-size-five": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "c00619722b8e0522eaad65bace1cae3674bfe550acd7bd315b363783bf8106ae",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-condorcet-2-els-log-and-size-five.nonvacuous.lean",
+      "reason": "Published theorem (Elkind-Lang-Saffidine 2011; Song-Nguyen-Lin SODA 2026): universal Condorcet winning set size <= floor(log2 m) + 1 and <= 5."
+    },
+    "chain-efx-1-envy-cycle-elimination": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "17c26ce84ac3dd8d7c0b5ba45f0c62f96c88a16da8515ed2ef0f9fa2f70e54b4",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-efx-1-envy-cycle-elimination.nonvacuous.lean",
+      "reason": "Published theorem (Lipton-Markakis-Mossel-Saberi 2004, EC'04): envy-cycle elimination for partial EFX allocations; already proved zero-sorry in proofs/millennium-chains/efx4_upward_reductions.lean."
+    },
+    "chain-efx-2-ido-and-charity": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "60a608319b3d9d4f71793cbd2c2b1c947a882c69824bb297829beca2d2122626",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-efx-2-ido-and-charity.nonvacuous.lean",
+      "reason": "Published theorems (Plaut-Roughgarden 2018 IDO EFX; Berger-Cohen-Feldman-Fiat 2022 EFX for 4 additive agents with <= 1 charity good)."
+    },
+    "chain-erdos-30-lindstrom-cilleruelo": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "fd6beb9a8c1cc8bf7945c8e1f74cdf0bc2b9632d19ecbe56498a0d1e27527ab2",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-erdos-30-lindstrom-cilleruelo.nonvacuous.lean",
+      "reason": "Published classical theorem (Lindstrom 1969; Cilleruelo 2010): every Sidon subset A of {1..N} satisfies |A| <= sqrt(N) + N^{1/4} + 1."
+    },
+    "chain-goldbach-1-chen-p-plus-p2": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "00e9154708a2c4f84536c93c87fc6375ef3d3500bb2d282bf68845010d5ca5fb",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-goldbach-1-chen-p-plus-p2.nonvacuous.lean",
+      "reason": "Published theorem (Chen Jingrun 1973, Sci. Sinica 16): every sufficiently large even integer is a sum of a prime and a semiprime (p + P_2)."
+    },
+    "chain-krw-1-kw-equivalence": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "cc29b6c41c02a2dca36931640f182c808e1cfd47ab2e020efc048df113d51c0f",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-krw-1-kw-equivalence.nonvacuous.lean",
+      "reason": "Published theorem (Karchmer-Wigderson 1990, SIAM J. Discrete Math. 3): equivalence between De Morgan formula depth and KW communication protocol depth."
+    },
+    "chain-krw-2-shannon-formula-depth": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "7bfab439d8f867f6f5d503f6ab2b8ee555cc98255fdecb53a2d61b4745d93493",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-krw-2-shannon-formula-depth.nonvacuous.lean",
+      "reason": "Published theorem (Shannon 1949 / Riordan-Shannon 1942): counting lower bound establishing b-bit Boolean functions with De Morgan formula depth >= b/2."
+    },
+    "chain-krw-3-univ-iter-comp-circuit": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "823c6bc0235f98398591a3c10c5677e17dfd6d33237c56bf81ef4c56157daa8d",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-krw-3-univ-iter-comp-circuit.nonvacuous.lean",
+      "reason": "Constructive B_2 MUX-tree circuit upper bound for universal iterated composition; already proved zero-sorry in proofs/millennium-chains/krw_p_not_nc1_chain.lean."
+    },
+    "chain-ks3d-1-graph-bound-18": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "04517c1fef149cc5d68eb2cc04858361dc478abfc99f8e7929fa7456f79cce9e",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-ks3d-1-graph-bound-18.nonvacuous.lean",
+      "reason": "Published theorem (Arends-Ouaknine-Wampler 2011, WG 2011): every 3D-embeddable Kochen-Specker graph has at least 18 vertices."
     },
     "chain-navier-stokes-1-dyadic-energy-subcritical": {
       "status": "published-theorem",
@@ -703,6 +891,38 @@
       "statement_sha256": "09e0a46414d96dd3b9b7391897cd9346c81b14b38859f0e92aafe0854b4f62ac",
       "reason": "PAUSED on Mainnet (2026-12-01): OpenAI (Sep 8, 2026 forced) and Buckmaster-Alpoge (Nov 20, 2026 unforced, Lean 4 package) claimed 3D Navier-Stokes finite-time blowup; do not fund positive-only global regularity while blowup claims undergo community verification."
     },
+    "chain-pjac-1-jung-van-der-kulk": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "e715f7c684809dfd3ae7d323c2fb6135632e691f47a523b4912966a5d9c93753",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-pjac-1-jung-van-der-kulk.nonvacuous.lean",
+      "reason": "Published theorem (Jung 1942; van der Kulk 1953): every polynomial automorphism of C^2 is tame."
+    },
+    "chain-pjac-2-bbr-injectivity": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "52aca7d2f328959e078679ad543f289e05077e95c012c7b1fd0165fdfcf91415",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-pjac-2-bbr-injectivity.nonvacuous.lean",
+      "reason": "Published theorem (Bialynicki-Birula & Rosenlicht 1962, Proc. AMS 13): every globally injective polynomial endomorphism of C^2 is an automorphism."
+    },
+    "chain-pjac-3-lefschetz-q-to-c": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "5912f893f7a52d6603a26040e292521360c5df16c6678edb660298f56787ac58",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-pjac-3-lefschetz-q-to-c.nonvacuous.lean",
+      "reason": "Published classical Lefschetz principle reduction (Bass-Connell-Wright 1982, Section I): Planar Jacobian Conjecture over Q implies Planar Jacobian Conjecture over C."
+    },
+    "chain-pjac-4-appelgate-onishi-nagata": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "af4cf26084b9072c4a0d24efaeab656f7e820672d31fe68115e9e2e87a5c5231",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-pjac-4-appelgate-onishi-nagata.nonvacuous.lean",
+      "reason": "Published theorem (Appelgate-Onishi 1985; Nagata 1988): unit-Jacobian planar maps with gcd(deg P, deg Q) <= 8 or prime are invertible."
+    },
     "chain-pnp-circuit-1-de-morgan-parity-lower-bound": {
       "status": "published-theorem",
       "statement_sha256": "10106a922927853fceac2e182b24700cbf3893a3185351073039b332a3756f79",
@@ -712,6 +932,14 @@
       "status": "published-theorem",
       "statement_sha256": "5f5a7e3c435d68afea5a97965a7721d8ce8947cb941fd9c78804bf3919a96f9d",
       "reason": "Published theorem (Shannon 1949 / Lupanov counting lower bound); already settled on Mainnet."
+    },
+    "chain-pnp-circuit-3-affine-disperser-3n": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "10418e2650307e8f30d5ce0e989bc6e199c3cf3e58b249a99ed6a314a7181763",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-pnp-circuit-3-affine-disperser-3n.nonvacuous.lean",
+      "reason": "Published theorem (Demenkov-Kulikov 2011; Find-Golovnev-Hirsch-Kulikov 2016): explicit 3n - o(n) B_2 circuit lower bound for affine dispersers."
     },
     "chain-protocol-math-1-advance-recoupment-safety": {
       "status": "published-theorem",
@@ -727,6 +955,46 @@
       "status": "published-theorem",
       "statement_sha256": "8d4a68fd99f9050cb643e624934cfc65ddad92da457676f49bd43b27d48c718a",
       "reason": "Single-function cross-chain split invariant; blocked on Mainnet."
+    },
+    "chain-qpcp-nlstab-v2": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "e91ef392cd13dadda85c61d004b2a11561af7407a115d1bc74a2018f4db7db31",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-qpcp-nlstab-v2.nonvacuous.lean",
+      "reason": "Published theorem (Anshu-Breuckmann-Nirkhe 2022 / Coble-Coudron-Nelson-Nezhadi 2023): No Low-Energy Stabilizer States (NLStab) hardened v2 specification with ancillas and true qubit degree."
+    },
+    "chain-qpcp-q1-light-cone-concentration": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "52b029987fc1c88e309c009fe499beff6715cea2cf74c7c741917bd48e544739",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-qpcp-q1-light-cone-concentration.nonvacuous.lean",
+      "reason": "Published theorem (Eldar-Harrow 2017; Anshu-Nirkhe 2022; Anshu-Breuckmann-Nirkhe 2022): light-cone concentration for ancilla-assisted shallow quantum circuits."
+    },
+    "chain-qpcp-q2-fourier-cluster-uncertainty": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "c392dd5fa25870d4dc5fb4044cc64b84b9320344ec141b707e931865120f7072",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-qpcp-q2-fourier-cluster-uncertainty.nonvacuous.lean",
+      "reason": "Published theorem (Donoho-Stark 1989; Anshu-Breuckmann-Nirkhe 2022): quantum Fourier-cluster uncertainty principle for ancilla-assisted states."
+    },
+    "chain-qpcp-q3-clustered-good-css": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "bd069b9cc8dfc5d05d328c59302dcc51e37fcf9fde98a33a201e0163647c8c33",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-qpcp-q3-clustered-good-css.nonvacuous.lean",
+      "reason": "Published theorem (Panteleev-Kalachev 2022; Leverrier-Zemor 2022; Anshu-Breuckmann-Nirkhe 2022): existence of clustered good CSS quantum LDPC codes."
+    },
+    "chain-qpcp-stabilizer-log-depth-barrier": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "f6a5655e91abb0d66dbde7bf017ae8e96a326f994d5638ea6e0a586e1f88fd92",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-qpcp-stabilizer-log-depth-barrier.nonvacuous.lean",
+      "reason": "Published theorem (Moore-Nilsson 2001; Aaronson-Gottesman 2004; Jiang-Sun-Teng-Wu 2020): O(log n)-depth synthesis of arbitrary stabilizer states with ancillas."
     },
     "chain-quantum-info-1-chsh-tsirelson-bound": {
       "status": "published-theorem",
@@ -747,6 +1015,14 @@
       "status": "published-theorem",
       "statement_sha256": "ef73ade14cb5540bcbfddfab7292692380fa60df481df117f0857d9046b904c3",
       "reason": "Published theorem (Anshu-Breuckmann-Nirkhe 2022 NLTS Theorem); blocked on Mainnet."
+    },
+    "chain-quantum-info-4-nlts-v2": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "9b62554aeef66c4d8a24ca3cba2e8bf6156cad7c35228a8fd200aedaec7d13a3",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-quantum-info-4-nlts-v2.nonvacuous.lean",
+      "reason": "Published theorem (Anshu-Breuckmann-Nirkhe 2022, STOC 2023): hardened v2 NLTS Omega(log n) low-energy circuit depth with ancillas and true qubit participation degree."
     },
     "chain-rh-analytic-1-mertens-first-prime-log-bound": {
       "status": "published-theorem",
@@ -808,13 +1084,102 @@
       "statement_sha256": "9064285ac17d21e4bdeaa24d49ceb2a57c68a70259c024c034c0af29b8ec98f8",
       "reason": "Published set-theory theorem (ZFC inaccessible reflection); blocked on Mainnet."
     },
+    "chain-smale-1-bounded-complex-variety-finite": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "eecc0b863b89b40b2190b67e82b5dd9fb3162b7703453db5efce0286d309de48",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-smale-1-bounded-complex-variety-finite.nonvacuous.lean",
+      "reason": "Published classical algebraic geometry theorem: every bounded complex affine algebraic variety in C^d is finite."
+    },
+    "chain-ym-block-dobrushin-engine": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "7c3c021a14c14f50bcb54ed35efdebcc4e9590f655fc7784809d020f56c6f3e3",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-ym-block-dobrushin-engine.nonvacuous.lean",
+      "reason": "Published statistical-mechanics theorem (Dobrushin-Shlosman 1985): finite-volume block mixing condition at any single beta > 0 implies uniform exponential decay across all lattice sizes L >= 4."
+    },
+    "chain-ym-reflection-positivity": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "f0d86da62f19cbdc73bdc158052de64731242535bda23c63d274f5e1d9fd84f7",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-ym-reflection-positivity.nonvacuous.lean",
+      "reason": "Published theorem (Osterwalder-Seiler 1978, Ann. Phys. 110): Euclidean reflection positivity of 4D SU(2) Wilson lattice gauge theory for all beta > 0."
+    },
+    "chain-ym-sc1-single-link-tv": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "c59fac640bb6f60498c53a5ace9a0e8212a69c6ec2541e4c95e7fc9994cb6af7",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-ym-sc1-single-link-tv.nonvacuous.lean",
+      "reason": "Published strong-coupling estimate (Osterwalder-Seiler 1978 / Dobrushin uniqueness): single-link total-variation Dobrushin interdependence bound C_{e,e'} <= 1 - exp(-4*beta) on 4D SU(2) lattice."
+    },
+    "chain-ym-sc2-dobrushin-covariance": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "023db566894e0030cf7a404f7f0db101fc3676020a4fe66e14bb65d8055b20ba",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-ym-sc2-dobrushin-covariance.nonvacuous.lean",
+      "reason": "Published theorem (Dobrushin 1968; Follmer 1982): Dobrushin-Follmer weighted covariance inequality under row-sum contraction alpha < 1."
+    },
+    "chain-ym-sc3-plaquette-graph-neumann": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "f6290258787c703deda9ef2a1c59c2b0c7e5bd9886ac6155da0a3fa2a6befb5f",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-ym-sc3-plaquette-graph-neumann.nonvacuous.lean",
+      "reason": "Published combinatorics / Neumann-series bound: exponential decay of Neumann series on the 4D link-plaquette adjacency graph (degree 18) for 18*r < 1."
+    },
+    "chain-ym-sc4-plaquette-bounds": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "45a37f268c5e3875ac75266e09cf64a88906f55a477d10ba879ecf6b3883d803",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-ym-sc4-plaquette-bounds.nonvacuous.lean",
+      "reason": "Elementary SU(2) Haar / plaquette trace properties: |plaqObs| <= 1, zero oscillation outside the 4 boundary links, and oscillation <= 2 on each boundary link."
+    },
+    "chain-ym-strong-coupling-area-law": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "2aa9cd7a9b7071458bc49fd4b8def4f9b86892c3a56a9cd9371e95eb4d88bd39",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-ym-strong-coupling-area-law.nonvacuous.lean",
+      "reason": "Published theorem (Osterwalder-Seiler 1978, Ann. Phys. 110): strong-coupling Wilson area law (positive string tension) for 4D SU(2) lattice gauge theory."
+    },
+    "chain-ym-strong-coupling-gap": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "b4000f888e469245a71fd84cb6738e23e5f965614adf4527fea639f2059c6511",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-ym-strong-coupling-gap.nonvacuous.lean",
+      "reason": "Published theorem (Osterwalder-Seiler 1978, Ann. Phys. 110): uniform strong-coupling mass gap for 4D SU(2) Wilson lattice gauge theory (beta <= 1/100 via Dobrushin Stage A1)."
+    },
+    "chain-ym-time-axis-engine": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "0987393ecb11f91bcac48d2f46014a247c888410fe3e52bc666fd2243255f154",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-ym-time-axis-engine.nonvacuous.lean",
+      "reason": "Published theorem (Osterwalder-Seiler 1978 transfer-matrix spectral theorem): uniform Euclidean time-axis exponential decay of spatial plaquettes implies full 4D mass gap at fixed beta."
+    },
+    "chain-zauner-1-afk-to-wh-to-sic": {
+      "status": "published-theorem",
+      "lean_policy": 4,
+      "statement_sha256": "f3224d724b2324a91f33cb1d02f6e838a02d18fccce602baf78a619ac241de86",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/chain-zauner-1-afk-to-wh-to-sic.nonvacuous.lean",
+      "reason": "Published algebraic reduction (Zauner 1999; Appleby-Flammia-Kopp 2025, arXiv:2501.03970): AFK overlap-phase matrix -> Weyl-Heisenberg fiducial -> rank-1 SIC-POVM (also verified via spectral theorem in physics_frontier_upward_chains.lean)."
+    },
     "collatz": {
       "status": "open-problem",
-      "statement_sha256": "073cb382851c7084824adb15633f4f7ed948a490c9d716f42d513c51ef3c6658",
+      "statement_sha256": "ac0d66171dfd2ed22fd49edc53ecec3a7224d3f63d29d08d2261d598d04e0f4f",
       "open_problem_ref": "https://en.wikipedia.org/wiki/Collatz_conjecture",
       "world_record": "Verified for n < 2^68 and almost all orbits attain almost bounded values (Tao 2019); universal termination remains open.",
       "literature_checked": "2026-11-28",
-      "nonvacuous_witness": "nonvacuous/collatz.nonvacuous.lean"
+      "nonvacuous_witness": "nonvacuous/collatz.nonvacuous.lean",
+      "lean_policy": 4
     },
     "erdos-moser-power-sum": {
       "status": "open-problem",
@@ -882,11 +1247,12 @@
     },
     "goldbach": {
       "status": "open-problem",
-      "statement_sha256": "0783a5104356ee5c6faf74ea39ba4481c7a882eeaf33fe3c640c98ddec4c46e5",
+      "statement_sha256": "1ee7a95782fd3f998a1784b76f5802823c59e9942b02d4412be3bd4ae8420de5",
       "open_problem_ref": "https://en.wikipedia.org/wiki/Goldbach%27s_conjecture",
       "world_record": "Verified up to 4*10^18 (Oliveira e Silva et al. 2014); ternary Goldbach proved (Helfgott 2013); binary strong Goldbach remains open.",
       "literature_checked": "2026-11-28",
-      "nonvacuous_witness": "nonvacuous/goldbach.nonvacuous.lean"
+      "nonvacuous_witness": "nonvacuous/goldbach.nonvacuous.lean",
+      "lean_policy": 4
     },
     "golf-erdos-szekeres-monotone-subseq": {
       "status": "published-theorem",
@@ -966,11 +1332,12 @@
     },
     "millennium-bsd-congruent-squarefree": {
       "status": "open-problem",
-      "statement_sha256": "be0a8c326100ed7f5e6342e0d61c15464e7ac673d59b83f463843f78ecbb1865",
+      "statement_sha256": "fd82c3d007a83a551b1b1a73a7fa9f8267903fe89f456413b27b2af6e8f21b8e",
       "open_problem_ref": "https://www.claymath.org/millennium/birch-and-swinnerton-dyer-conjecture/",
       "world_record": "Known for specific prime/semiprime families (Heegner-Birch-Monsky-Tian-Yuan-Zhang); universal congruent-number rank >= 1 for all squarefree n = 5,6,7 mod 8 remains open (BSD rank-1 case).",
       "literature_checked": "2026-11-28",
-      "nonvacuous_witness": "nonvacuous/millennium-bsd-congruent-squarefree.nonvacuous.lean"
+      "nonvacuous_witness": "nonvacuous/millennium-bsd-congruent-squarefree.nonvacuous.lean",
+      "lean_policy": 4
     },
     "millennium-rh-lagarias-divisor": {
       "status": "published-theorem",
@@ -1005,6 +1372,78 @@
       "world_record": "Level-1 degree slice of the Planar Jacobian Conjecture (n = 2): Moh (1983) proved deg <= 100 and later computational work pushed slightly past 100 (~104); normalized unit-Jacobian maps of degree <= 200 over C[X, Y] remain open as of Dec 2026.",
       "literature_checked": "2026-12-28",
       "nonvacuous_witness": "nonvacuous/open-alggeom-planar-jacobian-deg200.nonvacuous.lean"
+    },
+    "open-alggeom-planar-jacobian-degree-divisibility": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "5dd328ed156ac18f08b65ebeb4da1a67c1e7a2e740fd4850afce5eeaf18e423a",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/Jacobian_conjecture",
+      "world_record": "Degree-divisibility formulation (deg P | deg Q or deg Q | deg P for all unit-Jacobian planar pairs): proved elementary zero-sorry equivalent to full Planar Jacobian Conjecture (n = 2, open after Alpoge Jul 2026 n >= 3 disproof); remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-alggeom-planar-jacobian-degree-divisibility.nonvacuous.lean"
+    },
+    "open-alggeom-planar-jacobian-injective": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "aa800caf8e1f5edcbe6cf102c782077ab08bd061c65fad3f9b8c8bdb0a9c518c",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/Jacobian_conjecture",
+      "world_record": "Global injectivity of constant-nonzero-Jacobian polynomial maps C^2 -> C^2: combined with BBR2 (1962), kernel-verified equivalent to Planar Jacobian Conjecture (n = 2); remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-alggeom-planar-jacobian-injective.nonvacuous.lean"
+    },
+    "open-alggeom-planar-jacobian-over-q": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "a97dbadb97049c66aef74a78bb8636be702e58723dda3884927a0285a065bcbe",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/Jacobian_conjecture",
+      "world_record": "Planar Jacobian Conjecture over Q[X, Y]: kernel-verified equivalent to full C[X, Y] Planar Jacobian Conjecture via LefschetzQToC and Q-linear retraction; remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-alggeom-planar-jacobian-over-q.nonvacuous.lean"
+    },
+    "open-bg-elliott-halberstam": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "d8cb9c68af5d9f9421d5e6b3af10cce9841dcaf8f15c012ae5879139c5796c33",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/Elliott%E2%80%93Halberstam_conjecture",
+      "world_record": "Bombieri-Vinogradov (1965) proves level of distribution theta = 1/2 unconditionally; Elliott-Halberstam (theta = 1) remains wide open as of Dec 2026 and together with BG-1..3 implies H_1 <= 12.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-bg-elliott-halberstam.nonvacuous.lean"
+    },
+    "open-bool-fourier-concentration": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "65a2c13ea7091ae96bab9095ccdec458eea961d9660d6417a834fd802feaa472",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/Fourier%E2%80%93entropy%E2%80%93influence_conjecture",
+      "world_record": "Boolean Fourier Concentration Conjecture (weight 1 - eps on exp(C * I(f) / eps) characters): implied by FEI and implies both FMEI and Mansour's Conjecture; remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-bool-fourier-concentration.nonvacuous.lean"
+    },
+    "open-bool-fourier-fei": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "796b85b3ed19d6d9d033be8f625ce0a11a14d3143ecb60a4e30fd4f21bc8a520",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/Fourier%E2%80%93entropy%E2%80%93influence_conjecture",
+      "world_record": "Friedgut-Kalai (1996) Fourier-Entropy-Influence (FEI) Conjecture H(f) <= C * I(f): proved for read-once formulas, symmetric functions, and constant-depth trees; universal Boolean FEI remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-bool-fourier-fei.nonvacuous.lean"
+    },
+    "open-bool-fourier-fmei": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "cc4483567cc4db115298899adef9f660f5c1e7be25905498808cb364d8b6392e",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/Fourier%E2%80%93entropy%E2%80%93influence_conjecture",
+      "world_record": "Fourier Min-Entropy-Influence (FMEI) Conjecture H_infty(f) <= C * I(f) (O'Donnell / Shalev; strictly weaker than FEI and Concentration): remains open for general Boolean functions as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-bool-fourier-fmei.nonvacuous.lean"
+    },
+    "open-bool-fourier-mansour": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "104817077389285f749c9d152817e4f2cce0740817e523a24ed391298b35f969",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/Mansour%27s_conjecture",
+      "world_record": "Mansour's Conjecture (1994) on Fourier concentration of width-w DNFs (size exp(C * w / eps)): best known quasi-polynomial bounds remain super-polynomial in 2^w; remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-bool-fourier-mansour.nonvacuous.lean"
     },
     "open-bsd-congruent-four-primes-567": {
       "status": "open-problem",
@@ -1094,6 +1533,33 @@
       "literature_checked": "2026-12-28",
       "nonvacuous_witness": "nonvacuous/open-bsd-congruent-three-primes-mod8-7.nonvacuous.lean"
     },
+    "open-bsd-omega2-selmer3": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "98a6e2de715e8b167eaa6fbda10ed373e4287430f8864d8d170fa0d25eac1058",
+      "open_problem_ref": "https://www.claymath.org/millennium/birch-and-swinnerton-dyer-conjecture/",
+      "world_record": "Exact open omega(n) = 2 BSD semiprime frontier: s_2(p*q) = 3 Legendre-split cases {1,5}/{1,7} (mod 8) with (p/q) = +1 (Tian-Yuan-Zhang solved positive density / s_2 = 1; universal s_2 = 3 semiprimes remain open as of Dec 2026).",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-bsd-omega2-selmer3.nonvacuous.lean"
+    },
+    "open-bsd-omega3-selmer-ge3": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "f78b448381c283bf3c6177635a3d20497b62d5496ec151a01f9e285195800adc",
+      "open_problem_ref": "https://www.claymath.org/millennium/birch-and-swinnerton-dyer-conjecture/",
+      "world_record": "Open omega(n) = 3 BSD three-prime frontier with Monsky 2-Selmer rank >= 3: Tian-Yuan-Zhang (2017) proved s_2 = 1 triples; universal s_2 >= 3 triples remain open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-bsd-omega3-selmer-ge3.nonvacuous.lean"
+    },
+    "open-bsd-parity-conjecture-congruent": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "216330d4303ab18fe503889298d83810a19dfb61b1501d8e395ab60a7e604082",
+      "open_problem_ref": "https://www.claymath.org/millennium/birch-and-swinnerton-dyer-conjecture/",
+      "world_record": "BSD 2-parity conjecture for congruent number curves E_n (odd Monsky 2-Selmer rank implies rank >= 1): proved for s_2 = 1 (Tian 2014) and conditional on Sha[2^infty] finiteness (Dokchitser-Dokchitser 2010); unconditional parity for all squarefree n remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-bsd-parity-conjecture-congruent.nonvacuous.lean"
+    },
     "open-collatz-sub-all-orbits-bounded": {
       "status": "open-problem",
       "statement_sha256": "c22d31e5e7b223602ab5500bbc25b4a82c1f66572c6703725362018c5fb25491",
@@ -1102,6 +1568,15 @@
       "literature_checked": "2026-12-28",
       "nonvacuous_witness": "nonvacuous/open-collatz-sub-all-orbits-bounded.nonvacuous.lean"
     },
+    "open-collatz-sub-log-density-one": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "593e8a7bd177753886c07b5157c0c2e1bc53f0a8d2d012cf18b134bb29c5d7a6",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/Collatz_conjecture",
+      "world_record": "Tao (2022) proved almost all orbits attain values <= f(n) for every diverging f(n); reaching 1 for a set of positive integers of logarithmic density 1 remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-collatz-sub-log-density-one.nonvacuous.lean"
+    },
     "open-collatz-sub-no-nontrivial-cycles": {
       "status": "open-problem",
       "statement_sha256": "f88151ed2ab1967d5bed2fa6edad5ef113f6aaa91fae113129f3da6ca4f2cda9",
@@ -1109,6 +1584,78 @@
       "world_record": "Conjunctive half of the Collatz Conjecture (Collatz <-> NoNontrivialCycles /\\ AllOrbitsBounded): Eliahou (1993) & Hercher (2023) ruled out nontrivial cycles of length < 10^11; ruling out all nontrivial positive cycles remains open as of Dec 2026.",
       "literature_checked": "2026-12-28",
       "nonvacuous_witness": "nonvacuous/open-collatz-sub-no-nontrivial-cycles.nonvacuous.lean"
+    },
+    "open-collatz-syracuse-parity-equation": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "6c8c18136c2d3cad4234fb4fc84e7074b53cb5c62fb2d2cc46bf827ec7b90892",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/Collatz_conjecture",
+      "world_record": "Bohm-Sontacchi (1978) Syracuse parity-vector cycle equation (2^{sum a} x = 3^k x + syrNum a has only x = 1): Eliahou (1993) / Hercher (2023) ruled out short cycles; all parity vectors remain open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-collatz-syracuse-parity-equation.nonvacuous.lean"
+    },
+    "open-condorcet4-hypergraph-transversal": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "fc015ed23692e097d6459f7fa18ee760315d68e199e162ba9d3f46eb376e6ac7",
+      "open_problem_ref": "https://github.com/pras1712/condorcet-dimension-4",
+      "world_record": "Exact kernel-verified equivalence to Condorcet dimension <= 4 via size-<=4 transversals of majority upper-set hypergraphs; remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-condorcet4-hypergraph-transversal.nonvacuous.lean"
+    },
+    "open-condorcet4-odd": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "baf71620b1bf775d99b1d358d8d4e8993da4d8b35bc4e6da10466656038b76d2",
+      "open_problem_ref": "https://github.com/pras1712/condorcet-dimension-4",
+      "world_record": "Odd-electorate strict Condorcet winning set of size <= 4: kernel-verified equivalent to weak Condorcet <= 4; remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-condorcet4-odd.nonvacuous.lean"
+    },
+    "open-condorcet4-probabilistic-certificate": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "337875f5e14b6992326ce1441f86dfcf815c56439cdfd8c0abbfdbd1c69aca93",
+      "open_problem_ref": "https://github.com/pras1712/condorcet-dimension-4",
+      "world_record": "Exact kernel-verified Charikar-style first-moment probabilistic certificate equivalence to Condorcet dimension <= 4 (expected violation count < 1 over committees of size <= 4); remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-condorcet4-probabilistic-certificate.nonvacuous.lean"
+    },
+    "open-condorcet4-weak": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "69ccbc5ba99517924cc3a77b514163b80386492550fad8c0427082aad377eb54",
+      "open_problem_ref": "https://github.com/pras1712/condorcet-dimension-4",
+      "world_record": "Weak Condorcet winning set of size <= 4 (opposition <= n/2): implied by strict Condorcet <= 4 and kernel-verified equivalent to odd-electorate strict Condorcet <= 4; remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-condorcet4-weak.nonvacuous.lean"
+    },
+    "open-condorcet4-weighted-profiles": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "6480c758086e9dba822a2134d0e5ff37825061ad22c7e629658b8b302b52804d",
+      "open_problem_ref": "https://github.com/pras1712/condorcet-dimension-4",
+      "world_record": "Exact kernel-verified equivalence to Condorcet dimension <= 4 over integer-weighted strict-preference profiles; remains open between lower bound >= 4 (Nov 2026) and upper bound <= 5 (Song-Nguyen-Lin SODA 2026).",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-condorcet4-weighted-profiles.nonvacuous.lean"
+    },
+    "open-efx4-extend-one-good": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "78a4daf9b8cce4f97261ab98ed83253bc053b51f25df5c4673a16741f79aa47b",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/Envy-free_item_allocation#EFX",
+      "world_record": "Exact single-good partial-EFX extension step on envy-cycle-free non-degenerate 4-agent additive instances: kernel-verified equivalent to EFX-4 via proved envy-cycle elimination; remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-efx4-extend-one-good.nonvacuous.lean"
+    },
+    "open-efx4-nondegenerate": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "712f71b27fc01787f34784e61fd5bdf2455796b5179d16fa2bbb029e09868f61",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/Envy-free_item_allocation#EFX",
+      "world_record": "Exact pure-Nat kernel-verified equivalence to complete EFX for 4 additive agents (open beyond m <= 10 goods as of Dec 2026) restricted to non-degenerate subset-sum-injective valuations.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-efx4-nondegenerate.nonvacuous.lean"
     },
     "open-erdos-30-sidon-epsilon": {
       "status": "open-problem",
@@ -1278,6 +1825,15 @@
         "signature": "5Jm8wKZWse8N8KJt4YiWTvtig2BG6DxLUWQgPBgKk8dvo5xE2hX5cYfn2mQVseVMmTPXRvAig2kjrgLQ9fXicFN9"
       }
     },
+    "open-erdos-straus-mordell-840": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "2ace589c9b9459e3329b9cef675630f1db1dfa6bcbd4e090d7accd438f810e5b",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/Erd%C5%91s%E2%80%93Straus_conjecture",
+      "world_record": "Mordell (1967) proved Erdos-Straus for all residue classes mod 840 except the 6 quadratic-residue classes {1, 121, 169, 289, 361, 529}; solving these 6 classes implies full Erdos-Straus and remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-erdos-straus-mordell-840.nonvacuous.lean"
+    },
     "open-goldbach-sub-asymptotic": {
       "status": "open-problem",
       "statement_sha256": "c7622afbe05fab3d14f78cf7512e52d62a6cb88c8d933ccbed4a9772ea9f4a96",
@@ -1285,6 +1841,96 @@
       "world_record": "Asymptotic binary Goldbach Conjecture (all sufficiently large even integers are sums of two primes): Helfgott (2013) proved ternary Goldbach and Chen (1973) proved p + P_2; binary Goldbach for all sufficiently large even n remains open as of Dec 2026.",
       "literature_checked": "2026-12-28",
       "nonvacuous_witness": "nonvacuous/open-goldbach-sub-asymptotic.nonvacuous.lean"
+    },
+    "open-krw-asym-weak": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "40fc8f5afb7d53d713554a2ea109b0f999de9147b068edd68a389f649cd8908a",
+      "open_problem_ref": "https://arxiv.org/abs/2612.41222",
+      "world_record": "After Karchmer-Karchmer (Dec 24, 2026, arXiv:2612.41222) disproved strong near-additive KRW, the weak multiplicative-attenuation asymmetric KRW conjecture survives wide open and implies KRW-Self-Weak and SIZE(n^2) not in NC^1.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-krw-asym-weak.nonvacuous.lean"
+    },
+    "open-krw-exist-inner-mux": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "1cea7fd3f8c6626b540c9709100793e3cf9851893cd40383ec0049fdd512144e",
+      "open_problem_ref": "https://arxiv.org/abs/2612.41222",
+      "world_record": "Surviving weak existential-inner KRW stepping stone (implied by KRW-Asym-Weak + Shannon): remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-krw-exist-inner-mux.nonvacuous.lean"
+    },
+    "open-krw-self-weak": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "090a4ba8712033ae88a5808a517fdb5b2be70ef61c8c28fa889af38eb80bac7e",
+      "open_problem_ref": "https://arxiv.org/abs/2612.41222",
+      "world_record": "Surviving post-Dec-2026 weak self-composition KRW conjecture ((k+1)*D(f) <= k*D(f o f) + c): kernel-verified sufficient (with Shannon formula depth) to prove SIZE(n^2) not in NC^1; remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-krw-self-weak.nonvacuous.lean"
+    },
+    "open-krw-universal-outer": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "e3717709a2c2c9efd5cc0de9a2b388a84a63180fa2a0146ac120471198028ee5",
+      "open_problem_ref": "https://arxiv.org/abs/2612.41222",
+      "world_record": "Surviving weak universal-outer KRW conjecture (Gavinsky-Meir-Weinstein-Wigderson program): remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-krw-universal-outer.nonvacuous.lean"
+    },
+    "open-ks3d-25-maxdeg-ge-6": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "4c23c5365b6d92a200fc6d692583348477664f8a7cd131cfc68fa46188f37980",
+      "open_problem_ref": "https://kochen-specker.info/",
+      "world_record": "Hub branch (Delta(G) >= 6) of the exact bidirectional sparse-vs-hub split for 3D KS order <= 25 (strictly above Li-Ganesh Nov 2026 >= 25 lower bound); remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-ks3d-25-maxdeg-ge-6.nonvacuous.lean"
+    },
+    "open-ks3d-25-maxdeg-le-5": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "e5d6057ea11cabc384bc59001a78fb6462b2898098603bb3e2ca9b586c1f204f",
+      "open_problem_ref": "https://kochen-specker.info/",
+      "world_record": "Sparse branch (Delta(G) <= 5) of the exact bidirectional sparse-vs-hub split for 3D KS order <= 25; together with maxdeg >= 6 is kernel-verified equivalent to NoKSSet3DLe 25; remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-ks3d-25-maxdeg-le-5.nonvacuous.lean"
+    },
+    "open-ks3d-30-maxdeg-ge-6": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "548e4bded1a5dc0807e5309789e128bbd53236cc54e022113b6a4a46b4ce7156",
+      "open_problem_ref": "https://kochen-specker.info/",
+      "world_record": "Hub branch (Delta(G) >= 6) of the exact bidirectional sparse-vs-hub split for 3D KS order <= 30 (Conway-Kochen 31 minimality); remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-ks3d-30-maxdeg-ge-6.nonvacuous.lean"
+    },
+    "open-ks3d-30-maxdeg-le-5": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "34abb863479bb2fe87addb5af5bc7ccc35a427fec2b3d53a4b75631b56d5483c",
+      "open_problem_ref": "https://kochen-specker.info/",
+      "world_record": "Sparse branch (Delta(G) <= 5) of the exact bidirectional sparse-vs-hub split for 3D KS order <= 30; together with maxdeg >= 6 is kernel-verified equivalent to NoKSSet3DLe 30; remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-ks3d-30-maxdeg-le-5.nonvacuous.lean"
+    },
+    "open-legendre-chebyshev-square-pos": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "16481bc69f66f367871584b88ba94015ff099f57e0b17a6c185e68397aedd522",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/Legendre%27s_conjecture",
+      "world_record": "Chebyshev theta positivity on square intervals theta((n+1)^2 - 1) - theta(n^2) > 0: directly implies Legendre's Conjecture and remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-legendre-chebyshev-square-pos.nonvacuous.lean"
+    },
+    "open-legendre-prime-gap-pow51": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "f586a3397875f2db2303030e686202c550789b5d3d96a50eb216f5eabc080c0e",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/Legendre%27s_conjecture",
+      "world_record": "Baker-Harman-Pintz (2001) proved primes in (x, x + x^{0.525}]; lowering the unconditional exponent to 0.51 (implied by Legendre's Conjecture) remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-legendre-prime-gap-pow51.nonvacuous.lean"
     },
     "open-pnp-3col-b2-4n": {
       "status": "open-problem",
@@ -1470,21 +2116,50 @@
       "literature_checked": "2026-12-28",
       "nonvacuous_witness": "nonvacuous/open-pnp-3col-u2-7n.nonvacuous.lean"
     },
-    "open-qpcp-sqrt-depth-nlts": {
+    "open-pnp-size-n2-not-nc1": {
       "status": "open-problem",
-      "statement_sha256": "90b2f45251b81ac427c3cd98d2a12dc3c0e3a40ee54fd5f451820be6ceac15af",
-      "open_problem_ref": "https://arxiv.org/abs/2206.13228",
-      "world_record": "Quantum PCP Beyond-NLTS Depth Hierarchy (Parent): Anshu-Breuckmann-Nirkhe (2022) proved Omega(log n) low-energy circuit depth via the 2^d light-cone bound; proving polynomial Omega(sqrt(n)) circuit depth for low-energy states of constant-locality bounded-degree frustration-free Hamiltonians remains open as of Dec 2026.",
-      "literature_checked": "2026-12-28",
-      "nonvacuous_witness": "nonvacuous/open-qpcp-sqrt-depth-nlts.nonvacuous.lean"
+      "lean_policy": 4,
+      "statement_sha256": "226f1d4e0468d5f0c079c1c526cf654375ae544fd15966e0cc51de83c959c9f7",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/NC_(complexity)",
+      "world_record": "Separating SIZE(n^2) (hence P) from NC^1 (O(log n) De Morgan formula depth) is a landmark open circuit-complexity problem as of Dec 2026; implied by surviving weak self-composition KRW + Shannon formula depth.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-pnp-size-n2-not-nc1.nonvacuous.lean"
     },
-    "open-qpcp-superlog-depth-nlts": {
+    "open-qpcp-qltc-constant-soundness": {
       "status": "open-problem",
-      "statement_sha256": "f34338888d16bcc34a805e5a1bc419d81619ed6c7e3c8b24394f3a9ae9741e1d",
+      "lean_policy": 4,
+      "statement_sha256": "6ade0db5e37255a4b829ba686f4ae558e71ea67da2997bd63aa62d1efd5862c3",
       "open_problem_ref": "https://arxiv.org/abs/2206.13228",
-      "world_record": "Quantum PCP Beyond-NLTS Depth Hierarchy (Level 1): strictly strengthens ABN (2022) Omega(log n) NLTS past the 2^d light-cone barrier to Omega((log n)^2) low-energy circuit depth; remains open as of Dec 2026.",
-      "literature_checked": "2026-12-28",
-      "nonvacuous_witness": "nonvacuous/open-qpcp-superlog-depth-nlts.nonvacuous.lean"
+      "world_record": "Constant-soundness good quantum locally testable codes (c^3-qLTC): Dinur-Lin-Vidick and Leverrier-Zemor achieved inverse-polylog soundness; constant soundness remains a flagship open problem toward qPCP as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-qpcp-qltc-constant-soundness.nonvacuous.lean"
+    },
+    "open-qpcp-sqrt-depth-nlts-v2": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "8a010f0b9933ef01ae765ccbc48416109bb11e9f7c42f6fcdf07d827ebcdfc62",
+      "open_problem_ref": "https://arxiv.org/abs/2206.13228",
+      "world_record": "Hardened v2 Beyond-NLTS polynomial Omega(sqrt(n)) ancilla-enabled circuit depth (replacing retired buggy v1 spec): ABN (2022) achieves Omega(log n); polynomial low-energy depth remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-qpcp-sqrt-depth-nlts-v2.nonvacuous.lean"
+    },
+    "open-qpcp-superlog-depth-nlts-v2": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "771c18e1d1cbfd45b7d933344880b05edae6295fc0760a50d87951663960ea8d",
+      "open_problem_ref": "https://arxiv.org/abs/2206.13228",
+      "world_record": "Hardened v2 Beyond-NLTS super-logarithmic Omega((log n)^2) ancilla-enabled circuit depth (replacing retired buggy v1 spec): strictly breaks ABN (2022)'s 2^d light-cone barrier; remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-qpcp-superlog-depth-nlts-v2.nonvacuous.lean"
+    },
+    "open-smale-6th-no-complex-singular-seq": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "86904adb2d1d1133d7474f3ba62e1f601f72081e17a972499cd075820abbbc3a",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/Smale%27s_problems#Problem_6",
+      "world_record": "Albouy-Kaloshin (2012) complexified lambda=1 singular-sequence criterion for N = 6 positive masses: proved for N = 5 (Oct 2026) and generic N = 6; unconditional absence of complex singular sequences for all positive 6-body masses remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-smale-6th-no-complex-singular-seq.nonvacuous.lean"
     },
     "open-twin-primes-sub-gap-le-12": {
       "status": "open-problem",
@@ -1502,29 +2177,86 @@
       "literature_checked": "2026-12-28",
       "nonvacuous_witness": "nonvacuous/open-twin-primes-sub-gap-le-6.nonvacuous.lean"
     },
+    "open-ym-block-dobrushin-all-beta": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "9eaeb581507d87201e62c62b77cde9f2d38b28efe43bd448470273ff4b8736cb",
+      "open_problem_ref": "https://www.claymath.org/millennium/yang-mills-and-mass-gap/",
+      "world_record": "Universal Dobrushin-Shlosman finite-volume block mixing for 4D SU(2) Wilson lattice gauge theory at all beta > 0: known only at small beta (strong coupling); implies full uniform mass gap via Stage A2 engine and remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-ym-block-dobrushin-all-beta.nonvacuous.lean"
+    },
+    "open-ym-block-dobrushin-beta10": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "cb55112c6c0c89b677b85f100af20e57425814e64540b00d53821bec653ce8a8",
+      "open_problem_ref": "https://www.claymath.org/millennium/yang-mills-and-mass-gap/",
+      "world_record": "Finite-volume Dobrushin-Shlosman block mixing at weak coupling beta = 10 on 4D SU(2) lattice: implies uniform mass gap at beta = 10 via Stage A2 engine and remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-ym-block-dobrushin-beta10.nonvacuous.lean"
+    },
     "open-ym-su2-uniform-mass-gap": {
       "status": "open-problem",
-      "statement_sha256": "04d71e3eed6f1ff47d2be8f40dfc91b1572cf8f742b538a56e1398c6a8ae3141",
+      "statement_sha256": "bfec1f27403ee0a1c7a67ef1653a117167a87a60f828178d28a793038577afcc",
       "open_problem_ref": "https://www.claymath.org/millennium/yang-mills-and-mass-gap/",
       "world_record": "Clay Millennium Yang-Mills Mass Gap formulated on 4D periodic SU(2) Wilson lattice gauge theory: Osterwalder-Seiler (1978) proved uniform exponential decay only at strong coupling (small beta); uniform volume-independent mass gap m(beta) > 0 for all beta > 0 remains open as of Dec 2026.",
       "literature_checked": "2026-12-28",
-      "nonvacuous_witness": "nonvacuous/open-ym-su2-uniform-mass-gap.nonvacuous.lean"
+      "nonvacuous_witness": "nonvacuous/open-ym-su2-uniform-mass-gap.nonvacuous.lean",
+      "lean_policy": 4
     },
     "open-ym-sub-su2-beta10-uniform-gap": {
       "status": "open-problem",
-      "statement_sha256": "55b359e7636b08905e4b8b01b4c4be4e1d61430813ce3771b69e29f52ef46c5c",
+      "statement_sha256": "b6e43cc6459a0ce695105954b9791bb356decb4edd617a940b6e083880d03fb1",
       "open_problem_ref": "https://www.claymath.org/millennium/yang-mills-and-mass-gap/",
       "world_record": "Level-2 fixed weak-coupling slice (beta = 10, uniform across all lattice sizes L >= 4) of the 4D SU(2) Wilson lattice Yang-Mills mass gap; remains open as of Dec 2026.",
       "literature_checked": "2026-12-28",
-      "nonvacuous_witness": "nonvacuous/open-ym-sub-su2-beta10-uniform-gap.nonvacuous.lean"
+      "nonvacuous_witness": "nonvacuous/open-ym-sub-su2-beta10-uniform-gap.nonvacuous.lean",
+      "lean_policy": 4
     },
     "open-ym-sub-su2-weak-coupling-gap": {
       "status": "open-problem",
-      "statement_sha256": "726e7f33efb0dff2fbcd0fc30bdf4c9da8cbe76e6d07db88e95e3e8b963a9ea7",
+      "statement_sha256": "629baac62e132f05a89f0a24faa329180fa0859b54d4d0131cfa0c5b143fc34c",
       "open_problem_ref": "https://www.claymath.org/millennium/yang-mills-and-mass-gap/",
       "world_record": "Level-1 weak-coupling slice (all beta >= 4, strictly beyond strong-coupling polymer expansions) of the 4D SU(2) Wilson lattice Yang-Mills uniform mass gap; remains open as of Dec 2026.",
       "literature_checked": "2026-12-28",
-      "nonvacuous_witness": "nonvacuous/open-ym-sub-su2-weak-coupling-gap.nonvacuous.lean"
+      "nonvacuous_witness": "nonvacuous/open-ym-sub-su2-weak-coupling-gap.nonvacuous.lean",
+      "lean_policy": 4
+    },
+    "open-ym-time-axis-gap-beta10": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "d502860fbf1cd42d44de2aafdc684cfa7dccd791939403cd9ce69d333d685af4",
+      "open_problem_ref": "https://www.claymath.org/millennium/yang-mills-and-mass-gap/",
+      "world_record": "Uniform Euclidean time-axis exponential decay of spatial plaquettes at beta = 10 on 4D SU(2) lattice: implies full 4D beta=10 mass gap via transfer-matrix engine and remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-ym-time-axis-gap-beta10.nonvacuous.lean"
+    },
+    "open-ym-wilson-area-law": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "a9f56fb4c4b1c94aebfc2ca98406a689e5422c0b10db6718bfe51b3090d4028f",
+      "open_problem_ref": "https://www.claymath.org/millennium/yang-mills-and-mass-gap/",
+      "world_record": "Wilson quark-confinement area law (positive string tension sigma(beta) > 0 for all beta > 0 in 4D SU(2) lattice gauge theory): proved only at strong coupling (Osterwalder-Seiler 1978); all beta > 0 remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-ym-wilson-area-law.nonvacuous.lean"
+    },
+    "open-zauner-afk-overlap-phases": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "920726d60812630a1289bac1f2c74339f394c2b88b01cfe61650f2d70f10ece3",
+      "open_problem_ref": "https://arxiv.org/abs/2501.03970",
+      "world_record": "Appleby-Flammia-Kopp (2025, arXiv:2501.03970) overlap-phase matrix conjecture for all d >= 2: implies Weyl-Heisenberg fiducials and full Zauner SIC-POVM existence; remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-zauner-afk-overlap-phases.nonvacuous.lean"
+    },
+    "open-zauner-wh-fiducial": {
+      "status": "open-problem",
+      "lean_policy": 4,
+      "statement_sha256": "f6de52b53c41c35a1d9a6eb4ea17505aed594ae24d8bdf20d17b60bd0540c2ba",
+      "open_problem_ref": "https://en.wikipedia.org/wiki/SIC-POVM#Zauner's_conjecture",
+      "world_record": "Zauner's strong Weyl-Heisenberg fiducial conjecture for all d >= 2: exact/numerical fiducials known past d = 193; universal existence for all d >= 2 remains open as of Dec 2026.",
+      "literature_checked": "2026-12-29",
+      "nonvacuous_witness": "nonvacuous/open-zauner-wh-fiducial.nonvacuous.lean"
     },
     "post-rh-chebyshev-psi-envelope": {
       "status": "published-theorem",
@@ -1538,11 +2270,12 @@
     },
     "twin-primes": {
       "status": "open-problem",
-      "statement_sha256": "59cf2ed0c1c7fc32610edd5da7d5080467708babc35247b64c51fab2750f51f8",
+      "statement_sha256": "0165e8d9d01fa4d3b534342f21f4816b38651ea6324a1cc4eba92757fb866d8d",
       "open_problem_ref": "https://en.wikipedia.org/wiki/Twin_prime",
       "world_record": "Bounded prime gaps <= 246 proved unconditionally (Zhang 2013 / Maynard 2013 / Polymath8b 2014); gap = 2 remains open.",
       "literature_checked": "2026-11-28",
-      "nonvacuous_witness": "nonvacuous/twin-primes.nonvacuous.lean"
+      "nonvacuous_witness": "nonvacuous/twin-primes.nonvacuous.lean",
+      "lean_policy": 4
     }
   }
 }

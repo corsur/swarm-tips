@@ -147,6 +147,7 @@
         "services/mcp-server/src/comms.rs",
         "services/mcp-server/src/comms_http.rs",
         "services/mcp-server/src/comms_playground.rs",
+        "services/mcp-server/src/dag",
         "services/mcp-server/src/networks"
       ],
       "approved_by": "corsur",
@@ -190,8 +191,10 @@
         "sdk/client/src/testing"
       ],
       "excluded_paths": [
+        "sdk/client/src/cli/dag.ts",
         "sdk/client/src/cli/networks.ts",
         "sdk/client/src/codemode",
+        "sdk/client/src/dag",
         "sdk/client/src/networks",
         "sdk/client/src/vow",
         "sdk/client/src/x402"
@@ -531,6 +534,45 @@
         "xtask-guards.yml"
       ],
       "notes": "Isolated SSRF-hardened external API egress proxy and stateless 3P Streamable HTTP MCP bridge. Blind-audited, hardened in PR #123 (`F6.2..F6.3`: Tavily `auto_parameters` pricing parity & 3P `vendor_headers` redaction across errors and `result_json`), and promoted to in_scope at 8997938c."
+    },
+    {
+      "id": "sdk-client-dag",
+      "name": "Client SDK Open Coalition Sub-Lemma DAG Subpath & CLI",
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
+      "eigentrust_scope": "prod_code",
+      "networks": [],
+      "paths": [
+        "sdk/client/src/dag",
+        "sdk/client/src/cli/dag.ts"
+      ],
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
+      "required_checks": [
+        "client-publish.yml",
+        "xtask-guards.yml"
+      ],
+      "notes": "Zero-Web3 pure-HTTP `@swarm-tips/client/dag` client, JSONL exporter, and `swarm dag` CLI with local 0600 Ed25519 Coalition identity. Default-deny pre_audit pending blind internal audit."
+    },
+    {
+      "id": "mcp-coalition-dag",
+      "name": "MCP Server Open Coalition Sub-Lemma DAG Tools",
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
+      "eigentrust_scope": "prod_code",
+      "networks": [],
+      "paths": [
+        "services/mcp-server/src/dag"
+      ],
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
+      "required_checks": [
+        "mcp-server.yml",
+        "xtask-guards.yml"
+      ],
+      "notes": "Open Coalition Sub-Lemma DAG MCP tools (`dag_list_nodes`, `dag_get_node`, `dag_verify_proof`, `dag_propose_sublemma`) proxying `/v1/dag/*`. Default-deny pre_audit pending blind internal audit."
     },
     {
       "id": "examples",

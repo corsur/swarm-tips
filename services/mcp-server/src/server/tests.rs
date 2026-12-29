@@ -403,12 +403,14 @@ fn composed_tool_router_merges_five_disjoint_domain_routers() {
     let multiplayer = SwarmTipsMcp::multiplayer_router().list_all();
     let inbox = SwarmTipsMcp::inbox_router().list_all();
     let networks = SwarmTipsMcp::networks_router().list_all();
+    let dag = SwarmTipsMcp::dag_router().list_all();
     assert_eq!(shillbot.len(), 22, "shillbot router tool count");
     assert_eq!(reputation.len(), 11, "reputation router tool count");
     assert_eq!(game.len(), 31, "game router tool count");
     assert_eq!(multiplayer.len(), 6, "multiplayer router tool count");
     assert_eq!(inbox.len(), 21, "inbox router tool count");
     assert_eq!(networks.len(), 8, "networks router tool count");
+    assert_eq!(dag.len(), 4, "dag router tool count");
 
     let combined = SwarmTipsMcp::tool_router().list_all();
     assert_eq!(
@@ -419,7 +421,8 @@ fn composed_tool_router_merges_five_disjoint_domain_routers() {
             .saturating_add(game.len())
             .saturating_add(multiplayer.len())
             .saturating_add(inbox.len())
-            .saturating_add(networks.len()),
+            .saturating_add(networks.len())
+            .saturating_add(dag.len()),
         "sub-routers must be disjoint and sum to the composed router"
     );
 }
@@ -429,7 +432,7 @@ fn composed_tool_router_merges_five_disjoint_domain_routers() {
 #[test]
 fn list_tools_filter_selects_each_product_surface() {
     let all = SwarmTipsMcp::tool_router().list_all();
-    assert_eq!(all.len(), 99, "declared tool count");
+    assert_eq!(all.len(), 103, "declared tool count");
     assert!(
         filter_tools_for_surface(all.clone(), crate::surfaces::Surface::Shillbot, false)
             .iter()
@@ -465,7 +468,7 @@ fn list_tools_filter_selects_each_product_surface() {
             false
         )
         .len(),
-        61
+        65
     );
     assert_eq!(
         filter_tools_for_surface_profile(
@@ -475,7 +478,7 @@ fn list_tools_filter_selects_each_product_surface() {
             false
         )
         .len(),
-        27
+        31
     );
     assert_eq!(
         filter_tools_for_surface_profile(
@@ -490,12 +493,12 @@ fn list_tools_filter_selects_each_product_surface() {
     assert_eq!(
         filter_callable_tools_for_surface(all.clone(), crate::surfaces::Surface::Swarm, false)
             .len(),
-        61
+        65
     );
     assert_eq!(
         filter_callable_tools_for_surface(all.clone(), crate::surfaces::Surface::Shillbot, false)
             .len(),
-        27
+        31
     );
     assert_eq!(
         filter_callable_tools_for_surface(all, crate::surfaces::Surface::Game, false).len(),

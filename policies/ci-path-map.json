@@ -176,6 +176,7 @@
       "prefix": "sdk/client/src/coordination-game/evm/",
       "suites": ["sdk_client", "evm_anvil", "xchain_dual", "coordination_game"]
     },
+    { "prefix": "sdk/client/src/dag/", "suites": ["sdk_client", "mcp_server"] },
     { "prefix": "sdk/client/src/evm/", "suites": ["sdk_client", "evm_anvil", "mcp_server"] },
     {
       "prefix": "sdk/client/src/generated/",
@@ -422,6 +423,7 @@
     { "exact": ".github/workflows/proof-registry-ci.yml", "suites": ["lean_catalog"] },
     { "exact": ".github/workflows/proof-registry-promote.yml", "suites": ["lean_catalog"] },
     { "exact": ".github/workflows/public-bounty-guard.yml", "ignore": true },
+    { "exact": ".github/workflows/publish-lean-coalition-image.yml", "suites": ["lean_catalog"] },
     { "exact": ".github/workflows/reconcile-evm-stake.yml", "suites": ["evm_anvil"] },
     { "exact": ".github/workflows/reconcile-solana-stake.yml", "suites": ["coordination_game"] },
     { "exact": ".github/workflows/rust-aeneas-extract.yml", "suites": ["aeneas_verity"] },
@@ -429,6 +431,7 @@
     { "exact": ".github/workflows/shillbot-program.yml", "suites": ["shillbot_program"] },
     { "exact": ".github/workflows/sign-mainnet-lean-policy.yml", "suites": ["lean_catalog"] },
     { "exact": ".github/workflows/solidity-verity-extract.yml", "suites": ["aeneas_verity"] },
+    { "exact": ".github/workflows/sync-hf-dag-dataset.yml", "suites": ["sdk_client", "lean_catalog"] },
     { "exact": ".github/workflows/vow-verifier-py-publish.yml", "suites": ["vow_verifier_py"] },
     { "exact": ".github/workflows/xchain-localnet.yml", "suites": ["xchain_dual"] },
     { "exact": ".github/workflows/xtask-guards.yml", "ignore": true },

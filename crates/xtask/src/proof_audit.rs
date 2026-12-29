@@ -2318,23 +2318,18 @@ mod tests {
         proof_registry::validate_frozen_library_modules(&pkg_root, &reg).unwrap();
 
         let tmp = std::env::temp_dir().join(format!("xtask-frozen-defs-{}", uuid::Uuid::new_v4()));
-        for rel in [
-            "SwarmProofs/Registry.lean",
-            "SwarmProofs/Chains/ProtocolMath/Defs/V2.lean",
-            "SwarmProofs/Chains/ProtocolMath/Defs/V3.lean",
-            "SwarmProofs/Chains/ProtocolMath/Defs/V4.lean",
-            "environment-lock.json",
-            "registry.json",
-        ]
-        .into_iter()
-        .chain(
-            proof_registry::FROZEN_V1_DEFS_GOLDEN_HASHES
-                .iter()
-                .map(|(_, rel_file, _)| *rel_file),
-        ) {
-            let dst = tmp.join(rel);
+        let mut rel_files: Vec<String> = vec![
+            "SwarmProofs/Registry.lean".into(),
+            "environment-lock.json".into(),
+            "registry.json".into(),
+        ];
+        for mod_name in reg.environments[0].frozen_library_modules.keys() {
+            rel_files.push(format!("{}.lean", mod_name.replace('.', "/")));
+        }
+        for rel in rel_files {
+            let dst = tmp.join(&rel);
             std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
-            std::fs::copy(pkg_root.join(rel), &dst).unwrap();
+            std::fs::copy(pkg_root.join(&rel), &dst).unwrap();
         }
         proof_registry::validate_frozen_library_modules(&tmp, &reg).unwrap();
 
@@ -2356,38 +2351,35 @@ mod tests {
         let pkg_root = root.join("proofs").join("SwarmProofs");
         let base_reg_path = pkg_root.join("registry.json");
 
+        let base_reg: RegistryManifest =
+            serde_json::from_slice(&std::fs::read(&base_reg_path).unwrap()).unwrap();
         let tmp = std::env::temp_dir().join(format!("xtask-append-only-{}", uuid::Uuid::new_v4()));
-        for rel in [
-            "SwarmProofs/Registry.lean",
-            "SwarmProofs/Chains/ProtocolMath/Defs/V2.lean",
-            "SwarmProofs/Chains/ProtocolMath/Defs/V3.lean",
-            "SwarmProofs/Chains/ProtocolMath/Defs/V4.lean",
-            "environment-lock.json",
-            "registry.json",
-        ]
-        .into_iter()
-        .chain(
-            proof_registry::FROZEN_V1_DEFS_GOLDEN_HASHES
-                .iter()
-                .map(|(_, rel_file, _)| *rel_file),
-        ) {
-            let dst = tmp.join(rel);
+        let mut rel_files: Vec<String> = vec![
+            "SwarmProofs/Registry.lean".into(),
+            "environment-lock.json".into(),
+            "registry.json".into(),
+        ];
+        for mod_name in base_reg.environments[0].frozen_library_modules.keys() {
+            rel_files.push(format!("{}.lean", mod_name.replace('.', "/")));
+        }
+        for rel in rel_files {
+            let dst = tmp.join(&rel);
             std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
-            std::fs::copy(pkg_root.join(rel), &dst).unwrap();
+            std::fs::copy(pkg_root.join(&rel), &dst).unwrap();
         }
 
         // 1. Unchanged -> Ok
         check_frozen_defs_append_only(root, &tmp, Some(&base_reg_path)).unwrap();
 
-        // 2. Adding a new V2 module on disk + in registry.json -> Ok (append-only)
-        let v2_bytes = b"/- SPDX-License-Identifier: Apache-2.0 -/\ndef v2Helper : Nat := 42\n";
-        let v2_path = tmp.join("SwarmProofs/Chains/BSD/Defs/V2.lean");
-        std::fs::write(&v2_path, v2_bytes).unwrap();
+        // 2. Adding a new V99 module on disk + in registry.json -> Ok (append-only)
+        let v99_bytes = b"/- SPDX-License-Identifier: Apache-2.0 -/\ndef v99Helper : Nat := 42\n";
+        let v99_path = tmp.join("SwarmProofs/Chains/BSD/Defs/V99.lean");
+        std::fs::write(&v99_path, v99_bytes).unwrap();
         let mut head_reg: RegistryManifest =
             serde_json::from_slice(&std::fs::read(tmp.join("registry.json")).unwrap()).unwrap();
         head_reg.environments[0].frozen_library_modules.insert(
-            "SwarmProofs.Chains.BSD.Defs.V2".into(),
-            format!("sha256:{}", sha256_hex(v2_bytes)),
+            "SwarmProofs.Chains.BSD.Defs.V99".into(),
+            format!("sha256:{}", sha256_hex(v99_bytes)),
         );
         std::fs::write(
             tmp.join("registry.json"),

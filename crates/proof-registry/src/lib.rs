@@ -17,13 +17,29 @@ pub const APACHE_2_0: &str = "Apache-2.0";
 pub const GENERATED_MODULE_PREFIX: &str = "SwarmProofs.Generated.H";
 pub const ALLOWED_SWARM_LIBRARY_IMPORTS: &[&str] = &[
     "SwarmProofs.Chains.BSD.Defs.V1",
+    "SwarmProofs.Chains.BSD.Defs.V2",
     "SwarmProofs.Chains.BoolFourier.Defs.V1",
+    "SwarmProofs.Chains.BoolFourier.Defs.V2",
+    "SwarmProofs.Chains.BoundedGaps.Defs.V1",
     "SwarmProofs.Chains.Circuits.Defs.V1",
+    "SwarmProofs.Chains.Collatz.Defs.V1",
+    "SwarmProofs.Chains.Condorcet.Defs.V1",
+    "SwarmProofs.Chains.EFX.Defs.V1",
+    "SwarmProofs.Chains.KRW.Defs.V1",
+    "SwarmProofs.Chains.KochenSpecker.Defs.V1",
     "SwarmProofs.Chains.NavierStokes.Defs.V1",
+    "SwarmProofs.Chains.PlanarJacobian.Defs.V1",
     "SwarmProofs.Chains.ProtocolMath.Defs.V1",
+    "SwarmProofs.Chains.ProtocolMath.Defs.V2",
+    "SwarmProofs.Chains.ProtocolMath.Defs.V3",
+    "SwarmProofs.Chains.ProtocolMath.Defs.V4",
+    "SwarmProofs.Chains.QuantumCircuits.Defs.V1",
     "SwarmProofs.Chains.QuantumInfo.Defs.V1",
     "SwarmProofs.Chains.RHAnalytic.Defs.V1",
     "SwarmProofs.Chains.RHLagarias.Defs.V1",
+    "SwarmProofs.Chains.Smale.Defs.V1",
+    "SwarmProofs.Chains.YangMills.Defs.V1",
+    "SwarmProofs.Chains.Zauner.Defs.V1",
 ];
 pub const ALLOWED_AXIOMS: &[&str] = &["propext", "Classical.choice", "Quot.sound"];
 pub const MAX_DIRECT_DEPENDENCIES: usize = 64;
@@ -891,7 +907,8 @@ pub fn strip_lean_comments(source: &str) -> Result<String, RegistryError> {
                 "unmatched closing Lean guillemet `»` in promotion source".into(),
             ));
         }
-        if ch == '\'' && !prev_is_ident {
+        let prev_is_tsum_op = idx > 0 && matches!(chars[idx - 1].1, '∑' | '∏');
+        if ch == '\'' && !prev_is_ident && !prev_is_tsum_op {
             let Some(lit_len) = match_lean_char_literal(&chars, idx) else {
                 return Err(RegistryError::Serialization(
                     "unclosed or malformed Lean character literal in promotion source".into(),
@@ -1961,25 +1978,18 @@ mod tests {
             &sha256_hex(&reg_bytes)[..12]
         ));
         let _ = std::fs::remove_dir_all(&tmp);
-        for rel in [
-            "SwarmProofs/Registry.lean",
-            "SwarmProofs/Chains/BSD/Defs/V1.lean",
-            "SwarmProofs/Chains/BoolFourier/Defs/V1.lean",
-            "SwarmProofs/Chains/Circuits/Defs/V1.lean",
-            "SwarmProofs/Chains/NavierStokes/Defs/V1.lean",
-            "SwarmProofs/Chains/ProtocolMath/Defs/V1.lean",
-            "SwarmProofs/Chains/ProtocolMath/Defs/V2.lean",
-            "SwarmProofs/Chains/ProtocolMath/Defs/V3.lean",
-            "SwarmProofs/Chains/ProtocolMath/Defs/V4.lean",
-            "SwarmProofs/Chains/QuantumInfo/Defs/V1.lean",
-            "SwarmProofs/Chains/RHAnalytic/Defs/V1.lean",
-            "SwarmProofs/Chains/RHLagarias/Defs/V1.lean",
-            "environment-lock.json",
-            "registry.json",
-        ] {
-            let dst = tmp.join(rel);
+        let mut rel_files: Vec<String> = vec![
+            "SwarmProofs/Registry.lean".into(),
+            "environment-lock.json".into(),
+            "registry.json".into(),
+        ];
+        for mod_name in reg.environments[0].frozen_library_modules.keys() {
+            rel_files.push(format!("{}.lean", mod_name.replace('.', "/")));
+        }
+        for rel in rel_files {
+            let dst = tmp.join(&rel);
             std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
-            std::fs::copy(pkg_root.join(rel), &dst).unwrap();
+            std::fs::copy(pkg_root.join(&rel), &dst).unwrap();
         }
         validate_frozen_library_modules(&tmp, &reg).unwrap();
 
@@ -1991,11 +2001,11 @@ mod tests {
         std::fs::write(&bsd_path, &mutated).unwrap();
         assert!(validate_frozen_library_modules(&tmp, &reg).is_err());
 
-        // Restore BSD/Defs/V1.lean, then add an unlisted V2.lean -> MUST fail closed!
+        // Restore BSD/Defs/V1.lean, then add an unlisted V99.lean -> MUST fail closed!
         std::fs::write(&bsd_path, &orig_bsd).unwrap();
         validate_frozen_library_modules(&tmp, &reg).unwrap();
-        let unlisted_v2 = tmp.join("SwarmProofs/Chains/BSD/Defs/V2.lean");
-        std::fs::write(&unlisted_v2, b"def sneaky : Nat := 0\n").unwrap();
+        let unlisted_v99 = tmp.join("SwarmProofs/Chains/BSD/Defs/V99.lean");
+        std::fs::write(&unlisted_v99, b"def sneaky : Nat := 0\n").unwrap();
         assert!(validate_frozen_library_modules(&tmp, &reg).is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
@@ -2035,16 +2045,16 @@ mod tests {
             .find(|e| e.lock.policy_version == 4)
             .unwrap();
         assert_eq!(registry_v4.environment_id, expected_env_sha);
-        assert_eq!(registry_v4.frozen_library_modules.len(), 11);
-        assert!(registry_v4
-            .frozen_library_modules
-            .contains_key("SwarmProofs.Chains.ProtocolMath.Defs.V2"));
-        assert!(registry_v4
-            .frozen_library_modules
-            .contains_key("SwarmProofs.Chains.ProtocolMath.Defs.V3"));
-        assert!(registry_v4
-            .frozen_library_modules
-            .contains_key("SwarmProofs.Chains.ProtocolMath.Defs.V4"));
+        assert_eq!(
+            registry_v4.frozen_library_modules.len(),
+            ALLOWED_SWARM_LIBRARY_IMPORTS.len()
+        );
+        for allowed in ALLOWED_SWARM_LIBRARY_IMPORTS {
+            assert!(
+                registry_v4.frozen_library_modules.contains_key(*allowed),
+                "registry.json missing frozen library module {allowed}"
+            );
+        }
 
         // Verify weil-correlation.challenge.json matches restored environment_id and empty bundle_id
         let weil: ChallengeManifest = serde_json::from_slice(
@@ -2304,14 +2314,14 @@ mod tests {
             );
         }
 
-        // Append-only checks: unchanged -> ok; adding V2 -> ok; mutating or deleting V1 -> error!
+        // Append-only checks: unchanged -> ok; adding V99 -> ok; mutating or deleting V1 -> error!
         validate_frozen_defs_append_only(&reg, &reg).unwrap();
 
-        let mut with_v2 = reg.clone();
-        with_v2.environments[0]
+        let mut with_v99 = reg.clone();
+        with_v99.environments[0]
             .frozen_library_modules
-            .insert("SwarmProofs.Chains.BSD.Defs.V2".into(), id('2'));
-        validate_frozen_defs_append_only(&reg, &with_v2).unwrap();
+            .insert("SwarmProofs.Chains.BSD.Defs.V99".into(), id('2'));
+        validate_frozen_defs_append_only(&reg, &with_v99).unwrap();
 
         let mut mutated_v1 = reg.clone();
         mutated_v1.environments[0]

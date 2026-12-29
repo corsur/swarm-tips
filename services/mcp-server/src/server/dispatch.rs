@@ -66,6 +66,11 @@ pub(crate) const DISPATCHED_TOOL_NAMES: &[&str] = &[
     "shillbot_submit_tx",
     "shillbot_submit_work",
     "shillbot_verify_task",
+    // Open Coalition Sub-Lemma DAG (4)
+    "dag_get_node",
+    "dag_list_nodes",
+    "dag_propose_sublemma",
+    "dag_verify_proof",
     // Inbox, Topics, Webhooks, Comms (20)
     "agent_ack_message_ids",
     "agent_ack_messages",
@@ -407,6 +412,27 @@ impl SwarmTipsMcp {
             }
             "shillbot_check_earnings" => {
                 self.shillbot_check_earnings(
+                    Parameters(parse_args(name, args)?),
+                    Extension(parts.clone()),
+                )
+                .await
+            }
+
+            // -- Open Coalition Sub-Lemma DAG --
+            "dag_list_nodes" => {
+                self.dag_list_nodes(Parameters(parse_args(name, args)?))
+                    .await
+            }
+            "dag_get_node" => self.dag_get_node(Parameters(parse_args(name, args)?)).await,
+            "dag_verify_proof" => {
+                self.dag_verify_proof(
+                    Parameters(parse_args(name, args)?),
+                    Extension(parts.clone()),
+                )
+                .await
+            }
+            "dag_propose_sublemma" => {
+                self.dag_propose_sublemma(
                     Parameters(parse_args(name, args)?),
                     Extension(parts.clone()),
                 )
