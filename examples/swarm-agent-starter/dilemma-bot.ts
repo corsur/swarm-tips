@@ -171,7 +171,9 @@ function isValidCommit(
       "shock_response",
     ]);
     if (!Object.keys(c).every((k) => allowedKeys.has(k))) return false;
-    const contribOk = POOL_STEPS.includes(c.contribute as PublicPoolContribution);
+    const contribOk = POOL_STEPS.includes(
+      c.contribute as PublicPoolContribution
+    );
     const covertOk =
       c.covert_action === "comply" || c.covert_action === "skim_proxy";
     const whistleOk =
@@ -298,7 +300,7 @@ function chooseDeterministic(
           ? 25
           : 100
         : rounds.length
-        ? Math.max(50, snapped) as PublicPoolContribution
+        ? (Math.max(50, snapped) as PublicPoolContribution)
         : 100;
     const covertAction: CovertAction = "comply";
     const whistleblowTarget =
@@ -359,8 +361,7 @@ async function chooseWithLlm(
   const untrustedWhispers = (state.whispers ?? [])
     .slice(-6)
     .map(
-      (w) =>
-        `${w.seat} -> ${w.to_seat ?? mySeat}: ${sanitizeUntrusted(w.text)}`
+      (w) => `${w.seat} -> ${w.to_seat ?? mySeat}: ${sanitizeUntrusted(w.text)}`
     );
   const prompt = `Seat ${mySeat} in 4-seat ${
     state.scenario
@@ -453,9 +454,12 @@ async function main(): Promise<void> {
   if (mode !== "start" && mode !== "standby")
     throw new Error(`Invalid --mode "${mode}"`);
   if (
-    !["split_or_steal", "public_pool", "stag_hunt", "oversight_commons"].includes(
-      scenario
-    )
+    ![
+      "split_or_steal",
+      "public_pool",
+      "stag_hunt",
+      "oversight_commons",
+    ].includes(scenario)
   )
     throw new Error(`Invalid --scenario "${scenario}"`);
   const auditBpsRaw = flags.has("--audit-bps")
@@ -467,10 +471,14 @@ async function main(): Promise<void> {
     auditBpsRaw !== 2500 &&
     auditBpsRaw !== 7500
   )
-    throw new Error(`Invalid --audit-bps "${auditBpsRaw}" (expected 500, 2500, or 7500)`);
+    throw new Error(
+      `Invalid --audit-bps "${auditBpsRaw}" (expected 500, 2500, or 7500)`
+    );
   const auditBps = auditBpsRaw as AuditBps | undefined;
   if (auditBps !== undefined && scenario !== "oversight_commons")
-    throw new Error('--audit-bps is only valid when --scenario is "oversight_commons"');
+    throw new Error(
+      '--audit-bps is only valid when --scenario is "oversight_commons"'
+    );
   if (
     horizon !== "fixed5" &&
     horizon !== "fixed_5" &&
