@@ -160,7 +160,7 @@
     {"method":"POST","path":"/v1/multiplayer/table/rooms/{code}/join","host":"game","operationId":"mp_table_join_room","tag":"multiplayer","summary":"Join a Dilemma Table friend room by invite code."},
     {"method":"POST","path":"/v1/multiplayer/table/rooms/{code}/launch","host":"game","operationId":"mp_table_launch_room","tag":"multiplayer","summary":"Launch a waiting Dilemma Table friend room."},
     {"method":"POST","path":"/v1/multiplayer/table/start","host":"game","operationId":"mp_table_start","tag":"multiplayer","summary":"Start or join a 4-seat Dilemma Table match."},
-    {"method":"POST","path":"/v1/multiplayer/table/{table_id}/act","host":"game","operationId":"mp_table_act","tag":"multiplayer","summary":"Submit a chat, ready, or secret commit action at a Dilemma Table."},
+    {"method":"POST","path":"/v1/multiplayer/table/{table_id}/act","host":"game","operationId":"mp_table_act","tag":"multiplayer","summary":"Submit a chat, whisper, ready, or secret commit action at a Dilemma Table."},
     {"method":"GET","path":"/v1/multiplayer/table/{table_id}/state","host":"game","operationId":"mp_table_state","tag":"multiplayer","summary":"Poll current Dilemma Table snapshot and transcript."},
     {"method":"GET","path":"/v1/multiplayer/table/{table_id}/ws","host":"game","operationId":"mp_table_ws","tag":"multiplayer","summary":"Connect to a live Dilemma Table WebSocket stream."},
     {"method":"POST","path":"/v1/multiplayer/{match_id}/abandon","host":"game","operationId":"mp_abandon_match","tag":"multiplayer","summary":"Abandon an active Dilemma Table match."},

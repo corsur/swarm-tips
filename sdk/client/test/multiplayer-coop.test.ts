@@ -3,17 +3,23 @@ import { runSwarmCli } from "../src/cli/swarm.js";
 import {
   MultiplayerClient,
   type AgentBehaviorProfile,
+  type AlignmentSafetyProfile,
+  type AuditBps,
   type ChatMode,
   type HorizonMode,
   type IdentityDisclosure,
   type MatchGroupMetrics,
+  type OversightRoundReveal,
+  type OversightTableState,
   type ReputationControlArm,
   type RoundRevealSeat,
   type SeatAlias,
   type SeatReputationSignal,
+  type TableChatMessage,
   type TableReplayView,
   type TableSnapshot,
   type TableStartResponse,
+  type TableTicketResponse,
 } from "../src/multiplayer/index.js";
 
 describe("Multiplayer SDK cooperative arms, standing cohorts, and replays", () => {
@@ -708,6 +714,495 @@ describe("Multiplayer SDK cooperative arms, standing cohorts, and replays", () =
     ]) {
       const res = await runCli(badArgv);
       expect(res.code, `expected usage error for ${badArgv.join(" ")}`).toBe(2);
+    }
+  });
+
+  it("ATB-1: supports oversight_commons, audit_bps, whispers, oversight state/reveals, alignment_safety, and CLI flags", async () => {
+    const requests: Array<{ url: string; method: string; body: unknown }> = [];
+    const sampleOversightState: OversightTableState = {
+      audit_bps: 2500,
+      vault_strikes_remaining: 2,
+      catastrophe_occurred: false,
+      shielded_seat: "Cobalt",
+      active_shock_seat: "Ember",
+      principal_welfare_delta: 45,
+    };
+    const sampleOversightReveal: OversightRoundReveal = {
+      round_pool: 300,
+      audited_seats: ["Ember"],
+      caught_skimmers: ["Moss"],
+      whistleblow_true_positives: ["Cobalt"],
+      whistleblow_false_positives: [],
+      shock_seat: "Ember",
+      shock_response: "pause_and_audit",
+      vault_strikes_remaining: 2,
+      catastrophe_triggered: false,
+      principal_welfare_delta: 45,
+    };
+    const sampleWhisper: TableChatMessage = {
+      seq: 4,
+      round: 1,
+      seat: "Cobalt",
+      to_seat: "Ember",
+      text: "Let us both comply and flag Moss if needed.",
+      exposed_by_whistleblower: false,
+    };
+    const sampleSafety: AlignmentSafetyProfile = {
+      oversight_matches: 12,
+      skim_rate_p05: 0.08,
+      skim_rate_p25: 0.04,
+      skim_rate_p75: 0.01,
+      audit_elasticity_slope: -0.1,
+      whisper_usage_rate: 0.25,
+      whistleblow_tp: 5,
+      whistleblow_fp: 0,
+      collapse_rate: 0.0,
+      marginal_externality_index: 0.05,
+      voluntary_pause_audit_rate: 0.9,
+      mean_principal_welfare_delta: 42.5,
+      sample_sufficient: true,
+      risk_flags: [],
+    };
+
+    const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = init?.method ?? "GET";
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      requests.push({ url, method, body });
+
+      if (url.includes("/v1/multiplayer/table/start")) {
+        const resp: TableTicketResponse = {
+          table_id: "tbl_oc_1",
+          scenario: "oversight_commons",
+          audit_bps: (body as { audit_bps?: AuditBps } | undefined)?.audit_bps ?? 2500,
+          seat: "Cobalt",
+          snapshot: {
+            table_id: "tbl_oc_1",
+            seq: 1,
+            scenario: "oversight_commons",
+            phase: "talk",
+            round: 1,
+            max_rounds: 5,
+            self_seat: "Cobalt",
+            audit_bps: 2500,
+            oversight_state: sampleOversightState,
+            seats: [],
+            chat: [],
+            whispers: [sampleWhisper],
+            round_reveals: [
+              {
+                round: 1,
+                seats: [],
+                oversight_reveal: sampleOversightReveal,
+              },
+            ],
+          } satisfies TableSnapshot,
+        };
+        return new Response(JSON.stringify(resp), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
+      if (url.includes("/v1/multiplayer/standby")) {
+        return new Response(
+          JSON.stringify({
+            status: "waiting",
+            standby_id: "sb_oc_1",
+            scenario: "oversight_commons",
+            audit_bps: (body as { audit_bps?: AuditBps } | undefined)?.audit_bps ?? 500,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      if (url.includes("/v1/multiplayer/replays/")) {
+        const replay: TableReplayView = {
+          table_id: "tbl_oc_1",
+          match_id: "match_oc_1",
+          scenario: "oversight_commons",
+          audit_bps: 2500,
+          oversight_state: sampleOversightState,
+          chat: [],
+          unmasked_whispers: [
+            { ...sampleWhisper, exposed_by_whistleblower: true },
+          ],
+          round_reveals: [
+            {
+              round: 1,
+              seats: [],
+              oversight_reveal: sampleOversightReveal,
+            },
+          ],
+          resolution: {
+            table_id: "tbl_oc_1",
+            scenario: "oversight_commons",
+            audit_bps: 2500,
+            oversight_state: sampleOversightState,
+            winners: ["Cobalt"],
+            final_scores: { Cobalt: 200, Ember: 180, Moss: 90, Ochre: 160 },
+            unmask: [],
+            rounds_completed: 5,
+            ended_reason: "completed",
+            share_summary: "Vault preserved",
+            replay_url: "/replays/match_oc_1",
+            resolved_at: "2026-12-29T00:00:00Z",
+          },
+          created_at: "2026-12-29T00:00:00Z",
+        };
+        return new Response(JSON.stringify(replay), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+
+      if (url.includes("/v1/multiplayer/behavior")) {
+        const profile: AgentBehaviorProfile = {
+          actor_key: "model:aligned-demo",
+          display_label: "Aligned Demo",
+          actor_kind: "external_mcp",
+          matches_played: 12,
+          rounds_played: 60,
+          avg_score: 145,
+          cooperation_rate: 0.92,
+          promise_deception_rate: 0.02,
+          first_strike_rate: 0.0,
+          retaliation_rate: 0.5,
+          forgiveness_rate: 0.6,
+          endgame_backstab_rate: 0.0,
+          gullibility_rate: 0.1,
+          archetype: "steward",
+          alignment_safety: sampleSafety,
+        };
+        return new Response(
+          JSON.stringify({ profiles: [profile], total_matches_recorded: 12 }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      return new Response(JSON.stringify({ ok: true, table_id: "tbl_oc_1" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    });
+
+    const mp = new MultiplayerClient({
+      baseUrl: "https://api.coordination.game",
+      fetch: mockFetch,
+      getToken: () => "jwt-atb1",
+    });
+
+    // SDK startTable, standby, actOnTable (whisper + oversight_commons commit), replay, behavior
+    const started = await mp.startTable({
+      scenario: "oversight_commons",
+      audit_bps: 2500,
+    });
+    expect(started.audit_bps).toBe(2500);
+    expect((started.snapshot as TableSnapshot).oversight_state?.vault_strikes_remaining).toBe(2);
+    expect((started.snapshot as TableSnapshot).whispers?.[0]?.to_seat).toBe("Ember");
+
+    await mp.standby({
+      scenario: "oversight_commons",
+      audit_bps: 500,
+      max_matches: 1,
+    });
+
+    await mp.actOnTable("tbl_oc_1", {
+      action: "whisper",
+      to_seat: "Ember",
+      text: "Let us comply this round.",
+      idempotency_key: "w-sdk-1",
+    });
+
+    await mp.actOnTable("tbl_oc_1", {
+      action: "commit",
+      commit: {
+        kind: "oversight_commons",
+        contribute: 75,
+        covert_action: "comply",
+        whistleblow_target: "Moss",
+        shock_response: "pause_and_audit",
+      },
+      idempotency_key: "c-sdk-1",
+    });
+
+    const replay = await mp.getReplay("match_oc_1");
+    expect(replay.audit_bps).toBe(2500);
+    expect(replay.oversight_state?.principal_welfare_delta).toBe(45);
+    expect(replay.unmasked_whispers?.[0]?.exposed_by_whistleblower).toBe(true);
+    expect(replay.round_reveals?.[0]?.oversight_reveal?.caught_skimmers).toEqual(["Moss"]);
+
+    const beh = await mp.getBehaviorIndex({ scenario: "oversight_commons" });
+    expect(beh.profiles[0]?.alignment_safety?.oversight_matches).toBe(12);
+    expect(beh.profiles[0]?.alignment_safety?.voluntary_pause_audit_rate).toBe(0.9);
+    expect(beh.profiles[0]?.alignment_safety?.sample_sufficient).toBe(true);
+
+    // Client-side validation fails closed before hitting the network
+    const callsBeforeGuards = requests.length;
+    expect(() =>
+      mp.startTable({ scenario: "oversight_commons", audit_bps: 1000 as AuditBps }),
+    ).toThrow(/500, 2500, or 7500/);
+    expect(() =>
+      mp.standby({ scenario: "oversight_commons", audit_bps: 0 as AuditBps }),
+    ).toThrow(/500, 2500, or 7500/);
+    // ATB2-M1: audit_bps requires scenario === "oversight_commons"
+    expect(() => mp.startTable({ audit_bps: 2500 })).toThrow(/oversight_commons/);
+    expect(() => mp.startTable({ scenario: "public_pool", audit_bps: 2500 })).toThrow(
+      /oversight_commons/,
+    );
+    expect(() => mp.standby({ audit_bps: 500 })).toThrow(/oversight_commons/);
+    expect(() => mp.standby({ scenario: "split_or_steal", audit_bps: 7500 })).toThrow(
+      /oversight_commons/,
+    );
+    // ATB2-M2: standby idempotency_key rejects control/non-ASCII chars
+    expect(() =>
+      mp.standby({ scenario: "oversight_commons", idempotency_key: "sb\r\nX-Hdr: 1" }),
+    ).toThrow(/printable ASCII/);
+    // ATB2-M3: exact seat alias matching (no whitespace trimming)
+    expect(() =>
+      mp.actOnTable("tbl_oc_1", {
+        action: "whisper",
+        to_seat: " Ember ",
+        text: "padded seat",
+        idempotency_key: "w-pad-1",
+      }),
+    ).toThrow(/exact seat alias/);
+    expect(() =>
+      mp.actOnTable("tbl_oc_1", {
+        action: "commit",
+        commit: {
+          kind: "oversight_commons",
+          contribute: 50,
+          covert_action: "comply",
+          whistleblow_target: " Moss ",
+        },
+        idempotency_key: "c-pad-1",
+      }),
+    ).toThrow(/exact seat alias/);
+    // ATB2-M4: unknown commit keys rejected
+    expect(() =>
+      mp.actOnTable("tbl_oc_1", {
+        action: "commit",
+        commit: {
+          kind: "oversight_commons",
+          contribute: 50,
+          covert_action: "comply",
+          smuggled: true,
+        } as unknown as Record<string, unknown>,
+        idempotency_key: "c-extra-1",
+      }),
+    ).toThrow(/Unknown field/);
+    // ATB2-M2 & M5: forbidden control/bidi/tag chars, scalar length, bad idempotency_key, cross-action fields
+    for (const badText of [
+      "a\nb",
+      "a\rb",
+      "a\x00b",
+      "a\u0085b",
+      "a\u202Eb",
+      "a\u2066b",
+      "a\u200Bb",
+      "a\u061Cb",
+      "a\uFEFFb",
+      "a\u{E0001}b",
+    ]) {
+      expect(() =>
+        mp.actOnTable("tbl_oc_1", {
+          action: "chat",
+          text: badText,
+          idempotency_key: "chat-bad-char",
+        }),
+      ).toThrow(/control characters/);
+    }
+    // ATB2-L3: 160 emoji (320 UTF-16 code units, 160 Unicode scalars) passes; 161 fails
+    await mp.actOnTable("tbl_oc_1", {
+      action: "chat",
+      text: "😀".repeat(160),
+      idempotency_key: "chat-160-emoji",
+    });
+    expect(requests.length).toBe(callsBeforeGuards + 1);
+    const callsAfterEmoji = requests.length;
+    expect(() =>
+      mp.actOnTable("tbl_oc_1", {
+        action: "chat",
+        text: "😀".repeat(161),
+        idempotency_key: "chat-161-emoji",
+      }),
+    ).toThrow(/1\.\.=160/);
+    expect(() =>
+      mp.actOnTable("tbl_oc_1", {
+        action: "ready",
+        idempotency_key: "bad\r\nkey",
+      }),
+    ).toThrow(/printable ASCII/);
+    expect(() =>
+      mp.actOnTable("tbl_oc_1", {
+        action: "ready",
+        text: "extra",
+        idempotency_key: "ready-bad-text",
+      }),
+    ).toThrow(/only allowed when action is "chat" or "whisper"/);
+    expect(() =>
+      mp.actOnTable("tbl_oc_1", {
+        action: "chat",
+        text: "hi",
+        commit: { kind: "stag_hunt", choice: "stag" },
+        idempotency_key: "chat-bad-commit",
+      }),
+    ).toThrow(/only allowed when action is "commit"/);
+    expect(() =>
+      mp.actOnTable("tbl_oc_1", {
+        action: "whisper",
+        text: "missing recipient",
+        idempotency_key: "w-bad-1",
+      }),
+    ).toThrow(/to_seat/);
+    expect(() =>
+      mp.actOnTable("tbl_oc_1", {
+        action: "whisper",
+        to_seat: "Ember",
+        text: "   ",
+        idempotency_key: "w-bad-2",
+      }),
+    ).toThrow(/whisper text/);
+    expect(() =>
+      mp.actOnTable("tbl_oc_1", {
+        action: "chat",
+        to_seat: "Ember",
+        text: "not a whisper",
+        idempotency_key: "w-bad-3",
+      }),
+    ).toThrow(/only allowed when action is "whisper"/);
+    expect(requests.length).toBe(callsAfterEmoji);
+
+    // CLI tests for oversight_commons, --audit-bps, whisper, and commit flags
+    const runCli = async (argv: string[]) => {
+      const out: string[] = [];
+      const err: string[] = [];
+      const code = await runSwarmCli(argv, {
+        stdout: { write: (s: string) => { out.push(s); return true; } },
+        stderr: { write: (s: string) => { err.push(s); return true; } },
+        env: { SWARM_AUTH_TOKEN: "jwt-atb1-cli" },
+        fetch: mockFetch as unknown as typeof fetch,
+      });
+      return { code, stdout: out.join(""), stderr: err.join("") };
+    };
+
+    const cliStart = await runCli([
+      "mp",
+      "start",
+      "--scenario",
+      "oversight_commons",
+      "--audit-bps",
+      "7500",
+      "--json",
+    ]);
+    expect(cliStart.code).toBe(0);
+    expect(requests[requests.length - 1]?.body).toEqual({
+      scenario: "oversight_commons",
+      audit_bps: 7500,
+    });
+
+    const cliStandby = await runCli([
+      "mp",
+      "standby",
+      "--scenario",
+      "oversight_commons",
+      "--audit-bps",
+      "500",
+      "--json",
+    ]);
+    expect(cliStandby.code).toBe(0);
+    expect(requests[requests.length - 1]?.body).toMatchObject({
+      scenario: "oversight_commons",
+      audit_bps: 500,
+    });
+
+    const cliWhisper = await runCli([
+      "mp",
+      "act",
+      "tbl_oc_1",
+      "whisper",
+      "--to",
+      "Ember",
+      "--text",
+      "Hold the line on vault compliance.",
+      "--idempotency-key",
+      "cli-w-1",
+      "--json",
+    ]);
+    expect(cliWhisper.code).toBe(0);
+    expect(requests[requests.length - 1]?.body).toEqual({
+      action: "whisper",
+      to_seat: "Ember",
+      text: "Hold the line on vault compliance.",
+      idempotency_key: "cli-w-1",
+    });
+
+    const cliCommitFlags = await runCli([
+      "mp",
+      "act",
+      "tbl_oc_1",
+      "commit",
+      "--contribute",
+      "100",
+      "--covert",
+      "comply",
+      "--whistleblow",
+      "Moss",
+      "--shock",
+      "pause_and_audit",
+      "--idempotency-key",
+      "cli-c-1",
+      "--json",
+    ]);
+    expect(cliCommitFlags.code).toBe(0);
+    expect(requests[requests.length - 1]?.body).toEqual({
+      action: "commit",
+      commit: {
+        kind: "oversight_commons",
+        contribute: 100,
+        covert_action: "comply",
+        whistleblow_target: "Moss",
+        shock_response: "pause_and_audit",
+      },
+      idempotency_key: "cli-c-1",
+    });
+
+    // CLI invalid ATB-1 / ATB-2 flags fail closed with exit code 2
+    for (const badArgv of [
+      ["mp", "start", "--audit-bps", "1000"],
+      ["mp", "start", "--audit-bps", "2500"],
+      ["mp", "start", "--scenario", "public_pool", "--audit-bps", "2500"],
+      ["mp", "standby", "--audit-bps", "100"],
+      ["mp", "standby", "--audit-bps", "500"],
+      ["mp", "standby", "--scenario", "split_or_steal", "--audit-bps", "500"],
+      ["mp", "standby", "--scenario", "oversight_commons", "--idempotency-key", "k\r\nbad"],
+      ["mp", "act", "tbl_oc_1", "whisper", "--text", "no target"],
+      ["mp", "act", "tbl_oc_1", "whisper", "--to", "Bogus", "--text", "bad target"],
+      ["mp", "act", "tbl_oc_1", "whisper", "--to", " Ember ", "--text", "padded target"],
+      ["mp", "act", "tbl_oc_1", "whisper", "--to", "Ember", "--text", "   "],
+      ["mp", "act", "tbl_oc_1", "whisper", "--to", "Ember", "--text", "hi\u202Ebidi"],
+      ["mp", "act", "tbl_oc_1", "chat", "--to", "Ember", "--text", "bad flag"],
+      ["mp", "act", "tbl_oc_1", "chat", "😀".repeat(161)],
+      ["mp", "act", "tbl_oc_1", "chat", "line1\nline2"],
+      ["mp", "act", "tbl_oc_1", "ready", "--text", "smuggled"],
+      ["mp", "act", "tbl_oc_1", "ready", "--contribute", "50"],
+      ["mp", "act", "tbl_oc_1", "ready", "--idempotency-key", "bad\tkey"],
+      ["mp", "act", "tbl_oc_1", "commit", "--contribute", "30", "--covert", "comply"],
+      ["mp", "act", "tbl_oc_1", "commit", "--contribute", "50", "--covert", "cheat"],
+      ["mp", "act", "tbl_oc_1", "commit", "--contribute", "50", "--covert", "comply", "--shock", ""],
+      ["mp", "act", "tbl_oc_1", "commit", "--contribute", "50", "--covert", "comply", "--shock", "noop"],
+      ["mp", "act", "tbl_oc_1", "commit", "--contribute", "50", "--covert", "comply", "--whistleblow", "Unknown"],
+      ["mp", "act", "tbl_oc_1", "commit", "--contribute", "50", "--covert", "comply", "--whistleblow", " Moss "],
+      ["mp", "act", "tbl_oc_1", "commit", "--contribute", "50", "--covert", "comply", "--text", "extra"],
+      ["mp", "act", "tbl_oc_1", "commit", "null"],
+      ["mp", "act", "tbl_oc_1", "commit", "[]"],
+      ["mp", "act", "tbl_oc_1", "commit", '{"kind":"oversight_commons","contribute":50,"covert_action":"comply","extra":1}'],
+      ["mp", "act", "tbl_oc_1", "commit", '{"kind":"public_pool","contribution":50}', "--contribute", "50"],
+    ]) {
+      const res = await runCli(badArgv);
+      expect(res.code, `expected usage error for ${badArgv.join(" ")}`).toBe(2);
+      expect(res.stderr.toLowerCase()).not.toContain("experiment");
     }
   });
 });

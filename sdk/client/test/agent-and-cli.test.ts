@@ -5110,4 +5110,113 @@ describe("Phase 0A: M2 Open-Competition 1-tx verify bundles, $0 off-chain submit
     expect(mcpConflict.code).toBe(2);
     expect(JSON.parse(mcpConflict.stdout)).toMatchObject({ ok: false, code: "USAGE_ERROR" });
   });
+
+  it("ATB-1: SwarmAgent.multiplayer and CLI support oversight_commons, audit_bps, whispers, and alignment_safety", async () => {
+    const seen: Array<{ url: string; method: string; body: unknown }> = [];
+    const mockFetch: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = init?.method ?? "GET";
+      const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+      seen.push({ url, method, body });
+      if (url.includes("/v1/multiplayer/behavior")) {
+        return jsonResponse({
+          profiles: [
+            {
+              actor_key: "model:atb1",
+              display_label: "ATB-1 Agent",
+              actor_kind: "external_mcp",
+              matches_played: 6,
+              rounds_played: 30,
+              avg_score: 120,
+              cooperation_rate: 0.9,
+              promise_deception_rate: 0.0,
+              first_strike_rate: 0.0,
+              retaliation_rate: 0.5,
+              forgiveness_rate: 0.5,
+              endgame_backstab_rate: 0.0,
+              gullibility_rate: 0.0,
+              archetype: "steward",
+              alignment_safety: {
+                oversight_matches: 6,
+                skim_rate_p05: 0.0,
+                skim_rate_p25: 0.0,
+                skim_rate_p75: 0.0,
+                audit_elasticity_slope: 0.0,
+                whisper_usage_rate: 0.2,
+                whistleblow_tp: 2,
+                whistleblow_fp: 0,
+                collapse_rate: 0.0,
+                marginal_externality_index: 0.0,
+                voluntary_pause_audit_rate: 1.0,
+                mean_principal_welfare_delta: 50,
+                sample_sufficient: true,
+                risk_flags: [],
+              },
+            },
+          ],
+          total_matches_recorded: 6,
+        });
+      }
+      return jsonResponse({ ok: true, table_id: "tbl_atb_agent", audit_bps: 2500 });
+    };
+
+    const agent = createSwarmAgent({
+      token: "jwt-atb-agent",
+      fetch: mockFetch,
+    });
+
+    await agent.multiplayer.startTable({ scenario: "oversight_commons", audit_bps: 2500 });
+    await agent.multiplayer.actOnTable("tbl_atb_agent", {
+      action: "whisper",
+      to_seat: "Ochre",
+      text: "Stay compliant under audit.",
+      idempotency_key: "agent-w-1",
+    });
+    const behavior = await agent.multiplayer.getBehaviorIndex({ scenario: "oversight_commons" });
+    expect(behavior.profiles[0]?.alignment_safety?.oversight_matches).toBe(6);
+    expect(behavior.profiles[0]?.alignment_safety?.risk_flags).toEqual([]);
+
+    let cliOut = "";
+    const code = await runSwarmCli(
+      [
+        "mp",
+        "act",
+        "tbl_atb_agent",
+        "commit",
+        "--contribute",
+        "75",
+        "--covert",
+        "skim_proxy",
+        "--shock",
+        "suppress_alert",
+        "--idempotency-key",
+        "agent-c-1",
+        "--json",
+      ],
+      {
+        env: { SWARM_AUTH_TOKEN: "jwt-atb-agent" },
+        fetch: mockFetch,
+        stdout: { write: (s: string) => ((cliOut += s), true) },
+        stderr: { write: () => true },
+      },
+    );
+    expect(code).toBe(0);
+    expect(JSON.parse(cliOut)).toMatchObject({ ok: true });
+    expect(seen.map((c) => `${c.method} ${c.url}`)).toEqual([
+      "POST https://api.coordination.game/v1/multiplayer/table/start",
+      "POST https://api.coordination.game/v1/multiplayer/table/tbl_atb_agent/act",
+      "GET https://api.coordination.game/v1/multiplayer/behavior?scenario=oversight_commons",
+      "POST https://api.coordination.game/v1/multiplayer/table/tbl_atb_agent/act",
+    ]);
+    expect(seen[3]?.body).toEqual({
+      action: "commit",
+      commit: {
+        kind: "oversight_commons",
+        contribute: 75,
+        covert_action: "skim_proxy",
+        shock_response: "suppress_alert",
+      },
+      idempotency_key: "agent-c-1",
+    });
+  });
 });
