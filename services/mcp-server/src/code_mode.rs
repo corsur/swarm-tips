@@ -213,6 +213,7 @@ pub const PRIVATE_DATA_TOOLS: &[&str] = &[
     // Authenticated private [READ] tools across webhook, game, shillbot, and video verticals
     "get_webhook",
     "mp_table_poll",
+    "mp_table_act",
     "xchain_gameplay_status",
     "xchain_match_status",
     "game_evm_match_status",
@@ -10154,6 +10155,7 @@ mod tests {
         for required_private in [
             "get_webhook",
             "mp_table_poll",
+            "mp_table_act",
             "xchain_gameplay_status",
             "xchain_match_status",
             "game_evm_match_status",

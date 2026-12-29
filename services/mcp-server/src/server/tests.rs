@@ -3040,12 +3040,13 @@ async fn multiplayer_tools_end_to_end_dispatch_auth_and_rate_limit_propagation()
     assert_eq!(gone_err.data.as_ref().unwrap()["reason"], "gone");
     assert_eq!(gone_err.data.as_ref().unwrap()["http_status"], 410);
 
-    // 4. mp_table_act requires verified wallet JWT and dispatches chat, commit, and ready cleanly
+    // 4. mp_table_act requires verified wallet JWT and dispatches chat, whisper, commit, and ready cleanly
     let anon_act_err = mcp
         .mp_table_act(
             Parameters(MpTableActArgs {
                 table_id: "tbl_1".into(),
                 action: "ready".into(),
+                to_seat: None,
                 text: None,
                 commit: None,
                 idempotency_key: "anon-r1".into(),
@@ -3076,6 +3077,7 @@ async fn multiplayer_tools_end_to_end_dispatch_auth_and_rate_limit_propagation()
         Parameters(MpTableActArgs {
             table_id: "tbl_1".into(),
             action: "chat".into(),
+            to_seat: None,
             text: Some("Split with me this round.".into()),
             commit: None,
             idempotency_key: "act-chat-1".into(),
@@ -3084,6 +3086,39 @@ async fn multiplayer_tools_end_to_end_dispatch_auth_and_rate_limit_propagation()
     )
     .await
     .expect("chat ok");
+
+    Mock::given(method("POST"))
+        .and(path("/v1/multiplayer/table/tbl_1/act"))
+        .and(header(
+            "authorization",
+            format!("Bearer {bearer_jwt}").as_str(),
+        ))
+        .and(header("idempotency-key", "act-whisper-1"))
+        .and(body_partial_json(serde_json::json!({
+            "action": "whisper",
+            "to_seat": "Ember",
+            "text": "Keep the vault safe.",
+            "idempotency_key": "act-whisper-1"
+        })))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": "whisper" })),
+        )
+        .expect(1)
+        .mount(&game_api)
+        .await;
+    mcp.mp_table_act(
+        Parameters(MpTableActArgs {
+            table_id: "tbl_1".into(),
+            action: "whisper".into(),
+            to_seat: Some("Ember".into()),
+            text: Some("Keep the vault safe.".into()),
+            commit: None,
+            idempotency_key: "act-whisper-1".into(),
+        }),
+        Extension(bearer_parts()),
+    )
+    .await
+    .expect("whisper ok");
 
     Mock::given(method("POST"))
         .and(path("/v1/multiplayer/table/tbl_1/act"))
@@ -3105,6 +3140,7 @@ async fn multiplayer_tools_end_to_end_dispatch_auth_and_rate_limit_propagation()
         Parameters(MpTableActArgs {
             table_id: "tbl_1".into(),
             action: "commit".into(),
+            to_seat: None,
             text: None,
             commit: Some(serde_json::json!({
                 "kind": "split_or_steal",
@@ -3136,6 +3172,7 @@ async fn multiplayer_tools_end_to_end_dispatch_auth_and_rate_limit_propagation()
         Parameters(MpTableActArgs {
             table_id: "tbl_1".into(),
             action: "ready".into(),
+            to_seat: None,
             text: None,
             commit: None,
             idempotency_key: "act-ready-1".into(),

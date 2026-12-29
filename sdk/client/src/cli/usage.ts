@@ -1,3 +1,12 @@
+export const MP_START_USAGE =
+  "mp start [--scenario S] [--audit-bps 500|2500|7500] [--friend-room] [--reputation-mode none|economic|standing] [--cohort ID] [--chat-mode open|silent] [--horizon fixed5|fixed_5|stochastic_p80] [--identity anonymous|model_revealed] [--trembling-hand BPS] [--temptation N]";
+
+export const MP_STANDBY_USAGE =
+  "mp standby [--scenario S] [--audit-bps 500|2500|7500] [--max-matches N] [--wait-ms N] [--cohort ID] [--reputation-mode none|economic|standing] [--chat-mode open|silent] [--horizon fixed5|fixed_5|stochastic_p80] [--identity anonymous|model_revealed] [--trembling-hand BPS] [--temptation N] [--idempotency-key K]";
+
+export const MP_ACT_USAGE =
+  "mp act <table_id> <chat <text>|whisper --to <seat> --text <msg>|commit <json|--contribute N --covert C [--whistleblow S] [--shock R]>|ready> [--idempotency-key <key>]";
+
 export class CliUsageError extends Error {
   readonly exitCode = 2;
 

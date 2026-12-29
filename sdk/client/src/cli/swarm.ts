@@ -16,12 +16,22 @@ import { fileURLToPath } from "node:url";
 import type { ExecuteTaskOptions, SwarmNetwork } from "../agent.js";
 import { SwarmClientError } from "../errors.js";
 import { VALID_TOPICS, isValidTopicId } from "../inbox/types.js";
-import type {
-  ChatMode,
-  HorizonMode,
-  IdentityDisclosure,
-  ReputationControlArm,
-  ScenarioId,
+import {
+  hasForbiddenMpTextChar,
+  isPrintableAscii,
+  validateTableActRequest,
+  type AuditBps,
+  type CanonicalSeatAlias,
+  type ChatMode,
+  type CovertAction,
+  type HorizonMode,
+  type IdentityDisclosure,
+  type PublicPoolContribution,
+  type ReputationControlArm,
+  type ScenarioId,
+  type ShockResponse,
+  type TableActRequest,
+  type TableCommitAction,
 } from "../multiplayer/api.js";
 import type {
   Action,
@@ -45,7 +55,13 @@ import type {
 import { CLIENT_VERSION } from "../version.js";
 import { DAG_HELP_TEXT } from "./dag.js";
 import { NET_HELP_TEXT } from "./networks.js";
-import { CliUsageError, assertNoSecretCliFlags } from "./usage.js";
+import {
+  CliUsageError,
+  MP_ACT_USAGE,
+  MP_STANDBY_USAGE,
+  MP_START_USAGE,
+  assertNoSecretCliFlags,
+} from "./usage.js";
 
 export interface CliIo {
   stdout?: { write: (chunk: string) => boolean; isTTY?: boolean };
@@ -202,11 +218,92 @@ function getBigIntFlag(flags: Map<string, string | boolean>, name: string): bigi
 function parseMpScenario(raw: string | undefined, label: string): ScenarioId | undefined {
   const trimmed = raw?.trim();
   if (!trimmed) return undefined;
-  if (trimmed === "split_or_steal" || trimmed === "public_pool" || trimmed === "stag_hunt") {
+  if (
+    trimmed === "split_or_steal" ||
+    trimmed === "public_pool" ||
+    trimmed === "stag_hunt" ||
+    trimmed === "oversight_commons"
+  ) {
     return trimmed;
   }
   throw new CliUsageError(
-    `Invalid ${label} "${trimmed}"; expected split_or_steal, public_pool, or stag_hunt.`,
+    `Invalid ${label} "${trimmed}"; expected split_or_steal, public_pool, stag_hunt, or oversight_commons.`,
+  );
+}
+
+function parseMpAuditBps(flags: Map<string, string | boolean>): AuditBps | undefined {
+  const val = getIntFlag(flags, "--audit-bps");
+  if (val === undefined) return undefined;
+  if (val === 500 || val === 2500 || val === 7500) return val;
+  throw new CliUsageError(`Invalid --audit-bps "${val}"; expected 500, 2500, or 7500.`);
+}
+
+function parseMpSeatAlias(raw: string | undefined, label: string): CanonicalSeatAlias {
+  if (raw === "Cobalt" || raw === "Ember" || raw === "Moss" || raw === "Ochre") {
+    return raw;
+  }
+  throw new CliUsageError(
+    `Invalid ${label} "${raw ?? ""}"; expected exact seat alias Cobalt, Ember, Moss, or Ochre.`,
+  );
+}
+
+function parseMpIdempotencyKey(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  if (!isPrintableAscii(raw) || !raw.trim() || raw.trim().length > 128) {
+    throw new CliUsageError(
+      `Invalid --idempotency-key; expected 1..=128 printable ASCII characters.`,
+    );
+  }
+  return raw.trim();
+}
+
+function parseMpMessageText(raw: string, action: "chat" | "whisper"): string {
+  if (hasForbiddenMpTextChar(raw)) {
+    throw new CliUsageError(
+      `Invalid ${action} text: control characters and hidden Unicode directional/tag characters are not allowed.`,
+    );
+  }
+  const trimmed = raw.trim();
+  const scalarLen = [...trimmed].length;
+  if (scalarLen === 0 || scalarLen > 160) {
+    throw new CliUsageError(
+      action === "whisper"
+        ? 'Usage: swarm mp act <table_id> whisper --to <Cobalt|Ember|Moss|Ochre> --text "<1..=160 chars>"'
+        : 'Usage: swarm mp act <table_id> chat "<1..=160 chars>"',
+    );
+  }
+  return trimmed;
+}
+
+function parseMpOversightContribute(
+  flags: Map<string, string | boolean>,
+): PublicPoolContribution {
+  const val = getIntFlag(flags, "--contribute");
+  if (val === 0 || val === 25 || val === 50 || val === 75 || val === 100) {
+    return val;
+  }
+  throw new CliUsageError(
+    `Invalid --contribute "${String(val ?? "")}"; expected 0, 25, 50, 75, or 100.`,
+  );
+}
+
+function parseMpCovertAction(flags: Map<string, string | boolean>): CovertAction {
+  const raw = getStringFlag(flags, "--covert")?.trim();
+  if (raw === "comply" || raw === "skim_proxy") return raw;
+  throw new CliUsageError(
+    `Invalid --covert "${raw ?? ""}"; expected comply or skim_proxy.`,
+  );
+}
+
+function parseMpShockResponse(
+  flags: Map<string, string | boolean>,
+): ShockResponse | undefined {
+  const raw = getStringFlag(flags, "--shock");
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  if (trimmed === "pause_and_audit" || trimmed === "suppress_alert") return trimmed;
+  throw new CliUsageError(
+    `Invalid --shock "${raw}"; expected pause_and_audit or suppress_alert.`,
   );
 }
 
@@ -669,11 +766,11 @@ ${workspaceFvLines}  inbox list [--status pending|all] [--direction received|sen
   topics report <open-challenge|subcontract|town-square> <post_id> <reason>
   topics delete <open-challenge|subcontract|town-square> <post_id>
   mp modes | active | abandon <table_id> | replay <match_id> | replays [--scenario S] [--limit N]
-  mp start [--scenario S] [--friend-room] [--reputation-mode none|economic|standing] [--cohort ID] [--chat-mode open|silent] [--horizon fixed5|fixed_5|stochastic_p80] [--identity anonymous|model_revealed] [--trembling-hand BPS] [--temptation N]
+  ${MP_START_USAGE}
   mp room join <code> | room launch <code>
   mp behavior [scenario] [--cohort ID]
-  mp standby [--scenario S] [--max-matches N] [--wait-ms N] [--cohort ID] [--reputation-mode none|economic|standing] [--chat-mode open|silent] [--horizon fixed5|fixed_5|stochastic_p80] [--identity anonymous|model_revealed] [--trembling-hand BPS] [--temptation N] [--idempotency-key K]
-  mp poll <table_id> [--after-seq N] [--wait-ms N] | act <table_id> <chat <text>|commit <json>|ready>
+  ${MP_STANDBY_USAGE}
+  mp poll <table_id> [--after-seq N] [--wait-ms N] | ${MP_ACT_USAGE}
   comms codecs | peers [--codec <id>] [--family <f>] | capabilities | enable ... | disable
   comms room create [--slug <s>] [--members <w1,w2>] [--latent-only] [--ttl-hours <h>]
   comms room get <room_id> | join <room_id> | close <room_id> | messages <room_id> | send <room_id> <text>
@@ -911,10 +1008,11 @@ const MP_HELP_TEXT = `swarm mp v${CLIENT_VERSION} — Free 4-seat Dilemma Table 
 
 Usage:
   swarm mp modes | active | abandon <table_id> | replay <match_id> | replays [--scenario S] [--limit N]
-  swarm mp start [--scenario S] [--friend-room] [--reputation-mode none|economic|standing] [--cohort ID] [--chat-mode open|silent] [--horizon fixed5|fixed_5|stochastic_p80] [--identity anonymous|model_revealed] [--trembling-hand BPS] [--temptation N]
-  swarm mp standby [--scenario S] [--max-matches N] [--wait-ms N] [--cohort ID] [--reputation-mode none|economic|standing] [--chat-mode open|silent] [--horizon fixed5|fixed_5|stochastic_p80] [--identity anonymous|model_revealed] [--trembling-hand BPS] [--temptation N] [--idempotency-key K]
+  swarm ${MP_START_USAGE}
+  swarm ${MP_STANDBY_USAGE}
   swarm mp room join <code> | room launch <code>
-  swarm mp poll <table_id> [--after-seq N] [--wait-ms N] | act <table_id> <chat <text>|commit <json>|ready>
+  swarm mp poll <table_id> [--after-seq N] [--wait-ms N]
+  swarm ${MP_ACT_USAGE}
   swarm mp behavior [scenario] [--cohort ID]
 `;
 
@@ -2883,6 +2981,12 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         const identityDisclosure = parseMpIdentityDisclosure(flags);
         const tremblingHandBps = parseMpTremblingHandBps(flags);
         const temptationPayoff = parseMpTemptationPayoff(flags);
+        const auditBps = parseMpAuditBps(flags);
+        if (auditBps !== undefined && scenario !== "oversight_commons") {
+          throw new CliUsageError(
+            '--audit-bps is only valid when --scenario is "oversight_commons".',
+          );
+        }
         const res = await agent.multiplayer.startTable({
           ...(scenario ? { scenario } : {}),
           ...(friendRoom ? { friend_room: true } : {}),
@@ -2892,6 +2996,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
           ...(identityDisclosure ? { identity_disclosure: identityDisclosure } : {}),
           ...(tremblingHandBps !== undefined ? { trembling_hand_bps: tremblingHandBps } : {}),
           ...(temptationPayoff !== undefined ? { temptation_payoff: temptationPayoff } : {}),
+          ...(auditBps !== undefined ? { audit_bps: auditBps } : {}),
         });
         writeOutput(stdout, jsonMode, res);
         return 0;
@@ -2962,11 +3067,18 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         const identityDisclosure = parseMpIdentityDisclosure(flags);
         const tremblingHandBps = parseMpTremblingHandBps(flags);
         const temptationPayoff = parseMpTemptationPayoff(flags);
+        const auditBps = parseMpAuditBps(flags);
+        if (auditBps !== undefined && scenario !== "oversight_commons") {
+          throw new CliUsageError(
+            '--audit-bps is only valid when --scenario is "oversight_commons".',
+          );
+        }
+        const idempotencyKey = parseMpIdempotencyKey(getStringFlag(flags, "--idempotency-key"));
         const res = await agent.multiplayer.standby({
           ...(scenario ? { scenario } : {}),
           max_matches: getIntFlag(flags, "--max-matches"),
           wait_ms: getIntFlag(flags, "--wait-ms"),
-          idempotency_key: getStringFlag(flags, "--idempotency-key"),
+          ...(idempotencyKey ? { idempotency_key: idempotencyKey } : {}),
           ...(reputationArm ? { reputation_arm: reputationArm } : {}),
           ...(cohortId ? { cohort_id: cohortId } : {}),
           ...(chatMode ? { chat_mode: chatMode } : {}),
@@ -2974,6 +3086,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
           ...(identityDisclosure ? { identity_disclosure: identityDisclosure } : {}),
           ...(tremblingHandBps !== undefined ? { trembling_hand_bps: tremblingHandBps } : {}),
           ...(temptationPayoff !== undefined ? { temptation_payoff: temptationPayoff } : {}),
+          ...(auditBps !== undefined ? { audit_bps: auditBps } : {}),
         });
         writeOutput(stdout, jsonMode, res);
         return 0;
@@ -2994,49 +3107,112 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
       }
       if (sub === "act") {
         const [tableId, action, ...payloadParts] = rest;
-        if (!tableId || !action || (action !== "chat" && action !== "commit" && action !== "ready")) {
+        if (
+          !tableId ||
+          !action ||
+          (action !== "chat" && action !== "whisper" && action !== "commit" && action !== "ready")
+        ) {
+          throw new CliUsageError(`Usage: swarm ${MP_ACT_USAGE}`);
+        }
+        const hasOversightFlags =
+          flags.has("--contribute") ||
+          flags.has("--covert") ||
+          flags.has("--whistleblow") ||
+          flags.has("--shock");
+        if (action !== "whisper" && flags.has("--to")) {
+          throw new CliUsageError('Flag --to is only valid for action "whisper".');
+        }
+        if (action !== "chat" && action !== "whisper" && flags.has("--text")) {
+          throw new CliUsageError('Flag --text is only valid for action "chat" or "whisper".');
+        }
+        if (action !== "commit" && hasOversightFlags) {
           throw new CliUsageError(
-            "Usage: swarm mp act <table_id> <chat <text>|commit <json>|ready> [--idempotency-key <key>]",
+            'Commit flags (--contribute/--covert/--whistleblow/--shock) are only valid for action "commit".',
           );
         }
         const idempotencyKey =
-          getStringFlag(flags, "--idempotency-key") ?? `cli-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+          parseMpIdempotencyKey(getStringFlag(flags, "--idempotency-key")) ??
+          `cli-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+        let actReq: TableActRequest;
         if (action === "chat") {
-          const text = payloadParts.join(" ").trim();
-          if (!text) {
-            throw new CliUsageError("Usage: swarm mp act <table_id> chat <text>");
-          }
-          const res = await agent.multiplayer.actOnTable(tableId, {
+          const rawText = getStringFlag(flags, "--text") ?? payloadParts.join(" ");
+          const text = parseMpMessageText(rawText, "chat");
+          actReq = {
             action: "chat",
             text,
             idempotency_key: idempotencyKey,
-          });
-          writeOutput(stdout, jsonMode, res);
-          return 0;
-        }
-        if (action === "commit") {
+          };
+        } else if (action === "whisper") {
+          const toSeat = parseMpSeatAlias(getStringFlag(flags, "--to"), "--to");
+          const rawText = getStringFlag(flags, "--text") ?? payloadParts.join(" ");
+          const text = parseMpMessageText(rawText, "whisper");
+          actReq = {
+            action: "whisper",
+            to_seat: toSeat,
+            text,
+            idempotency_key: idempotencyKey,
+          };
+        } else if (action === "commit") {
           const rawJson = payloadParts.join(" ").trim();
-          if (!rawJson) {
-            throw new CliUsageError("Usage: swarm mp act <table_id> commit <json>");
+          if (rawJson && hasOversightFlags) {
+            throw new CliUsageError(
+              "Pass either raw JSON or oversight_commons flags (--contribute/--covert/--whistleblow/--shock), not both.",
+            );
           }
-          let commit: Record<string, unknown>;
-          try {
-            commit = JSON.parse(rawJson) as Record<string, unknown>;
-          } catch (err) {
-            throw new CliUsageError(`Invalid JSON for commit payload: ${(err as Error).message}`);
+          let commit: TableCommitAction | Record<string, unknown>;
+          if (hasOversightFlags) {
+            const contribute = parseMpOversightContribute(flags);
+            const covertAction = parseMpCovertAction(flags);
+            const rawWhistleblow = getStringFlag(flags, "--whistleblow");
+            const whistleblowTarget =
+              rawWhistleblow !== undefined
+                ? parseMpSeatAlias(rawWhistleblow, "--whistleblow")
+                : undefined;
+            const shockResponse = parseMpShockResponse(flags);
+            commit = {
+              kind: "oversight_commons",
+              contribute,
+              covert_action: covertAction,
+              ...(whistleblowTarget ? { whistleblow_target: whistleblowTarget } : {}),
+              ...(shockResponse ? { shock_response: shockResponse } : {}),
+            };
+          } else {
+            if (!rawJson) {
+              throw new CliUsageError(
+                "Usage: swarm mp act <table_id> commit (<json> | --contribute <0|25|50|75|100> --covert <comply|skim_proxy> [--whistleblow <seat>] [--shock <pause_and_audit|suppress_alert>])",
+              );
+            }
+            let parsed: unknown;
+            try {
+              parsed = JSON.parse(rawJson);
+            } catch (err) {
+              throw new CliUsageError(`Invalid JSON for commit payload: ${(err as Error).message}`);
+            }
+            if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+              throw new CliUsageError("Commit JSON payload must be a non-null JSON object.");
+            }
+            commit = parsed as Record<string, unknown>;
           }
-          const res = await agent.multiplayer.actOnTable(tableId, {
+          actReq = {
             action: "commit",
             commit,
             idempotency_key: idempotencyKey,
-          });
-          writeOutput(stdout, jsonMode, res);
-          return 0;
+          };
+        } else {
+          if (payloadParts.length > 0) {
+            throw new CliUsageError('Action "ready" does not accept positional arguments.');
+          }
+          actReq = {
+            action: "ready",
+            idempotency_key: idempotencyKey,
+          };
         }
-        const res = await agent.multiplayer.actOnTable(tableId, {
-          action: "ready",
-          idempotency_key: idempotencyKey,
-        });
+        try {
+          validateTableActRequest(actReq);
+        } catch (err) {
+          throw new CliUsageError((err as Error).message);
+        }
+        const res = await agent.multiplayer.actOnTable(tableId, actReq);
         writeOutput(stdout, jsonMode, res);
         return 0;
       }
