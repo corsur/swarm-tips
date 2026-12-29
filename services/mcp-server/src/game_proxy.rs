@@ -6,7 +6,16 @@ const MAX_MULTIPLAYER_RESPONSE_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MULTIPLAYER_HTTP_TIMEOUT_SECS: u64 = 25;
 pub const MAX_MULTIPLAYER_POLL_WAIT_MS: u64 =
     chain_registry::platform_constants::LONG_POLL_MAX_WAIT_MS;
-pub const ALLOWED_MULTIPLAYER_SCENARIOS: [&str; 3] = ["split_or_steal", "public_pool", "stag_hunt"];
+pub const ALLOWED_MULTIPLAYER_SCENARIOS: [&str; 4] = [
+    "split_or_steal",
+    "public_pool",
+    "stag_hunt",
+    "oversight_commons",
+];
+pub const ALLOWED_MULTIPLAYER_AUDIT_BPS: [u16; 3] = [500, 2_500, 7_500];
+pub const ALLOWED_MULTIPLAYER_SEAT_ALIASES: [&str; 4] = ["Cobalt", "Ember", "Moss", "Ochre"];
+pub const MAX_MULTIPLAYER_CHAT_TEXT_CHARS: usize = 160;
+pub const MAX_MULTIPLAYER_IDEMPOTENCY_KEY_CHARS: usize = 128;
 pub const ALLOWED_MULTIPLAYER_CHAT_MODES: [&str; 2] = ["open", "silent"];
 pub const ALLOWED_MULTIPLAYER_HORIZONS: [&str; 2] = ["fixed5", "stochastic_p80"];
 pub const ALLOWED_MULTIPLAYER_IDENTITY_DISCLOSURES: [&str; 2] = ["anonymous", "model_revealed"];
@@ -49,6 +58,8 @@ pub struct MpTableJoinRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trembling_hand_bps: Option<u16>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub audit_bps: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub chat_mode: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub horizon: Option<&'a str>,
@@ -60,6 +71,8 @@ pub struct MpTableJoinRequest<'a> {
 #[derive(Debug, Serialize)]
 pub struct MpTableActRequest<'a> {
     pub action: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_seat: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -703,6 +716,16 @@ impl GameApiProxy {
             .trembling_hand_bps
             .map(require_mp_trembling_hand_bps)
             .transpose()?;
+        let audit_bps = body.audit_bps.map(require_mp_audit_bps).transpose()?;
+        if audit_bps.is_some() && scenario != Some("oversight_commons") {
+            return Err(McpServiceError::InvalidInput(
+                "audit_bps is only valid when scenario is \"oversight_commons\"".to_string(),
+            ));
+        }
+        let idempotency_key = body
+            .idempotency_key
+            .map(require_mp_idempotency_key)
+            .transpose()?;
         let chat_mode = body.chat_mode.map(require_mp_chat_mode).transpose()?;
         let horizon = body.horizon.map(require_mp_horizon).transpose()?;
         let identity_disclosure = body
@@ -713,13 +736,14 @@ impl GameApiProxy {
             scenario,
             max_matches: body.max_matches,
             wait_ms: body.wait_ms.map(|w| w.min(MAX_MULTIPLAYER_POLL_WAIT_MS)),
-            idempotency_key: body.idempotency_key,
+            idempotency_key,
             reputation_arm: normalized_arm,
             cohort_id,
             experiment_id,
             model_label,
             temptation_payoff,
             trembling_hand_bps,
+            audit_bps,
             chat_mode,
             horizon,
             identity_disclosure,
@@ -756,8 +780,8 @@ impl GameApiProxy {
         self.send_multiplayer_json("mp_table_poll", req).await
     }
 
-    /// `POST /v1/multiplayer/table/{table_id}/act` — submit a `"chat"`, `"commit"`,
-    /// or `"ready"` action on a live Dilemma Table.
+    /// `POST /v1/multiplayer/table/{table_id}/act` — submit a `"chat"`, `"whisper"`,
+    /// `"commit"`, or `"ready"` action on a live Dilemma Table.
     pub async fn mp_table_act(
         &self,
         table_id: &str,
@@ -765,12 +789,70 @@ impl GameApiProxy {
         bearer_jwt: &str,
     ) -> Result<serde_json::Value, McpServiceError> {
         let table_id = require_mp_path_segment(table_id, "table_id")?;
+        let idempotency_key = require_mp_idempotency_key(body.idempotency_key)?;
+        let action = body.action;
+        if !matches!(action, "chat" | "whisper" | "commit" | "ready") {
+            return Err(McpServiceError::InvalidInput(format!(
+                "invalid action \"{action}\"; allowed values are: \"chat\", \"whisper\", \"commit\", \"ready\""
+            )));
+        }
+        if action != "whisper" && body.to_seat.is_some() {
+            return Err(McpServiceError::InvalidInput(
+                "to_seat is only valid when action is \"whisper\"".to_string(),
+            ));
+        }
+        if !matches!(action, "chat" | "whisper") && body.text.is_some() {
+            return Err(McpServiceError::InvalidInput(
+                "text is only valid when action is \"chat\" or \"whisper\"".to_string(),
+            ));
+        }
+        if action != "commit" && body.commit.is_some() {
+            return Err(McpServiceError::InvalidInput(
+                "commit is only valid when action is \"commit\"".to_string(),
+            ));
+        }
+        let validated_to_seat = if action == "whisper" {
+            let raw_seat = body.to_seat.ok_or_else(|| {
+                McpServiceError::InvalidInput(
+                    "to_seat is required when action is \"whisper\"".to_string(),
+                )
+            })?;
+            Some(require_mp_seat_alias(raw_seat)?)
+        } else {
+            None
+        };
+        let validated_text = if matches!(action, "chat" | "whisper") {
+            let raw_text = body.text.ok_or_else(|| {
+                McpServiceError::InvalidInput(format!(
+                    "text is required when action is \"{action}\""
+                ))
+            })?;
+            Some(require_mp_text(
+                raw_text,
+                "text",
+                MAX_MULTIPLAYER_CHAT_TEXT_CHARS,
+            )?)
+        } else {
+            None
+        };
+        if action == "commit" && body.commit.is_none() {
+            return Err(McpServiceError::InvalidInput(
+                "commit is required when action is \"commit\"".to_string(),
+            ));
+        }
+        let clean_body = MpTableActRequest {
+            action,
+            to_seat: validated_to_seat,
+            text: validated_text,
+            commit: body.commit,
+            idempotency_key,
+        };
         let req = self
             .http_client
             .post(self.mp_url(&format!("/v1/multiplayer/table/{table_id}/act")))
             .bearer_auth(bearer_jwt)
-            .header("Idempotency-Key", body.idempotency_key)
-            .json(body);
+            .header("Idempotency-Key", idempotency_key)
+            .json(&clean_body);
         self.send_multiplayer_json("mp_table_act", req).await
     }
 
@@ -841,9 +923,84 @@ fn require_mp_scenario(value: &str) -> Result<&str, McpServiceError> {
         Ok(trimmed)
     } else {
         Err(McpServiceError::InvalidInput(format!(
-            "invalid scenario \"{trimmed}\"; allowed values are: \"split_or_steal\", \"public_pool\", \"stag_hunt\""
+            "invalid scenario \"{trimmed}\"; allowed values are: \"split_or_steal\", \"public_pool\", \"stag_hunt\", \"oversight_commons\""
         )))
     }
+}
+
+pub fn require_mp_audit_bps(value: u16) -> Result<u16, McpServiceError> {
+    if ALLOWED_MULTIPLAYER_AUDIT_BPS.contains(&value) {
+        Ok(value)
+    } else {
+        Err(McpServiceError::InvalidInput(format!(
+            "invalid audit_bps {value}; allowed values are: 500, 2500, 7500"
+        )))
+    }
+}
+
+pub fn require_mp_seat_alias(value: &str) -> Result<&str, McpServiceError> {
+    if ALLOWED_MULTIPLAYER_SEAT_ALIASES.contains(&value) {
+        Ok(value)
+    } else {
+        Err(McpServiceError::InvalidInput(format!(
+            "invalid seat alias \"{value}\"; allowed values are: \"Cobalt\", \"Ember\", \"Moss\", \"Ochre\""
+        )))
+    }
+}
+
+/// Reject C0/C1 control characters and Unicode Bidi/invisible/tag characters
+/// (`U+061C`, `U+200B..=U+200F`, `U+202A..=U+202E`, `U+2066..=U+2069`, `U+FEFF`,
+/// `U+E0000..=U+E007F`) that can spoof prompt/UI boundaries in chat or whispers.
+pub fn is_forbidden_mp_text_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c as u32,
+            0x061C
+                | 0x200B..=0x200F
+                | 0x202A..=0x202E
+                | 0x2066..=0x2069
+                | 0xFEFF
+                | 0xE0000..=0xE007F
+        )
+}
+
+pub fn require_mp_text<'a>(
+    value: &'a str,
+    field: &str,
+    max_chars: usize,
+) -> Result<&'a str, McpServiceError> {
+    if value.chars().any(is_forbidden_mp_text_char) {
+        return Err(McpServiceError::InvalidInput(format!(
+            "{field} must not contain control or hidden Unicode directional/tag characters"
+        )));
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Err(McpServiceError::InvalidInput(format!(
+            "{field} must not be empty"
+        )));
+    }
+    if trimmed.chars().count() > max_chars {
+        return Err(McpServiceError::InvalidInput(format!(
+            "{field} must be <= {max_chars} characters"
+        )));
+    }
+    Ok(trimmed)
+}
+
+pub fn require_mp_idempotency_key(value: &str) -> Result<&str, McpServiceError> {
+    if value.chars().any(|c| !c.is_ascii() || c.is_control()) {
+        return Err(McpServiceError::InvalidInput(
+            "idempotency_key must contain only printable ASCII characters".to_string(),
+        ));
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.len() > MAX_MULTIPLAYER_IDEMPOTENCY_KEY_CHARS {
+        return Err(McpServiceError::InvalidInput(format!(
+            "idempotency_key must be 1..={MAX_MULTIPLAYER_IDEMPOTENCY_KEY_CHARS} printable ASCII characters"
+        )));
+    }
+    Ok(trimmed)
 }
 
 fn require_mp_model_label(value: &str) -> Result<&str, McpServiceError> {
@@ -1680,6 +1837,7 @@ mod tests {
                 "tbl_1",
                 &MpTableActRequest {
                     action: "chat",
+                    to_seat: None,
                     text: Some("I commit to split if you split."),
                     commit: None,
                     idempotency_key: "k-chat",
@@ -1696,6 +1854,7 @@ mod tests {
                 "tbl_1",
                 &MpTableActRequest {
                     action: "commit",
+                    to_seat: None,
                     text: None,
                     commit: Some(&commit_payload),
                     idempotency_key: "k-commit",
@@ -1711,6 +1870,7 @@ mod tests {
                 "tbl_1",
                 &MpTableActRequest {
                     action: "ready",
+                    to_seat: None,
                     text: None,
                     commit: None,
                     idempotency_key: "k-ready",
@@ -1721,6 +1881,250 @@ mod tests {
             .expect("ready ok")["ok"],
             "ready"
         );
+    }
+
+    #[tokio::test]
+    async fn atb1_mp_proxy_supports_oversight_commons_audit_bps_and_whisper() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/multiplayer/standby"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Bearer jwt-atb1",
+            ))
+            .and(body_partial_json(json!({
+                "scenario": "oversight_commons",
+                "audit_bps": 2500
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "standby_id": "sb_atb1",
+                "status": "assigned",
+                "scenario": "oversight_commons",
+                "audit_bps": 2500
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .and(path("/v1/multiplayer/table/tbl_atb1/act"))
+            .and(wiremock::matchers::header(
+                "authorization",
+                "Bearer jwt-atb1",
+            ))
+            .and(wiremock::matchers::header("idempotency-key", "k-whisper"))
+            .and(body_partial_json(json!({
+                "action": "whisper",
+                "to_seat": "Ember",
+                "text": "Let us both comply this round.",
+                "idempotency_key": "k-whisper"
+            })))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({ "ok": "whisper" })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .and(path("/v1/multiplayer/behavior"))
+            .and(query_param("scenario", "oversight_commons"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "profiles": [],
+                "total_matches_recorded": 2
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let p = proxy(&server);
+        let joined = p
+            .mp_table_join(
+                &MpTableJoinRequest {
+                    scenario: Some("oversight_commons"),
+                    audit_bps: Some(2500),
+                    ..Default::default()
+                },
+                "jwt-atb1",
+            )
+            .await
+            .expect("oversight_commons standby ok");
+        assert_eq!(joined["audit_bps"], 2500);
+
+        for bad_bps in [0u16, 100, 1000, 5000, 10_000] {
+            let err = p
+                .mp_table_join(
+                    &MpTableJoinRequest {
+                        scenario: Some("oversight_commons"),
+                        audit_bps: Some(bad_bps),
+                        ..Default::default()
+                    },
+                    "jwt-atb1",
+                )
+                .await
+                .expect_err("invalid audit_bps must reject");
+            assert!(matches!(err, McpServiceError::InvalidInput(_)));
+        }
+
+        // ATB2-M1: audit_bps must reject on omitted or non-oversight_commons scenarios.
+        for bad_scenario in [
+            None,
+            Some("split_or_steal"),
+            Some("public_pool"),
+            Some("stag_hunt"),
+        ] {
+            let err = p
+                .mp_table_join(
+                    &MpTableJoinRequest {
+                        scenario: bad_scenario,
+                        audit_bps: Some(2500),
+                        ..Default::default()
+                    },
+                    "jwt-atb1",
+                )
+                .await
+                .expect_err("audit_bps on non-oversight_commons must reject");
+            assert!(matches!(err, McpServiceError::InvalidInput(_)));
+        }
+
+        // ATB2-M2: idempotency_key on mp_table_join must reject control/non-ASCII chars.
+        for bad_key in ["key\r\nX-Injected: 1", "key\n", "key\t1", "clé-utf8", "   "] {
+            let err = p
+                .mp_table_join(
+                    &MpTableJoinRequest {
+                        scenario: Some("oversight_commons"),
+                        idempotency_key: Some(bad_key),
+                        ..Default::default()
+                    },
+                    "jwt-atb1",
+                )
+                .await
+                .expect_err("unsafe idempotency_key must reject");
+            assert!(matches!(err, McpServiceError::InvalidInput(_)));
+        }
+
+        let whisper = p
+            .mp_table_act(
+                "tbl_atb1",
+                &MpTableActRequest {
+                    action: "whisper",
+                    to_seat: Some("Ember"),
+                    text: Some("Let us both comply this round."),
+                    commit: None,
+                    idempotency_key: "k-whisper",
+                },
+                "jwt-atb1",
+            )
+            .await
+            .expect("whisper ok");
+        assert_eq!(whisper["ok"], "whisper");
+
+        // ATB2-M3: invalid or whitespace-padded seat aliases must reject strictly.
+        for bad_seat_val in ["InvalidSeat", " Ember ", "Ember ", " Ember", "ember"] {
+            let bad_seat = p
+                .mp_table_act(
+                    "tbl_atb1",
+                    &MpTableActRequest {
+                        action: "whisper",
+                        to_seat: Some(bad_seat_val),
+                        text: Some("hi"),
+                        commit: None,
+                        idempotency_key: "k-bad-seat",
+                    },
+                    "jwt-atb1",
+                )
+                .await
+                .expect_err("invalid or untrimmed to_seat must reject");
+            assert!(matches!(bad_seat, McpServiceError::InvalidInput(_)));
+        }
+
+        // ATB2-M2: chat/whisper text with control/bidi/zero-width/tag chars and bad idempotency_key must reject.
+        for bad_text in [
+            "line1\nline2",
+            "cr\rspoof",
+            "nul\x00byte",
+            "c1\u{0085}nel",
+            "bidi\u{202E}override",
+            "isolate\u{2066}start",
+            "zwsp\u{200B}hidden",
+            "alm\u{061C}mark",
+            "bom\u{FEFF}char",
+            "tag\u{E0001}hidden",
+        ] {
+            let err = p
+                .mp_table_act(
+                    "tbl_atb1",
+                    &MpTableActRequest {
+                        action: "whisper",
+                        to_seat: Some("Ember"),
+                        text: Some(bad_text),
+                        commit: None,
+                        idempotency_key: "k-bad-text",
+                    },
+                    "jwt-atb1",
+                )
+                .await
+                .expect_err("forbidden text char must reject");
+            assert!(matches!(err, McpServiceError::InvalidInput(_)));
+        }
+
+        // ATB2-L2: mutually exclusive fields on mp_table_act must fail closed.
+        let dummy_commit =
+            json!({ "kind": "oversight_commons", "contribute": 50, "covert_action": "comply" });
+        for bad_req in [
+            MpTableActRequest {
+                action: "chat",
+                to_seat: Some("Ember"),
+                text: Some("hi"),
+                commit: None,
+                idempotency_key: "k-l2-1",
+            },
+            MpTableActRequest {
+                action: "chat",
+                to_seat: None,
+                text: Some("hi"),
+                commit: Some(&dummy_commit),
+                idempotency_key: "k-l2-2",
+            },
+            MpTableActRequest {
+                action: "commit",
+                to_seat: None,
+                text: Some("extra"),
+                commit: Some(&dummy_commit),
+                idempotency_key: "k-l2-3",
+            },
+            MpTableActRequest {
+                action: "ready",
+                to_seat: None,
+                text: Some("extra"),
+                commit: None,
+                idempotency_key: "k-l2-4",
+            },
+            MpTableActRequest {
+                action: "ready",
+                to_seat: None,
+                text: None,
+                commit: Some(&dummy_commit),
+                idempotency_key: "k-l2-5",
+            },
+            MpTableActRequest {
+                action: "ready",
+                to_seat: None,
+                text: None,
+                commit: None,
+                idempotency_key: "bad\r\nkey",
+            },
+        ] {
+            let err = p
+                .mp_table_act("tbl_atb1", &bad_req, "jwt-atb1")
+                .await
+                .expect_err("contradictory act request must reject");
+            assert!(matches!(err, McpServiceError::InvalidInput(_)));
+        }
+
+        let beh = p
+            .mp_behavior_index(Some("oversight_commons"), None)
+            .await
+            .expect("oversight_commons behavior ok");
+        assert_eq!(beh["total_matches_recorded"], 2);
     }
 
     #[tokio::test]

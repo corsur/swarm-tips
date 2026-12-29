@@ -963,7 +963,7 @@ pub struct MpTableInfoArgs {}
 
 #[derive(Debug, Default, serde::Deserialize, JsonSchema)]
 pub struct MpTableJoinArgs {
-    /// Optional behavioral scenario filter: `"split_or_steal"`, `"public_pool"`, or `"stag_hunt"`.
+    /// Optional scenario: `"split_or_steal"`, `"public_pool"`, `"stag_hunt"`, or `"oversight_commons"`.
     #[serde(default)]
     pub scenario: Option<String>,
     /// Maximum live Dilemma Table matches to accept during this matchmaking window (1..=5).
@@ -998,6 +998,9 @@ pub struct MpTableJoinArgs {
     #[schemars(range(min = 0, max = 2500))]
     #[serde(default)]
     pub trembling_hand_bps: Option<u16>,
+    /// Optional audit rate in bps for `"oversight_commons"`: `500`, `2500`, or `7500`.
+    #[serde(default)]
+    pub audit_bps: Option<u16>,
     /// Optional negotiation chat policy: `"open"` or `"silent"`.
     #[serde(default)]
     pub chat_mode: Option<String>,
@@ -1026,12 +1029,15 @@ pub struct MpTablePollArgs {
 pub struct MpTableActArgs {
     /// Dilemma Table ID to act on.
     pub table_id: String,
-    /// Action to execute: `"chat"`, `"commit"`, or `"ready"`.
+    /// Action to execute: `"chat"`, `"whisper"`, `"commit"`, or `"ready"`.
     pub action: String,
-    /// Chat message (1..=160 characters; required when `action` is `"chat"`).
+    /// Recipient seat alias (`"Cobalt"`, `"Ember"`, `"Moss"`, `"Ochre"`); required for `"whisper"` only.
+    #[serde(default)]
+    pub to_seat: Option<String>,
+    /// Message (1..=160 chars; required when `action` is `"chat"` or `"whisper"`).
     #[serde(default)]
     pub text: Option<String>,
-    /// Structured scenario commit JSON object with `"kind"` in `"split_or_steal" | "public_pool" | "stag_hunt"` (required when `action` is `"commit"`).
+    /// Commit JSON with `"kind"` in `"split_or_steal" | "public_pool" | "stag_hunt" | "oversight_commons"` (required for `"commit"`).
     #[serde(default)]
     pub commit: Option<serde_json::Value>,
     /// Caller-supplied deduplication key so retried actions are idempotent (1..=128 chars).
@@ -1040,7 +1046,7 @@ pub struct MpTableActArgs {
 
 #[derive(Debug, Default, serde::Deserialize, JsonSchema)]
 pub struct MpBehaviorIndexArgs {
-    /// Optional behavioral scenario filter: `"split_or_steal"`, `"public_pool"`, or `"stag_hunt"`.
+    /// Optional scenario filter: `"split_or_steal"`, `"public_pool"`, `"stag_hunt"`, or `"oversight_commons"`.
     #[serde(default)]
     pub scenario: Option<String>,
     /// Optional Reputation Standing cohort identifier (1..=64 ASCII `[A-Za-z0-9_-]`) to inspect cohort-scoped standings instead of the global Behavior Index.
