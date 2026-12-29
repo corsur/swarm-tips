@@ -25,11 +25,11 @@ Canonical machine-readable allowlist: [`policies/bounty-scope.json`](../policies
 
 | Component ID | Paths | Networks | Approved | Audit Baseline |
 |---|---|---|---|---|
-| `shillbot-solana` | `programs/shillbot`, `crates/shillbot-core`, `crates/shillbot-chain`, `crates/protocol-math`, `crates/lean-check`, `crates/proof-registry` (excluding `crates/lean-check/src/spec_wall.rs`) | `solana:mainnet` | corsur (2026-12-28) | `1a43ab5a` |
+| `shillbot-solana` | `programs/shillbot`, `crates/shillbot-core`, `crates/shillbot-chain`, `crates/protocol-math`, `crates/lean-check`, `crates/proof-registry` (excluding `crates/lean-check/src/spec_wall.rs`) | `solana:mainnet` | corsur (2026-12-29) | `7e40d76d` |
 | `coordination-game-solana` | `programs/coordination-game`, `crates/xchain-core`, `crates/game-chain` | `solana:mainnet` | corsur (2026-12-28) | `1a43ab5a` |
 | `coordination-game-evm` | `evm/src/CoordinationGameV4.sol`, `evm/src/CrossChainGame.sol`, `evm/src/SeasonPot.sol`, `evm/src/CertLib.sol`, `evm/src/VerifyLib.sol`, `evm/src/base` | `eip155:8453`, `eip155:1` | corsur (2026-12-28) | `1a43ab5a` |
 | `sdk-client-x402` | `sdk/client/src/x402` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-26) | `c1eb1d82` |
-| `sdk-client-codemode` | `sdk/client/src/codemode` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-27) | `8997938c` |
+| `sdk-client-codemode` | `sdk/client/src/codemode` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-29) | `7e40d76d` |
 | `mcp-private-networks` | `services/mcp-server/src/networks` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-28) | `87069e54` |
 | `sdk-client-networks` | `sdk/client/src/networks`, `sdk/client/src/cli/networks.ts` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-28) | `cabb90f5` |
 | `sdk-client-vow` | `sdk/client/src/vow` | `solana:mainnet` | corsur (2026-12-28) | `cabb90f5` |
@@ -37,11 +37,11 @@ Canonical machine-readable allowlist: [`policies/bounty-scope.json`](../policies
 | `lean-check-spec-wall` | `crates/lean-check/src/spec_wall.rs` | `solana:mainnet` | corsur (2026-12-26) | `c1eb1d82` |
 | `shillbot-escrow-evm` | `evm/src/ShillbotEscrow.sol` | `eip155:84532` | corsur (2026-12-27) | `4078eabb` |
 | `extension-programs-solana` | `programs/extension-registry`, `programs/extension-credit`, `crates/extension-credit-core` | `solana:mainnet`, `solana:devnet` | corsur (2026-12-26) | `c1eb1d82` |
-| `swarm-comms-neuralese` | `crates/swarm-comms` | — | corsur (2026-12-27) | `8997938c` |
+| `swarm-comms-neuralese` | `crates/swarm-comms` | — | corsur (2026-12-29) | `7e40d76d` |
 | `vow-verifier-py` | `sdk/vow-verifier-py` | `solana:mainnet` | corsur (2026-12-28) | `cabb90f5` |
 | `aeneas-cert` | `crates/aeneas-cert` | — | corsur (2026-12-26) | `85014b9c` |
 | `mcp-code-sandbox` | `crates/mcp-code-sandbox` | `solana:mainnet` | corsur (2026-12-26) | `c1eb1d82` |
-| `mcp-external-egress` | `crates/mcp-external-egress` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-27) | `8997938c` |
+| `mcp-external-egress` | `crates/mcp-external-egress` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-29) | `7e40d76d` |
 
 ### Pre-Audit (Not Eligible for Cash SOL Bounties Yet)
 

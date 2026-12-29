@@ -24,15 +24,15 @@
         "crates/lean-check/src/spec_wall.rs"
       ],
       "approved_by": "corsur",
-      "approved_at": "2026-12-28",
-      "audit_commit": "1a43ab5a5ad02078a6fef0a7748a2bb17e23f29c",
+      "approved_at": "2026-12-29",
+      "audit_commit": "7e40d76d245159369608aa7f29cf6afac7504085",
       "required_checks": [
         "shillbot-program.yml",
         "proof-registry-ci.yml",
         "rust-aeneas-extract.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Live Solana Mainnet escrow, VOW v1/v2 OnChainAction, and Lean 4 Policies v1-v8. Hardened in Wave C PR #127 (ISA-CHAIN-3, ISA-CHAIN-4, ISA-CHAIN-GAP-3 proptest, regenerated ShillbotCore.lean; blind patch audit CLEAN) and promoted to in_scope at 1a43ab5a."
+      "notes": "Live Solana Mainnet escrow, VOW v1/v2 OnChainAction, and Lean 4 Policies v1-v8. Hardened in Wave C PR #127 and updated with 16 frozen SwarmProofs.Chains.*.Defs.V* imports + tsum/tprod lexer-state-leak guard in proof-registry (blind patch audit CLEAN at 7e40d76d)."
     },
     {
       "id": "coordination-game-solana",
@@ -245,8 +245,8 @@
         "sdk/client/src/codemode"
       ],
       "approved_by": "corsur",
-      "approved_at": "2026-12-27",
-      "audit_commit": "8997938c6c730b3c365ec95341b0d9b6ea2af1ce",
+      "approved_at": "2026-12-29",
+      "audit_commit": "7e40d76d245159369608aa7f29cf6afac7504085",
       "required_checks": [
         "client-publish.yml",
         "xtask-guards.yml"
@@ -444,8 +444,8 @@
         "crates/swarm-comms"
       ],
       "approved_by": "corsur",
-      "approved_at": "2026-12-27",
-      "audit_commit": "8997938c6c730b3c365ec95341b0d9b6ea2af1ce",
+      "approved_at": "2026-12-29",
+      "audit_commit": "7e40d76d245159369608aa7f29cf6afac7504085",
       "required_checks": [
         "xtask-guards.yml",
         "neuralese-parity.yml"
@@ -527,8 +527,8 @@
         "crates/mcp-external-egress"
       ],
       "approved_by": "corsur",
-      "approved_at": "2026-12-27",
-      "audit_commit": "8997938c6c730b3c365ec95341b0d9b6ea2af1ce",
+      "approved_at": "2026-12-29",
+      "audit_commit": "7e40d76d245159369608aa7f29cf6afac7504085",
       "required_checks": [
         "mcp-server.yml",
         "xtask-guards.yml"
