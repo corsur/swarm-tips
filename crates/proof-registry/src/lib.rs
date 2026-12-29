@@ -908,7 +908,15 @@ pub fn strip_lean_comments(source: &str) -> Result<String, RegistryError> {
             ));
         }
         let prev_is_tsum_op = idx > 0 && matches!(chars[idx - 1].1, '∑' | '∏');
-        if ch == '\'' && !prev_is_ident && !prev_is_tsum_op {
+        if ch == '\'' && !prev_is_ident && prev_is_tsum_op {
+            out.push('\'');
+            out.push(' ');
+            prev_is_ident = false;
+            prev_was_ident_bang = false;
+            idx += 1;
+            continue;
+        }
+        if ch == '\'' && !prev_is_ident {
             let Some(lit_len) = match_lean_char_literal(&chars, idx) else {
                 return Err(RegistryError::Serialization(
                     "unclosed or malformed Lean character literal in promotion source".into(),
@@ -2664,5 +2672,59 @@ theorem proof : statementProp := trivial
             !has_lean_word_token(&stripped_body, &["import"]),
             "valid header `import Mathlib` must be stripped cleanly from body:\n{stripped_body}"
         );
+    }
+
+    #[test]
+    fn strip_lean_comments_handles_tsum_and_tprod_without_lexer_state_leak() {
+        // 1. Valid tsum / tprod and char literal `'∑'` pass cleanly.
+        let valid = "def s : Nat := ∑' k : Nat, ∏' j : Nat, k + j\ndef c : Char := '∑'";
+        let stripped_valid = strip_lean_comments(valid).expect("valid tsum/tprod must strip");
+        assert!(stripped_valid.contains("∑' "));
+        assert!(stripped_valid.contains("∏' "));
+
+        // 2. Raw-string polarity inversion after `∑'` MUST NOT blank `axiom`:
+        //    - with dangling `"#` it fails closed (`Err`), never swallowing `axiom`;
+        //    - with balanced raw string `r#"\"#` followed by `axiom`, `axiom` is preserved.
+        let raw_smuggle_unclosed = "def x := ∑'r#\"\\\"# axiom bad : False \"#";
+        assert!(
+            strip_lean_comments(raw_smuggle_unclosed).is_err(),
+            "∑' followed by raw string + dangling quote MUST fail closed"
+        );
+        let raw_smuggle_balanced = "def x := ∑'r#\"\\\"# axiom bad : False";
+        let stripped_raw = strip_lean_comments(raw_smuggle_balanced).expect("strip balanced raw");
+        assert!(
+            has_lean_word_token(&stripped_raw, FORBIDDEN_SHARED_WORD_TOKENS),
+            "∑' followed by raw string MUST preserve `axiom` token: {stripped_raw}"
+        );
+
+        // 3. Char-literal polarity inversion `∑''"'` MUST NOT blank `axiom`:
+        //    `'"'` closes as a char literal, so trailing `"` fails closed (or balanced `axiom` stays visible).
+        let char_smuggle_unclosed = "def x := ∑''\"' axiom bad : False \"";
+        assert!(
+            strip_lean_comments(char_smuggle_unclosed).is_err(),
+            "∑''\"' with trailing quote MUST fail closed"
+        );
+        let char_smuggle_balanced = "def x := ∑''\"' axiom bad : False";
+        let stripped_char =
+            strip_lean_comments(char_smuggle_balanced).expect("strip balanced char");
+        assert!(
+            has_lean_word_token(&stripped_char, FORBIDDEN_SHARED_WORD_TOKENS),
+            "∑''\"' MUST preserve `axiom` token: {stripped_char}"
+        );
+
+        // 4. Token-glue bypass `∑'sorry` / `∏'end` / `∑'import` MUST NOT hide forbidden tokens.
+        for glued in [
+            "def x := ∑'sorry",
+            "def x := ∏'end",
+            "def x := ∏'open",
+            "def x := ∑'import",
+        ] {
+            let stripped_glued = strip_lean_comments(glued).expect("strip glued");
+            assert!(
+                has_lean_word_token(&stripped_glued, FORBIDDEN_SHARED_WORD_TOKENS)
+                    || has_lean_word_token(&stripped_glued, &["open", "import"]),
+                "tsum/tprod glued forbidden token MUST be detected in `{glued}` -> `{stripped_glued}`"
+            );
+        }
     }
 }

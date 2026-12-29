@@ -3107,14 +3107,45 @@ async function runUnitTests(): Promise<void> {
       ["coordination-game-solana"]
     );
 
-    const eigentrustMatched = assertBountyScopeEligibleForMainnet(
-      openByName.get("bidir-software-fv-eigentrust-scc-sybil-bound")!,
-      liveScope
+    const mcpLiveComp = liveScope.components.find(
+      (c) => c.id === "mcp-server-and-reputation"
     );
-    assert.deepEqual(
-      eigentrustMatched.map((c) => c.id),
-      ["mcp-server-and-reputation"]
-    );
+    assert.ok(mcpLiveComp, "missing mcp-server-and-reputation in bounty-scope.json");
+    if (mcpLiveComp.status === "in_scope" && mcpLiveComp.cash_bounty_eligible) {
+      const eigentrustMatched = assertBountyScopeEligibleForMainnet(
+        openByName.get("bidir-software-fv-eigentrust-scc-sybil-bound")!,
+        liveScope
+      );
+      assert.deepEqual(
+        eigentrustMatched.map((c) => c.id),
+        ["mcp-server-and-reputation"]
+      );
+    } else {
+      assert.throws(
+        () =>
+          assertBountyScopeEligibleForMainnet(
+            openByName.get("bidir-software-fv-eigentrust-scc-sybil-bound")!,
+            liveScope
+          ),
+        /\[BOUNTY-SCOPE GUARD\].*mcp-server-and-reputation/
+      );
+      const promotedMcpScope: BountyScopeManifest = {
+        ...liveScope,
+        components: liveScope.components.map((c) =>
+          c.id === "mcp-server-and-reputation"
+            ? { ...c, status: "in_scope", cash_bounty_eligible: true }
+            : c
+        ),
+      };
+      const eigentrustMatched = assertBountyScopeEligibleForMainnet(
+        openByName.get("bidir-software-fv-eigentrust-scc-sybil-bound")!,
+        promotedMcpScope
+      );
+      assert.deepEqual(
+        eigentrustMatched.map((c) => c.id),
+        ["mcp-server-and-reputation"]
+      );
+    }
 
     const leanCheckMatched = assertBountyScopeEligibleForMainnet(
       openByName.get("bidir-software-fv-lean-check-ndjson-dag-soundness")!,

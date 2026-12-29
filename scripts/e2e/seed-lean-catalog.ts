@@ -839,7 +839,14 @@ export function stripLeanComments(source: string): string {
     }
     const prevIsTsumOp =
       i > 0 && (chars[i - 1] === "∑" || chars[i - 1] === "∏");
-    if (ch === "'" && !prevIsIdent && !prevIsTsumOp) {
+    if (ch === "'" && !prevIsIdent && prevIsTsumOp) {
+      out += "' ";
+      i++;
+      prevIsIdent = false;
+      prevWasIdentBang = false;
+      continue;
+    }
+    if (ch === "'" && !prevIsIdent) {
       const litLen = matchLeanCharLiteral(chars, i);
       if (litLen === null) {
         throw new Error(
