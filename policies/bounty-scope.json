@@ -151,8 +151,8 @@
         "services/mcp-server/src/networks"
       ],
       "approved_by": "corsur",
-      "approved_at": "2026-12-28",
-      "audit_commit": "47232db44751603480b0d140632c636d2709ee9c",
+      "approved_at": "2026-12-29",
+      "audit_commit": "9a2c8341b546e8de2b012af5c8e6e968428c3d9b",
       "required_checks": [
         "mcp-server.yml",
         "eigentrust.yml",
@@ -200,8 +200,8 @@
         "sdk/client/src/x402"
       ],
       "approved_by": "corsur",
-      "approved_at": "2026-12-28",
-      "audit_commit": "47232db44751603480b0d140632c636d2709ee9c",
+      "approved_at": "2026-12-29",
+      "audit_commit": "9a2c8341b546e8de2b012af5c8e6e968428c3d9b",
       "required_checks": [
         "client-publish.yml",
         "mcp-server.yml",
@@ -336,8 +336,8 @@
         "services/mcp-server/src/code_mode_matrix_tests.rs"
       ],
       "approved_by": "corsur",
-      "approved_at": "2026-12-28",
-      "audit_commit": "47232db44751603480b0d140632c636d2709ee9c",
+      "approved_at": "2026-12-29",
+      "audit_commit": "9a2c8341b546e8de2b012af5c8e6e968428c3d9b",
       "required_checks": [
         "mcp-server.yml",
         "xtask-guards.yml"
