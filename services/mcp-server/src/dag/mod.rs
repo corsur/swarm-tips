@@ -875,8 +875,9 @@ mod tests {
 
     #[tokio::test]
     async fn f2_dag_post_uses_245s_timeout_and_get_keeps_60s_timeout() {
+        type RecordedTimeouts = Arc<Mutex<Vec<(reqwest::Method, Option<Duration>)>>>;
         struct CaptureTimeoutTransport {
-            timeouts: Arc<Mutex<Vec<(reqwest::Method, Option<Duration>)>>>,
+            timeouts: RecordedTimeouts,
         }
         impl api_transport::RequestTransport for CaptureTimeoutTransport {
             fn execute(&self, request: reqwest::Request) -> api_transport::TransportFuture {

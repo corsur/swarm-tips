@@ -160,9 +160,9 @@ private lemma bitXor_cancel_left (n : ℕ) (x y : Fin (2 ^ n)) :
     bitXor n x (bitXor n x y) = y := by
   rw [← bitXor_assoc, bitXor_self, bitXor_comm, bitXor_zero]
 
-private lemma hammingDist_eq_hammingWeight_xor (n : ℕ) (x y : Fin (2 ^ n)) :
-    hammingDist n x y = hammingWeight n (bitXor n x y) := by
-  unfold hammingDist hammingWeight
+private lemma qubitHammingDist_eq_hammingWeight_xor (n : ℕ) (x y : Fin (2 ^ n)) :
+    qubitHammingDist n x y = hammingWeight n (bitXor n x y) := by
+  unfold qubitHammingDist hammingWeight
   congr 1
   ext j
   simp only [Finset.mem_filter, Finset.mem_univ, true_and, qubitBit_bitXor]
@@ -170,14 +170,14 @@ private lemma hammingDist_eq_hammingWeight_xor (n : ℕ) (x y : Fin (2 ^ n)) :
   have hy := qubitBit_lt_two n y j
   omega
 
-private lemma hammingDist_symm (n : ℕ) (x y : Fin (2 ^ n)) :
-    hammingDist n x y = hammingDist n y x := by
-  unfold hammingDist
+private lemma qubitHammingDist_symm (n : ℕ) (x y : Fin (2 ^ n)) :
+    qubitHammingDist n x y = qubitHammingDist n y x := by
+  unfold qubitHammingDist
   congr 1; ext j; simp [ne_comm]
 
-private lemma hammingDist_triangle (n : ℕ) (x y z : Fin (2 ^ n)) :
-    hammingDist n x z ≤ hammingDist n x y + hammingDist n y z := by
-  unfold hammingDist
+private lemma qubitHammingDist_triangle (n : ℕ) (x y z : Fin (2 ^ n)) :
+    qubitHammingDist n x z ≤ qubitHammingDist n x y + qubitHammingDist n y z := by
+  unfold qubitHammingDist
   have hsub :
       Finset.univ.filter (fun j : Fin n => qubitBit n x j ≠ qubitBit n z j) ⊆
       Finset.univ.filter (fun j : Fin n => qubitBit n x j ≠ qubitBit n y j) ∪
@@ -890,7 +890,7 @@ private lemma setHammingDist_biUnion_ge {n : ℕ} (F G : Finset (Finset (Fin (2 
     δ * (n : ℝ) ≤ (setHammingDist n (G.biUnion id) ((F \ G).biUnion id) : ℝ) := by
   let S₁ := G.biUnion id
   let S₂ := (F \ G).biUnion id
-  let imgs := (S₁ ×ˢ S₂).image (fun p => hammingDist n p.1 p.2)
+  let imgs := (S₁ ×ˢ S₂).image (fun p => qubitHammingDist n p.1 p.2)
   unfold setHammingDist
   cases hmin : imgs.min with
   | top =>
@@ -909,10 +909,10 @@ private lemma setHammingDist_biUnion_ge {n : ℕ} (F G : Finset (Finset (Fin (2 
       have hBnotG : B ∉ G := (Finset.mem_sdiff.mp hBFG).2
       have hne : A ≠ B := fun hEq => hBnotG (hEq ▸ hAG)
       have hAB := hsep A hAF B hBF hne
-      have hd_ge : setHammingDist n A B ≤ hammingDist n x y := by
+      have hd_ge : setHammingDist n A B ≤ qubitHammingDist n x y := by
         unfold setHammingDist
-        let imgAB := (A ×ˢ B).image (fun p => hammingDist n p.1 p.2)
-        have hmem_AB : hammingDist n x y ∈ imgAB :=
+        let imgAB := (A ×ˢ B).image (fun p => qubitHammingDist n p.1 p.2)
+        have hmem_AB : qubitHammingDist n x y ∈ imgAB :=
           Finset.mem_image.mpr ⟨(x, y), Finset.mem_product.mpr ⟨hxA, hyB⟩, rfl⟩
         cases hminAB : imgAB.min with
         | top =>
@@ -922,7 +922,7 @@ private lemma setHammingDist_biUnion_ge {n : ℕ} (F G : Finset (Finset (Fin (2 
         | coe dAB =>
             simp only [WithTop.untopD_coe]
             exact Finset.min_le_of_eq hmem_AB hminAB
-      have hd_ge_r : (setHammingDist n A B : ℝ) ≤ (hammingDist n x y : ℝ) := by exact_mod_cast hd_ge
+      have hd_ge_r : (setHammingDist n A B : ℝ) ≤ (qubitHammingDist n x y : ℝ) := by exact_mod_cast hd_ge
       exact le_trans hAB hd_ge_r
 
 /-- Theorem 3 (Anshu–Breuckmann–Nirkhe 2022 Master Assembly):
@@ -1255,7 +1255,7 @@ private lemma hammingBallSet_card_le (n r : ℕ) (U : Finset (Fin (2 ^ n))) (hU 
   have hsub : hammingBallSet n r U ⊆ (U ×ˢ hammingBallZero n r).image (fun p => bitXor n p.1 p.2) := by
     intro x hx
     have hd : pointSetHammingDist n x U ≤ r := (Finset.mem_filter.mp hx).2
-    let imgs := U.image (fun u => hammingDist n x u)
+    let imgs := U.image (fun u => qubitHammingDist n x u)
     have hne : imgs.Nonempty := hU.image _
     obtain ⟨m, hm_eq⟩ := Finset.min_of_nonempty hne
     have hm_mem : m ∈ imgs := Finset.mem_of_min hm_eq
@@ -1267,7 +1267,7 @@ private lemma hammingBallSet_card_le (n r : ℕ) (U : Finset (Fin (2 ^ n))) (hU 
     rw [Finset.mem_image]
     refine ⟨(u, bitXor n u x),
       Finset.mem_product.mpr ⟨huU, Finset.mem_filter.mpr ⟨Finset.mem_univ (bitXor n u x), ?_⟩⟩, ?_⟩
-    · rw [← hammingDist_eq_hammingWeight_xor, hammingDist_symm]
+    · rw [← qubitHammingDist_eq_hammingWeight_xor, qubitHammingDist_symm]
       omega
     · exact bitXor_cancel_left n u x
   calc
@@ -1279,10 +1279,10 @@ private lemma hammingBallSet_card_le (n r : ℕ) (U : Finset (Fin (2 ^ n))) (hU 
 
 private lemma pointSetHammingDist_le_of_mem {n : ℕ} {x u : Fin (2 ^ n)}
     {U : Finset (Fin (2 ^ n))} (hu : u ∈ U) :
-    pointSetHammingDist n x U ≤ hammingDist n x u := by
+    pointSetHammingDist n x U ≤ qubitHammingDist n x u := by
   unfold pointSetHammingDist
-  let imgs := U.image (fun v => hammingDist n x v)
-  have hmem : hammingDist n x u ∈ imgs := Finset.mem_image.mpr ⟨u, hu, rfl⟩
+  let imgs := U.image (fun v => qubitHammingDist n x v)
+  have hmem : qubitHammingDist n x u ∈ imgs := Finset.mem_image.mpr ⟨u, hu, rfl⟩
   cases hmin : imgs.min with
   | top =>
       have hemp := Finset.min_eq_top.mp hmin
@@ -1294,9 +1294,9 @@ private lemma pointSetHammingDist_le_of_mem {n : ℕ} {x u : Fin (2 ^ n)}
 
 private lemma exists_witness_in_hammingBallSet {n r : ℕ} {x : Fin (2 ^ n)}
     {U : Finset (Fin (2 ^ n))} (hU : U.Nonempty) (hx : x ∈ hammingBallSet n r U) :
-    ∃ u ∈ U, hammingDist n x u ≤ r := by
+    ∃ u ∈ U, qubitHammingDist n x u ≤ r := by
   have hd : pointSetHammingDist n x U ≤ r := (Finset.mem_filter.mp hx).2
-  let imgs : Finset ℕ := U.image (fun v => hammingDist n x v)
+  let imgs : Finset ℕ := U.image (fun v => qubitHammingDist n x v)
   have hne : imgs.Nonempty := hU.image _
   obtain ⟨m, hm_eq⟩ := Finset.min_of_nonempty hne
   obtain ⟨u, hu, hdu⟩ := Finset.mem_image.mp (Finset.mem_of_min hm_eq)
@@ -1308,10 +1308,10 @@ private lemma exists_witness_in_hammingBallSet {n r : ℕ} {x : Fin (2 ^ n)}
 
 private lemma setHammingDist_le_of_mem {n : ℕ} {u v : Fin (2 ^ n)}
     {U V : Finset (Fin (2 ^ n))} (hu : u ∈ U) (hv : v ∈ V) :
-    setHammingDist n U V ≤ hammingDist n u v := by
+    setHammingDist n U V ≤ qubitHammingDist n u v := by
   unfold setHammingDist
-  let imgs := (U ×ˢ V).image (fun p => hammingDist n p.1 p.2)
-  have hmem : hammingDist n u v ∈ imgs :=
+  let imgs := (U ×ˢ V).image (fun p => qubitHammingDist n p.1 p.2)
+  have hmem : qubitHammingDist n u v ∈ imgs :=
     Finset.mem_image.mpr ⟨(u, v), Finset.mem_product.mpr ⟨hu, hv⟩, rfl⟩
   cases hmin : imgs.min with
   | top =>
@@ -1330,29 +1330,29 @@ private lemma setHammingDist_balls_ge_pos {n r : ℕ} {U V : Finset (Fin (2 ^ n)
     Disjoint (hammingBallSet n r U) (hammingBallSet n r V) ∧
       (δ_d / 3) * (n : ℝ) ≤ (setHammingDist n (hammingBallSet n r U) (hammingBallSet n r V) : ℝ) := by
   have hpair : ∀ x ∈ hammingBallSet n r U, ∀ y ∈ hammingBallSet n r V,
-      (δ_d / 3) * (n : ℝ) ≤ (hammingDist n x y : ℝ) := by
+      (δ_d / 3) * (n : ℝ) ≤ (qubitHammingDist n x y : ℝ) := by
     intro x hx y hy
     obtain ⟨u, huU, hxu⟩ := exists_witness_in_hammingBallSet hU hx
     obtain ⟨v, hvV, hyv⟩ := exists_witness_in_hammingBallSet hV hy
-    have huv_ge : setHammingDist n U V ≤ hammingDist n u v := setHammingDist_le_of_mem huU hvV
-    have htri1 := hammingDist_triangle n u x v
-    have htri2 := hammingDist_triangle n x y v
-    have hux : hammingDist n u x = hammingDist n x u := hammingDist_symm n u x
-    have hnat : setHammingDist n U V ≤ hammingDist n x y + 2 * r := by omega
-    have hreal : (setHammingDist n U V : ℝ) ≤ (hammingDist n x y : ℝ) + 2 * (r : ℝ) := by
+    have huv_ge : setHammingDist n U V ≤ qubitHammingDist n u v := setHammingDist_le_of_mem huU hvV
+    have htri1 := qubitHammingDist_triangle n u x v
+    have htri2 := qubitHammingDist_triangle n x y v
+    have hux : qubitHammingDist n u x = qubitHammingDist n x u := qubitHammingDist_symm n u x
+    have hnat : setHammingDist n U V ≤ qubitHammingDist n x y + 2 * r := by omega
+    have hreal : (setHammingDist n U V : ℝ) ≤ (qubitHammingDist n x y : ℝ) + 2 * (r : ℝ) := by
       exact_mod_cast hnat
     linarith
   have hdisj : Disjoint (hammingBallSet n r U) (hammingBallSet n r V) := by
     rw [Finset.disjoint_left]
     intro x hxU hxV
     have hxx := hpair x hxU x hxV
-    have hzero : hammingDist n x x = 0 := by simp [hammingDist]
+    have hzero : qubitHammingDist n x x = 0 := by simp [qubitHammingDist]
     rw [hzero, Nat.cast_zero] at hxx
     have hn_r : (0 : ℝ) < (n : ℝ) := by exact_mod_cast hn_pos
     nlinarith
   refine ⟨hdisj, ?_⟩
   unfold setHammingDist
-  let imgs := (hammingBallSet n r U ×ˢ hammingBallSet n r V).image (fun p => hammingDist n p.1 p.2)
+  let imgs := (hammingBallSet n r U ×ˢ hammingBallSet n r V).image (fun p => qubitHammingDist n p.1 p.2)
   cases hmin : imgs.min with
   | top =>
       simp only [WithTop.untopD_top]

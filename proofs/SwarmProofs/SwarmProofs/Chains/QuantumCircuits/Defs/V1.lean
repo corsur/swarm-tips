@@ -150,7 +150,7 @@ def QPCPSqrtDepthV2 : Prop :=
   LowEnergyDepthLB (fun n => Real.sqrt (n : ℝ))
 
 /-- Hamming distance between `n`-bit computational-basis indices `x, y : Fin (2^n)`. -/
-def hammingDist (n : ℕ) (x y : Fin (2 ^ n)) : ℕ :=
+def qubitHammingDist (n : ℕ) (x y : Fin (2 ^ n)) : ℕ :=
   (Finset.univ.filter (fun j : Fin n => qubitBit n x j ≠ qubitBit n y j)).card
 
 /-- Hamming weight of an `n`-bit computational-basis index `x : Fin (2^n)`. -/
@@ -159,11 +159,11 @@ def hammingWeight (n : ℕ) (x : Fin (2 ^ n)) : ℕ :=
 
 /-- Minimum Hamming distance between two subsets `S₁, S₂ ⊆ {0, 1}^n` (defaulting to `n` when empty). -/
 def setHammingDist (n : ℕ) (S₁ S₂ : Finset (Fin (2 ^ n))) : ℕ :=
-  ((S₁ ×ˢ S₂).image (fun p => hammingDist n p.1 p.2)).min.untopD n
+  ((S₁ ×ˢ S₂).image (fun p => qubitHammingDist n p.1 p.2)).min.untopD n
 
 /-- Minimum Hamming distance from a string `x` to a subset `S ⊆ {0, 1}^n` (defaulting to `n` when empty). -/
 def pointSetHammingDist (n : ℕ) (x : Fin (2 ^ n)) (S : Finset (Fin (2 ^ n))) : ℕ :=
-  (S.image (fun y => hammingDist n x y)).min.untopD n
+  (S.image (fun y => qubitHammingDist n x y)).min.untopD n
 
 /-- Bitwise dot product `∑_j x_j · y_j` of two `n`-bit computational-basis indices. -/
 def bitInnerProd (n : ℕ) (x y : Fin (2 ^ n)) : ℕ :=
@@ -462,8 +462,8 @@ def ExistsHighDepthSubspace (n : ℕ) (f : ℕ → ℝ) (c_sub : ℝ)
     c_sub * f n ≤ (circ.length : ℝ)
 
 #guard (joinIdx 2 1 ⟨3, by decide⟩ ⟨1, by decide⟩).val = 7
-#guard hammingDist 2 ⟨0, by decide⟩ ⟨3, by decide⟩ = 2
-#guard hammingDist 2 ⟨1, by decide⟩ ⟨3, by decide⟩ = 1
+#guard qubitHammingDist 2 ⟨0, by decide⟩ ⟨3, by decide⟩ = 2
+#guard qubitHammingDist 2 ⟨1, by decide⟩ ⟨3, by decide⟩ = 1
 #guard hammingWeight 3 ⟨5, by decide⟩ = 2
 #guard setHammingDist 2 {⟨0, by decide⟩} {⟨3, by decide⟩} = 2
 #guard checkParity 2 {0, 1} ⟨3, by decide⟩ = 0
