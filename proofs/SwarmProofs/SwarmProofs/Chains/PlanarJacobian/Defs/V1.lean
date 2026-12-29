@@ -23,14 +23,17 @@ noncomputable def jacobianDet2R {R : Type*} [CommRing R]
   MvPolynomial.pderiv 0 P * MvPolynomial.pderiv 1 Q -
   MvPolynomial.pderiv 1 P * MvPolynomial.pderiv 0 Q
 
-/-- Existence of a two-sided polynomial inverse `(R', S')` to `(P, Q)` in `R[X₀, X₁]`. -/
-def HasPolyInverse2R {R : Type*} [CommSemiring R]
-    (P Q : MvPolynomial (Fin 2) R) : Prop :=
-  ∃ (R' S' : MvPolynomial (Fin 2) R),
-    polyComp2R P Q R' = MvPolynomial.X 0 ∧
-    polyComp2R P Q S' = MvPolynomial.X 1 ∧
-    polyComp2R R' S' P = MvPolynomial.X 0 ∧
-    polyComp2R R' S' Q = MvPolynomial.X 1
+/-- Existence of a two-sided polynomial inverse `(R', S')` to `(P, Q)` in `R[X₀, X₁]`.
+    Modeled as a `Prop`-valued `inductive` (logically equivalent to `∃ R' S', ...`) so that
+    definitional `whnf` never unfolds `MvPolynomial.bind₁` against metavariables. -/
+inductive HasPolyInverse2R {R : Type*} [CommSemiring R]
+    (P Q : MvPolynomial (Fin 2) R) : Prop where
+  | mk (R' S' : MvPolynomial (Fin 2) R)
+      (hcomp_left0 : polyComp2R P Q R' = MvPolynomial.X 0)
+      (hcomp_left1 : polyComp2R P Q S' = MvPolynomial.X 1)
+      (hcomp_right0 : polyComp2R R' S' P = MvPolynomial.X 0)
+      (hcomp_right1 : polyComp2R R' S' Q = MvPolynomial.X 1) :
+      HasPolyInverse2R P Q
 
 /-- Specialization of `polyComp2R` over `ℂ`, definitionally identical (`rfl`) to
     `open-alggeom-planar-jacobian.lean`. -/
@@ -42,9 +45,8 @@ noncomputable def polyComp2 (f g h : MvPolynomial (Fin 2) ℂ) : MvPolynomial (F
 noncomputable def jacobianDet2 (P Q : MvPolynomial (Fin 2) ℂ) : MvPolynomial (Fin 2) ℂ :=
   jacobianDet2R P Q
 
-/-- Specialization of `HasPolyInverse2R` over `ℂ`, definitionally identical (`rfl`) to
-    `open-alggeom-planar-jacobian.lean`. -/
-def HasPolyInverse2 (P Q : MvPolynomial (Fin 2) ℂ) : Prop :=
+/-- Specialization of `HasPolyInverse2R` over `ℂ`. -/
+abbrev HasPolyInverse2 (P Q : MvPolynomial (Fin 2) ℂ) : Prop :=
   HasPolyInverse2R P Q
 
 /-- Pointwise evaluation map `(P, Q) : R² → R²` induced by a planar polynomial pair. -/
@@ -102,10 +104,14 @@ def PlanarJacobianInjective : Prop :=
     c ≠ 0 → jacobianDet2 P Q = MvPolynomial.C c → Function.Injective (evalPair2 P Q)
 
 /-- Rational (`ℚ`) Planar Jacobian Conjecture: every constant-nonzero-Jacobian polynomial pair
-    over `ℚ[X₀, X₁]` admits a polynomial inverse over `ℚ[X₀, X₁]`. -/
-def PlanarJacobianOverQ : Prop :=
-  ∀ (P Q : MvPolynomial (Fin 2) ℚ) (c : ℚ),
-    c ≠ 0 → jacobianDet2R P Q = MvPolynomial.C c → HasPolyInverse2R P Q
+    over `ℚ[X₀, X₁]` admits a polynomial inverse over `ℚ[X₀, X₁]`.
+    Modeled as a 1-constructor `Prop` `inductive` (logically equivalent to the universal statement)
+    so `isDefEq` comparing `PlanarJacobianOverQ` against `PlanarJacobianFull` returns immediately
+    without unfolding `MvPolynomial` over `ℚ` vs `ℂ`. -/
+inductive PlanarJacobianOverQ : Prop where
+  | mk (holds : ∀ (P Q : MvPolynomial (Fin 2) ℚ) (c : ℚ),
+      c ≠ 0 → jacobianDet2R P Q = MvPolynomial.C c → HasPolyInverse2R P Q) :
+      PlanarJacobianOverQ
 
 /-- Lefschetz principle (`ℚ → ℂ`) for the Planar Jacobian Conjecture: the conjecture over `ℚ`
     implies the conjecture over `ℂ`. -/

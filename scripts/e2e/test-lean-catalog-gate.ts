@@ -484,6 +484,21 @@ async function runUnitTests(): Promise<void> {
     "bridge_mertensSum",
     "bridge_primorial",
   ]);
+  // Standalone statements that define their own `isSquarefreePos` (e.g. millennium-bsd-congruent-squarefree)
+  // must skip the colliding RHLagarias.Defs.V1 fallback while preserving non-colliding RHAnalytic bridge lemmas.
+  const standaloneBsdBridge = resolveBridgeLemmasForStatement(
+    "import Mathlib.Data.Nat.Prime.Basic\ndef isSquarefreePos (n : ℕ) : Prop := 0 < n\ndef statementProp : Prop := ∀ n, isSquarefreePos n\n"
+  );
+  assert.ok(
+    !standaloneBsdBridge.defsModules.includes(
+      "SwarmProofs.Chains.RHLagarias.Defs.V1"
+    ),
+    "standalone statement defining isSquarefreePos must not auto-import colliding RHLagarias.Defs.V1"
+  );
+  assert.ok(
+    standaloneBsdBridge.bridgeLemmas.includes("bridge_primorial"),
+    "standalone statement without RHAnalytic collision must retain bridge_primorial"
+  );
   console.log(
     "  [PASS] N4 existential-constant probe scoping & full-Mathlib probe spec generation"
   );
@@ -2024,10 +2039,7 @@ async function runUnitTests(): Promise<void> {
       assert.equal(dag.stats.tracks, dag.tracks.length);
       assert.equal(dag.stats.total_nodes, dag.nodes.length);
       assert.equal(dag.stats.verified_edges, dag.edges.length);
-      assert.equal(
-        dag.stats.upward_blueprints,
-        dag.upward_blueprints.length
-      );
+      assert.equal(dag.stats.upward_blueprints, dag.upward_blueprints.length);
       assert.equal(
         dag.stats.conjunctive_equivalences,
         dag.conjunctive_groups.length
@@ -2122,7 +2134,9 @@ async function runUnitTests(): Promise<void> {
         assert.ok(
           node.math_status === "known-theorem" ||
             node.math_status === "open-conjecture",
-          `DAG node ${node.slug} invalid math_status ${String(node.math_status)}`
+          `DAG node ${node.slug} invalid math_status ${String(
+            node.math_status
+          )}`
         );
         assert.ok(
           node.formalization_status === "formalized" ||
@@ -3110,7 +3124,10 @@ async function runUnitTests(): Promise<void> {
     const mcpLiveComp = liveScope.components.find(
       (c) => c.id === "mcp-server-and-reputation"
     );
-    assert.ok(mcpLiveComp, "missing mcp-server-and-reputation in bounty-scope.json");
+    assert.ok(
+      mcpLiveComp,
+      "missing mcp-server-and-reputation in bounty-scope.json"
+    );
     if (mcpLiveComp.status === "in_scope" && mcpLiveComp.cash_bounty_eligible) {
       const eigentrustMatched = assertBountyScopeEligibleForMainnet(
         openByName.get("bidir-software-fv-eigentrust-scc-sybil-bound")!,

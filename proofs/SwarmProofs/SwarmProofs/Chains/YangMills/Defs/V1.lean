@@ -379,24 +379,21 @@ noncomputable def rectWilsonLoop (L : ℕ) (U : GaugeField4 L) (x : Lat4 L)
     (pathHolonomy L U x ν T)⁻¹
   (Matrix.trace hol.1).re / 2
 
+/-- Uniform volume-independent Wilson loop area law (positive string tension) at fixed `β`. -/
+def YMWilsonAreaLawAt (β : ℝ) : Prop :=
+  ∃ (C σ : ℝ), 0 < C ∧ 0 < σ ∧
+    ∀ (L R T : ℕ), 4 ≤ L → 1 ≤ R → 1 ≤ T → 2 * R ≤ L → 2 * T ≤ L →
+      ∀ (x : Lat4 L) (μ ν : Fin 4), μ.val < ν.val →
+        |wilsonExpect L β (fun U => rectWilsonLoop L U x μ ν R T)| ≤
+          C * Real.exp (-σ * ((R * T : ℕ) : ℝ))
+
 /-- Open Frontier: Wilson Confinement / Positive String Tension Area Law for all `β > 0`. -/
 def YMWilsonAreaLaw : Prop :=
-  ∀ (β : ℝ), 0 < β →
-    ∃ (C σ : ℝ), 0 < C ∧ 0 < σ ∧
-      ∀ (L R T : ℕ), 4 ≤ L → 1 ≤ R → 1 ≤ T → 2 * R ≤ L → 2 * T ≤ L →
-        ∀ (x : Lat4 L) (μ ν : Fin 4), μ.val < ν.val →
-          |wilsonExpect L β (fun U => rectWilsonLoop L U x μ ν R T)| ≤
-            C * Real.exp (-σ * ((R * T : ℕ) : ℝ))
+  ∀ (β : ℝ), 0 < β → YMWilsonAreaLawAt β
 
 /-- Foundation (Osterwalder–Seiler 1978): Strong-Coupling Wilson Area Law (`0 < β ≤ β₀`). -/
 def YMStrongCouplingAreaLaw : Prop :=
-  ∃ (β₀ : ℝ), 0 < β₀ ∧
-    ∀ (β : ℝ), 0 < β → β ≤ β₀ →
-      ∃ (C σ : ℝ), 0 < C ∧ 0 < σ ∧
-        ∀ (L R T : ℕ), 4 ≤ L → 1 ≤ R → 1 ≤ T → 2 * R ≤ L → 2 * T ≤ L →
-          ∀ (x : Lat4 L) (μ ν : Fin 4), μ.val < ν.val →
-            |wilsonExpect L β (fun U => rectWilsonLoop L U x μ ν R T)| ≤
-              C * Real.exp (-σ * ((R * T : ℕ) : ℝ))
+  ∃ (β₀ : ℝ), 0 < β₀ ∧ ∀ (β : ℝ), 0 < β → β ≤ β₀ → YMWilsonAreaLawAt β
 
 #guard torusDist1D 4 0 2 = 2
 #guard torusDist1D 4 0 3 = 1

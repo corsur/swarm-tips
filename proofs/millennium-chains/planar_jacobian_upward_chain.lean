@@ -1084,7 +1084,8 @@ private lemma retractPoly_polyComp2 (π : ℂ →ₗ[ℚ] ℚ) (hπ : ∀ q : �
 /-- Upward Reduction 3: The Planar Jacobian Conjecture over `ℂ` implies the Planar Jacobian
     Conjecture over `ℚ`, proved via a `ℚ`-linear retraction `π : ℂ →ₗ[ℚ] ℚ` and inverse uniqueness. -/
 theorem full_implies_over_q : PlanarJacobianFull → PlanarJacobianOverQ := by
-  intro hFull P Q c hc hdet
+  intro hFull
+  refine ⟨fun P Q c hc hdet => ?_⟩
   let ι := algebraMap ℚ ℂ
   have hι_inj : Function.Injective ι := RingHom.injective ι
   let Pℂ := MvPolynomial.map ι P

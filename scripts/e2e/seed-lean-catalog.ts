@@ -374,6 +374,7 @@ export const UNFOLD_DEFS_BY_MODULE: Record<string, readonly string[]> = {
     "YMTimeAxisGapAt",
     "YMTimeAxisEngine",
     "YMReflectionPositivity",
+    "YMWilsonAreaLawAt",
     "YMWilsonAreaLaw",
     "YMStrongCouplingAreaLaw",
   ],
@@ -463,7 +464,6 @@ export const WRAPPER_DEFS_BY_MODULE: Record<string, readonly string[]> = {
   "SwarmProofs.Chains.BoundedGaps.Defs.V1": [
     "PrimeGapLe",
     "HasLevelOfDistribution",
-    "MaynardVariationalBound",
     "MaynardTaoSieveEngine",
     "Admissible50Diam246",
     "PolymathM50EpsGt4",
@@ -519,7 +519,6 @@ export const WRAPPER_DEFS_BY_MODULE: Record<string, readonly string[]> = {
     "JungVanDerKulk",
     "BBR2",
     "PlanarJacobianInjective",
-    "PlanarJacobianOverQ",
     "LefschetzQToC",
     "AppelgateOnishiNagata",
   ],
@@ -3578,10 +3577,26 @@ export function resolveBridgeLemmasForStatement(rawStatement: string): {
       }
     }
   }
+  const localDecls = new Set<string>();
+  for (const line of stripLeanComments(rawStatement).split("\n")) {
+    const m = line.match(
+      /^\s*(?:(?:private|protected|noncomputable)\s+)*(?:def|abbrev|theorem|lemma|structure|inductive)\s+([A-Za-z_][A-Za-z0-9_']*)\b/
+    );
+    if (m) localDecls.add(m[1]);
+  }
   const defsModules =
     importedDefs.length > 0
       ? importedDefs
-      : Object.keys(BRIDGE_LEMMAS_BY_DEFS_MODULE);
+      : Object.entries(BRIDGE_LEMMAS_BY_DEFS_MODULE)
+          .filter(([modName, lems]) => {
+            if (lems.length === 0) return false;
+            const modSymbols = [
+              ...(UNFOLD_DEFS_BY_MODULE[modName] ?? []),
+              ...(WRAPPER_DEFS_BY_MODULE[modName] ?? []),
+            ];
+            return !modSymbols.some((sym) => localDecls.has(sym));
+          })
+          .map(([modName]) => modName);
   const unfoldSet = new Set<string>();
   const wrapperSet = new Set<string>();
   const bridgeSet = new Set<string>();
@@ -3785,6 +3800,7 @@ export function buildMathlibProbeSpecsForEntry(
         `  unfold statementProp\n` +
         `  intros\n` +
         normPos +
+        `  intros\n` +
         `  swarm_apply_assumption`,
     },
     {
@@ -3807,6 +3823,7 @@ export function buildMathlibProbeSpecsForEntry(
         `  unfold statementProp\n` +
         `  intros\n` +
         normPos +
+        `  intros\n` +
         `  first | done | solve_by_elim (maxDepth := 4) | fail "swarm_solve_by_elim: exhausted"`,
     },
     {
@@ -3829,6 +3846,7 @@ export function buildMathlibProbeSpecsForEntry(
         `  unfold statementProp\n` +
         `  intros\n` +
         normPos +
+        `  intros\n` +
         `  first | (refine And.intro ?_ ?_ <;> exact?) | exact?`,
     },
     {
@@ -3844,7 +3862,11 @@ export function buildMathlibProbeSpecsForEntry(
       targetExpr: "statementProp",
       maxHeartbeats: 0,
       tacticBody:
-        `  unfold statementProp\n` + `  repeat intro\n` + normPos + `  hint`,
+        `  unfold statementProp\n` +
+        `  repeat intro\n` +
+        normPos +
+        `  repeat intro\n` +
+        `  hint`,
     },
     {
       label: "negative-hint",
@@ -3863,6 +3885,7 @@ export function buildMathlibProbeSpecsForEntry(
         `  unfold statementProp\n` +
         `  intros\n` +
         normPos +
+        `  intros\n` +
         `  aesop (config := { maxRuleApplicationDepth := 30, maxRuleApplications := 200 })`,
     },
     {
