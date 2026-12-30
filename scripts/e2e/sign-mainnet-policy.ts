@@ -244,6 +244,9 @@ async function main(): Promise<void> {
   const ttlDays = ttlRaw ? Number(ttlRaw) : 30;
   const shouldWrite = argv.includes("--write");
   const outPath = parseArg("--out=", argv);
+  const nonvacuousVerifiedByIsolatedJob = argv.includes(
+    "--nonvacuous-verified-by-isolated-job"
+  );
 
   const seedHex = process.env.LEAN_BOUNTY_POLICY_SIGNER_KEY?.trim() ?? "";
   if (!seedHex) {
@@ -274,7 +277,10 @@ async function main(): Promise<void> {
       `[SIGNER GUARD] Missing entry '${slug}' in mainnet-policy.json`
     );
   }
-  verifyNonVacuousWitness(entry, polEntry, { strictFvEnv: true });
+  verifyNonVacuousWitness(entry, polEntry, {
+    strictFvEnv: !nonvacuousVerifiedByIsolatedJob,
+    skipCompile: nonvacuousVerifiedByIsolatedJob,
+  });
 
   const signed = signMainnetPolicyEntry(entry, policy, seedHex, {
     ttlDays,

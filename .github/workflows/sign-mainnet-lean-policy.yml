@@ -396,9 +396,15 @@ jobs:
           if [ "${COMMIT_TO_MAIN}" = "true" ]; then
             WRITE_FLAG="--write"
           fi
+          # F-P0-10: isolated `verify-lean-guardrails` already compiled the
+          # non-vacuous witness under `--strict-fv-env` at the TOCTOU-pinned
+          # `verified_sha`; this signing VM omits Lean by design, so pass
+          # `--nonvacuous-verified-by-isolated-job` (still runs static/import/
+          # forbidden-token checks and binds exact disk `nonvacuous_sha256`).
           pnpm exec tsx scripts/e2e/sign-mainnet-policy.ts \
             --task="${SLUG}" \
             --ttl-days="${TTL_DAYS}" \
+            --nonvacuous-verified-by-isolated-job \
             --out=/tmp/signed-attestation.json \
             ${WRITE_FLAG}
 
