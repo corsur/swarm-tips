@@ -80,7 +80,7 @@ jobs:
     name: Full-Mathlib Tactic Search & Bridge Positive-Control Gate
     needs: unit-gate
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     permissions:
       contents: read
     steps:
@@ -204,7 +204,26 @@ jobs:
           fi
 
           echo "Running full-Mathlib search gate on statements: ${CSV}"
-          pnpm exec tsx scripts/e2e/seed-lean-catalog.ts --check-only --mathlib-only --tasks="${CSV}"
+          TASK_COUNT="$(printf '%s' "$CSV" | awk -F',' '{print NF}')"
+          if [ "$TASK_COUNT" -gt 10 ]; then
+            CSV_A="$(printf '%s' "$CSV" | tr ',' '\n' | awk 'NR % 2 == 1' | paste -sd ',' -)"
+            CSV_B="$(printf '%s' "$CSV" | tr ',' '\n' | awk 'NR % 2 == 0' | paste -sd ',' -)"
+            echo "Parallelizing ${TASK_COUNT} statements across 2 fail-closed shards..."
+            pnpm exec tsx scripts/e2e/seed-lean-catalog.ts --check-only --mathlib-only --tasks="${CSV_A}" &
+            PID_A=$!
+            pnpm exec tsx scripts/e2e/seed-lean-catalog.ts --check-only --mathlib-only --tasks="${CSV_B}" &
+            PID_B=$!
+            STATUS_A=0
+            STATUS_B=0
+            wait "$PID_A" || STATUS_A=$?
+            wait "$PID_B" || STATUS_B=$?
+            if [ "$STATUS_A" -ne 0 ] || [ "$STATUS_B" -ne 0 ]; then
+              echo "::error::Full-Mathlib search gate failed (shard A exit=${STATUS_A}, shard B exit=${STATUS_B})"
+              exit 1
+            fi
+          else
+            pnpm exec tsx scripts/e2e/seed-lean-catalog.ts --check-only --mathlib-only --tasks="${CSV}"
+          fi
 
   live-runner-gate:
     name: Live Runner Elaboration & Fast Tactic Gate

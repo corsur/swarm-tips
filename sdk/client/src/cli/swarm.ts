@@ -53,6 +53,7 @@ import type {
   CodeModeSurface,
 } from "../codemode/index.js";
 import { CLIENT_VERSION } from "../version.js";
+import { DAG_HELP_TEXT } from "./dag.js";
 import { NET_HELP_TEXT } from "./networks.js";
 import {
   CliUsageError,
@@ -120,6 +121,10 @@ const BOOLEAN_FLAGS = new Set([
   "--strict-all-members",
   "--allow-legacy-aad-v1",
   "--allow-historical-epoch",
+  "--open-only",
+  "--live",
+  "--burst",
+  "--include-foundations",
 ]);
 
 export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
@@ -489,6 +494,12 @@ function getCliCommandCatalog(inWorkspace: boolean): readonly CliCommandHelpEntr
       group: "Verify & Earn",
       summary: "Browse public verified Lean 4 proofs and prover leaderboard",
       subcommands: ["list"],
+    },
+    {
+      name: "dag",
+      group: "Verify & Earn",
+      summary: "Explore, export, scaffold, check, verify, and propose Open Coalition DAG sub-lemmas",
+      subcommands: ["list", "show", "export", "init", "check", "verify", "propose"],
     },
     {
       name: "fv",
@@ -1111,6 +1122,8 @@ function getCommandHelp(cmd: string | undefined, inWorkspace: boolean): string |
       return CLAUDE_HELP_TEXT;
     case "tasks":
       return TASKS_HELP_TEXT;
+    case "dag":
+      return DAG_HELP_TEXT;
     case "net":
     case "networks":
       return NET_HELP_TEXT;
@@ -1527,6 +1540,7 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
           cmd === "auth" ||
           cmd === "claude" ||
           cmd === "tasks" ||
+          cmd === "dag" ||
           cmd === "net" ||
           cmd === "networks" ||
           cmd === "discovery" ||
@@ -3348,6 +3362,28 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
         return 0;
       }
       throw new CliUsageError("Usage: swarm topics <read|publish|report|delete> ...");
+    }
+
+    if (cmd === "dag") {
+      const { runDagCommand } = await import("./dag.js");
+      return await runDagCommand({
+        dagClient: agent.dag.client,
+        signer,
+        token: env.SWARM_AUTH_TOKEN,
+        gameUrl: agent.gameUrl,
+        shillbotUrl: agent.shillbotUrl,
+        fetchImpl: io.fetch,
+        spawnImpl: io.spawn,
+        cwd: io.cwd ?? process.cwd(),
+        sub,
+        rest,
+        flags,
+        env,
+        jsonMode,
+        stdout,
+        stderr,
+        writeOutput: (data) => writeOutput(stdout, jsonMode, data),
+      });
     }
 
     if (cmd === "net" || cmd === "networks") {

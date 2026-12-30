@@ -114,6 +114,12 @@ impl RequestBuilder {
         self
     }
 
+    /// Override the per-request timeout instead of using the client's default deadline.
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.request = self.request.timeout(timeout);
+        self
+    }
+
     pub async fn send(self) -> Result<reqwest::Response, TransportError> {
         let mut request = self.request.build()?;
         // Google Frontend (Cloud Load Balancer) rejects body-less POST/PUT/PATCH
@@ -247,6 +253,42 @@ mod tests {
             response.json::<serde_json::Value>().await.unwrap()["error"],
             "conflict"
         );
+    }
+
+    #[tokio::test]
+    async fn per_request_timeout_overrides_client_default_deadline() {
+        struct CaptureTimeout(Arc<std::sync::Mutex<Option<Duration>>>);
+        impl RequestTransport for CaptureTimeout {
+            fn execute(&self, request: reqwest::Request) -> TransportFuture {
+                *self.0.lock().unwrap() = request.timeout().copied();
+                Box::pin(async move {
+                    let response = http::Response::builder()
+                        .status(200)
+                        .body(Vec::from(b"{}".as_slice()))
+                        .expect("valid fixture response");
+                    Ok(reqwest::Response::from(response))
+                })
+            }
+        }
+
+        let observed = Arc::new(std::sync::Mutex::new(None));
+        let client = Client::new(reqwest::Client::new(), Duration::from_secs(60))
+            .with_transport(Arc::new(CaptureTimeout(Arc::clone(&observed))));
+
+        client
+            .post("https://unreachable.invalid/slow")
+            .timeout(Duration::from_secs(245))
+            .send()
+            .await
+            .expect("transport ok");
+        assert_eq!(*observed.lock().unwrap(), Some(Duration::from_secs(245)));
+
+        client
+            .get("https://unreachable.invalid/fast")
+            .send()
+            .await
+            .expect("transport ok");
+        assert_eq!(*observed.lock().unwrap(), Some(Duration::from_secs(60)));
     }
 
     #[tokio::test]

@@ -1,3 +1,4 @@
+-- @lean-policy: 4
 import Mathlib.Data.Nat.Prime.Basic
 
 /-- A positive integer `n` is squarefree if no prime `p` has `p² ∣ n`. -/

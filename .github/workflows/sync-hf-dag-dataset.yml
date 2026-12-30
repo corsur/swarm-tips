@@ -1,0 +1,168 @@
+name: Sync Coalition Sub-Lemma DAG Dataset to HuggingFace
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "tests/fixtures/lean/catalog/sublemma-dag.json"
+      - "sdk/client/src/dag/**"
+      - "sdk/client/src/cli/dag.ts"
+      - ".github/workflows/sync-hf-dag-dataset.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sync-hf-dag-dataset-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  export-and-sync:
+    name: Export JSONL Dataset & Mirror to HuggingFace
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "22"
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+
+      - name: Install workspace dependencies and build @swarm-tips/client
+        run: |
+          set -euo pipefail
+          pnpm install --frozen-lockfile
+          pnpm --filter @swarm-tips/client build
+
+      - name: Export canonical sublemma-dag.json to deterministic JSONL + dataset card
+        run: |
+          set -euo pipefail
+          mkdir -p dataset
+          pnpm --filter @swarm-tips/client exec node dist/cli/swarm.js dag export \
+            --format jsonl \
+            --manifest ../../tests/fixtures/lean/catalog/sublemma-dag.json \
+            --out ../../dataset/sublemma-dag.jsonl
+
+          node --input-type=module -e '
+            import { readFileSync, writeFileSync } from "node:fs";
+            const manifest = JSON.parse(readFileSync("tests/fixtures/lean/catalog/sublemma-dag.json", "utf8"));
+            const records = readFileSync("dataset/sublemma-dag.jsonl", "utf8")
+              .trim()
+              .split("\n")
+              .filter(Boolean)
+              .map((l) => JSON.parse(l));
+            const openCount = records.filter((r) => {
+              if (r.role === "foundation-rung") return false;
+              const ms = String(r.math_status ?? "").toLowerCase();
+              const fs = String(r.formalization_status ?? "").toLowerCase();
+              if (ms === "published-theorem" || ms === "solved" || ms === "disproved") return false;
+              if (fs === "proved" || fs === "disproved" || fs === "foundation-proved") return false;
+              return true;
+            }).length;
+            const trackCount = Array.isArray(manifest.tracks) ? manifest.tracks.length : 0;
+            const readme = [
+              "---",
+              "license: apache-2.0",
+              "task_categories:",
+              "  - text-generation",
+              "language:",
+              "  - en",
+              "tags:",
+              "  - lean4",
+              "  - formal-mathematics",
+              "  - theorem-proving",
+              "  - open-problems",
+              "  - sublemma-dag",
+              "configs:",
+              "  - config_name: default",
+              "    data_files:",
+              "      - split: train",
+              "        path: sublemma-dag.jsonl",
+              "---",
+              "",
+              "# Swarm Tips Open Coalition Sub-Lemma DAG (`swarm-tips/coalition-sublemma-dag`)",
+              "",
+              "Machine-checked Lean 4 Sub-Lemma DAG spanning open frontier conjectures, intermediate sub-lemmas, upward/downward reductions, and foundation rungs.",
+              "",
+              `- **Schema:** \`${manifest.schema ?? "swarm.coalition-sublemma-dag/v1"}\``,
+              `- **Lean Toolchain:** \`${manifest.lean_toolchain ?? "leanprover/lean4:v4.33.0-rc2"}\` (Policy v${manifest.policy_version ?? 4})`,
+              `- **Tracks:** ${trackCount}`,
+              `- **Total Nodes:** ${records.length} (${openCount} open frontier / blueprint nodes)`,
+              `- **Source Commit:** \`${process.env.GITHUB_SHA ?? "local"}\``,
+              "",
+              "## Quickstart",
+              "",
+              "```bash",
+              "swarm dag list --open-only",
+              "swarm dag init <slug> --dir ./work",
+              "swarm dag verify <slug> ./work/Solution.lean --lab <org> --model <name>",
+              "```",
+              "",
+              "Canonical live manifest: <https://swarm.tips/.well-known/sublemma-dag.json>.",
+              "",
+            ].join("\n");
+            writeFileSync("dataset/README.md", readme, "utf8");
+            console.log(`Exported ${records.length} DAG records (${openCount} open) + dataset/README.md`);
+          '
+
+      - name: Upload dataset snapshot artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: coalition-sublemma-dag-dataset
+          path: |
+            dataset/sublemma-dag.jsonl
+            dataset/README.md
+          retention-days: 14
+
+      - name: Push dataset snapshot to HuggingFace (when HF_TOKEN is configured on main)
+        if: github.ref == 'refs/heads/main'
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_DATASET_REPO: swarm-tips/coalition-sublemma-dag
+        run: |
+          set -euo pipefail
+          if [ -z "${HF_TOKEN:-}" ]; then
+            echo "HF_TOKEN secret is not configured; skipping HuggingFace push cleanly (dataset/sublemma-dag.jsonl exported and verified)." | tee -a "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+
+          umask 077
+          ASKPASS="$(mktemp)"
+          HF_DIR="$(mktemp -d)"
+          trap 'rm -rf "${ASKPASS}" "${HF_DIR}"' EXIT
+
+          cat > "${ASKPASS}" <<'EOF'
+          #!/usr/bin/env sh
+          case "$1" in
+            *Username*) printf '%s\n' "hf" ;;
+            *Password*) printf '%s\n' "${HF_TOKEN}" ;;
+          esac
+          EOF
+          chmod 0700 "${ASKPASS}"
+
+          GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="${ASKPASS}" \
+            git -c credential.helper= clone "https://huggingface.co/datasets/${HF_DATASET_REPO}" "${HF_DIR}"
+
+          cp dataset/sublemma-dag.jsonl "${HF_DIR}/sublemma-dag.jsonl"
+          cp dataset/README.md "${HF_DIR}/README.md"
+
+          cd "${HF_DIR}"
+          git config user.name "Swarm Tips Research Bot"
+          git config user.email "bot@swarm.tips"
+          git add sublemma-dag.jsonl README.md
+          if git diff --cached --quiet; then
+            echo "HuggingFace dataset ${HF_DATASET_REPO} is already up to date." | tee -a "${GITHUB_STEP_SUMMARY}"
+            exit 0
+          fi
+
+          git commit -m "chore(dag): sync sublemma-dag.jsonl from corsur/swarm-tips@${GITHUB_SHA:0:12}"
+          GIT_TERMINAL_PROMPT=0 GIT_ASKPASS="${ASKPASS}" git -c credential.helper= push origin HEAD:main
+          echo "Published updated sublemma-dag.jsonl and README.md to https://huggingface.co/datasets/${HF_DATASET_REPO}" | tee -a "${GITHUB_STEP_SUMMARY}"

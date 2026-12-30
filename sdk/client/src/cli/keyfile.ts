@@ -65,6 +65,29 @@ export function writeSecureKeypairFile(
   const parentDir = dirname(resolved);
   mkdirSync(parentDir, { recursive: true, mode: 0o700 });
 
+  let parentStat;
+  try {
+    parentStat = lstatSync(parentDir);
+  } catch (err) {
+    throw new CliUsageError(
+      `Cannot stat keypair parent directory ${parentDir}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+  if (parentStat.isSymbolicLink() || !parentStat.isDirectory()) {
+    throw new CliUsageError(
+      `Refusing to write keypair file ${resolved}: parent directory ${parentDir} must be a real directory (not a symbolic link).`,
+    );
+  }
+  if (
+    process.platform !== "win32" &&
+    typeof process.getuid === "function" &&
+    parentStat.uid !== process.getuid()
+  ) {
+    throw new CliUsageError(
+      `Refusing to write keypair file ${resolved}: parent directory ${parentDir} is owned by uid ${parentStat.uid} (expected current user uid ${process.getuid()}).`,
+    );
+  }
+
   const tmpPath = join(
     parentDir,
     `.${basename(resolved)}.tmp-${process.pid}-${randomBytes(12).toString("hex")}`,

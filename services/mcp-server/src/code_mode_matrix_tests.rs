@@ -821,7 +821,7 @@ async fn batch_read_rejects_empty_meta_unknown_and_recursive_calls_with_exact_co
 async fn surface_search_dts_and_mcp_code_isolation_matrix_across_all_3_hosts() {
     let h = MatrixHarness::new("http://127.0.0.1:9", "http://127.0.0.1:9");
 
-    // Verify /mcp standard Swarm surface is compact (26 default visible tools, 61 callable, zero code-mode tools).
+    // Verify /mcp standard Swarm surface is compact (26 default visible tools, 65 callable, zero code-mode tools).
     let std_swarm = filter_tools_for_surface(SwarmTipsMcp::declared_tools(), Surface::Swarm, false);
     assert_eq!(
         std_swarm.len(),
@@ -832,8 +832,8 @@ async fn surface_search_dts_and_mcp_code_isolation_matrix_across_all_3_hosts() {
         filter_callable_tools_for_surface(SwarmTipsMcp::declared_tools(), Surface::Swarm, false);
     assert_eq!(
         callable_swarm.len(),
-        61,
-        "Swarm callable tool count (including profile-scoped tools) must stay 61"
+        65,
+        "Swarm callable tool count (including profile-scoped tools) must stay 65"
     );
     let std_names: BTreeSet<&str> = std_swarm.iter().map(|t| t.name.as_ref()).collect();
     assert!(!std_names.contains("search_tools"));

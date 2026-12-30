@@ -1,3 +1,4 @@
+-- @lean-policy: 4
 import Mathlib.Data.Nat.Prime.Basic
 
 def statementProp : Prop :=

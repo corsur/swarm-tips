@@ -274,7 +274,7 @@ fn surface_profile_tool_counts_and_compositions_are_exact() {
             Surface::Swarm,
             &McpProfileSelection::single(McpProfile::Earn)
         ),
-        20
+        24
     );
     assert_eq!(
         count_for(
@@ -297,11 +297,11 @@ fn surface_profile_tool_counts_and_compositions_are_exact() {
         ),
         10
     );
-    assert_eq!(count_for(Surface::Swarm, &McpProfileSelection::all()), 61);
+    assert_eq!(count_for(Surface::Swarm, &McpProfileSelection::all()), 65);
 
-    // Comma-composed union: earn (20) U comms (20), overlap is Auth (2) => 38
+    // Comma-composed union: earn (24) U comms (20), overlap is Auth (2) => 42
     let earn_comms = McpProfileSelection::parse("earn,comms", Surface::Swarm).unwrap();
-    assert_eq!(count_for(Surface::Swarm, &earn_comms), 38);
+    assert_eq!(count_for(Surface::Swarm, &earn_comms), 42);
 
     // Game profiles
     assert_eq!(
@@ -341,7 +341,7 @@ fn surface_profile_tool_counts_and_compositions_are_exact() {
             Surface::Shillbot,
             &McpProfileSelection::single(McpProfile::Earn)
         ),
-        17
+        21
     );
     assert_eq!(
         count_for(
@@ -359,7 +359,7 @@ fn surface_profile_tool_counts_and_compositions_are_exact() {
     );
     assert_eq!(
         count_for(Surface::Shillbot, &McpProfileSelection::all()),
-        27
+        31
     );
 
     // `all` on every surface matches `filter_callable_tools_for_surface` identically
@@ -1332,6 +1332,43 @@ const REST_PARITY_MANIFEST: &[(&str, ToolParity)] = &[
             operation_id: "build_verify_tx",
         },
     ),
+    // Open Coalition Sub-Lemma DAG (4) — served on api.shillbot.org /v1/dag/*
+    (
+        "dag_get_node",
+        ToolParity::HttpEndpoint {
+            host: "api.shillbot.org",
+            method: "GET",
+            path: "/v1/dag/nodes/{slug}",
+            operation_id: "dag_get_node",
+        },
+    ),
+    (
+        "dag_list_nodes",
+        ToolParity::HttpEndpoint {
+            host: "api.shillbot.org",
+            method: "GET",
+            path: "/v1/dag/nodes",
+            operation_id: "dag_list_nodes",
+        },
+    ),
+    (
+        "dag_propose_sublemma",
+        ToolParity::HttpEndpoint {
+            host: "api.shillbot.org",
+            method: "POST",
+            path: "/v1/dag/nodes/{slug}/propose-sublemma",
+            operation_id: "dag_propose_sublemma",
+        },
+    ),
+    (
+        "dag_verify_proof",
+        ToolParity::HttpEndpoint {
+            host: "api.shillbot.org",
+            method: "POST",
+            path: "/v1/dag/nodes/{slug}/verify",
+            operation_id: "dag_verify_proof",
+        },
+    ),
     // Video (2) — publicly served on api.shillbot.org via LB /shorts/* path split
     (
         "check_video_status",
@@ -1717,8 +1754,8 @@ fn rest_parity_manifest_covers_every_declared_tool_one_to_one() {
         "REST_PARITY_MANIFEST drift — missing: {missing:?}, extra: {extra:?}"
     );
     assert_eq!(
-        http_count, 69,
-        "expected 69 stateless HTTP tools (including 8 /v1/networks/* tools, 6 /v1/multiplayer/* tools, shillbot_reject_task, and topic_delete, zero carveouts)"
+        http_count, 73,
+        "expected 73 stateless HTTP tools (including 4 /v1/dag/* tools, 8 /v1/networks/* tools, 6 /v1/multiplayer/* tools, shillbot_reject_task, and topic_delete, zero carveouts)"
     );
     assert_eq!(
         stateful_count, 30,

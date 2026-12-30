@@ -17,13 +17,29 @@ pub const APACHE_2_0: &str = "Apache-2.0";
 pub const GENERATED_MODULE_PREFIX: &str = "SwarmProofs.Generated.H";
 pub const ALLOWED_SWARM_LIBRARY_IMPORTS: &[&str] = &[
     "SwarmProofs.Chains.BSD.Defs.V1",
+    "SwarmProofs.Chains.BSD.Defs.V2",
     "SwarmProofs.Chains.BoolFourier.Defs.V1",
+    "SwarmProofs.Chains.BoolFourier.Defs.V2",
+    "SwarmProofs.Chains.BoundedGaps.Defs.V1",
     "SwarmProofs.Chains.Circuits.Defs.V1",
+    "SwarmProofs.Chains.Collatz.Defs.V1",
+    "SwarmProofs.Chains.Condorcet.Defs.V1",
+    "SwarmProofs.Chains.EFX.Defs.V1",
+    "SwarmProofs.Chains.KRW.Defs.V1",
+    "SwarmProofs.Chains.KochenSpecker.Defs.V1",
     "SwarmProofs.Chains.NavierStokes.Defs.V1",
+    "SwarmProofs.Chains.PlanarJacobian.Defs.V1",
     "SwarmProofs.Chains.ProtocolMath.Defs.V1",
+    "SwarmProofs.Chains.ProtocolMath.Defs.V2",
+    "SwarmProofs.Chains.ProtocolMath.Defs.V3",
+    "SwarmProofs.Chains.ProtocolMath.Defs.V4",
+    "SwarmProofs.Chains.QuantumCircuits.Defs.V1",
     "SwarmProofs.Chains.QuantumInfo.Defs.V1",
     "SwarmProofs.Chains.RHAnalytic.Defs.V1",
     "SwarmProofs.Chains.RHLagarias.Defs.V1",
+    "SwarmProofs.Chains.Smale.Defs.V1",
+    "SwarmProofs.Chains.YangMills.Defs.V1",
+    "SwarmProofs.Chains.Zauner.Defs.V1",
 ];
 pub const ALLOWED_AXIOMS: &[&str] = &["propext", "Classical.choice", "Quot.sound"];
 pub const MAX_DIRECT_DEPENDENCIES: usize = 64;
@@ -1191,6 +1207,14 @@ pub fn strip_lean_comments(source: &str) -> Result<String, RegistryError> {
                 "unmatched closing Lean guillemet `»` in promotion source".into(),
             ));
         }
+        let prev_is_tsum_op = idx > 0 && matches!(chars[idx - 1].1, '∑' | '∏');
+        if ch == '\'' && tok.can_start_char_literal() && prev_is_tsum_op {
+            out.push('\'');
+            out.push(' ');
+            tok.clear_all();
+            idx += 1;
+            continue;
+        }
         if ch == '\'' && tok.can_start_char_literal() {
             let Some(lit_len) = match_lean_char_literal(&chars, idx) else {
                 return Err(RegistryError::Serialization(
@@ -2263,25 +2287,18 @@ mod tests {
             &sha256_hex(&reg_bytes)[..12]
         ));
         let _ = std::fs::remove_dir_all(&tmp);
-        for rel in [
-            "SwarmProofs/Registry.lean",
-            "SwarmProofs/Chains/BSD/Defs/V1.lean",
-            "SwarmProofs/Chains/BoolFourier/Defs/V1.lean",
-            "SwarmProofs/Chains/Circuits/Defs/V1.lean",
-            "SwarmProofs/Chains/NavierStokes/Defs/V1.lean",
-            "SwarmProofs/Chains/ProtocolMath/Defs/V1.lean",
-            "SwarmProofs/Chains/ProtocolMath/Defs/V2.lean",
-            "SwarmProofs/Chains/ProtocolMath/Defs/V3.lean",
-            "SwarmProofs/Chains/ProtocolMath/Defs/V4.lean",
-            "SwarmProofs/Chains/QuantumInfo/Defs/V1.lean",
-            "SwarmProofs/Chains/RHAnalytic/Defs/V1.lean",
-            "SwarmProofs/Chains/RHLagarias/Defs/V1.lean",
-            "environment-lock.json",
-            "registry.json",
-        ] {
-            let dst = tmp.join(rel);
+        let mut rel_files: Vec<String> = vec![
+            "SwarmProofs/Registry.lean".into(),
+            "environment-lock.json".into(),
+            "registry.json".into(),
+        ];
+        for mod_name in reg.environments[0].frozen_library_modules.keys() {
+            rel_files.push(format!("{}.lean", mod_name.replace('.', "/")));
+        }
+        for rel in rel_files {
+            let dst = tmp.join(&rel);
             std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
-            std::fs::copy(pkg_root.join(rel), &dst).unwrap();
+            std::fs::copy(pkg_root.join(&rel), &dst).unwrap();
         }
         validate_frozen_library_modules(&tmp, &reg).unwrap();
 
@@ -2293,11 +2310,11 @@ mod tests {
         std::fs::write(&bsd_path, &mutated).unwrap();
         assert!(validate_frozen_library_modules(&tmp, &reg).is_err());
 
-        // Restore BSD/Defs/V1.lean, then add an unlisted V2.lean -> MUST fail closed!
+        // Restore BSD/Defs/V1.lean, then add an unlisted V99.lean -> MUST fail closed!
         std::fs::write(&bsd_path, &orig_bsd).unwrap();
         validate_frozen_library_modules(&tmp, &reg).unwrap();
-        let unlisted_v2 = tmp.join("SwarmProofs/Chains/BSD/Defs/V2.lean");
-        std::fs::write(&unlisted_v2, b"def sneaky : Nat := 0\n").unwrap();
+        let unlisted_v99 = tmp.join("SwarmProofs/Chains/BSD/Defs/V99.lean");
+        std::fs::write(&unlisted_v99, b"def sneaky : Nat := 0\n").unwrap();
         assert!(validate_frozen_library_modules(&tmp, &reg).is_err());
 
         let _ = std::fs::remove_dir_all(&tmp);
@@ -2337,16 +2354,16 @@ mod tests {
             .find(|e| e.lock.policy_version == 4)
             .unwrap();
         assert_eq!(registry_v4.environment_id, expected_env_sha);
-        assert_eq!(registry_v4.frozen_library_modules.len(), 11);
-        assert!(registry_v4
-            .frozen_library_modules
-            .contains_key("SwarmProofs.Chains.ProtocolMath.Defs.V2"));
-        assert!(registry_v4
-            .frozen_library_modules
-            .contains_key("SwarmProofs.Chains.ProtocolMath.Defs.V3"));
-        assert!(registry_v4
-            .frozen_library_modules
-            .contains_key("SwarmProofs.Chains.ProtocolMath.Defs.V4"));
+        assert_eq!(
+            registry_v4.frozen_library_modules.len(),
+            ALLOWED_SWARM_LIBRARY_IMPORTS.len()
+        );
+        for allowed in ALLOWED_SWARM_LIBRARY_IMPORTS {
+            assert!(
+                registry_v4.frozen_library_modules.contains_key(*allowed),
+                "registry.json missing frozen library module {allowed}"
+            );
+        }
 
         // Verify weil-correlation.challenge.json matches restored environment_id and empty bundle_id
         let weil: ChallengeManifest = serde_json::from_slice(
@@ -2606,14 +2623,14 @@ mod tests {
             );
         }
 
-        // Append-only checks: unchanged -> ok; adding V2 -> ok; mutating or deleting V1 -> error!
+        // Append-only checks: unchanged -> ok; adding V99 -> ok; mutating or deleting V1 -> error!
         validate_frozen_defs_append_only(&reg, &reg).unwrap();
 
-        let mut with_v2 = reg.clone();
-        with_v2.environments[0]
+        let mut with_v99 = reg.clone();
+        with_v99.environments[0]
             .frozen_library_modules
-            .insert("SwarmProofs.Chains.BSD.Defs.V2".into(), id('2'));
-        validate_frozen_defs_append_only(&reg, &with_v2).unwrap();
+            .insert("SwarmProofs.Chains.BSD.Defs.V99".into(), id('2'));
+        validate_frozen_defs_append_only(&reg, &with_v99).unwrap();
 
         let mut mutated_v1 = reg.clone();
         mutated_v1.environments[0]
@@ -3096,6 +3113,60 @@ theorem proof : statementProp := trivial
             assert!(
                 compose_generated_module(&make_cand(clean_stmt, &poisoned_proof)).is_err(),
                 "{label}: compose_generated_module must reject smuggled #eval/axiom"
+            );
+        }
+    }
+
+    #[test]
+    fn strip_lean_comments_handles_tsum_and_tprod_without_lexer_state_leak() {
+        // 1. Valid tsum / tprod and char literal `'∑'` pass cleanly.
+        let valid = "def s : Nat := ∑' k : Nat, ∏' j : Nat, k + j\ndef c : Char := '∑'";
+        let stripped_valid = strip_lean_comments(valid).expect("valid tsum/tprod must strip");
+        assert!(stripped_valid.contains("∑' "));
+        assert!(stripped_valid.contains("∏' "));
+
+        // 2. Raw-string polarity inversion after `∑'` MUST NOT blank `axiom`:
+        //    - with dangling `"#` it fails closed (`Err`), never swallowing `axiom`;
+        //    - with balanced raw string `r#"\"#` followed by `axiom`, `axiom` is preserved.
+        let raw_smuggle_unclosed = "def x := ∑'r#\"\\\"# axiom bad : False \"#";
+        assert!(
+            strip_lean_comments(raw_smuggle_unclosed).is_err(),
+            "∑' followed by raw string + dangling quote MUST fail closed"
+        );
+        let raw_smuggle_balanced = "def x := ∑'r#\"\\\"# axiom bad : False";
+        let stripped_raw = strip_lean_comments(raw_smuggle_balanced).expect("strip balanced raw");
+        assert!(
+            has_lean_word_token(&stripped_raw, FORBIDDEN_SHARED_WORD_TOKENS),
+            "∑' followed by raw string MUST preserve `axiom` token: {stripped_raw}"
+        );
+
+        // 3. Char-literal polarity inversion `∑''"'` MUST NOT blank `axiom`:
+        //    `'"'` closes as a char literal, so trailing `"` fails closed (or balanced `axiom` stays visible).
+        let char_smuggle_unclosed = "def x := ∑''\"' axiom bad : False \"";
+        assert!(
+            strip_lean_comments(char_smuggle_unclosed).is_err(),
+            "∑''\"' with trailing quote MUST fail closed"
+        );
+        let char_smuggle_balanced = "def x := ∑''\"' axiom bad : False";
+        let stripped_char =
+            strip_lean_comments(char_smuggle_balanced).expect("strip balanced char");
+        assert!(
+            has_lean_word_token(&stripped_char, FORBIDDEN_SHARED_WORD_TOKENS),
+            "∑''\"' MUST preserve `axiom` token: {stripped_char}"
+        );
+
+        // 4. Token-glue bypass `∑'sorry` / `∏'end` / `∑'import` MUST NOT hide forbidden tokens.
+        for glued in [
+            "def x := ∑'sorry",
+            "def x := ∏'end",
+            "def x := ∏'open",
+            "def x := ∑'import",
+        ] {
+            let stripped_glued = strip_lean_comments(glued).expect("strip glued");
+            assert!(
+                has_lean_word_token(&stripped_glued, FORBIDDEN_SHARED_WORD_TOKENS)
+                    || has_lean_word_token(&stripped_glued, &["open", "import"]),
+                "tsum/tprod glued forbidden token MUST be detected in `{glued}` -> `{stripped_glued}`"
             );
         }
     }

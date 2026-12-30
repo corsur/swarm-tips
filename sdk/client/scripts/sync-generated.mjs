@@ -585,6 +585,9 @@ function classifyCodeModeTool(name) {
   } else if (name.startsWith("game_") || name.startsWith("xchain_")) {
     category = "game";
     economics = CODEMODE_FREE_GAME_TOOLS.has(name) ? "free" : "spend";
+  } else if (name.startsWith("dag_")) {
+    category = "shillbot_earn";
+    economics = name === "dag_verify_proof" ? "mixed" : "free";
   } else if (name.startsWith("shillbot_")) {
     if (CODEMODE_SHILLBOT_CLIENT_TOOLS.has(name)) {
       category = "shillbot_client";
