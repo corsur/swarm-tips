@@ -1282,9 +1282,11 @@ fn github_workflows_enforce_permissions_timeouts_and_mainnet_bounty_gates() {
         violations.join("\n")
     );
 
-    // G-02: All 4 Solana Mainnet deploy jobs + deploy-evm-mainnet.yml MUST run
-    // `scripts/check-mainnet-bounty-scope.sh` and NONE of the 4 Solana Mainnet
-    // deploy jobs may auto-deploy on `push`.
+    // G-02: All 4 Solana Mainnet deploy jobs + EVM Mainnet upgrade jobs MUST run
+    // `scripts/check-mainnet-allowlist.sh` AND
+    // `scripts/check-mainnet-bounty-scope.sh <scope> --fail-on-stale`, AND on
+    // automated `push`/`workflow_run` deploys MUST gate on both test success AND
+    // Devnet/testnet deploy success before touching Mainnet.
     for (wf_name, expected_scope_id) in [
         ("shillbot-program.yml", "shillbot-solana"),
         ("coordination-game.yml", "coordination-game-solana"),
@@ -1299,20 +1301,61 @@ fn github_workflows_enforce_permissions_timeouts_and_mainnet_bounty_gates() {
             .find("\n  deploy-mainnet:")
             .unwrap_or_else(|| panic!("{wf_name} missing deploy-mainnet job"));
         let mainnet_job = &src[mainnet_idx..];
-        assert!(
-            mainnet_job.contains(&format!(
-                "scripts/check-mainnet-bounty-scope.sh {expected_scope_id}"
-            )),
-            "{wf_name} deploy-mainnet must invoke `scripts/check-mainnet-bounty-scope.sh {expected_scope_id}`"
-        );
         let code_lines: String = mainnet_job
             .lines()
             .filter(|l| !l.trim_start().starts_with('#'))
             .collect::<Vec<_>>()
             .join("\n");
         assert!(
-            !code_lines.contains("github.event_name == 'push'"),
-            "{wf_name} deploy-mainnet must be restricted to workflow_dispatch only (no push auto-deploy)"
+            code_lines.contains("scripts/check-mainnet-allowlist.sh"),
+            "{wf_name} deploy-mainnet must invoke scripts/check-mainnet-allowlist.sh"
+        );
+        assert!(
+            code_lines.contains(&format!(
+                "scripts/check-mainnet-bounty-scope.sh {expected_scope_id} --fail-on-stale"
+            )),
+            "{wf_name} deploy-mainnet must invoke `scripts/check-mainnet-bounty-scope.sh {expected_scope_id} --fail-on-stale`"
+        );
+        assert!(
+            code_lines.contains("needs.test.result == 'success'")
+                && code_lines.contains("needs.deploy-devnet.result == 'success'")
+                && code_lines.contains("needs.changes.outputs.program == 'true'")
+                && code_lines.contains("github.event_name == 'push'"),
+            "{wf_name} deploy-mainnet must auto-deploy on push to main strictly after tests, changes filter, and deploy-devnet succeed"
+        );
+    }
+
+    let evm_upgrade = std::fs::read_to_string(wf_dir.join("auto-upgrade-evm-testnet.yml"))
+        .expect("read auto-upgrade-evm-testnet.yml");
+    for (job_marker, testnet_need) in [
+        ("\n  upgrade-mainnet:", "needs.upgrade.result == 'success'"),
+        (
+            "\n  upgrade-xchain-mainnet:",
+            "needs.upgrade-xchain.result == 'success'",
+        ),
+    ] {
+        let idx = evm_upgrade
+            .find(job_marker)
+            .unwrap_or_else(|| panic!("auto-upgrade-evm-testnet.yml missing {job_marker}"));
+        let rest = &evm_upgrade[idx + job_marker.len()..];
+        let next_job = rest.find("\n  upgrade").unwrap_or(rest.len());
+        let job_code: String = rest[..next_job]
+            .lines()
+            .filter(|l| !l.trim_start().starts_with('#'))
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            job_code.contains("scripts/check-mainnet-allowlist.sh")
+                && job_code.contains(
+                    "scripts/check-mainnet-bounty-scope.sh coordination-game-evm --fail-on-stale"
+                ),
+            "auto-upgrade-evm-testnet.yml {job_marker} must enforce allowlist and --fail-on-stale bounty-scope gate"
+        );
+        assert!(
+            job_code.contains("github.event_name == 'workflow_run'")
+                && job_code.contains("github.event.workflow_run.conclusion == 'success'")
+                && job_code.contains(testnet_need),
+            "auto-upgrade-evm-testnet.yml {job_marker} must auto-deploy on green EVM Contracts workflow_run strictly after testnet upgrade succeeds"
         );
     }
 

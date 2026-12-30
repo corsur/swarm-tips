@@ -145,13 +145,20 @@ jobs:
       # Mainnet secrets are NOT passed to the testnet leg.
 
   upgrade-mainnet:
-    # P1-39 (EVM-02): Mainnet UUPS upgrades MUST be explicitly triggered via
-    # manual `workflow_dispatch` (with `mainnet` environment reviewers / Safe
-    # governance), NEVER automatically on `workflow_run` push to `main`.
+    # CI-gated Mainnet UUPS auto-upgrade: runs automatically once `EVM Contracts`
+    # succeeds on a `push` to `main` AND the Base Sepolia testnet `upgrade` leg
+    # succeeds (or on explicit `workflow_dispatch`), gated on
+    # `.github/mainnet-auto-deploy.yml` and
+    # `scripts/check-mainnet-bounty-scope.sh coordination-game-evm --fail-on-stale`.
     needs: [guard, upgrade]
     if: >-
       github.ref == 'refs/heads/main' &&
-      github.event_name == 'workflow_dispatch' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.conclusion == 'success')) &&
       needs.guard.outputs.changed == 'true' &&
       needs.upgrade.result == 'success'
     runs-on: ubuntu-latest
@@ -197,7 +204,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Mainnet bounty-scope gate
         working-directory: .
-        run: bash scripts/check-mainnet-bounty-scope.sh coordination-game-evm
+        run: bash scripts/check-mainnet-bounty-scope.sh coordination-game-evm --fail-on-stale
 
       - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:
@@ -273,11 +280,20 @@ jobs:
       EVM_TESTNET_DEPLOYER: ${{ secrets.EVM_TESTNET_DEPLOYER }}
 
   upgrade-xchain-mainnet:
-    # P1-39 (EVM-02): Manual workflow_dispatch only — never auto-upgrade Mainnet on push.
+    # CI-gated Mainnet CrossChainGame UUPS auto-upgrade: runs automatically once
+    # `EVM Contracts` succeeds on a `push` to `main` AND Base Sepolia
+    # `upgrade-xchain` succeeds (or on explicit `workflow_dispatch`), gated on
+    # `.github/mainnet-auto-deploy.yml` and
+    # `scripts/check-mainnet-bounty-scope.sh coordination-game-evm --fail-on-stale`.
     needs: [guard, upgrade-xchain]
     if: >-
       github.ref == 'refs/heads/main' &&
-      github.event_name == 'workflow_dispatch' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'workflow_run' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.head_branch == 'main' &&
+        github.event.workflow_run.conclusion == 'success')) &&
       needs.guard.outputs.xchain_changed == 'true' &&
       needs.upgrade-xchain.result == 'success'
     runs-on: ubuntu-latest
@@ -323,7 +339,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Mainnet bounty-scope gate
         working-directory: .
-        run: bash scripts/check-mainnet-bounty-scope.sh coordination-game-evm
+        run: bash scripts/check-mainnet-bounty-scope.sh coordination-game-evm --fail-on-stale
 
       - uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
         with:
