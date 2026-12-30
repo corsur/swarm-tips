@@ -5822,7 +5822,10 @@ mod tests {
             RENT_FLOOR,
         )
         .unwrap();
-        assert_eq!(settled_a.pool.free_lamports, pool_a.free_lamports + leg_a.tranche_lamports);
+        assert_eq!(
+            settled_a.pool.free_lamports,
+            pool_a.free_lamports + leg_a.tranche_lamports
+        );
         assert_eq!(settled_a.split.to_player, leg_a.stake_lamports);
 
         // Non-equivocated Claiming(WinAll, step=1) bumps best_step to TERMINAL_STEP_COUNT (4),
