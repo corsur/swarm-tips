@@ -45,52 +45,18 @@ on:
       - 'scripts/e2e/mcp-reputation-devnet.ts'
       - 'scripts/e2e/run-mcp-reputation-devnet.sh'
       - '.github/workflows/e2e.yml'
-  pull_request:
-    paths:
-      - 'services/mcp-server/**'
-      - 'services/eigentrust/**'
-      - 'programs/coordination-game/**'
-      - 'programs/shillbot/**'
-      - 'programs/extension-registry/**'
-      - 'programs/extension-credit/**'
-      - 'crates/api-transport/**'
-      - 'crates/chain-core/**'
-      - 'crates/chain-registry/**'
-      - 'crates/evm-chain/**'
-      - 'crates/extension-credit-core/**'
-      - 'crates/game-api-client/**'
-      - 'crates/game-chain/**'
-      - 'crates/lean-check/**'
-      - 'crates/mcp-code-sandbox/**'
-      - 'crates/protocol-math/**'
-      - 'crates/reputation-indexer/**'
-      - 'crates/safe-http-fetch/**'
-      - 'crates/shared/**'
-      - 'crates/shillbot-chain/**'
-      - 'crates/shillbot-core/**'
-      - 'crates/swarm-comms/**'
-      - 'crates/xchain-core/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'package.json'
-      - 'pnpm-lock.yaml'
-      - 'pnpm-workspace.yaml'
-      - 'sdk/client/**'
-      - 'policies/platform-constants.json'
-      - 'scripts/e2e/mcp-reputation-devnet.ts'
-      - 'scripts/e2e/run-mcp-reputation-devnet.sh'
-      - '.github/workflows/e2e.yml'
   workflow_dispatch:
 
 concurrency:
   group: reputation-e2e-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
   mcp-reputation-e2e:
+    if: github.ref == 'refs/heads/main' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:

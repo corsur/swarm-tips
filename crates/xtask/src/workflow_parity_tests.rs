@@ -937,9 +937,6 @@ fn ci_path_map_suites_match_github_workflow_path_filters() {
         }
     }
 
-    // Suites that intentionally trigger on push + workflow_dispatch only (live devnet SOL spend).
-    let push_only_suites: BTreeSet<&str> = ["onboarding_devnet"].into_iter().collect();
-
     let mut violations = Vec::new();
     for (pkg, rel_dir) in &rev_graph.crate_rel_dir {
         let probe = format!("{rel_dir}/src/lib.rs");
@@ -958,7 +955,18 @@ fn ci_path_map_suites_match_github_workflow_path_filters() {
                     def.workflows
                 ));
             }
-            if !push_only_suites.contains(suite.as_str()) {
+            // If any PR-enabled workflow in the suite matches this crate on push,
+            // it must also match on pull_request (push-only E2E workflows such as
+            // e2e.yml, onboarding-e2e.yml, and xchain-localnet.yml intentionally
+            // omit pull_request triggers).
+            let matched_by_pr_workflow_on_push = def.workflows.iter().any(|wf| {
+                let t = &parsed_workflows[wf];
+                t.has_pull_request
+                    && t.push_paths
+                        .as_deref()
+                        .is_some_and(|pats| paths_filter_matches(pats, &probe))
+            });
+            if matched_by_pr_workflow_on_push {
                 let pr_matched = def.workflows.iter().any(|wf| {
                     parsed_workflows[wf]
                         .pull_request_paths
@@ -967,7 +975,7 @@ fn ci_path_map_suites_match_github_workflow_path_filters() {
                 });
                 if !pr_matched {
                     violations.push(format!(
-                        "crate `{pkg}` ({probe}) selects PR-enabled suite `{suite}` in policies/ci-path-map.json, but none of {:?} matches it on pull_request",
+                        "crate `{pkg}` ({probe}) matches a PR-enabled workflow in suite `{suite}` on push, but none of {:?} matches it on pull_request",
                         def.workflows
                     ));
                 }
@@ -1024,17 +1032,20 @@ fn wave_a_security_and_trigger_invariants() {
         "mcp-server.yml must preserve sandbox-and-isolation and test-and-lint jobs"
     );
 
-    // 3. e2e.yml (Reputation E2E, Firestore Emulator, $0 SOL) promoted to pull_request
-    //    and not skipped by a main-only job `if:` guard.
-    let e2e_raw = fs::read_to_string(wf_dir.join("e2e.yml")).expect("read e2e.yml");
-    let e2e_code = strip_yaml_comments(&e2e_raw);
-    let e2e_triggers = parse_workflow_triggers(&e2e_raw);
-    assert!(
-        e2e_triggers.has_pull_request && e2e_triggers.pull_request_paths.is_some(),
-        "e2e.yml must trigger on pull_request with explicit paths:"
-    );
-    assert!(
-        !e2e_code.contains("if: github.ref == 'refs/heads/main'"),
-        "e2e.yml must not block pull_request runs with a refs/heads/main job condition"
-    );
+    // 3. Zero E2E workflows on pull_request: e2e.yml, onboarding-e2e.yml, and
+    //    xchain-localnet.yml must run only on push (main) + workflow_dispatch,
+    //    with explicit push.paths filters and no pull_request trigger.
+    for e2e_wf in ["e2e.yml", "onboarding-e2e.yml", "xchain-localnet.yml"] {
+        let raw = fs::read_to_string(wf_dir.join(e2e_wf))
+            .unwrap_or_else(|e| panic!("read {e2e_wf}: {e}"));
+        let triggers = parse_workflow_triggers(&raw);
+        assert!(
+            triggers.has_push && triggers.push_paths.is_some(),
+            "{e2e_wf} must keep path-filtered push trigger on main"
+        );
+        assert!(
+            !triggers.has_pull_request && triggers.pull_request_paths.is_none(),
+            "{e2e_wf} must NOT trigger on pull_request (E2E suites run on main / staging only)"
+        );
+    }
 }
