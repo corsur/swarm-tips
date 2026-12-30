@@ -66,43 +66,54 @@ pub fn is_non_prod_staging(environment: Option<&str>, gcp_project_id: Option<&st
     is_staging && is_non_prod_project
 }
 
-/// Fail-closed staging check across both `GCP_PROJECT_ID` and
-/// `GOOGLE_CLOUD_PROJECT`: returns `true` ONLY when `environment == "staging"`,
-/// NEITHER project variable names production (`coordination-game-prod` or
-/// `405408074827`), and at least one project variable is a non-empty non-prod
-/// identifier.
+fn any_env_is_prod_gcp_project() -> bool {
+    ["GCP_PROJECT_ID", "GOOGLE_CLOUD_PROJECT", "GCP_PROJECT"]
+        .into_iter()
+        .any(|var| {
+            std::env::var(var)
+                .ok()
+                .as_deref()
+                .is_some_and(is_prod_gcp_project)
+        })
+}
+
+/// Fail-closed staging check against the authoritative startup
+/// `startup_gcp_project_id` plus process-level project variables
+/// (`GCP_PROJECT_ID`, `GOOGLE_CLOUD_PROJECT`, `GCP_PROJECT`): returns `true`
+/// ONLY when `environment == "staging"`, `startup_gcp_project_id` is a
+/// non-empty non-prod identifier, AND none of the secondary project variables
+/// names production (`coordination-game-prod` or `405408074827`).
 pub fn is_non_prod_staging_with_projects(
     environment: Option<&str>,
-    gcp_project_id: Option<&str>,
+    startup_gcp_project_id: Option<&str>,
+    env_gcp_project_id: Option<&str>,
     google_cloud_project: Option<&str>,
+    gcp_project: Option<&str>,
 ) -> bool {
-    if gcp_project_id.is_some_and(is_prod_gcp_project)
+    if env_gcp_project_id.is_some_and(is_prod_gcp_project)
         || google_cloud_project.is_some_and(is_prod_gcp_project)
+        || gcp_project.is_some_and(is_prod_gcp_project)
     {
         return false;
     }
-    let effective_project = gcp_project_id
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .or_else(|| {
-            google_cloud_project
-                .map(str::trim)
-                .filter(|p| !p.is_empty())
-        });
-    is_non_prod_staging(environment, effective_project)
+    is_non_prod_staging(environment, startup_gcp_project_id)
 }
 
 /// Process-env wrapper for [`is_non_prod_staging_with_projects`].
-/// Cross-checks `ENVIRONMENT`, `GCP_PROJECT_ID`, and `GOOGLE_CLOUD_PROJECT` so
-/// any production indicator fails closed to `false`.
-pub fn is_non_prod_staging_from_env() -> bool {
+/// Cross-checks the authoritative startup `gcp_project_id` against
+/// `ENVIRONMENT`, `GCP_PROJECT_ID`, `GOOGLE_CLOUD_PROJECT`, and `GCP_PROJECT`
+/// so any production indicator fails closed to `false`.
+pub fn is_non_prod_staging_from_env(gcp_project_id: &str) -> bool {
     let env_val = std::env::var("ENVIRONMENT").ok();
-    let gcp_project = std::env::var("GCP_PROJECT_ID").ok();
+    let env_gcp_project_id = std::env::var("GCP_PROJECT_ID").ok();
     let google_project = std::env::var("GOOGLE_CLOUD_PROJECT").ok();
+    let gcp_project = std::env::var("GCP_PROJECT").ok();
     is_non_prod_staging_with_projects(
         env_val.as_deref(),
-        gcp_project.as_deref(),
+        Some(gcp_project_id),
+        env_gcp_project_id.as_deref(),
         google_project.as_deref(),
+        gcp_project.as_deref(),
     )
 }
 
@@ -130,18 +141,11 @@ pub fn resolve_staging_rate_limit_multiplier(
 }
 
 /// Process-env wrapper for [`resolve_staging_rate_limit_multiplier`].
-/// Cross-checks both the resolved startup `gcp_project_id` and raw `GCP_PROJECT_ID`
-/// env var so any prod indicator fails closed to `1`.
+/// Cross-checks the resolved startup `gcp_project_id` and `GCP_PROJECT_ID`,
+/// `GOOGLE_CLOUD_PROJECT`, and `GCP_PROJECT` env vars so any prod indicator
+/// fails closed to `1`.
 pub fn staging_rate_limit_multiplier_from_env(gcp_project_id: &str) -> u32 {
-    if std::env::var("GCP_PROJECT_ID")
-        .ok()
-        .as_deref()
-        .is_some_and(is_prod_gcp_project)
-        || std::env::var("GOOGLE_CLOUD_PROJECT")
-            .ok()
-            .as_deref()
-            .is_some_and(is_prod_gcp_project)
-    {
+    if any_env_is_prod_gcp_project() {
         return STAGING_RATE_LIMIT_MULTIPLIER_MIN;
     }
     let env_val = std::env::var("ENVIRONMENT").ok();
@@ -177,18 +181,11 @@ pub fn resolve_staging_starter_network_daily_cap(
 }
 
 /// Process-env wrapper for [`resolve_staging_starter_network_daily_cap`].
-/// Cross-checks both the resolved startup `gcp_project_id` and raw `GCP_PROJECT_ID`
-/// env var so any prod indicator fails closed to `2`.
+/// Cross-checks the resolved startup `gcp_project_id` and `GCP_PROJECT_ID`,
+/// `GOOGLE_CLOUD_PROJECT`, and `GCP_PROJECT` env vars so any prod indicator
+/// fails closed to `2`.
 pub fn staging_starter_network_daily_cap_from_env(gcp_project_id: &str) -> u32 {
-    if std::env::var("GCP_PROJECT_ID")
-        .ok()
-        .as_deref()
-        .is_some_and(is_prod_gcp_project)
-        || std::env::var("GOOGLE_CLOUD_PROJECT")
-            .ok()
-            .as_deref()
-            .is_some_and(is_prod_gcp_project)
-    {
+    if any_env_is_prod_gcp_project() {
         return STAGING_STARTER_NETWORK_DAILY_CAP_MIN;
     }
     let env_val = std::env::var("ENVIRONMENT").ok();
@@ -654,44 +651,79 @@ mod tests {
             Some(" 405408074827 ")
         ));
 
-        // Cross-check with GOOGLE_CLOUD_PROJECT also fails closed on any prod indicator.
+        // Cross-check authoritative startup gcp_project_id against GCP_PROJECT_ID,
+        // GOOGLE_CLOUD_PROJECT, and GCP_PROJECT — any prod or empty startup fails closed.
         assert!(is_non_prod_staging_with_projects(
             Some("staging"),
             Some("coordination-game-staging"),
+            None,
+            None,
             None
         ));
         assert!(is_non_prod_staging_with_projects(
             Some("staging"),
+            Some("coordination-game-staging"),
+            Some("coordination-game-staging"),
+            Some("coordination-game-staging"),
+            Some("coordination-game-staging")
+        ));
+        // Missing/empty/prod startup project MUST fail closed even if env vars look non-prod.
+        assert!(!is_non_prod_staging_with_projects(
+            Some("staging"),
             None,
-            Some("coordination-game-staging")
-        ));
-        assert!(is_non_prod_staging_with_projects(
-            Some("staging"),
+            Some("coordination-game-staging"),
             Some("coordination-game-staging"),
             Some("coordination-game-staging")
         ));
         assert!(!is_non_prod_staging_with_projects(
             Some("staging"),
+            Some(""),
             Some("coordination-game-staging"),
-            Some(PROD_GCP_PROJECT_ID)
-        ));
-        assert!(!is_non_prod_staging_with_projects(
-            Some("staging"),
-            Some("coordination-game-staging"),
-            Some(PROD_GCP_PROJECT_NUMBER)
+            None,
+            None
         ));
         assert!(!is_non_prod_staging_with_projects(
             Some("staging"),
             Some(PROD_GCP_PROJECT_ID),
-            Some("coordination-game-staging")
-        ));
-        assert!(!is_non_prod_staging_with_projects(
-            Some("staging"),
+            Some("coordination-game-staging"),
             None,
             None
         ));
         assert!(!is_non_prod_staging_with_projects(
+            Some("staging"),
+            Some(PROD_GCP_PROJECT_NUMBER),
+            Some("coordination-game-staging"),
+            None,
+            None
+        ));
+        // Any prod indicator in GCP_PROJECT_ID, GOOGLE_CLOUD_PROJECT, or GCP_PROJECT fails closed.
+        for prod in [PROD_GCP_PROJECT_ID, PROD_GCP_PROJECT_NUMBER] {
+            assert!(!is_non_prod_staging_with_projects(
+                Some("staging"),
+                Some("coordination-game-staging"),
+                Some(prod),
+                None,
+                None
+            ));
+            assert!(!is_non_prod_staging_with_projects(
+                Some("staging"),
+                Some("coordination-game-staging"),
+                None,
+                Some(prod),
+                None
+            ));
+            assert!(!is_non_prod_staging_with_projects(
+                Some("staging"),
+                Some("coordination-game-staging"),
+                None,
+                None,
+                Some(prod)
+            ));
+        }
+        assert!(!is_non_prod_staging_with_projects(
             Some("production"),
+            Some("coordination-game-staging"),
+            Some("coordination-game-staging"),
             Some("coordination-game-staging"),
             Some("coordination-game-staging")
         ));

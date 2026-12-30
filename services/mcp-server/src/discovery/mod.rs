@@ -72,6 +72,10 @@ impl std::ops::Deref for DiscoveryDb {
     }
 }
 
+/// Error text emitted when a second `refresh_discovery` call arrives while one
+/// is already in flight (mapped to `409 Conflict` by `refresh_handler`).
+const REFRESH_IN_PROGRESS_MSG: &str = "discovery refresh already in progress";
+
 /// Discovery state attached to the mcp-server router.
 pub struct DiscoveryState {
     pub db: DiscoveryDb,
@@ -86,6 +90,10 @@ pub struct DiscoveryState {
     /// concurrent cold-start callers do not simultaneously scan the full
     /// `mcp_servers` collection (~17K docs each).
     pub load_lock: Mutex<()>,
+    /// Singleflight guard preventing overlapping `refresh_discovery` runs
+    /// (e.g. Cloud Workflows timeout retries) from stacking duplicate memory
+    /// allocations and upstream scrapes.
+    pub refresh_lock: Mutex<()>,
     /// Layer 2 classifier — populated only if `xai-api-key` is loaded from
     /// GCP Secret Manager at startup. When None, `/internal/mcp/llm-classify`
     /// returns 503 and `refresh_discovery` skips Layer 2.
@@ -114,6 +122,7 @@ impl DiscoveryState {
             cache: Mutex::new(None),
             search_index: Mutex::new(None),
             load_lock: Mutex::new(()),
+            refresh_lock: Mutex::new(()),
             llm,
             github_token,
             workflows: None,
@@ -132,6 +141,7 @@ impl DiscoveryState {
             })),
             search_index: Mutex::new(None),
             load_lock: Mutex::new(()),
+            refresh_lock: Mutex::new(()),
             llm: None,
             github_token: None,
             workflows: None,
@@ -147,6 +157,7 @@ impl DiscoveryState {
             cache: Mutex::new(None),
             search_index: Mutex::new(None),
             load_lock: Mutex::new(()),
+            refresh_lock: Mutex::new(()),
             llm: None,
             github_token: None,
             workflows: None,
@@ -426,6 +437,10 @@ pub async fn maybe_trigger_background_refresh(
 ///
 /// Returns the count of merged servers and the count of earning candidates.
 pub async fn refresh_discovery(state: &Arc<DiscoveryState>) -> Result<RefreshSummary> {
+    let Ok(_refresh_guard) = state.refresh_lock.try_lock() else {
+        tracing::warn!("discovery refresh skipped — another refresh is already in progress");
+        anyhow::bail!("{REFRESH_IN_PROGRESS_MSG}");
+    };
     let started = std::time::Instant::now();
 
     // Pull from all sources in parallel. Each source is best-effort — partial
@@ -468,6 +483,9 @@ pub async fn refresh_discovery(state: &Arc<DiscoveryState>) -> Result<RefreshSum
     // Persist only new or materially changed server docs to Firestore.
     let (written, skipped_unchanged, write_errors) =
         persist_servers_to_firestore(&state.db, &merged, &existing_by_slug).await;
+    // Release the full pre-refresh Firestore snapshot before building the BM25
+    // SearchIndex so peak RAM stays minimal during large catalog refreshes.
+    drop(existing_by_slug);
 
     let refreshed_at = chrono::Utc::now();
     save_discovery_meta(
@@ -1215,11 +1233,25 @@ pub fn refresh_handler(
             }
             match refresh_discovery(&state).await {
                 Ok(summary) => axum::Json(summary).into_response(),
+                Err(e) if e.to_string().contains(REFRESH_IN_PROGRESS_MSG) => {
+                    tracing::warn!(error = %e, "rejecting overlapping discovery refresh");
+                    (
+                        axum::http::StatusCode::CONFLICT,
+                        axum::Json(serde_json::json!({
+                            "error": "refresh_in_progress",
+                            "message": REFRESH_IN_PROGRESS_MSG,
+                        })),
+                    )
+                        .into_response()
+                }
                 Err(e) => {
                     tracing::error!(error = %e, "discovery refresh failed");
                     (
                         axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("{{\"error\": \"{e}\"}}"),
+                        axum::Json(serde_json::json!({
+                            "error": "refresh_failed",
+                            "message": e.to_string(),
+                        })),
                     )
                         .into_response()
                 }
@@ -1975,6 +2007,10 @@ mod tests {
         );
         assert!(entry.sources.contains(&"official".to_string()));
         assert!(entry.sources.contains(&SOURCE_FIRST_PARTY.to_string()));
+        assert_eq!(
+            entry.source_count, 1,
+            "first-party seed must not inflate source_count when official registry already observed it"
+        );
 
         let deduped_idx = search::SearchIndex::build(deduped, chrono::Utc::now());
         let deduped_fp = deduped_idx.search(
@@ -1987,6 +2023,42 @@ mod tests {
         );
         assert_eq!(deduped_fp.len(), 1);
         assert_eq!(deduped_fp[0].provenance, "first-party");
+        assert_eq!(deduped_fp[0].ranking_signals.source_count, 1);
         assert!(deduped_fp[0].ranking_signals.final_score > 0.0);
+    }
+
+    #[tokio::test]
+    async fn refresh_discovery_singleflight_rejects_overlapping_refresh_with_conflict() {
+        let state = Arc::new(DiscoveryState::new_for_test(Vec::new()));
+        let held = state.refresh_lock.lock().await;
+
+        let err = refresh_discovery(&state)
+            .await
+            .expect_err("overlapping refresh_discovery must be rejected while lock is held");
+        assert!(
+            err.to_string().contains(REFRESH_IN_PROGRESS_MSG),
+            "unexpected error: {err}"
+        );
+
+        let app = axum::Router::new().route(
+            "/internal/mcp/refresh",
+            refresh_handler(Arc::clone(&state), Some("internal-secret".into())),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let resp = reqwest::Client::new()
+            .post(format!("http://{addr}/internal/mcp/refresh"))
+            .header(axum::http::header::AUTHORIZATION, "Bearer internal-secret")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::CONFLICT);
+        let body: serde_json::Value = resp.json().await.unwrap();
+        assert_eq!(body["error"], "refresh_in_progress");
+
+        drop(held);
     }
 }

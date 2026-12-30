@@ -209,6 +209,7 @@ impl MatrixHarness {
             oracle_authority_pubkey: None,
             jwt_secret: Some(TEST_JWT_SECRET.to_string()),
             code_mode_limiters: Arc::new(limiters),
+            is_non_prod_staging: false,
         });
         let mcp_swarm = SwarmTipsMcp::new_code_mode(Arc::clone(&shared), Surface::Swarm);
         let mcp_shillbot = SwarmTipsMcp::new_code_mode(Arc::clone(&shared), Surface::Shillbot);

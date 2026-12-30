@@ -2261,6 +2261,7 @@ fn build_test_mcp_instance(
         oracle_authority_pubkey: None,
         jwt_secret: None,
         code_mode_limiters: Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
+        is_non_prod_staging: false,
     });
     SwarmTipsMcp::new(shared, crate::surfaces::Surface::Swarm)
 }
@@ -2858,6 +2859,7 @@ async fn multiplayer_tools_end_to_end_dispatch_auth_and_rate_limit_propagation()
         oracle_authority_pubkey: None,
         jwt_secret: Some(secret.into()),
         code_mode_limiters: Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
+        is_non_prod_staging: false,
     });
     let mcp = SwarmTipsMcp::new(shared, crate::surfaces::Surface::Game);
 
@@ -3281,6 +3283,7 @@ async fn f4_8_selective_mailbox_and_agent_get_messages_respect_bearer_and_reject
         oracle_authority_pubkey: None,
         jwt_secret: Some(secret.into()),
         code_mode_limiters: Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
+        is_non_prod_staging: false,
     });
     let mcp = SwarmTipsMcp::new(shared, crate::surfaces::Surface::Swarm);
 
@@ -3420,6 +3423,7 @@ async fn e6_6_reputation_tools_handle_evm_and_caip10_wallets_without_solana_rpc(
         oracle_authority_pubkey: None,
         jwt_secret: None,
         code_mode_limiters: Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
+        is_non_prod_staging: false,
     });
     let mcp = SwarmTipsMcp::new(shared, crate::surfaces::Surface::Swarm);
     let parts = || http::Request::builder().body(()).unwrap().into_parts().0;
@@ -3545,6 +3549,7 @@ async fn s09b_p1_09_agent_manage_swarm_room_join_action_enrolls_member() {
         oracle_authority_pubkey: None,
         jwt_secret: Some(secret.into()),
         code_mode_limiters: Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
+        is_non_prod_staging: false,
     });
     let mcp = SwarmTipsMcp::new(shared, crate::surfaces::Surface::Swarm);
     let parts_for = |bearer: &str| {
@@ -3702,6 +3707,7 @@ async fn shillbot_verify_task_fails_closed_without_cosign_or_oracle_keypair() {
         oracle_authority_pubkey: None,
         jwt_secret: Some(secret.into()),
         code_mode_limiters: Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
+        is_non_prod_staging: false,
     });
     let mcp = SwarmTipsMcp::new(shared, crate::surfaces::Surface::Swarm);
     let parts = http::Request::builder()
@@ -4515,6 +4521,7 @@ async fn resolve_wallet_never_leaks_other_wallet_from_game_sessions_regression_4
         oracle_authority_pubkey: None,
         jwt_secret: None,
         code_mode_limiters: Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
+        is_non_prod_staging: false,
     });
     let mcp = SwarmTipsMcp::new(shared, crate::surfaces::Surface::Game);
 
@@ -4575,15 +4582,24 @@ fn ghsa_xhgq_3m43_hxhj_effective_network_is_mainnet_truth_table() {
             "effective_network_is_mainnet({parsed_network:?}, {server_default:?}) must be {expected}"
         );
     }
-    assert!(should_record_mainnet_wallet_verification(
-        "memo_tx", "mainnet"
+    assert!(should_record_mainnet_wallet_verification_with_staging(
+        "memo_tx", "mainnet", false
     ));
-    assert!(!should_record_mainnet_wallet_verification(
-        "memo_tx", "devnet"
+    assert!(!should_record_mainnet_wallet_verification_with_staging(
+        "memo_tx", "devnet", false
     ));
-    assert!(!should_record_mainnet_wallet_verification(
+    assert!(!should_record_mainnet_wallet_verification_with_staging(
         "signed_nonce",
-        "mainnet"
+        "mainnet",
+        false
+    ));
+    assert!(should_record_mainnet_wallet_verification_with_staging(
+        "memo_tx", "devnet", true
+    ));
+    assert!(!should_record_mainnet_wallet_verification_with_staging(
+        "signed_nonce",
+        "devnet",
+        true
     ));
 }
 
@@ -4593,80 +4609,183 @@ fn wallet_verification_persistence_fail_closed_in_prod_and_allows_devnet_only_in
     let eval = |method: &str,
                 net: &str,
                 env: Option<&str>,
-                gcp_project: Option<&str>,
-                google_project: Option<&str>| {
-        let staging =
-            crate::config::is_non_prod_staging_with_projects(env, gcp_project, google_project);
+                startup_project: Option<&str>,
+                env_gcp_project_id: Option<&str>,
+                google_project: Option<&str>,
+                gcp_project: Option<&str>| {
+        let staging = crate::config::is_non_prod_staging_with_projects(
+            env,
+            startup_project,
+            env_gcp_project_id,
+            google_project,
+            gcp_project,
+        );
         should_record_mainnet_wallet_verification_with_staging(method, net, staging)
     };
 
-    // Production: ENVIRONMENT != "staging" OR prod GCP_PROJECT_ID / GOOGLE_CLOUD_PROJECT
+    // Production / fail-closed: ENVIRONMENT != "staging", empty/prod startup
+    // gcp_project_id, OR prod GCP_PROJECT_ID / GOOGLE_CLOUD_PROJECT / GCP_PROJECT
     // (ID or project number) strictly rejects devnet memo_tx and stake_tx persistence.
-    for (env, gcp, google) in [
-        (None, Some("coordination-game-staging"), None),
-        (Some("production"), Some("coordination-game-staging"), None),
-        (Some("prod"), Some("coordination-game-staging"), None),
+    for (env, startup, env_gcp, google, gcp) in [
+        (None, Some("coordination-game-staging"), None, None, None),
+        (
+            Some("production"),
+            Some("coordination-game-staging"),
+            None,
+            None,
+            None,
+        ),
+        (
+            Some("prod"),
+            Some("coordination-game-staging"),
+            None,
+            None,
+            None,
+        ),
+        (
+            Some("staging"),
+            None,
+            Some("coordination-game-staging"),
+            None,
+            None,
+        ),
+        (
+            Some("staging"),
+            Some(""),
+            Some("coordination-game-staging"),
+            None,
+            None,
+        ),
         (
             Some("staging"),
             Some(crate::config::PROD_GCP_PROJECT_ID),
+            Some("coordination-game-staging"),
+            None,
             None,
         ),
         (
             Some("staging"),
             Some(crate::config::PROD_GCP_PROJECT_NUMBER),
+            Some("coordination-game-staging"),
+            None,
             None,
         ),
         (
             Some("staging"),
             Some("coordination-game-staging"),
             Some(crate::config::PROD_GCP_PROJECT_ID),
+            None,
+            None,
         ),
         (
             Some("staging"),
             Some("coordination-game-staging"),
             Some(crate::config::PROD_GCP_PROJECT_NUMBER),
+            None,
+            None,
         ),
-        (Some("staging"), None, None),
-        (Some("staging"), Some(""), Some("")),
+        (
+            Some("staging"),
+            Some("coordination-game-staging"),
+            None,
+            Some(crate::config::PROD_GCP_PROJECT_ID),
+            None,
+        ),
+        (
+            Some("staging"),
+            Some("coordination-game-staging"),
+            None,
+            Some(crate::config::PROD_GCP_PROJECT_NUMBER),
+            None,
+        ),
+        (
+            Some("staging"),
+            Some("coordination-game-staging"),
+            None,
+            None,
+            Some(crate::config::PROD_GCP_PROJECT_ID),
+        ),
+        (
+            Some("staging"),
+            Some("coordination-game-staging"),
+            None,
+            None,
+            Some(crate::config::PROD_GCP_PROJECT_NUMBER),
+        ),
     ] {
         assert!(
-            !eval("memo_tx", "devnet", env, gcp, google),
-            "prod/fail-closed ({env:?}, {gcp:?}, {google:?}) must reject devnet memo_tx"
+            !eval("memo_tx", "devnet", env, startup, env_gcp, google, gcp),
+            "prod/fail-closed ({env:?}, {startup:?}, {env_gcp:?}, {google:?}, {gcp:?}) must reject devnet memo_tx"
         );
         assert!(
-            !eval("stake_tx", "devnet", env, gcp, google),
-            "prod/fail-closed ({env:?}, {gcp:?}, {google:?}) must reject devnet stake_tx"
+            !eval("stake_tx", "devnet", env, startup, env_gcp, google, gcp),
+            "prod/fail-closed ({env:?}, {startup:?}, {env_gcp:?}, {google:?}, {gcp:?}) must reject devnet stake_tx"
         );
         assert!(
-            eval("memo_tx", "mainnet", env, gcp, google),
+            eval("memo_tx", "mainnet", env, startup, env_gcp, google, gcp),
             "mainnet memo_tx must remain allowed"
         );
         assert!(
-            !eval("signed_nonce", "mainnet", env, gcp, google),
+            !eval(
+                "signed_nonce",
+                "mainnet",
+                env,
+                startup,
+                env_gcp,
+                google,
+                gcp
+            ),
             "signed_nonce must never persist durable WalletVerified"
         );
     }
 
     // Isolated non-prod staging: allows devnet memo_tx / stake_tx persistence
     // while continuing to reject off-chain signed_nonce and unknown methods.
-    for (gcp, google) in [
-        (Some("coordination-game-staging"), None),
-        (None, Some("coordination-game-staging")),
+    for (env_gcp, google, gcp) in [
+        (None, None, None),
+        (Some("coordination-game-staging"), None, None),
         (
+            Some("coordination-game-staging"),
             Some("coordination-game-staging"),
             Some("coordination-game-staging"),
         ),
     ] {
-        assert!(eval("memo_tx", "devnet", Some("staging"), gcp, google));
-        assert!(eval("stake_tx", "devnet", Some("staging"), gcp, google));
+        assert!(eval(
+            "memo_tx",
+            "devnet",
+            Some("staging"),
+            Some("coordination-game-staging"),
+            env_gcp,
+            google,
+            gcp
+        ));
+        assert!(eval(
+            "stake_tx",
+            "devnet",
+            Some("staging"),
+            Some("coordination-game-staging"),
+            env_gcp,
+            google,
+            gcp
+        ));
         assert!(!eval(
             "signed_nonce",
             "devnet",
             Some("staging"),
-            gcp,
-            google
+            Some("coordination-game-staging"),
+            env_gcp,
+            google,
+            gcp
         ));
-        assert!(!eval("unknown", "devnet", Some("staging"), gcp, google));
+        assert!(!eval(
+            "unknown",
+            "devnet",
+            Some("staging"),
+            Some("coordination-game-staging"),
+            env_gcp,
+            google,
+            gcp
+        ));
     }
 }
 
@@ -4724,6 +4843,7 @@ async fn ghsa_xhgq_3m43_hxhj_piggyback_stake_verification_gates_mainnet_only_and
         oracle_authority_pubkey: None,
         jwt_secret: None,
         code_mode_limiters: Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
+        is_non_prod_staging: false,
     });
     let mcp = SwarmTipsMcp::new(shared, crate::surfaces::Surface::Game);
 
@@ -4895,6 +5015,7 @@ async fn ghsa_xhgq_3m43_hxhj_piggyback_stake_verification_gates_mainnet_only_and
         oracle_authority_pubkey: None,
         jwt_secret: None,
         code_mode_limiters: Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
+        is_non_prod_staging: false,
     });
     let devnet_mcp = SwarmTipsMcp::new(devnet_shared, crate::surfaces::Surface::Game);
     let devnet_memo_parts = http::Request::builder()
@@ -5143,6 +5264,7 @@ async fn p0_01_ofac_staked_geo_fence_blocks_ofac_allows_us_gb_de_and_propagates_
         oracle_authority_pubkey: None,
         jwt_secret: Some(secret.into()),
         code_mode_limiters: Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
+        is_non_prod_staging: false,
     });
     let mcp = SwarmTipsMcp::new(shared, crate::surfaces::Surface::Game);
 
@@ -5416,6 +5538,7 @@ async fn p2_08_upstream_404_403_409_map_to_semantic_errors_not_internal_reconcil
         oracle_authority_pubkey: None,
         jwt_secret: Some(secret.into()),
         code_mode_limiters: Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
+        is_non_prod_staging: false,
     });
     let mcp = SwarmTipsMcp::new(shared, crate::surfaces::Surface::Shillbot);
     let parts = http::Request::builder()
@@ -5732,6 +5855,7 @@ async fn blind_audit_shillbot_sponsor_tx_step2_enforces_message_invariance_and_a
         oracle_authority_pubkey: Some(sponsor_kp.pubkey().to_string()),
         jwt_secret: Some(secret.into()),
         code_mode_limiters: Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
+        is_non_prod_staging: false,
     });
     let mcp = SwarmTipsMcp::new(shared, crate::surfaces::Surface::Shillbot);
     let bearer_parts = || {

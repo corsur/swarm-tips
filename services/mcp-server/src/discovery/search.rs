@@ -141,34 +141,60 @@ impl SearchIndex {
     /// fully automated.
     pub fn search(&self, query: &str, filters: &SearchFilters, limit: usize) -> Vec<SearchHit> {
         let limit = limit.min(200);
-        let candidates: Vec<(u32, f64)> = if query.trim().is_empty() {
-            // Browse mode: whole corpus, neutral relevance.
-            (0..self.servers.len() as u32).map(|i| (i, 1.0)).collect()
+        if limit == 0 {
+            return Vec::new();
+        }
+
+        // Filter and rank lightweight `(final_score, ordinal, bm25_score, prior)`
+        // tuples FIRST so browse-mode queries over 25k+ servers never allocate
+        // `SearchHit` strings or parse endpoint URLs for non-winning entries.
+        let mut ranked: Vec<(f64, u32, f64, f64)> = if query.trim().is_empty() {
+            self.servers
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, server)| {
+                    if !matches_filters(server, filters) {
+                        return None;
+                    }
+                    let prior = *self.priors.get(idx)?;
+                    Some((prior, idx as u32, 1.0, prior))
+                })
+                .collect()
         } else {
             let want = (limit.saturating_mul(CANDIDATE_FACTOR)).min(MAX_CANDIDATES);
             self.engine
                 .search(query, want)
                 .into_iter()
-                .map(|r| (r.document.id, f64::from(r.score)))
+                .filter_map(|r| {
+                    let id = r.document.id;
+                    let server = self.servers.get(id as usize)?;
+                    if !matches_filters(server, filters) {
+                        return None;
+                    }
+                    let prior = *self.priors.get(id as usize)?;
+                    let bm25_score = f64::from(r.score);
+                    let final_score = bm25_score * prior;
+                    Some((final_score, id, bm25_score, prior))
+                })
                 .collect()
         };
 
-        let mut hits: Vec<(f64, SearchHit)> = candidates
-            .into_iter()
-            .filter_map(|(id, bm25_score)| {
-                let server = self.servers.get(id as usize)?;
-                let prior = *self.priors.get(id as usize)?;
-                if !matches_filters(server, filters) {
-                    return None;
-                }
-                let final_score = bm25_score * prior;
-                Some((final_score, to_hit(server, bm25_score, prior, final_score)))
-            })
-            .collect();
+        let cmp_desc = |a: &(f64, u32, f64, f64), b: &(f64, u32, f64, f64)| {
+            b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1))
+        };
+        if ranked.len() > limit {
+            ranked.select_nth_unstable_by(limit, cmp_desc);
+            ranked.truncate(limit);
+        }
+        ranked.sort_by(cmp_desc);
 
-        hits.sort_by(|a, b| b.0.total_cmp(&a.0));
-        hits.truncate(limit);
-        hits.into_iter().map(|(_, h)| h).collect()
+        ranked
+            .into_iter()
+            .filter_map(|(final_score, id, bm25_score, prior)| {
+                let server = self.servers.get(id as usize)?;
+                Some(to_hit(server, bm25_score, prior, final_score))
+            })
+            .collect()
     }
 }
 
@@ -793,5 +819,41 @@ mod tests {
         let live_names: Vec<&str> = live_res.iter().map(|r| r.name.as_str()).collect();
         assert_eq!(live_names, vec!["acme/https-streamable", "acme/https-sse"]);
         assert!(live_res.iter().all(|r| r.ranking_signals.has_live_endpoint));
+    }
+
+    #[test]
+    fn browse_mode_selects_top_k_deterministically_and_handles_zero_limit() {
+        let mut servers = Vec::new();
+        for i in 0..250u32 {
+            let mut s = make_server(&format!("acme/server-{i:03}"), "General MCP tool");
+            s.source_count = 1;
+            servers.push(s);
+        }
+        // Boost three specific entries with distinct automated quality priors.
+        servers[17].source_count = 4;
+        servers[17].endpoint = Some("https://top1.acme.example/mcp".into());
+        servers[17].transport = Some("streamable-http".into());
+
+        servers[142].source_count = 3;
+        servers[142].endpoint = Some("https://top2.acme.example/mcp".into());
+        servers[142].transport = Some("streamable-http".into());
+
+        servers[205].source_count = 2;
+        servers[205].endpoint = Some("https://top3.acme.example/mcp".into());
+
+        let idx = build(servers);
+        assert!(idx.search("", &SearchFilters::default(), 0).is_empty());
+
+        let top3 = idx.search("", &SearchFilters::default(), 3);
+        let names: Vec<&str> = top3.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(
+            names,
+            vec!["acme/server-017", "acme/server-142", "acme/server-205"]
+        );
+        assert!(top3[0].ranking_signals.final_score > top3[1].ranking_signals.final_score);
+        assert!(top3[1].ranking_signals.final_score > top3[2].ranking_signals.final_score);
+
+        // Requesting >200 clamps cleanly to 200.
+        assert_eq!(idx.search("", &SearchFilters::default(), 500).len(), 200);
     }
 }

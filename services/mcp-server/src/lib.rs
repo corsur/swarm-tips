@@ -305,6 +305,7 @@ pub async fn initialize_with_dependencies(
             .clone()
             .unwrap_or_else(swarm_comms::ArchiveWriter::from_env)
     };
+    let is_non_prod_staging = config::is_non_prod_staging_from_env(&cfg.gcp_project_id);
     let staging_rate_limit_multiplier =
         config::staging_rate_limit_multiplier_from_env(&cfg.gcp_project_id);
     let staging_starter_network_daily_cap =
@@ -489,6 +490,7 @@ pub async fn initialize_with_dependencies(
         oracle_authority_pubkey: oracle_authority_pubkey.clone(),
         jwt_secret: game_jwt_secret.clone(),
         code_mode_limiters,
+        is_non_prod_staging,
     });
 
     // Stateless transport: the rmcp session is otherwise pod-local (in-memory
@@ -5412,6 +5414,7 @@ mod readiness_tests {
             oracle_authority_pubkey: None,
             jwt_secret: Some(TEST_JWT_SECRET.to_string()),
             code_mode_limiters: std::sync::Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
+            is_non_prod_staging: false,
         });
 
         let ct = tokio_util::sync::CancellationToken::new();
