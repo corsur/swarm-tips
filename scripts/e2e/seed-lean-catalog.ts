@@ -1863,6 +1863,10 @@ export const FRONTIER_TASK_CONFIG: Record<string, FrontierTaskMeta> = {
     parentLinkVisibility: "public",
     cta: `Theoretical Physics [Classical Mechanics, Child 0 -> Smale's 6th N=6, Prove-or-Disprove]: Finiteness of planar 6-body central configurations on the (1,1,1,1,1,mu) positive-mass family ${SPDX_CTA_NOTE}`,
   },
+  "aeneas-xchain-fx-free-option-american-pde": {
+    escrowLamports: 150_000_000,
+    cta: `Software Formal Verification + Stochastic PDE Frontier [Policy v7 Aeneas, Prove-Only]: Continuous-time FX free-option dominance, finite-horizon American put free-boundary variational inequality, and sharp critical volatility threshold coupled to verbatim Aeneas-extracted xchain_core (crates/xchain-core/src/lib.rs) ${SPDX_CTA_NOTE}`,
+  },
   "bidir-aeneas-shillbot-extension-credit-multitx-solvency": {
     escrowLamports: 150_000_000,
     disproofEmbargoHours: 336,
