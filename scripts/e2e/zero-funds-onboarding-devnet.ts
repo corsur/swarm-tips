@@ -684,18 +684,25 @@ async function main(): Promise<void> {
   const lockedInUnbonding =
     (await bal(extOnbAgent)) + (submittedRootExt ? await bal(extRootOnb) : 0);
   const permanentAgentStateRent = await bal(agentState);
+  // When `DEVNET_ONBOARDING_E2E_KEYPAIR` is isolated from `globalAccount.treasury`
+  // (the production keypair-isolation invariant), `finalize_task` legitimately sends
+  // `task.feeAmount` (protocol fee) to `globalAccount.treasury` instead of back to `root`.
+  const externalTreasuryFee = globalAccount.treasury.equals(root.publicKey)
+    ? 0
+    : task.feeAmount.toNumber();
   const totalNetExBonds =
     rootStart +
     onbStart -
     ((await bal(root.publicKey)) + (await bal(onbAuth.publicKey))) -
     lockedInUnbonding -
-    permanentAgentStateRent;
+    permanentAgentStateRent -
+    externalTreasuryFee;
   console.log(
-    `[ledger] combined net out ${totalNetExBonds} lamports ex-timelocked bonds & permanent AgentState (${lockedInUnbonding} lamports in 7d unbond cooldown, ${permanentAgentStateRent} lamports permanent AgentState rent per ISA-CHAIN-4) — advance principal+rent and task escrow+rent all recovered. Only gas spent.`
+    `[ledger] combined net out ${totalNetExBonds} lamports ex-timelocked bonds, permanent AgentState & external treasury fee (${lockedInUnbonding} lamports in 7d unbond cooldown, ${permanentAgentStateRent} lamports permanent AgentState rent per ISA-CHAIN-4, ${externalTreasuryFee} lamports protocol fee to GlobalState.treasury) — advance principal+rent and task escrow+rent all recovered. Only gas spent.`
   );
   check(
     totalNetExBonds <= 500_000,
-    "no SOL lost beyond gas, 7d-timelocked bonds, and permanent AgentState rent"
+    "no SOL lost beyond gas, 7d-timelocked bonds, permanent AgentState rent, and protocol treasury fee"
   );
 
   console.log(
