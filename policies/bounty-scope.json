@@ -25,7 +25,7 @@
       ],
       "approved_by": "corsur",
       "approved_at": "2026-12-29",
-      "audit_commit": "7e40d76d245159369608aa7f29cf6afac7504085",
+      "audit_commit": "45e6ae51d9617840ef7f3e51698667f4ecf8207b",
       "required_checks": [
         "shillbot-program.yml",
         "proof-registry-ci.yml",
@@ -152,7 +152,7 @@
       ],
       "approved_by": "corsur",
       "approved_at": "2026-12-29",
-      "audit_commit": "9a2c8341b546e8de2b012af5c8e6e968428c3d9b",
+      "audit_commit": "45e6ae51d9617840ef7f3e51698667f4ecf8207b",
       "required_checks": [
         "mcp-server.yml",
         "eigentrust.yml",
@@ -201,7 +201,7 @@
       ],
       "approved_by": "corsur",
       "approved_at": "2026-12-29",
-      "audit_commit": "9a2c8341b546e8de2b012af5c8e6e968428c3d9b",
+      "audit_commit": "45e6ae51d9617840ef7f3e51698667f4ecf8207b",
       "required_checks": [
         "client-publish.yml",
         "mcp-server.yml",
@@ -246,7 +246,7 @@
       ],
       "approved_by": "corsur",
       "approved_at": "2026-12-29",
-      "audit_commit": "7e40d76d245159369608aa7f29cf6afac7504085",
+      "audit_commit": "45e6ae51d9617840ef7f3e51698667f4ecf8207b",
       "required_checks": [
         "client-publish.yml",
         "xtask-guards.yml"
@@ -337,7 +337,7 @@
       ],
       "approved_by": "corsur",
       "approved_at": "2026-12-29",
-      "audit_commit": "9a2c8341b546e8de2b012af5c8e6e968428c3d9b",
+      "audit_commit": "45e6ae51d9617840ef7f3e51698667f4ecf8207b",
       "required_checks": [
         "mcp-server.yml",
         "xtask-guards.yml"
@@ -445,7 +445,7 @@
       ],
       "approved_by": "corsur",
       "approved_at": "2026-12-29",
-      "audit_commit": "7e40d76d245159369608aa7f29cf6afac7504085",
+      "audit_commit": "45e6ae51d9617840ef7f3e51698667f4ecf8207b",
       "required_checks": [
         "xtask-guards.yml",
         "neuralese-parity.yml"
@@ -528,7 +528,7 @@
       ],
       "approved_by": "corsur",
       "approved_at": "2026-12-29",
-      "audit_commit": "7e40d76d245159369608aa7f29cf6afac7504085",
+      "audit_commit": "45e6ae51d9617840ef7f3e51698667f4ecf8207b",
       "required_checks": [
         "mcp-server.yml",
         "xtask-guards.yml"
