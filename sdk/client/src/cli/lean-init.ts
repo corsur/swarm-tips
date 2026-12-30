@@ -113,9 +113,15 @@ export function extractLeanWorkspaceSpec(
   task: Record<string, unknown>,
   taskId: string,
 ): LeanWorkspaceSpec {
-  if (typeof taskId !== "string" || !TASK_ID_RE.test(taskId)) {
+  if (
+    typeof taskId !== "string" ||
+    !TASK_ID_RE.test(taskId) ||
+    taskId === "." ||
+    taskId === ".." ||
+    taskId.includes("..")
+  ) {
     throw new CliUsageError(
-      `Invalid task_id "${String(taskId)}": expected 1-128 characters matching [A-Za-z0-9:._-].`,
+      `Invalid task_id "${String(taskId)}": expected 1-128 characters matching [A-Za-z0-9:._-] without path traversal.`,
     );
   }
   if (task.platform !== 10) {

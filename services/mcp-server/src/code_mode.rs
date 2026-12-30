@@ -113,10 +113,12 @@ pub const MAX_LISTING_SUBCALLS: usize = 3;
 const BATCH_LISTING_DEDUP_TOOLS: &[&str] = &[
     "list_earning_opportunities",
     "shillbot_list_available_tasks",
+    "dag_list_nodes",
 ];
 
-/// Sensitive identity, webhook, latent-packet, and transaction-broadcast tools
-/// strictly banned inside `execute_code` even when `allow_mutations = true` (`P3-C1`).
+/// Sensitive identity, webhook, latent-packet, long-running Lean DAG compile,
+/// and transaction-broadcast tools strictly banned inside `execute_code` even
+/// when `allow_mutations = true` (`P3-C1`, `F1`).
 pub const EXECUTE_CODE_BLOCKED_TOOLS: &[&str] = &[
     "register_wallet",
     "agent_verify_wallet",
@@ -126,6 +128,8 @@ pub const EXECUTE_CODE_BLOCKED_TOOLS: &[&str] = &[
     "network_admin",
     "shillbot_submit_tx",
     "game_submit_tx",
+    "dag_verify_proof",
+    "dag_propose_sublemma",
 ];
 
 /// Safe `Economics::Earn` / `$0`-spend preflight mutation tools that ONLY run off-chain
@@ -148,6 +152,8 @@ pub const TASK_DISCOVERY_READ_TOOLS: &[&str] = &[
     "shillbot_list_available_tasks",
     "shillbot_get_task_details",
     "shillbot_list_sub_bounties",
+    "dag_list_nodes",
+    "dag_get_node",
     "list_earning_opportunities",
     "discover_opportunities",
 ];
@@ -168,6 +174,8 @@ const UNTRUSTED_CONTENT_TOOLS: &[&str] = &[
     "shillbot_list_available_tasks",
     "shillbot_get_task_details",
     "shillbot_list_sub_bounties",
+    "dag_list_nodes",
+    "dag_get_node",
     "shillbot_list_pending_approval",
     "shillbot_complete_task",
     "shillbot_find_specialists",
@@ -237,6 +245,8 @@ pub const PUBLIC_EGRESS_SAFE_READ_TOOLS: &[&str] = &[
     "agent_profile",
     "agent_reputation_leaderboard",
     "agent_trust_score",
+    "dag_get_node",
+    "dag_list_nodes",
     "discover_opportunities",
     "game_get_leaderboard",
     "list_earning_opportunities",
@@ -11267,6 +11277,8 @@ mod tests {
             "shillbot_submit_tx",
             "shillbot_create_campaign",
             "register_webhook",
+            "dag_verify_proof",
+            "dag_propose_sublemma",
         ] {
             assert!(
                 !dts.contains(&format!("{blocked}(")),

@@ -5,6 +5,23 @@ import {
   CoordinationGameApiClient,
   type GameStatsResponse,
 } from "./coordination-game/api.js";
+import {
+  CoalitionDagClient,
+  type DagLeaderboardResponse,
+  type ExportDagJsonlOptions,
+  type FetchManifestOptions,
+  type GetDagNodeOptions,
+  type GetDagNodeResponse,
+  type ListDagNodesQuery,
+  type ListDagNodesResponse,
+  type ListDagProofsQuery,
+  type ListDagProofsResponse,
+  type ProposeSublemmaRequest,
+  type ProposeSublemmaResponse,
+  type SublemmaDagManifest,
+  type VerifyDagProofRequest,
+  type VerifyDagProofResponse,
+} from "./dag/index.js";
 import { SwarmClientError } from "./errors.js";
 import { PLATFORM_CONSTANTS } from "./generated/platform-constants.js";
 import { HttpClient, resolveFetchImpl, type FetchLike } from "./http.js";
@@ -819,6 +836,7 @@ export class SwarmAgent {
   private readonly gameClient: CoordinationGameApiClient;
   private readonly multiplayerClient: MultiplayerClient;
   private readonly shortsClient: ShortsClient;
+  private readonly dagClient: CoalitionDagClient;
   private autoOnboardAttempted = false;
 
   readonly auth: {
@@ -947,6 +965,27 @@ export class SwarmAgent {
 
   readonly proofs: {
     list: (opts?: ListProofsOptions) => Promise<ProofsResponse>;
+  };
+
+  readonly dag: {
+    readonly client: CoalitionDagClient;
+    readonly http: HttpClient;
+    fetchManifest: (opts?: FetchManifestOptions) => Promise<SublemmaDagManifest>;
+    listNodes: (query?: ListDagNodesQuery) => Promise<ListDagNodesResponse>;
+    getNode: (slug: string, opts?: GetDagNodeOptions) => Promise<GetDagNodeResponse>;
+    listProofs: (query?: ListDagProofsQuery) => Promise<ListDagProofsResponse>;
+    getLeaderboard: () => Promise<DagLeaderboardResponse>;
+    verifyProof: (
+      slug: string,
+      req: VerifyDagProofRequest,
+      token?: string | null,
+    ) => Promise<VerifyDagProofResponse>;
+    proposeSublemma: (
+      slug: string,
+      req: ProposeSublemmaRequest,
+      token?: string | null,
+    ) => Promise<ProposeSublemmaResponse>;
+    exportJsonl: (manifest: SublemmaDagManifest, opts?: ExportDagJsonlOptions) => string;
   };
 
   readonly credits: {
@@ -1305,6 +1344,14 @@ export class SwarmAgent {
       onUnauthorized,
     });
 
+    this.dagClient = new CoalitionDagClient({
+      baseUrl: this.shillbotUrl,
+      fetch: this.fetchImpl,
+      network: this.network,
+      getToken,
+      onUnauthorized,
+    });
+
     const self = this;
 
     this.x402 = {
@@ -1541,6 +1588,19 @@ export class SwarmAgent {
 
     this.proofs = {
       list: (opts) => self.shillbotClient.listProofs(opts),
+    };
+
+    this.dag = {
+      client: this.dagClient,
+      http: this.dagClient.http,
+      fetchManifest: (opts) => self.dagClient.fetchManifest(opts),
+      listNodes: (query) => self.dagClient.listNodes(query),
+      getNode: (slug, opts) => self.dagClient.getNode(slug, opts),
+      listProofs: (query) => self.dagClient.listProofs(query),
+      getLeaderboard: () => self.dagClient.getLeaderboard(),
+      verifyProof: (slug, req, token) => self.dagClient.verifyProof(slug, req, token),
+      proposeSublemma: (slug, req, token) => self.dagClient.proposeSublemma(slug, req, token),
+      exportJsonl: (manifest, opts) => self.dagClient.exportJsonl(manifest, opts),
     };
 
     this.credits = {
@@ -1888,6 +1948,7 @@ export class SwarmAgent {
             games: self.gameClient,
             multiplayer: self.multiplayerClient,
             shorts: self.shortsClient,
+            dag: self.dagClient,
             network: self.network,
             walletAddress: self.auth.walletAddress,
             hostSigners: {

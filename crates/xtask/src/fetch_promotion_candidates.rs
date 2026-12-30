@@ -1634,14 +1634,16 @@ mod tests {
             let generated = compose_generated_module(&cand)
                 .unwrap_or_else(|e| panic!("{name} failed compose_generated_module: {e}"));
             assert!(
-                generated.source.contains(".Defs.V1"),
-                "{name} must import a versioned SwarmProofs.Chains.*.Defs.V1 module"
+                proof_registry::ALLOWED_SWARM_LIBRARY_IMPORTS
+                    .iter()
+                    .any(|m| generated.source.contains(m)),
+                "{name} must import a versioned SwarmProofs.Chains.*.Defs.V* module from ALLOWED_SWARM_LIBRARY_IMPORTS"
             );
             count += 1;
         }
         assert_eq!(
-            count, 33,
-            "expected all 33 open chain-*.lean statements (18 existing + 15 CS/Physics/ProtocolMath)"
+            count, 78,
+            "expected all 78 open chain-*.lean statements (33 original ladder + 45 Coalition DAG v2 blueprint/calibration rungs)"
         );
     }
 
@@ -2497,22 +2499,20 @@ mod tests {
         };
         let (dir, pkg_dir, out_dir) = setup_temp_workspace("sa-isolation");
         let real_pkg = repo_root().join("proofs/SwarmProofs");
-        for rel in [
-            "environment-lock.json",
-            "SwarmProofs/Registry.lean",
-            "SwarmProofs/Chains/ProtocolMath/Defs/V2.lean",
-            "SwarmProofs/Chains/ProtocolMath/Defs/V3.lean",
-            "SwarmProofs/Chains/ProtocolMath/Defs/V4.lean",
-        ]
-        .into_iter()
-        .chain(
-            proof_registry::FROZEN_V1_DEFS_GOLDEN_HASHES
-                .iter()
-                .map(|(_, rel_file, _)| *rel_file),
-        ) {
-            let dst = pkg_dir.join(rel);
+        let real_reg: proof_registry::RegistryManifest =
+            serde_json::from_slice(&std::fs::read(real_pkg.join("registry.json")).unwrap())
+                .unwrap();
+        let mut rel_files: Vec<String> = vec![
+            "environment-lock.json".into(),
+            "SwarmProofs/Registry.lean".into(),
+        ];
+        for mod_name in real_reg.environments[0].frozen_library_modules.keys() {
+            rel_files.push(format!("{}.lean", mod_name.replace('.', "/")));
+        }
+        for rel in rel_files {
+            let dst = pkg_dir.join(&rel);
             std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
-            std::fs::copy(real_pkg.join(rel), dst).unwrap();
+            std::fs::copy(real_pkg.join(&rel), dst).unwrap();
         }
         let reg_path = pkg_dir.join("registry.json");
         let rejected_path = pkg_dir.join("rejected-candidates.json");

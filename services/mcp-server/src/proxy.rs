@@ -486,6 +486,18 @@ impl OrchestratorProxy {
         &self.base_url
     }
 
+    pub(crate) fn http_client(&self) -> &api_transport::Client {
+        &self.client
+    }
+
+    pub(crate) fn access_token(&self) -> &str {
+        &self.access_token
+    }
+
+    pub(crate) fn client_header(&self) -> Option<&str> {
+        self.client_header.as_deref()
+    }
+
     /// A request-scoped clone; credentials never mutate the shared proxy.
     pub fn authenticated(&self, token: String) -> Self {
         let mut proxy = self.clone();

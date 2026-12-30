@@ -13,6 +13,7 @@ mod comms_http;
 mod comms_playground;
 mod composite_trust;
 mod config;
+pub mod dag;
 mod discovery;
 mod errors;
 mod game_proxy;
@@ -5494,21 +5495,21 @@ mod readiness_tests {
             ("mcp.swarm.tips", "/mcp", 26usize),
             ("mcp.swarm.tips", "/mcp/p/default", 26),
             ("mcp.swarm.tips", "/mcp/p/core", 26),
-            ("mcp.swarm.tips", "/mcp/p/earn", 20),
+            ("mcp.swarm.tips", "/mcp/p/earn", 24),
             ("mcp.swarm.tips", "/mcp/p/client", 17),
             ("mcp.swarm.tips", "/mcp/p/comms", 20),
             ("mcp.swarm.tips", "/mcp/p/networks", 10),
-            ("mcp.swarm.tips", "/mcp/p/all", 61),
+            ("mcp.swarm.tips", "/mcp/p/all", 65),
             ("mcp.coordination.game", "/mcp", 10),
             ("mcp.coordination.game", "/mcp/p/dilemma", 10),
             ("mcp.coordination.game", "/mcp/p/duel", 19),
             ("mcp.coordination.game", "/mcp/p/xchain", 17),
             ("mcp.coordination.game", "/mcp/p/all", 39),
             ("mcp.shillbot.org", "/mcp", 25),
-            ("mcp.shillbot.org", "/mcp/p/earn", 17),
+            ("mcp.shillbot.org", "/mcp/p/earn", 21),
             ("mcp.shillbot.org", "/mcp/p/client", 15),
             ("mcp.shillbot.org", "/mcp/p/shorts", 5),
-            ("mcp.shillbot.org", "/mcp/p/all", 27),
+            ("mcp.shillbot.org", "/mcp/p/all", 31),
         ] {
             let (status, _sid, body) = list_tools_http(path_and_query, host, None, None).await;
             assert_eq!(
@@ -5541,7 +5542,8 @@ mod readiness_tests {
             .iter()
             .filter_map(|t| t["name"].as_str())
             .collect();
-        assert_eq!(combo_names.len(), 38);
+        assert_eq!(combo_names.len(), 42);
+        assert!(combo_names.contains("dag_list_nodes"));
         assert!(combo_names.contains("shillbot_get_attestation"));
         assert!(combo_names.contains("topic_read"));
         assert!(combo_names.contains("agent_send_latent_packet"));

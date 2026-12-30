@@ -757,7 +757,7 @@ impl SwarmTipsMcp {
         }
     }
 
-    pub(super) async fn authenticated_shillbot(
+    pub(crate) async fn authenticated_shillbot(
         &self,
         parts: &http::request::Parts,
     ) -> Result<(String, OrchestratorProxy), McpError> {

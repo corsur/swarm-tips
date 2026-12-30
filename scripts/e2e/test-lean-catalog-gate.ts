@@ -106,7 +106,7 @@ function mockJsonResponse(status: number, body: unknown): Response {
 async function runUnitTests(): Promise<void> {
   console.log("=== Running Lean catalog gate offline unit tests ===");
 
-  // 0. S1 + N1: Verify PROBE_MATHLIB_UMBRELLAS and swarm_fold_primorial are gone and ALLOWED_SWARM_LIBRARY_IMPORTS has ONLY the 8 frozen Defs.V1 modules
+  // 0. S1 + N1: Verify PROBE_MATHLIB_UMBRELLAS and swarm_fold_primorial are gone and ALLOWED_SWARM_LIBRARY_IMPORTS has ALL 24 frozen Defs.V* modules
   assert.equal(
     "PROBE_MATHLIB_UMBRELLAS" in catalogModule,
     false,
@@ -123,13 +123,29 @@ async function runUnitTests(): Promise<void> {
   );
   assert.deepEqual([...ALLOWED_SWARM_LIBRARY_IMPORTS].sort(), [
     "SwarmProofs.Chains.BSD.Defs.V1",
+    "SwarmProofs.Chains.BSD.Defs.V2",
     "SwarmProofs.Chains.BoolFourier.Defs.V1",
+    "SwarmProofs.Chains.BoolFourier.Defs.V2",
+    "SwarmProofs.Chains.BoundedGaps.Defs.V1",
     "SwarmProofs.Chains.Circuits.Defs.V1",
+    "SwarmProofs.Chains.Collatz.Defs.V1",
+    "SwarmProofs.Chains.Condorcet.Defs.V1",
+    "SwarmProofs.Chains.EFX.Defs.V1",
+    "SwarmProofs.Chains.KRW.Defs.V1",
+    "SwarmProofs.Chains.KochenSpecker.Defs.V1",
     "SwarmProofs.Chains.NavierStokes.Defs.V1",
+    "SwarmProofs.Chains.PlanarJacobian.Defs.V1",
     "SwarmProofs.Chains.ProtocolMath.Defs.V1",
+    "SwarmProofs.Chains.ProtocolMath.Defs.V2",
+    "SwarmProofs.Chains.ProtocolMath.Defs.V3",
+    "SwarmProofs.Chains.ProtocolMath.Defs.V4",
+    "SwarmProofs.Chains.QuantumCircuits.Defs.V1",
     "SwarmProofs.Chains.QuantumInfo.Defs.V1",
     "SwarmProofs.Chains.RHAnalytic.Defs.V1",
     "SwarmProofs.Chains.RHLagarias.Defs.V1",
+    "SwarmProofs.Chains.Smale.Defs.V1",
+    "SwarmProofs.Chains.YangMills.Defs.V1",
+    "SwarmProofs.Chains.Zauner.Defs.V1",
   ]);
   assert.deepEqual(
     BRIDGE_LEMMAS_BY_DEFS_MODULE["SwarmProofs.Chains.RHAnalytic.Defs.V1"],
@@ -179,12 +195,7 @@ async function runUnitTests(): Promise<void> {
     UNFOLD_DEFS_BY_MODULE["SwarmProofs.Chains.Circuits.Defs.V1"],
     ["evalCircuitFin", "evalCircuit", "isDeMorganOp"]
   );
-  for (const modName of [
-    "SwarmProofs.Chains.BoolFourier.Defs.V1",
-    "SwarmProofs.Chains.QuantumInfo.Defs.V1",
-    "SwarmProofs.Chains.NavierStokes.Defs.V1",
-    "SwarmProofs.Chains.ProtocolMath.Defs.V1",
-  ]) {
+  for (const modName of ALLOWED_SWARM_LIBRARY_IMPORTS) {
     assert.ok(
       (UNFOLD_DEFS_BY_MODULE[modName]?.length ?? 0) > 0,
       `expected non-empty UNFOLD_DEFS_BY_MODULE for ${modName}`
@@ -193,7 +204,12 @@ async function runUnitTests(): Promise<void> {
       (WRAPPER_DEFS_BY_MODULE[modName]?.length ?? 0) > 0,
       `expected non-empty WRAPPER_DEFS_BY_MODULE for ${modName}`
     );
-    assert.deepEqual(BRIDGE_LEMMAS_BY_DEFS_MODULE[modName], []);
+    if (
+      modName !== "SwarmProofs.Chains.RHAnalytic.Defs.V1" &&
+      modName !== "SwarmProofs.Chains.RHLagarias.Defs.V1"
+    ) {
+      assert.deepEqual(BRIDGE_LEMMAS_BY_DEFS_MODULE[modName], []);
+    }
   }
   assert.ok(
     WRAPPER_DEFS_BY_MODULE["SwarmProofs.Chains.RHLagarias.Defs.V1"].includes(
@@ -255,8 +271,13 @@ async function runUnitTests(): Promise<void> {
   const chainEntries = openEntries.filter((e) => e.name.startsWith("chain-"));
   assert.equal(
     chainEntries.length,
+    78,
+    "expected all 78 open chain-*.lean entries (33 original ladder + 45 Coalition DAG v2 blueprint/calibration rungs)"
+  );
+  assert.equal(
+    Object.keys(CHAIN_TASK_CONFIG).length,
     33,
-    "expected all 33 open chain-*.lean entries (18 existing + 15 CS/Physics/ProtocolMath)"
+    "expected all 33 original ladder entries in CHAIN_TASK_CONFIG"
   );
 
   for (const entry of chainEntries) {
@@ -289,17 +310,19 @@ async function runUnitTests(): Promise<void> {
       !stripLeanComments(inlined).includes("#guard"),
       `${entry.name} inline compat must strip #guard commands`
     );
-    const cta = CHAIN_TASK_CONFIG[entry.name]?.cta ?? "";
-    assert.ok(
-      cta.includes("-- SPDX-License-Identifier: Apache-2.0") &&
-        cta.includes("@[...]") &&
-        cta.includes("instance") &&
-        cta.includes("open"),
-      `N4: ${entry.name} CTA must document SPDX header and forbidden attribute/instance/open tokens`
-    );
+    if (CHAIN_TASK_CONFIG[entry.name]) {
+      const cta = CHAIN_TASK_CONFIG[entry.name].cta;
+      assert.ok(
+        cta.includes("-- SPDX-License-Identifier: Apache-2.0") &&
+          cta.includes("@[...]") &&
+          cta.includes("instance") &&
+          cta.includes("open"),
+        `N4: ${entry.name} CTA must document SPDX header and forbidden attribute/instance/open tokens`
+      );
+    }
   }
   console.log(
-    "  [PASS] 33 chain-*.lean headers, byte-for-byte parity, composability, CTA notes & inline compat"
+    "  [PASS] 78 chain-*.lean headers, byte-for-byte parity, composability, CTA notes & inline compat"
   );
 
   // 2. Negative composability checks (including N1 umbrella rejection, S2 instance/class rejection & SF3 string/char literal comment spoofing)
@@ -461,6 +484,21 @@ async function runUnitTests(): Promise<void> {
     "bridge_mertensSum",
     "bridge_primorial",
   ]);
+  // Standalone statements that define their own `isSquarefreePos` (e.g. millennium-bsd-congruent-squarefree)
+  // must skip the colliding RHLagarias.Defs.V1 fallback while preserving non-colliding RHAnalytic bridge lemmas.
+  const standaloneBsdBridge = resolveBridgeLemmasForStatement(
+    "import Mathlib.Data.Nat.Prime.Basic\ndef isSquarefreePos (n : ℕ) : Prop := 0 < n\ndef statementProp : Prop := ∀ n, isSquarefreePos n\n"
+  );
+  assert.ok(
+    !standaloneBsdBridge.defsModules.includes(
+      "SwarmProofs.Chains.RHLagarias.Defs.V1"
+    ),
+    "standalone statement defining isSquarefreePos must not auto-import colliding RHLagarias.Defs.V1"
+  );
+  assert.ok(
+    standaloneBsdBridge.bridgeLemmas.includes("bridge_primorial"),
+    "standalone statement without RHAnalytic collision must retain bridge_primorial"
+  );
   console.log(
     "  [PASS] N4 existential-constant probe scoping & full-Mathlib probe spec generation"
   );
@@ -1933,16 +1971,32 @@ async function runUnitTests(): Promise<void> {
           tracks: number;
           total_nodes: number;
           open_frontier_nodes: number;
+          blueprint_lemma_nodes: number;
           foundation_rung_nodes: number;
+          bidirectional_nodes: number;
           verified_edges: number;
+          upward_edges: number;
+          downward_edges: number;
+          upward_blueprints: number;
           conjunctive_equivalences: number;
+          reduction_proof_files: number;
         };
         tracks: Array<{ id: string; reduction_files: string[] }>;
         nodes: Array<{
           slug: string;
           track_id: string;
-          role: "open-apex" | "open-sublemma" | "foundation-rung";
+          role:
+            | "open-apex"
+            | "open-sublemma"
+            | "blueprint-lemma"
+            | "foundation-rung";
           status: string;
+          math_status: "known-theorem" | "open-conjecture";
+          formalization_status: "formalized" | "unformalized";
+          bidirectional: boolean;
+          defs_module: string | null;
+          prop_symbol: string | null;
+          promoted_module_id: string | null;
           statement_path: string;
           nonvacuous_path: string | null;
           statement_sha256: string;
@@ -1953,6 +2007,13 @@ async function runUnitTests(): Promise<void> {
           track_id: string;
           from: string;
           to: string;
+          direction: "upward" | "downward";
+          kind:
+            | "upward-implication"
+            | "upward-conjunction"
+            | "downward-weakening"
+            | "foundation-context";
+          logical_implication: boolean;
           proof_file: string;
           proof_theorem: string;
         }>;
@@ -1963,37 +2024,101 @@ async function runUnitTests(): Promise<void> {
           proof_file: string;
           proof_theorem: string;
         }>;
+        upward_blueprints: Array<{
+          id: string;
+          track_id: string;
+          target: string;
+          inputs: string[];
+          exact_iff: boolean;
+          label: string;
+          proof_file: string;
+          proof_theorem: string;
+        }>;
       };
-      assert.equal(dag.schema, "swarm.coalition-sublemma-dag/v1");
+      assert.equal(dag.schema, "swarm.coalition-sublemma-dag/v2");
       assert.equal(dag.stats.tracks, dag.tracks.length);
       assert.equal(dag.stats.total_nodes, dag.nodes.length);
       assert.equal(dag.stats.verified_edges, dag.edges.length);
+      assert.equal(dag.stats.upward_blueprints, dag.upward_blueprints.length);
       assert.equal(
         dag.stats.conjunctive_equivalences,
         dag.conjunctive_groups.length
       );
-      assert.ok(
-        dag.tracks.length >= 7,
-        "expected at least 7 tracks in sublemma-dag.json"
+      assert.equal(
+        dag.stats.open_frontier_nodes,
+        dag.nodes.filter(
+          (n) => n.role === "open-apex" || n.role === "open-sublemma"
+        ).length
+      );
+      assert.equal(
+        dag.stats.blueprint_lemma_nodes,
+        dag.nodes.filter((n) => n.role === "blueprint-lemma").length
+      );
+      assert.equal(
+        dag.stats.foundation_rung_nodes,
+        dag.nodes.filter((n) => n.role === "foundation-rung").length
+      );
+      assert.equal(
+        dag.stats.bidirectional_nodes,
+        dag.nodes.filter((n) => n.bidirectional).length
+      );
+      assert.equal(
+        dag.stats.upward_edges,
+        dag.edges.filter(
+          (e) => e.direction === "upward" && e.logical_implication === true
+        ).length
+      );
+      assert.equal(
+        dag.stats.downward_edges,
+        dag.edges.filter(
+          (e) => e.direction === "downward" && e.logical_implication === true
+        ).length
       );
       assert.ok(
-        dag.stats.open_frontier_nodes >= 40,
-        `expected >= 40 open frontier nodes, got ${dag.stats.open_frontier_nodes}`
+        dag.tracks.length >= 8,
+        "expected at least 8 tracks in sublemma-dag.json v2"
       );
       assert.ok(
-        dag.stats.verified_edges >= 30,
-        `expected >= 30 verified edges, got ${dag.stats.verified_edges}`
+        dag.stats.open_frontier_nodes >= 80,
+        `expected >= 80 open frontier nodes, got ${dag.stats.open_frontier_nodes}`
+      );
+      assert.ok(
+        dag.stats.blueprint_lemma_nodes >= 20,
+        `expected >= 20 blueprint lemma nodes, got ${dag.stats.blueprint_lemma_nodes}`
+      );
+      assert.ok(
+        dag.stats.verified_edges >= 100,
+        `expected >= 100 verified edges, got ${dag.stats.verified_edges}`
+      );
+      assert.ok(
+        dag.stats.upward_blueprints >= 25,
+        `expected >= 25 upward blueprints, got ${dag.stats.upward_blueprints}`
       );
 
       const policyForDag = loadMainnetPolicy();
       const trackIds = new Set(dag.tracks.map((t) => t.id));
       const reductionSet = new Set(catalogModule.REDUCTION_CHAIN_FILES);
       const nodeMap = new Map<string, (typeof dag.nodes)[number]>();
+      const validRoles = new Set([
+        "open-apex",
+        "open-sublemma",
+        "blueprint-lemma",
+        "foundation-rung",
+      ]);
+      const validEdgeKinds = new Set([
+        "upward-implication",
+        "upward-conjunction",
+        "downward-weakening",
+        "foundation-context",
+      ]);
+      const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       const retiredDisallowed = new Set([
         "millennium-rh-lagarias-divisor",
         "chain-bool-fourier-4-aaronson-ambainis-conjecture",
         "chain-navier-stokes-4-leray-3d-uniform-enstrophy-millennium",
         "bidir-brocard-factorial-squares",
+        "open-qpcp-sqrt-depth-nlts",
+        "open-qpcp-superlog-depth-nlts",
       ]);
 
       for (const node of dag.nodes) {
@@ -2001,6 +2126,24 @@ async function runUnitTests(): Promise<void> {
         assert.ok(
           trackIds.has(node.track_id),
           `DAG node ${node.slug} unknown track ${node.track_id}`
+        );
+        assert.ok(
+          validRoles.has(node.role),
+          `DAG node ${node.slug} invalid role ${String(node.role)}`
+        );
+        assert.ok(
+          node.math_status === "known-theorem" ||
+            node.math_status === "open-conjecture",
+          `DAG node ${node.slug} invalid math_status ${String(
+            node.math_status
+          )}`
+        );
+        assert.ok(
+          node.formalization_status === "formalized" ||
+            node.formalization_status === "unformalized",
+          `DAG node ${node.slug} invalid formalization_status ${String(
+            node.formalization_status
+          )}`
         );
         nodeMap.set(node.slug, node);
         const entry = openByName.get(node.slug);
@@ -2025,11 +2168,37 @@ async function runUnitTests(): Promise<void> {
           pol.status,
           `DAG node ${node.slug} status drifted`
         );
-        if (node.role !== "foundation-rung") {
+        // Mechanical defs_module + prop_symbol lock
+        if (node.defs_module !== null) {
+          assert.ok(
+            ALLOWED_SWARM_LIBRARY_IMPORTS.has(node.defs_module),
+            `DAG node ${node.slug} defs_module '${node.defs_module}' not in ALLOWED_SWARM_LIBRARY_IMPORTS`
+          );
+          assert.ok(
+            new RegExp(`^import\\s+${escapeRe(node.defs_module)}\\b`, "m").test(
+              entry.statement
+            ),
+            `DAG node ${node.slug} declares defs_module '${node.defs_module}' but statement does not import it`
+          );
+        }
+        if (node.prop_symbol !== null) {
+          assert.ok(
+            new RegExp(`\\b${escapeRe(node.prop_symbol)}\\b`).test(
+              entry.statement
+            ),
+            `DAG node ${node.slug} declares prop_symbol '${node.prop_symbol}' not referenced in statement`
+          );
+        }
+        if (node.role === "open-apex" || node.role === "open-sublemma") {
           assert.equal(
             pol.status,
             "open-problem",
             `open DAG node ${node.slug} must have status open-problem`
+          );
+          assert.equal(
+            node.math_status,
+            "open-conjecture",
+            `open DAG node ${node.slug} must have math_status open-conjecture`
           );
           assert.ok(
             !retiredDisallowed.has(node.slug),
@@ -2043,10 +2212,28 @@ async function runUnitTests(): Promise<void> {
           if (entry.declaredLeanPolicy === 4) {
             assertRegistryComposableStatement(entry);
           }
+        } else {
+          // blueprint-lemma & foundation-rung are known-theorem calibration targets
+          assert.equal(
+            pol.status,
+            "published-theorem",
+            `calibration DAG node ${node.slug} (${node.role}) must have status published-theorem`
+          );
+          assert.equal(
+            node.math_status,
+            "known-theorem",
+            `calibration DAG node ${node.slug} (${node.role}) must have math_status known-theorem`
+          );
+          if (node.nonvacuous_path) {
+            assert.ok(
+              fs.existsSync(path.join(REPO_ROOT, node.nonvacuous_path)),
+              `calibration DAG node ${node.slug} nonvacuous_path missing on disk`
+            );
+          }
         }
       }
 
-      // Acyclicity (DFS) + verified reduction proof backing on every edge
+      // Acyclicity (DFS) + verified reduction proof backing on every edge & upward blueprint
       const adj = new Map<string, string[]>();
       const proofTextCache = new Map<string, string>();
       const readProof = (relPath: string): string => {
@@ -2075,6 +2262,24 @@ async function runUnitTests(): Promise<void> {
           trackIds.has(edge.track_id),
           `edge ${edge.id} unknown track=${edge.track_id}`
         );
+        assert.ok(
+          edge.direction === "upward" || edge.direction === "downward",
+          `edge ${edge.id} invalid direction=${String(edge.direction)}`
+        );
+        assert.ok(
+          validEdgeKinds.has(edge.kind),
+          `edge ${edge.id} invalid kind=${String(edge.kind)}`
+        );
+        assert.equal(
+          typeof edge.logical_implication,
+          "boolean",
+          `edge ${edge.id} missing boolean logical_implication`
+        );
+        assert.equal(
+          edge.logical_implication,
+          edge.kind !== "foundation-context",
+          `edge ${edge.id} logical_implication must be false iff kind === foundation-context`
+        );
         const proofSrc = readProof(edge.proof_file);
         assert.ok(
           new RegExp(`\\btheorem\\s+${edge.proof_theorem}\\b`).test(proofSrc),
@@ -2099,6 +2304,31 @@ async function runUnitTests(): Promise<void> {
         assert.ok(
           new RegExp(`\\btheorem\\s+${grp.proof_theorem}\\b`).test(proofSrc),
           `conjunctive group ${grp.id} theorem '${grp.proof_theorem}' not found in ${grp.proof_file}`
+        );
+      }
+      for (const bp of dag.upward_blueprints) {
+        assert.ok(
+          trackIds.has(bp.track_id),
+          `upward blueprint ${bp.id} unknown track=${bp.track_id}`
+        );
+        assert.ok(
+          nodeMap.has(bp.target),
+          `upward blueprint ${bp.id} unknown target=${bp.target}`
+        );
+        assert.ok(
+          Array.isArray(bp.inputs) && bp.inputs.length >= 1,
+          `upward blueprint ${bp.id} must have >= 1 input`
+        );
+        for (const inp of bp.inputs) {
+          assert.ok(
+            nodeMap.has(inp),
+            `upward blueprint ${bp.id} unknown input=${inp}`
+          );
+        }
+        const proofSrc = readProof(bp.proof_file);
+        assert.ok(
+          new RegExp(`\\btheorem\\s+${bp.proof_theorem}\\b`).test(proofSrc),
+          `upward blueprint ${bp.id} theorem '${bp.proof_theorem}' not found in ${bp.proof_file}`
         );
       }
       const color = new Map<string, 0 | 1 | 2>();
@@ -2891,14 +3121,48 @@ async function runUnitTests(): Promise<void> {
       ["coordination-game-solana"]
     );
 
-    const eigentrustMatched = assertBountyScopeEligibleForMainnet(
-      openByName.get("bidir-software-fv-eigentrust-scc-sybil-bound")!,
-      liveScope
+    const mcpLiveComp = liveScope.components.find(
+      (c) => c.id === "mcp-server-and-reputation"
     );
-    assert.deepEqual(
-      eigentrustMatched.map((c) => c.id),
-      ["mcp-server-and-reputation"]
+    assert.ok(
+      mcpLiveComp,
+      "missing mcp-server-and-reputation in bounty-scope.json"
     );
+    if (mcpLiveComp.status === "in_scope" && mcpLiveComp.cash_bounty_eligible) {
+      const eigentrustMatched = assertBountyScopeEligibleForMainnet(
+        openByName.get("bidir-software-fv-eigentrust-scc-sybil-bound")!,
+        liveScope
+      );
+      assert.deepEqual(
+        eigentrustMatched.map((c) => c.id),
+        ["mcp-server-and-reputation"]
+      );
+    } else {
+      assert.throws(
+        () =>
+          assertBountyScopeEligibleForMainnet(
+            openByName.get("bidir-software-fv-eigentrust-scc-sybil-bound")!,
+            liveScope
+          ),
+        /\[BOUNTY-SCOPE GUARD\].*mcp-server-and-reputation/
+      );
+      const promotedMcpScope: BountyScopeManifest = {
+        ...liveScope,
+        components: liveScope.components.map((c) =>
+          c.id === "mcp-server-and-reputation"
+            ? { ...c, status: "in_scope", cash_bounty_eligible: true }
+            : c
+        ),
+      };
+      const eigentrustMatched = assertBountyScopeEligibleForMainnet(
+        openByName.get("bidir-software-fv-eigentrust-scc-sybil-bound")!,
+        promotedMcpScope
+      );
+      assert.deepEqual(
+        eigentrustMatched.map((c) => c.id),
+        ["mcp-server-and-reputation"]
+      );
+    }
 
     const leanCheckMatched = assertBountyScopeEligibleForMainnet(
       openByName.get("bidir-software-fv-lean-check-ndjson-dag-soundness")!,

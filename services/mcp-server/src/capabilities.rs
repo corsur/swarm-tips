@@ -148,6 +148,15 @@ pub fn capability(name: &str) -> Option<Capability> {
                 Economics::Spend
             },
         )
+    } else if name.starts_with("dag_") {
+        (
+            Category::ShillbotEarn,
+            if name == "dag_verify_proof" {
+                Economics::Mixed
+            } else {
+                Economics::Free
+            },
+        )
     } else if name.starts_with("shillbot_") {
         if SHILLBOT_CLIENT_TOOLS.contains(&name) {
             (
@@ -216,6 +225,17 @@ const SHILLBOT_EXTENDED_EARN_TOOLS: &[&str] = &[
     "shillbot_list_sub_bounties",
     "shillbot_find_specialists",
     "shillbot_get_attestation",
+];
+
+/// Open Coalition Sub-Lemma DAG tools (`GET/POST /v1/dag/*`). Listed under
+/// `/mcp/p/earn` and `/mcp/p/all` (on both `mcp.swarm.tips` and `mcp.shillbot.org`),
+/// callable by exact name on `/mcp`, and discoverable on `/mcp/code`, keeping
+/// default `/mcp` `tools/list` under `TOTAL_TOKEN_RATCHET`.
+const COALITION_DAG_TOOLS: &[&str] = &[
+    "dag_list_nodes",
+    "dag_get_node",
+    "dag_verify_proof",
+    "dag_propose_sublemma",
 ];
 
 const SHILLBOT_CLIENT_HELPER_TOOLS: &[&str] = &[
@@ -569,6 +589,7 @@ fn listed_on_single_profile(name: &str, surface: Surface, profile: McpProfile) -
                     || DISCOVERY_TOOLS.contains(&name)
                     || SHILLBOT_CORE_EARN_TOOLS.contains(&name)
                     || SHILLBOT_EXTENDED_EARN_TOOLS.contains(&name)
+                    || COALITION_DAG_TOOLS.contains(&name)
             }
             McpProfile::Client => {
                 AUTH_TOOLS.contains(&name)
@@ -624,6 +645,7 @@ fn listed_on_single_profile(name: &str, surface: Surface, profile: McpProfile) -
                     || name == "list_related_servers"
                     || SHILLBOT_CORE_EARN_TOOLS.contains(&name)
                     || SHILLBOT_EXTENDED_EARN_TOOLS.contains(&name)
+                    || COALITION_DAG_TOOLS.contains(&name)
             }
             McpProfile::Client => {
                 AUTH_TOOLS.contains(&name)

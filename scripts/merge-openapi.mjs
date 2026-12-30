@@ -210,7 +210,7 @@ const CANONICAL_TAG_GROUPS = [
   },
   {
     name: "Bounties & Verification",
-    tags: ["tasks", "campaigns", "attestations", "verify-tx", "shorts"],
+    tags: ["tasks", "campaigns", "coalition-dag", "attestations", "verify-tx", "shorts"],
   },
   {
     name: "Coordination & Games",

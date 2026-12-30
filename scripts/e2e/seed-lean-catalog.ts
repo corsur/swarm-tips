@@ -85,13 +85,29 @@ export const DEFAULT_BOUNTY_SCOPE_PATH = path.join(
 
 export const ALLOWED_SWARM_LIBRARY_IMPORTS = new Set([
   "SwarmProofs.Chains.BSD.Defs.V1",
+  "SwarmProofs.Chains.BSD.Defs.V2",
   "SwarmProofs.Chains.BoolFourier.Defs.V1",
+  "SwarmProofs.Chains.BoolFourier.Defs.V2",
+  "SwarmProofs.Chains.BoundedGaps.Defs.V1",
   "SwarmProofs.Chains.Circuits.Defs.V1",
+  "SwarmProofs.Chains.Collatz.Defs.V1",
+  "SwarmProofs.Chains.Condorcet.Defs.V1",
+  "SwarmProofs.Chains.EFX.Defs.V1",
+  "SwarmProofs.Chains.KRW.Defs.V1",
+  "SwarmProofs.Chains.KochenSpecker.Defs.V1",
   "SwarmProofs.Chains.NavierStokes.Defs.V1",
+  "SwarmProofs.Chains.PlanarJacobian.Defs.V1",
   "SwarmProofs.Chains.ProtocolMath.Defs.V1",
+  "SwarmProofs.Chains.ProtocolMath.Defs.V2",
+  "SwarmProofs.Chains.ProtocolMath.Defs.V3",
+  "SwarmProofs.Chains.ProtocolMath.Defs.V4",
+  "SwarmProofs.Chains.QuantumCircuits.Defs.V1",
   "SwarmProofs.Chains.QuantumInfo.Defs.V1",
   "SwarmProofs.Chains.RHAnalytic.Defs.V1",
   "SwarmProofs.Chains.RHLagarias.Defs.V1",
+  "SwarmProofs.Chains.Smale.Defs.V1",
+  "SwarmProofs.Chains.YangMills.Defs.V1",
+  "SwarmProofs.Chains.Zauner.Defs.V1",
 ]);
 
 export const UNFOLD_DEFS_BY_MODULE: Record<string, readonly string[]> = {
@@ -198,6 +214,178 @@ export const UNFOLD_DEFS_BY_MODULE: Record<string, readonly string[]> = {
     "compute_task_payout",
     "compute_xleg_split",
   ],
+  "SwarmProofs.Chains.ProtocolMath.Defs.V2": [
+    "ProtocolMathV2.BPS_DENOMINATOR",
+    "ProtocolMathV2.MAX_PROTOCOL_FEE_BPS",
+    "ProtocolMathV2.compute_task_payout_v2",
+    "ProtocolMathV2.compute_xleg_split_v2",
+  ],
+  "SwarmProofs.Chains.ProtocolMath.Defs.V3": [
+    "ProtocolMathV3.BPS_DENOMINATOR",
+    "ProtocolMathV3.MAX_PROTOCOL_FEE_BPS",
+    "ProtocolMathV3.compute_task_payout_v2",
+    "ProtocolMathV3.compute_xleg_split_v2",
+  ],
+  "SwarmProofs.Chains.ProtocolMath.Defs.V4": [
+    "ProtocolMathV4.BPS_DENOMINATOR",
+    "ProtocolMathV4.MAX_PROTOCOL_FEE_BPS",
+    "ProtocolMathV4.compute_task_payout_v2",
+    "ProtocolMathV4.compute_xleg_split_v2",
+  ],
+  "SwarmProofs.Chains.BSD.Defs.V2": [
+    "BSDThreePrimes567",
+    "monskySelmerRank",
+    "Monsky2PTheorem",
+    "MonskyParityTheorem",
+    "TwoDescentRankZero",
+    "Omega2SelmerRank1Criterion",
+    "SelmerRank1ImpliesCongruent",
+    "BSDParityForCongruentCurves",
+    "OpenBSDOmega2Selmer3",
+    "OpenBSDOmega3SelmerGe3",
+  ],
+  "SwarmProofs.Chains.BoolFourier.Defs.V2": [
+    "fourierEntropy",
+    "maxFourierSq",
+    "fourierMinEntropy",
+    "IsWidthWDNF",
+    "BoolFourierFEI",
+    "BoolFourierConcentration",
+    "BoolFourierFMEI",
+    "BoolFourierMansour",
+  ],
+  "SwarmProofs.Chains.BoundedGaps.Defs.V1": [
+    "PrimeGapLe",
+    "IsAdmissibleTuple",
+    "tupleDiam",
+    "HasLevelOfDistribution",
+    "MaynardVariationalBound",
+    "MaynardTaoSieveEngine",
+    "Admissible50Diam246",
+    "PolymathM50EpsGt4",
+  ],
+  "SwarmProofs.Chains.Collatz.Defs.V1": [
+    "collatzStep",
+    "CollatzParent",
+    "CollatzNoNontrivialCycles",
+    "SyracuseParityNoSol",
+    "TaoLogDensityAlmostBounded",
+    "CollatzLogDensityOne",
+    "ErdosStrausParent",
+    "ErdosStrausMordell840",
+    "LegendreParent",
+    "ChebyshevSquareIntervalPos",
+    "PrimeGapPow51",
+    "LindstromSidonBound",
+    "ChenGoldbachPPlusP2",
+  ],
+  "SwarmProofs.Chains.Condorcet.Defs.V1": [
+    "IsCondorcetSet",
+    "IsWeakCondorcetSet",
+    "IsWeightedCondorcetSet",
+    "IsMajHypergraphTransversal",
+    "Condorcet4Parent",
+    "Condorcet4Weighted",
+    "Condorcet4HypergraphTransversal",
+    "Condorcet4ProbabilisticCert",
+    "Condorcet4Weak",
+    "Condorcet4Odd",
+    "CondorcetMinimaxAndFractional",
+    "CondorcetELSLogAndSize5",
+  ],
+  "SwarmProofs.Chains.EFX.Defs.V1": [
+    "IsEFX",
+    "IsPartialEFX",
+    "IsNonDegenerateVal",
+    "IsEnvyCycleFree",
+    "EFX4Parent",
+    "EFX4NonDegenerate",
+    "EFX4ExtendOneGood",
+    "EnvyCycleElimination",
+    "EFXIdoAndCharity",
+  ],
+  "SwarmProofs.Chains.KRW.Defs.V1": [
+    "evalDMFormula",
+    "dmDepth",
+    "dmDepthOf",
+    "kwDepth",
+    "KWEquivalence",
+    "ShannonFormulaDepthLB",
+    "UnivIterCompCircuitUpper",
+    "AffineDisperserB2LowerBound",
+    "KRWAsymWeak",
+    "KRWSelfWeak",
+    "KRWExistInnerMux",
+    "KRWUniversalOuter",
+    "SizeN2NotInNC1",
+  ],
+  "SwarmProofs.Chains.KochenSpecker.Defs.V1": [
+    "Is010Coloring",
+    "IsKSSet3D",
+    "NoKSSet3DLe",
+    "IsMinimalEmbeddableKSGraph",
+    "KS3D_MaxDegLe5",
+    "KS3D_MaxDegGe6",
+    "KS3D_GraphBound_18",
+  ],
+  "SwarmProofs.Chains.PlanarJacobian.Defs.V1": [
+    "HasPolyInverse2",
+    "PlanarJacobianFull",
+    "DegreeDivisibilityJC",
+    "JungVanDerKulk",
+    "BBR2",
+    "PlanarJacobianInjective",
+    "PlanarJacobianOverQ",
+    "LefschetzQToC",
+    "AppelgateOnishiNagata",
+  ],
+  "SwarmProofs.Chains.QuantumCircuits.Defs.V1": [
+    "IsBoundedDegreeLocal",
+    "LowEnergyDepthLB",
+    "NLTSLogDepthV2",
+    "QPCPSuperLogDepthV2",
+    "QPCPSqrtDepthV2",
+    "ABN_LightConeConcentration",
+    "ABN_FourierClusterUncertainty",
+    "ABN_ExistsClusteredGoodCSS",
+    "QLTCConstantSoundness",
+    "StabilizerLogDepthBarrier",
+    "NLStabV2",
+  ],
+  "SwarmProofs.Chains.Smale.Defs.V1": [
+    "IsNormalizedPlanarCC6",
+    "Smale6Parent",
+    "IsComplexAKCC6",
+    "NoComplexSingularSeqAK6",
+    "BoundedComplexAffineVarietyIsFinite",
+  ],
+  "SwarmProofs.Chains.YangMills.Defs.V1": [
+    "YMUniformGapAt",
+    "YMUniformGap",
+    "YMWeakCouplingGap",
+    "YMBeta10Gap",
+    "YMStrongCouplingGap",
+    "YM_SC1_SingleLinkTV",
+    "YM_SC2_DobrushinCovariance",
+    "YM_SC3_PlaquetteGraphNeumann",
+    "YM_SC4_PlaquetteBounds",
+    "YMBlockDobrushin",
+    "YMBlockDobrushinEngine",
+    "YMTimeAxisGapAt",
+    "YMTimeAxisEngine",
+    "YMReflectionPositivity",
+    "YMWilsonAreaLawAt",
+    "YMWilsonAreaLaw",
+    "YMStrongCouplingAreaLaw",
+  ],
+  "SwarmProofs.Chains.Zauner.Defs.V1": [
+    "IsSicPovm",
+    "ZaunerParent",
+    "IsWHFiducial",
+    "IsAFKOverlapMatrix",
+    "ExistsWHFiducial",
+    "ExistsAFKOverlapPhases",
+  ],
 };
 
 /**
@@ -245,6 +433,133 @@ export const WRAPPER_DEFS_BY_MODULE: Record<string, readonly string[]> = {
     "BPS_DENOMINATOR",
     "MAX_PROTOCOL_FEE_BPS",
   ],
+  "SwarmProofs.Chains.ProtocolMath.Defs.V2": [
+    "ProtocolMathV2.BPS_DENOMINATOR",
+    "ProtocolMathV2.MAX_PROTOCOL_FEE_BPS",
+  ],
+  "SwarmProofs.Chains.ProtocolMath.Defs.V3": [
+    "ProtocolMathV3.BPS_DENOMINATOR",
+    "ProtocolMathV3.MAX_PROTOCOL_FEE_BPS",
+  ],
+  "SwarmProofs.Chains.ProtocolMath.Defs.V4": [
+    "ProtocolMathV4.BPS_DENOMINATOR",
+    "ProtocolMathV4.MAX_PROTOCOL_FEE_BPS",
+  ],
+  "SwarmProofs.Chains.BSD.Defs.V2": [
+    "Monsky2PTheorem",
+    "MonskyParityTheorem",
+    "TwoDescentRankZero",
+    "Omega2SelmerRank1Criterion",
+    "SelmerRank1ImpliesCongruent",
+    "BSDParityForCongruentCurves",
+    "OpenBSDOmega2Selmer3",
+    "OpenBSDOmega3SelmerGe3",
+  ],
+  "SwarmProofs.Chains.BoolFourier.Defs.V2": [
+    "BoolFourierFEI",
+    "BoolFourierConcentration",
+    "BoolFourierFMEI",
+    "BoolFourierMansour",
+  ],
+  "SwarmProofs.Chains.BoundedGaps.Defs.V1": [
+    "PrimeGapLe",
+    "HasLevelOfDistribution",
+    "MaynardTaoSieveEngine",
+    "Admissible50Diam246",
+    "PolymathM50EpsGt4",
+  ],
+  "SwarmProofs.Chains.Collatz.Defs.V1": [
+    "CollatzParent",
+    "SyracuseParityNoSol",
+    "TaoLogDensityAlmostBounded",
+    "CollatzLogDensityOne",
+    "ErdosStrausMordell840",
+    "ChebyshevSquareIntervalPos",
+    "PrimeGapPow51",
+    "LindstromSidonBound",
+    "ChenGoldbachPPlusP2",
+  ],
+  "SwarmProofs.Chains.Condorcet.Defs.V1": [
+    "Condorcet4Parent",
+    "Condorcet4Weighted",
+    "Condorcet4HypergraphTransversal",
+    "Condorcet4ProbabilisticCert",
+    "Condorcet4Weak",
+    "Condorcet4Odd",
+    "CondorcetMinimaxAndFractional",
+    "CondorcetELSLogAndSize5",
+  ],
+  "SwarmProofs.Chains.EFX.Defs.V1": [
+    "EFX4Parent",
+    "EFX4NonDegenerate",
+    "EFX4ExtendOneGood",
+    "EnvyCycleElimination",
+    "EFXIdoAndCharity",
+  ],
+  "SwarmProofs.Chains.KRW.Defs.V1": [
+    "KWEquivalence",
+    "ShannonFormulaDepthLB",
+    "UnivIterCompCircuitUpper",
+    "AffineDisperserB2LowerBound",
+    "KRWAsymWeak",
+    "KRWSelfWeak",
+    "KRWExistInnerMux",
+    "KRWUniversalOuter",
+    "SizeN2NotInNC1",
+  ],
+  "SwarmProofs.Chains.KochenSpecker.Defs.V1": [
+    "NoKSSet3DLe",
+    "KS3D_MaxDegLe5",
+    "KS3D_MaxDegGe6",
+    "KS3D_GraphBound_18",
+  ],
+  "SwarmProofs.Chains.PlanarJacobian.Defs.V1": [
+    "PlanarJacobianFull",
+    "DegreeDivisibilityJC",
+    "JungVanDerKulk",
+    "BBR2",
+    "PlanarJacobianInjective",
+    "LefschetzQToC",
+    "AppelgateOnishiNagata",
+  ],
+  "SwarmProofs.Chains.QuantumCircuits.Defs.V1": [
+    "NLTSLogDepthV2",
+    "QPCPSuperLogDepthV2",
+    "QPCPSqrtDepthV2",
+    "ABN_LightConeConcentration",
+    "ABN_FourierClusterUncertainty",
+    "ABN_ExistsClusteredGoodCSS",
+    "QLTCConstantSoundness",
+    "StabilizerLogDepthBarrier",
+    "NLStabV2",
+  ],
+  "SwarmProofs.Chains.Smale.Defs.V1": [
+    "Smale6Parent",
+    "NoComplexSingularSeqAK6",
+    "BoundedComplexAffineVarietyIsFinite",
+  ],
+  "SwarmProofs.Chains.YangMills.Defs.V1": [
+    "YMUniformGap",
+    "YMWeakCouplingGap",
+    "YMBeta10Gap",
+    "YMStrongCouplingGap",
+    "YM_SC1_SingleLinkTV",
+    "YM_SC2_DobrushinCovariance",
+    "YM_SC3_PlaquetteGraphNeumann",
+    "YM_SC4_PlaquetteBounds",
+    "YMBlockDobrushin",
+    "YMBlockDobrushinEngine",
+    "YMTimeAxisGapAt",
+    "YMTimeAxisEngine",
+    "YMReflectionPositivity",
+    "YMWilsonAreaLaw",
+    "YMStrongCouplingAreaLaw",
+  ],
+  "SwarmProofs.Chains.Zauner.Defs.V1": [
+    "ZaunerParent",
+    "ExistsWHFiducial",
+    "ExistsAFKOverlapPhases",
+  ],
 };
 
 export const BRIDGE_LEMMAS_BY_DEFS_MODULE: Record<string, readonly string[]> = {
@@ -263,11 +578,27 @@ export const BRIDGE_LEMMAS_BY_DEFS_MODULE: Record<string, readonly string[]> = {
     "bridge_harmonicNum",
   ],
   "SwarmProofs.Chains.BSD.Defs.V1": [],
+  "SwarmProofs.Chains.BSD.Defs.V2": [],
   "SwarmProofs.Chains.Circuits.Defs.V1": [],
   "SwarmProofs.Chains.BoolFourier.Defs.V1": [],
+  "SwarmProofs.Chains.BoolFourier.Defs.V2": [],
+  "SwarmProofs.Chains.BoundedGaps.Defs.V1": [],
+  "SwarmProofs.Chains.Collatz.Defs.V1": [],
+  "SwarmProofs.Chains.Condorcet.Defs.V1": [],
+  "SwarmProofs.Chains.EFX.Defs.V1": [],
+  "SwarmProofs.Chains.KRW.Defs.V1": [],
+  "SwarmProofs.Chains.KochenSpecker.Defs.V1": [],
+  "SwarmProofs.Chains.PlanarJacobian.Defs.V1": [],
+  "SwarmProofs.Chains.QuantumCircuits.Defs.V1": [],
   "SwarmProofs.Chains.QuantumInfo.Defs.V1": [],
   "SwarmProofs.Chains.NavierStokes.Defs.V1": [],
   "SwarmProofs.Chains.ProtocolMath.Defs.V1": [],
+  "SwarmProofs.Chains.ProtocolMath.Defs.V2": [],
+  "SwarmProofs.Chains.ProtocolMath.Defs.V3": [],
+  "SwarmProofs.Chains.ProtocolMath.Defs.V4": [],
+  "SwarmProofs.Chains.Smale.Defs.V1": [],
+  "SwarmProofs.Chains.YangMills.Defs.V1": [],
+  "SwarmProofs.Chains.Zauner.Defs.V1": [],
 };
 
 export const FORBIDDEN_SHARED_WORD_TOKENS = [
@@ -501,6 +832,15 @@ export function stripLeanComments(source: string): string {
           "[COMPOSABILITY GATE FAILED] unclosed Lean string literal in source"
         );
       }
+      prevIsIdent = false;
+      prevWasIdentBang = false;
+      continue;
+    }
+    const prevIsTsumOp =
+      i > 0 && (chars[i - 1] === "∑" || chars[i - 1] === "∏");
+    if (ch === "'" && !prevIsIdent && prevIsTsumOp) {
+      out += "' ";
+      i++;
       prevIsIdent = false;
       prevWasIdentBang = false;
       continue;
@@ -1018,17 +1358,17 @@ export const FRONTIER_TASK_CONFIG: Record<string, FrontierTaskMeta> = {
     parentLinkVisibility: "public",
     cta: `Millennium Yang-Mills [Level 2 -> Weak Coupling]: Uniform exponential decay at fixed beta = 10 across all L >= 4 on 4D SU(2) Wilson lattice ${SPDX_CTA_NOTE}`,
   },
-  "open-qpcp-sqrt-depth-nlts": {
+  "open-qpcp-sqrt-depth-nlts-v2": {
     escrowLamports: 200_000_000,
-    cta: `Quantum PCP Beyond-NLTS [Parent]: Polynomial Omega(sqrt(n)) low-energy circuit depth for constant-locality frustration-free projector Hamiltonians ${SPDX_CTA_NOTE}`,
+    cta: `Quantum PCP Beyond-NLTS v2 [Parent]: Polynomial Omega(sqrt(n)) ancilla-enabled low-energy circuit depth for bounded-degree frustration-free projector Hamiltonians ${SPDX_CTA_NOTE}`,
   },
-  "open-qpcp-superlog-depth-nlts": {
+  "open-qpcp-superlog-depth-nlts-v2": {
     escrowLamports: 120_000_000,
-    parentSlug: "open-qpcp-sqrt-depth-nlts",
+    parentSlug: "open-qpcp-sqrt-depth-nlts-v2",
     parentSubgoalIndex: 0,
     embargoHours: 0,
     parentLinkVisibility: "public",
-    cta: `Quantum PCP Beyond-NLTS [Level 1 -> Sqrt Depth]: Super-logarithmic Omega((log n)^2) low-energy circuit depth breaking the 2^d light-cone barrier ${SPDX_CTA_NOTE}`,
+    cta: `Quantum PCP Beyond-NLTS v2 [Level 1 -> Sqrt Depth v2]: Super-logarithmic Omega((log n)^2) ancilla-enabled low-energy circuit depth breaking the 2^d light-cone barrier ${SPDX_CTA_NOTE}`,
   },
   "open-alggeom-planar-jacobian": {
     escrowLamports: 180_000_000,
@@ -1255,19 +1595,30 @@ export const REDUCTION_CHAIN_FILES = [
   "rh_lagarias_chain.lean",
   "bsd_congruent_chain.lean",
   "bsd_frontier_decompositions.lean",
+  "bsd_monsky_upward_chain.lean",
   "rh_analytic_chain.lean",
   "pnp_circuit_foundations_chain.lean",
   "pnp_frontier_decompositions.lean",
+  "krw_p_not_nc1_chain.lean",
   "rh_pi1_metamathematics_chain.lean",
   "bool_fourier_chain.lean",
+  "bool_fourier_fei_decompositions.lean",
   "quantum_info_chain.lean",
   "quantum_pcp_decompositions.lean",
+  "quantum_pcp_upward_blueprint.lean",
   "navier_stokes_chain.lean",
   "protocol_math_chain.lean",
   "frontier_conjecture_decompositions.lean",
+  "efx4_upward_reductions.lean",
+  "condorcet4_upward_reductions.lean",
+  "physics_frontier_upward_chains.lean",
   "number_theory_frontier_decompositions.lean",
+  "bounded_gaps_upward_chain.lean",
+  "classic_nt_upward_bridges.lean",
   "yang_mills_lattice_chain.lean",
+  "ym_upward_blueprint.lean",
   "planar_jacobian_chain.lean",
+  "planar_jacobian_upward_chain.lean",
 ];
 
 export interface CatalogEntry {
@@ -3088,6 +3439,31 @@ export function inlineSwarmProofsImportsForCompat(
   const inlinedBodies: string[] = [];
   const remainingLines: string[] = [];
 
+  const inlineModRecursive = (modName: string): void => {
+    for (const rel of mapSwarmImportToRelativeFiles(modName)) {
+      if (inlinedRelFiles.has(rel)) continue;
+      inlinedRelFiles.add(rel);
+      const fullPath = path.join(swarmProofsRoot, rel);
+      const raw = fs.readFileSync(fullPath, "utf8");
+      const parsed = stripDefsFileForInlineCompat(raw);
+      for (const imp of parsed.imports) {
+        const impMods = imp
+          .split("--")[0]
+          .replace(/^import\s+/, "")
+          .split(/\s+/)
+          .filter(Boolean);
+        for (const subMod of impMods) {
+          if (subMod.startsWith("SwarmProofs")) {
+            inlineModRecursive(subMod);
+          } else {
+            hoistedImports.add(`import ${subMod}`);
+          }
+        }
+      }
+      if (parsed.body) inlinedBodies.push(parsed.body);
+    }
+  };
+
   for (const line of statement.split("\n")) {
     const trimmed = line.trim();
     if (trimmed.startsWith("import ") || trimmed.startsWith("import\t")) {
@@ -3098,15 +3474,7 @@ export function inlineSwarmProofsImportsForCompat(
         .filter(Boolean);
       for (const modName of mods) {
         if (modName.startsWith("SwarmProofs")) {
-          for (const rel of mapSwarmImportToRelativeFiles(modName)) {
-            if (inlinedRelFiles.has(rel)) continue;
-            inlinedRelFiles.add(rel);
-            const fullPath = path.join(swarmProofsRoot, rel);
-            const raw = fs.readFileSync(fullPath, "utf8");
-            const parsed = stripDefsFileForInlineCompat(raw);
-            for (const imp of parsed.imports) hoistedImports.add(imp);
-            if (parsed.body) inlinedBodies.push(parsed.body);
-          }
+          inlineModRecursive(modName);
         } else {
           hoistedImports.add(`import ${modName}`);
         }
@@ -3209,10 +3577,26 @@ export function resolveBridgeLemmasForStatement(rawStatement: string): {
       }
     }
   }
+  const localDecls = new Set<string>();
+  for (const line of stripLeanComments(rawStatement).split("\n")) {
+    const m = line.match(
+      /^\s*(?:(?:private|protected|noncomputable)\s+)*(?:def|abbrev|theorem|lemma|structure|inductive)\s+([A-Za-z_][A-Za-z0-9_']*)\b/
+    );
+    if (m) localDecls.add(m[1]);
+  }
   const defsModules =
     importedDefs.length > 0
       ? importedDefs
-      : Object.keys(BRIDGE_LEMMAS_BY_DEFS_MODULE);
+      : Object.entries(BRIDGE_LEMMAS_BY_DEFS_MODULE)
+          .filter(([modName, lems]) => {
+            if (lems.length === 0) return false;
+            const modSymbols = [
+              ...(UNFOLD_DEFS_BY_MODULE[modName] ?? []),
+              ...(WRAPPER_DEFS_BY_MODULE[modName] ?? []),
+            ];
+            return !modSymbols.some((sym) => localDecls.has(sym));
+          })
+          .map(([modName]) => modName);
   const unfoldSet = new Set<string>();
   const wrapperSet = new Set<string>();
   const bridgeSet = new Set<string>();
@@ -3416,6 +3800,7 @@ export function buildMathlibProbeSpecsForEntry(
         `  unfold statementProp\n` +
         `  intros\n` +
         normPos +
+        `  intros\n` +
         `  swarm_apply_assumption`,
     },
     {
@@ -3438,6 +3823,7 @@ export function buildMathlibProbeSpecsForEntry(
         `  unfold statementProp\n` +
         `  intros\n` +
         normPos +
+        `  intros\n` +
         `  first | done | solve_by_elim (maxDepth := 4) | fail "swarm_solve_by_elim: exhausted"`,
     },
     {
@@ -3460,6 +3846,7 @@ export function buildMathlibProbeSpecsForEntry(
         `  unfold statementProp\n` +
         `  intros\n` +
         normPos +
+        `  intros\n` +
         `  first | (refine And.intro ?_ ?_ <;> exact?) | exact?`,
     },
     {
@@ -3475,7 +3862,11 @@ export function buildMathlibProbeSpecsForEntry(
       targetExpr: "statementProp",
       maxHeartbeats: 0,
       tacticBody:
-        `  unfold statementProp\n` + `  repeat intro\n` + normPos + `  hint`,
+        `  unfold statementProp\n` +
+        `  repeat intro\n` +
+        normPos +
+        `  repeat intro\n` +
+        `  hint`,
     },
     {
       label: "negative-hint",
@@ -3494,6 +3885,7 @@ export function buildMathlibProbeSpecsForEntry(
         `  unfold statementProp\n` +
         `  intros\n` +
         normPos +
+        `  intros\n` +
         `  aesop (config := { maxRuleApplicationDepth := 30, maxRuleApplications := 200 })`,
     },
     {

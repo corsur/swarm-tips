@@ -1,0 +1,126 @@
+name: Publish Pre-Warmed Lean 4 Coalition Image
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Image tag to publish under ghcr.io/corsur/swarm-lean-v4"
+        required: false
+        default: "v4.33.0-rc2"
+        type: string
+      push:
+        description: "Push image to GHCR (set false for dry-run build/smoke check)"
+        required: false
+        default: true
+        type: boolean
+  push:
+    branches: [main]
+    paths:
+      - "proofs/SwarmProofs/**"
+      - "policies/lean-attester-policy-v4.json"
+      - ".github/workflows/publish-lean-coalition-image.yml"
+
+permissions: {}
+
+concurrency:
+  group: publish-lean-coalition-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    name: Build & Publish ghcr.io/corsur/swarm-lean-v4
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install pinned Policy v4 Lean toolchain
+        uses: leanprover/lean-action@ba3fdfe5c4476c925da13bf11a005ddb47e47aee # v1
+        with:
+          lake-package-directory: proofs/SwarmProofs
+          build: false
+          test: false
+
+      - name: Pre-fetch Mathlib .olean cache and build SwarmProofs
+        working-directory: proofs/SwarmProofs
+        run: |
+          set -euo pipefail
+          lake exe cache get || true
+          lake build Zeta23
+          lake build SwarmProofs
+
+      - name: Assemble pre-warmed Docker build context
+        run: |
+          set -euo pipefail
+          STAGE="${RUNNER_TEMP}/lean-coalition-ctx"
+          rm -rf "${STAGE}"
+          mkdir -p "${STAGE}/elan" "${STAGE}/SwarmProofs"
+          cp -a "${HOME}/.elan/." "${STAGE}/elan/"
+          cp -a proofs/SwarmProofs/. "${STAGE}/SwarmProofs/"
+          cat > "${STAGE}/Dockerfile" <<'EOF'
+          FROM debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
+
+          ENV DEBIAN_FRONTEND=noninteractive \
+              ELAN_HOME=/root/.elan \
+              PATH=/root/.elan/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+          RUN apt-get update \
+              && apt-get install -y --no-install-recommends ca-certificates libssl3 git zstd \
+              && rm -rf /var/lib/apt/lists/*
+
+          COPY elan /root/.elan
+          COPY SwarmProofs /workspace/SwarmProofs
+
+          WORKDIR /workspace/SwarmProofs
+          CMD ["lake", "env", "lean", "--version"]
+          EOF
+
+      - name: Build and smoke-test container image
+        env:
+          IMAGE_NAME: ghcr.io/corsur/swarm-lean-v4
+          IMAGE_TAG: ${{ inputs.tag || 'v4.33.0-rc2' }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${IMAGE_TAG}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then
+            echo "::error::Invalid IMAGE_TAG '${IMAGE_TAG}' (expected ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$)." >&2
+            exit 1
+          fi
+          SHORT_SHA="${GITHUB_SHA:0:12}"
+          STAGE="${RUNNER_TEMP}/lean-coalition-ctx"
+          docker build \
+            --label "org.opencontainers.image.source=https://github.com/corsur/swarm-tips" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.description=Pre-warmed Policy v4 Lean 4 + Mathlib .olean + SwarmProofs Open Coalition verifier image" \
+            -t "${IMAGE_NAME}:${IMAGE_TAG}" \
+            -t "${IMAGE_NAME}:sha-${SHORT_SHA}" \
+            "${STAGE}"
+
+          docker run --rm "${IMAGE_NAME}:${IMAGE_TAG}" bash -lc '
+            set -euo pipefail
+            lean --version
+            printf "import SwarmProofs\n#check @Nat.add_comm\n" | lake env lean --stdin
+          '
+
+      - name: Push image to GHCR
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || inputs.push != false)
+        env:
+          IMAGE_NAME: ghcr.io/corsur/swarm-lean-v4
+          IMAGE_TAG: ${{ inputs.tag || 'v4.33.0-rc2' }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${IMAGE_TAG}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ ]]; then
+            echo "::error::Invalid IMAGE_TAG '${IMAGE_TAG}' (expected ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$)." >&2
+            exit 1
+          fi
+          SHORT_SHA="${GITHUB_SHA:0:12}"
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          printf '%s' "${GHCR_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+          docker push "${IMAGE_NAME}:${IMAGE_TAG}"
+          docker push "${IMAGE_NAME}:sha-${SHORT_SHA}"

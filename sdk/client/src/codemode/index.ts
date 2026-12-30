@@ -1,4 +1,9 @@
 import { CoordinationGameApiClient } from "../coordination-game/api.js";
+import {
+  CoalitionDagClient,
+  type DagDirection,
+  type DagPolarity,
+} from "../dag/index.js";
 import { SwarmClientError } from "../errors.js";
 import { HttpClient, type FetchLike } from "../http.js";
 import {
@@ -381,6 +386,7 @@ export interface CodeModeClientBundle {
   games?: CoordinationGameApiClient;
   multiplayer?: MultiplayerClient;
   shorts?: ShortsClient;
+  dag?: CoalitionDagClient;
   network?: "mainnet" | "devnet";
   /** Optional authenticated wallet address for default-self lookups (e.g. `agent_profile`, `network_admin` leave). */
   walletAddress?: string;
@@ -1109,6 +1115,104 @@ export function createCodeModeToolMap(
         code: "INVALID_ARGUMENT",
         operation: "codemode.agent_send_latent_packet",
         message: `Unsupported latent packet action "${action}" (expected "init_upload" or "send")`,
+      });
+    });
+  }
+
+  if (bundle.dag) {
+    const dag = bundle.dag;
+
+    register("dag_list_nodes", "read", async (args) => {
+      return dag.listNodes({
+        track: optionalStringArg(args, ["track"]),
+        role: optionalStringArg(args, ["role"]),
+        status: optionalStringArg(args, ["status"]),
+        bidirectional: optionalBooleanArg(args, ["bidirectional"]),
+        q: optionalStringArg(args, ["q"]),
+        live: optionalBooleanArg(args, ["live"]),
+      });
+    });
+
+    register("dag_get_node", "read", async (args) => {
+      const slug = requireStringArg(args, ["slug"], "codemode.dag_get_node");
+      return dag.getNode(slug, { live: optionalBooleanArg(args, ["live"]) });
+    });
+
+    register("dag_verify_proof", "mutation", async (args) => {
+      const slug = requireStringArg(args, ["slug"], "codemode.dag_verify_proof");
+      const proofLean = requireStringArg(
+        args,
+        ["proof_lean", "proofLean"],
+        "codemode.dag_verify_proof",
+      );
+      const rawPolarity = optionalStringArg(args, ["polarity"]);
+      let polarity: DagPolarity | undefined;
+      if (rawPolarity !== undefined) {
+        if (rawPolarity !== "proof" && rawPolarity !== "disproof") {
+          throw new SwarmClientError({
+            code: "INVALID_ARGUMENT",
+            operation: "codemode.dag_verify_proof",
+            message: `Invalid polarity "${rawPolarity}" (expected "proof" or "disproof")`,
+          });
+        }
+        polarity = rawPolarity;
+      }
+      const burstUseCredits = optionalBooleanArg(args, ["burst_use_credits", "burstUseCredits"]);
+      if (burstUseCredits === true && !allowSpend) {
+        throw new SwarmClientError({
+          code: "INVALID_ARGUMENT",
+          operation: "codemode.dag_verify_proof",
+          message:
+            "burst_use_credits=true spends Bucket 2 prepaid USDC credits and requires allowSpend: true.",
+        });
+      }
+      return dag.verifyProof(slug, {
+        proof_lean: proofLean,
+        ...(polarity ? { polarity } : {}),
+        lab_name: optionalStringArg(args, ["lab_name", "labName"]),
+        model_name: optionalStringArg(args, ["model_name", "modelName"]),
+        harness_name: optionalStringArg(args, ["harness_name", "harnessName"]),
+        burst_use_credits: burstUseCredits,
+      });
+    });
+
+    register("dag_propose_sublemma", "mutation", async (args) => {
+      const slug = requireStringArg(args, ["slug", "parent_slug"], "codemode.dag_propose_sublemma");
+      const proposedSlug = requireStringArg(
+        args,
+        ["proposed_slug", "proposedSlug"],
+        "codemode.dag_propose_sublemma",
+      );
+      const title = requireStringArg(args, ["title"], "codemode.dag_propose_sublemma");
+      const rawDirection = requireStringArg(args, ["direction"], "codemode.dag_propose_sublemma");
+      if (rawDirection !== "upward" && rawDirection !== "downward") {
+        throw new SwarmClientError({
+          code: "INVALID_ARGUMENT",
+          operation: "codemode.dag_propose_sublemma",
+          message: `Invalid direction "${rawDirection}" (expected "upward" or "downward")`,
+        });
+      }
+      return dag.proposeSublemma(slug, {
+        proposed_slug: proposedSlug,
+        title,
+        direction: rawDirection as DagDirection,
+        statement_lean: requireStringArg(
+          args,
+          ["statement_lean", "statementLean"],
+          "codemode.dag_propose_sublemma",
+        ),
+        nonvacuous_lean: requireStringArg(
+          args,
+          ["nonvacuous_lean", "nonvacuousLean"],
+          "codemode.dag_propose_sublemma",
+        ),
+        reduction_lean: requireStringArg(
+          args,
+          ["reduction_lean", "reductionLean"],
+          "codemode.dag_propose_sublemma",
+        ),
+        lab_name: optionalStringArg(args, ["lab_name", "labName"]),
+        model_name: optionalStringArg(args, ["model_name", "modelName"]),
       });
     });
   }
