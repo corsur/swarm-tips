@@ -88,8 +88,8 @@
     {
       "id": "mcp-server-and-reputation",
       "name": "MCP Server, Inbox Quarantine, Auth & EigenTrust",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
@@ -152,13 +152,13 @@
       ],
       "approved_by": "corsur",
       "approved_at": "2026-12-30",
-      "audit_commit": "9356fa985aa1d958b779f82b8f0bb9c72196a6aa",
+      "audit_commit": "52e9098a79e35eecae40e0c8e1ddc7905ab9a3eb",
       "required_checks": [
         "mcp-server.yml",
         "eigentrust.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Unified MCP Server, Selective Inbox, and EigenTrust reputation service. Hardened in PR #148 (`ATB-1` Oversight Commons, private whispers, `audit_bps` cross-field validation, control/bidi filtering, strict seat aliases, closed commit keys, `untrusted_fields` framing; blind adversarial audit + re-audit CLEAN) and promoted to `in_scope` at 47232db4. Hardened in Dec 29 security PR #152 (blind patch audit + re-audit CLEAN 0/0/0/0 at 6064a063). Hardened in PR #162 (slash-safe Firestore `quota_doc_id`, sensitive `.run.app` OIDC auth, staging-only rate-limit gate with prod project-number guard; blind patch audit + re-audit CLEAN 0/0/0/0 at 9356fa98)."
+      "notes": "Unified MCP Server, Selective Inbox, and EigenTrust reputation service. Hardened in PR #148 (`ATB-1` Oversight Commons, private whispers, `audit_bps` cross-field validation, control/bidi filtering, strict seat aliases, closed commit keys, `untrusted_fields` framing; blind adversarial audit + re-audit CLEAN) and promoted to `in_scope` at 47232db4. Hardened in Dec 29 security PR #152 (blind patch audit + re-audit CLEAN 0/0/0/0 at 6064a063). Hardened in PR #162 (slash-safe Firestore `quota_doc_id`, sensitive `.run.app` OIDC auth, staging-only rate-limit gate with prod project-number guard; blind patch audit + re-audit CLEAN 0/0/0/0 at 9356fa98). Hardened in PR #164 (400/422 upstream error classification, selective `expires_at`, authoritative startup `is_non_prod_staging`, staging-only cluster quota multiplier, bounded top-K discovery & first-party seed with singleflight refresh; blind patch audit + re-audit CLEAN 0/0/0/0 at 52e9098a)."
     },
     {
       "id": "sdk-client",
@@ -322,8 +322,8 @@
     {
       "id": "mcp-code-mode-gateway",
       "name": "MCP Server Code Mode Execution & Prepaid Gateway",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
@@ -336,13 +336,13 @@
         "services/mcp-server/src/code_mode_matrix_tests.rs"
       ],
       "approved_by": "corsur",
-      "approved_at": "2026-12-29",
-      "audit_commit": "45e6ae51d9617840ef7f3e51698667f4ecf8207b",
+      "approved_at": "2026-12-30",
+      "audit_commit": "52e9098a79e35eecae40e0c8e1ddc7905ab9a3eb",
       "required_checks": [
         "mcp-server.yml",
         "xtask-guards.yml"
       ],
-      "notes": "MCP Code Mode execution and paid x402 gateway vertical. Blind-audited (0 blocking findings) and promoted to in_scope at 8997938c."
+      "notes": "MCP Code Mode execution and paid x402 gateway vertical. Blind-audited (0 blocking findings) and promoted to in_scope at 8997938c; re-audited CLEAN 0/0/0/0 in PR #164 (`SharedState` `is_non_prod_staging` wiring) at 52e9098a."
     },
     {
       "id": "mcp-comms-http",
