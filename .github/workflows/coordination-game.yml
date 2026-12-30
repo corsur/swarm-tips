@@ -5,21 +5,30 @@ on:
     branches: [main]
     paths:
       - 'programs/coordination-game/**'
+      - 'crates/chain-core/**'
       - 'crates/protocol-math/**'
       - 'crates/xchain-core/**'
       - 'crates/game-chain/**'
       - 'crates/shared/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'tests/coordination-game.ts'
       - 'tests/coordination-game/**'
       - 'tests/solana-finalize-season.ts'
       - 'scripts/finalize-season.ts'
       - 'scripts/season-core.ts'
+      - 'tests/xchain.ts'
       - 'tests/xchain-contested.ts'
       - 'tests/game-harness.ts'
       - 'tests/game-matrix.ts'
       - 'tests/timeout-harness.ts'
       - 'tests/harness/**'
       - 'tests/helpers/**'
+      - 'tests/fixtures/cert-vectors.json'
+      - 'tests/fixtures/game-payout-vectors.json'
+      - 'tests/fixtures/outcome-derivation.json'
+      - 'tests/vitest.setup.ts'
+      - 'vitest.config.mts'
       - 'tsconfig.json'
       - 'package.json'
       - 'pnpm-lock.yaml'
@@ -30,21 +39,30 @@ on:
   pull_request:
     paths:
       - 'programs/coordination-game/**'
+      - 'crates/chain-core/**'
       - 'crates/protocol-math/**'
       - 'crates/xchain-core/**'
       - 'crates/game-chain/**'
       - 'crates/shared/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'tests/coordination-game.ts'
       - 'tests/coordination-game/**'
       - 'tests/solana-finalize-season.ts'
       - 'scripts/finalize-season.ts'
       - 'scripts/season-core.ts'
+      - 'tests/xchain.ts'
       - 'tests/xchain-contested.ts'
       - 'tests/game-harness.ts'
       - 'tests/game-matrix.ts'
       - 'tests/timeout-harness.ts'
       - 'tests/harness/**'
       - 'tests/helpers/**'
+      - 'tests/fixtures/cert-vectors.json'
+      - 'tests/fixtures/game-payout-vectors.json'
+      - 'tests/fixtures/outcome-derivation.json'
+      - 'tests/vitest.setup.ts'
+      - 'vitest.config.mts'
       - 'tsconfig.json'
       - 'package.json'
       - 'pnpm-lock.yaml'
@@ -101,6 +119,7 @@ jobs:
           filters: |
             program:
               - 'programs/coordination-game/**'
+              - 'crates/chain-core/**'
               - 'crates/protocol-math/**'
               - 'crates/xchain-core/**'
               - 'crates/shared/**'
@@ -166,11 +185,14 @@ jobs:
           cargo build-sbf --manifest-path programs/extension-credit/Cargo.toml --sbf-out-dir target/deploy --arch v0
           anchor idl build -p extension-credit -o target/idl/extension_credit.json -t target/types/extension_credit.ts
 
+      # Required here (not redundant with xtask-guards/client-publish): target/idl/*
+      # is gitignored and only exists right after `anchor idl build`, so this is the
+      # live freshness check comparing freshly built Anchor IDLs against sdk/client.
       - name: Check committed public contract bindings
         run: pnpm --filter @swarm-tips/client check:generated
 
       - name: Lint coordination-game tests
-        run: pnpm exec prettier "tests/coordination-game.ts" "tests/solana-finalize-season.ts" "tests/xchain-contested.ts" "tests/game-harness.ts" "tests/timeout-harness.ts" --check
+        run: pnpm exec prettier "tests/coordination-game.ts" "tests/coordination-game/*.ts" "tests/solana-finalize-season.ts" "tests/xchain-contested.ts" "tests/game-harness.ts" "tests/game-matrix.ts" "tests/timeout-harness.ts" --check
 
       # Harness bankrun suites — in-process, no validator. The cross-chain
       # contested path warps the clock past the claim window (a live validator

@@ -5,19 +5,31 @@ on:
     branches: [main]
     paths:
       - 'programs/extension-registry/**'
+      - 'crates/shared/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'tests/extension-registry.ts'
+      - 'tests/vitest.setup.ts'
+      - 'vitest.config.mts'
       - 'tsconfig.json'
       - 'package.json'
       - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
       - 'Anchor.toml'
       - '.github/workflows/extension-registry-program.yml'
   pull_request:
     paths:
       - 'programs/extension-registry/**'
+      - 'crates/shared/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'tests/extension-registry.ts'
+      - 'tests/vitest.setup.ts'
+      - 'vitest.config.mts'
       - 'tsconfig.json'
       - 'package.json'
       - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
       - 'Anchor.toml'
       - '.github/workflows/extension-registry-program.yml'
   workflow_dispatch:
@@ -67,6 +79,8 @@ jobs:
           filters: |
             program:
               - 'programs/extension-registry/**'
+              - 'crates/shared/**'
+              - 'Anchor.toml'
 
   test:
     runs-on: ubuntu-latest

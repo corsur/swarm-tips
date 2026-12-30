@@ -8,14 +8,18 @@ on:
       - 'crates/protocol-math/**'
       - 'crates/shillbot-core/**'
       - 'crates/shared/**'
-      - 'tests/shillbot.ts'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'tests/shillbot*.ts'
       - 'tests/shillbot/**'
-      - 'tests/shillbot-lifecycle.ts'
-      - 'tests/shillbot-attested.ts'
-      - 'tests/shillbot-matrix.ts'
-      - 'tests/shillbot-guards.ts'
       - 'tests/harness/**'
+      - 'tests/helpers/mock-switchboard-feed.ts'
+      - 'tests/helpers/task-outcome-oracle.ts'
       - 'tests/fixtures/task-payout-vectors.json'
+      - 'tests/fixtures/cpi_claim_forwarder/**'
+      - 'tests/fixtures/cpi_claim_forwarder.so'
+      - 'tests/vitest.setup.ts'
+      - 'vitest.config.mts'
       - 'scripts/e2e/**'
       - 'tsconfig.json'
       - 'package.json'
@@ -30,10 +34,18 @@ on:
       - 'crates/protocol-math/**'
       - 'crates/shillbot-core/**'
       - 'crates/shared/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'tests/shillbot*.ts'
       - 'tests/shillbot/**'
       - 'tests/harness/**'
+      - 'tests/helpers/mock-switchboard-feed.ts'
+      - 'tests/helpers/task-outcome-oracle.ts'
       - 'tests/fixtures/task-payout-vectors.json'
+      - 'tests/fixtures/cpi_claim_forwarder/**'
+      - 'tests/fixtures/cpi_claim_forwarder.so'
+      - 'tests/vitest.setup.ts'
+      - 'vitest.config.mts'
       - 'scripts/e2e/**'
       - 'tsconfig.json'
       - 'package.json'
@@ -155,6 +167,9 @@ jobs:
           cargo build-sbf --manifest-path programs/extension-credit/Cargo.toml --sbf-out-dir target/deploy --arch v0
           anchor idl build -p extension-credit -o target/idl/extension_credit.json -t target/types/extension_credit.ts
 
+      # Required here (not redundant with xtask-guards/client-publish): target/idl/*
+      # is gitignored and only exists right after `anchor idl build`, so this is the
+      # live freshness check comparing freshly built Anchor IDLs against sdk/client.
       - name: Check committed unified-client bindings
         run: pnpm --filter @swarm-tips/client check:generated
 

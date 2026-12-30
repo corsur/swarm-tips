@@ -9,7 +9,6 @@ import {
 } from "@solana/web3.js";
 import { assert } from "chai";
 import {
-  OutcomeKind,
   resolvePayoff,
   splitTournamentGain,
 } from "../helpers/outcome-oracle.ts";
@@ -25,7 +24,15 @@ import {
   sharedTreasury,
 } from "./common.ts";
 
-describe("payoff matrix — combinatorial on-chain resolution", () => {
+// The exhaustive 16-cell terminal payoff matrix (outcome, treasury/prize split,
+// per-player balance conservation, and zero stranded stake) lives in the fast
+// bankrun suite `tests/game-matrix.ts` (plus pure oracle checks in
+// `tests/coordination-game/oracle-payoff.test.ts`). This live-validator suite
+// keeps lean representative RPC smoke cells (one homog protocol-take split +
+// one hetero first-committer tie-breaker) and the OutsideTournamentWindow
+// rejection check so solana-test-validator RPC / rent / fee behavior stays
+// covered without duplicating the full combinatorial matrix.
+describe("payoff matrix — live-validator RPC smoke & window guard", () => {
   const provider = anchor.AnchorProvider.env();
   anchor.setProvider(provider);
   const program = anchor.workspace
@@ -232,7 +239,12 @@ describe("payoff matrix — combinatorial on-chain resolution", () => {
     );
   }
 
-  const CELLS: Array<{
+  // Representative live-validator smoke subset (2 of 16 cells): exercises both
+  // matchupType=0 (non-zero protocol take + prize/treasury split) and
+  // matchupType=1 (first-committer tie-breaker + asymmetric player transfer)
+  // against real solana-test-validator RPC / rent / fee accounting. All 16
+  // terminal combinations are exhaustively verified in tests/game-matrix.ts.
+  const SMOKE_CELLS: Array<{
     name: string;
     tournamentId: number;
     matchupType: 0 | 1;
@@ -241,15 +253,7 @@ describe("payoff matrix — combinatorial on-chain resolution", () => {
     commitFirst: 1 | 2;
   }> = [
     {
-      name: "homog both correct",
-      tournamentId: 200,
-      matchupType: 0,
-      p1Guess: 0,
-      p2Guess: 0,
-      commitFirst: 1,
-    },
-    {
-      name: "homog P1 correct only",
+      name: "homog P1 correct only (protocol take split smoke)",
       tournamentId: 201,
       matchupType: 0,
       p1Guess: 0,
@@ -257,64 +261,16 @@ describe("payoff matrix — combinatorial on-chain resolution", () => {
       commitFirst: 1,
     },
     {
-      name: "homog P2 correct only",
-      tournamentId: 202,
-      matchupType: 0,
-      p1Guess: 1,
-      p2Guess: 0,
-      commitFirst: 1,
-    },
-    {
-      name: "homog both wrong",
-      tournamentId: 203,
-      matchupType: 0,
-      p1Guess: 1,
-      p2Guess: 1,
-      commitFirst: 1,
-    },
-    {
-      name: "hetero P1 wins (correct only)",
-      tournamentId: 204,
-      matchupType: 1,
-      p1Guess: 1,
-      p2Guess: 0,
-      commitFirst: 2,
-    },
-    {
-      name: "hetero P2 wins (correct only)",
-      tournamentId: 205,
-      matchupType: 1,
-      p1Guess: 0,
-      p2Guess: 1,
-      commitFirst: 1,
-    },
-    {
-      name: "hetero both correct -> first committer P1",
-      tournamentId: 206,
-      matchupType: 1,
-      p1Guess: 1,
-      p2Guess: 1,
-      commitFirst: 1,
-    },
-    {
-      name: "hetero both correct -> first committer P2",
+      name: "hetero both correct -> first committer P2 (tie-breaker smoke)",
       tournamentId: 207,
       matchupType: 1,
       p1Guess: 1,
       p2Guess: 1,
       commitFirst: 2,
     },
-    {
-      name: "hetero both wrong",
-      tournamentId: 208,
-      matchupType: 1,
-      p1Guess: 0,
-      p2Guess: 0,
-      commitFirst: 1,
-    },
   ];
 
-  for (const cell of CELLS) {
+  for (const cell of SMOKE_CELLS) {
     it(`${cell.name} resolves to the oracle outcome`, async () => {
       const { resolvedGame, prizeDelta, p1Delta, p2Delta } =
         await playToResolution(cell);

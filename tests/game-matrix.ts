@@ -14,6 +14,7 @@
 
 import { BN } from "@coral-xyz/anchor";
 import { Keypair, LAMPORTS_PER_SOL } from "@solana/web3.js";
+import { assert } from "chai";
 import { startBankrun, BankrunHandle } from "./harness/bankrun";
 import { Ledger, Transcript } from "./harness/ledger";
 import {
@@ -30,7 +31,12 @@ import {
   gameView,
   generateCommit,
 } from "./harness/game-steps";
-import { OutcomeKind, deriveTerminalOutcome } from "./helpers/outcome-oracle";
+import {
+  OutcomeKind,
+  deriveTerminalOutcome,
+  resolvePayoff,
+  splitTournamentGain,
+} from "./helpers/outcome-oracle";
 
 interface Cell {
   name: string;
@@ -42,9 +48,15 @@ interface Cell {
 }
 
 // The FULL terminal payoff matrix: matchupType × p1Guess × p2Guess × commitFirst
-// = 16 combinations. Each is just a parameterized scenario the property battery
-// verifies via the oracle on the realized transcript — the `expected` here is
-// derived (not hardcoded), purely for a readable test name.
+// = 16 combinations. This bankrun suite is the single canonical on-chain owner of
+// the exhaustive 16-cell matrix (the live-validator suite in
+// tests/coordination-game/combinatorial-resolution.test.ts runs only lean RPC
+// smoke cells + OutsideTournamentWindow rejection). Each cell is verified via the
+// shared oracle on the realized transcript:
+//   - outcome fields (p1Guess, p2Guess, matchupType, firstCommitter, resolvedAt)
+//   - protocol total take (treasury + prize) AND exact 50/50 split
+//   - individual p1 / p2 lamport conservation (accounting for initialized PDA rent)
+//   - zero stranded stake in resolved game and consumed escrow PDAs
 const BIT = [0, 1] as const;
 const CELLS: Cell[] = [];
 for (const matchupType of BIT)
@@ -68,6 +80,14 @@ for (const matchupType of BIT)
         });
       }
 
+const TREASURY_SPLIT_BPS = 5000;
+
+function u64le(n: bigint): Buffer {
+  const b = Buffer.alloc(8);
+  b.writeBigUInt64LE(n);
+  return b;
+}
+
 describe("coordination-game same-chain (bankrun, harness)", () => {
   let handle: BankrunHandle;
   let ctx: GameCtx;
@@ -82,7 +102,10 @@ describe("coordination-game same-chain (bankrun, harness)", () => {
     handle = await startBankrun();
     await handle.runtime.fund(p1.publicKey, 20 * LAMPORTS_PER_SOL);
     await handle.runtime.fund(p2.publicKey, 20 * LAMPORTS_PER_SOL);
-    ctx = await setupGame(handle.runtime, { treasury, splitBps: 5000 });
+    ctx = await setupGame(handle.runtime, {
+      treasury,
+      splitBps: TREASURY_SPLIT_BPS,
+    });
   });
 
   CELLS.forEach((cell, i) => {
@@ -90,9 +113,18 @@ describe("coordination-game same-chain (bankrun, harness)", () => {
       const tournamentId = new BN(100 + i);
       const tournamentPda = await createTournament(ctx, tournamentId);
 
-      // Track the protocol take (treasury + prize pool) across the match.
+      // Track both protocol accounts and player accounts across the match.
+      const treasuryBefore = await ctx.rt.getBalance(treasury);
+      const prizeBefore = BigInt(
+        (
+          await ctx.rt.program.account.tournament.fetch(tournamentPda)
+        ).prizeLamports.toString()
+      );
+      const p1Before = await ctx.rt.getBalance(p1.publicKey);
+      const p2Before = await ctx.rt.getBalance(p2.publicKey);
+
       const led = new Ledger();
-      led.open("treasury", "protocol", await ctx.rt.getBalance(treasury));
+      led.open("treasury", "protocol", treasuryBefore);
       led.open("prize", "protocol", await ctx.rt.getBalance(tournamentPda));
 
       const m = await startMatch(ctx, {
@@ -133,7 +165,8 @@ describe("coordination-game same-chain (bankrun, harness)", () => {
         transcript
       );
 
-      led.close("treasury", await ctx.rt.getBalance(treasury));
+      const treasuryAfter = await ctx.rt.getBalance(treasury);
+      led.close("treasury", treasuryAfter);
       led.close("prize", await ctx.rt.getBalance(tournamentPda));
 
       const input = transcript.toOracleInput();
@@ -148,6 +181,111 @@ describe("coordination-game same-chain (bankrun, harness)", () => {
       }
       // (1) protocol take == oracle tournamentGain for the realized transcript.
       assertPayoffMatchesLedger(led, { ...input, stake: STAKE_L });
+
+      // Verify recorded game fields, exact treasury/prize split, zero stranded
+      // stake in game/escrow PDAs, and exact per-player balance conservation.
+      const resolvedGame = await ctx.rt.program.account.game.fetch(m.gamePda);
+      assert.equal(resolvedGame.p1Guess, cell.p1Guess, "p1 guess");
+      assert.equal(resolvedGame.p2Guess, cell.p2Guess, "p2 guess");
+      assert.equal(resolvedGame.matchupType, cell.matchupType, "matchup type");
+      assert.equal(
+        resolvedGame.firstCommitter,
+        cell.commitFirst,
+        "first committer"
+      );
+      assert.notEqual(resolvedGame.resolvedAt.toString(), "0", "resolved");
+
+      const payoff = resolvePayoff({ ...input, stake: STAKE_L });
+      const { treasuryGain, prizeGain } = splitTournamentGain(
+        payoff.tournamentGain,
+        TREASURY_SPLIT_BPS
+      );
+      const tournamentAfter = await ctx.rt.program.account.tournament.fetch(
+        tournamentPda
+      );
+      const prizeDelta =
+        BigInt(tournamentAfter.prizeLamports.toString()) - prizeBefore;
+      assert.equal(
+        prizeDelta.toString(),
+        prizeGain.toString(),
+        `${cell.name}: prize-pool delta`
+      );
+      assert.equal(
+        (treasuryAfter - treasuryBefore).toString(),
+        treasuryGain.toString(),
+        `${cell.name}: treasury delta`
+      );
+
+      const rent = await handle.context.banksClient.getRent();
+      const tIdBuf = u64le(BigInt(tournamentId.toString()));
+      const p1EscrowPda = ctx.rt.pda([
+        Buffer.from("escrow"),
+        tIdBuf,
+        p1.publicKey.toBuffer(),
+      ]);
+      const p2EscrowPda = ctx.rt.pda([
+        Buffer.from("escrow"),
+        tIdBuf,
+        p2.publicKey.toBuffer(),
+      ]);
+
+      const gameAcc = await handle.context.banksClient.getAccount(m.gamePda);
+      const p1EscrowAcc = await handle.context.banksClient.getAccount(
+        p1EscrowPda
+      );
+      const p2EscrowAcc = await handle.context.banksClient.getAccount(
+        p2EscrowPda
+      );
+      assert.isNotNull(gameAcc, "resolved game account must exist");
+      assert.isNotNull(p1EscrowAcc, "p1 escrow account must exist");
+      assert.isNotNull(p2EscrowAcc, "p2 escrow account must exist");
+
+      const gameMinRent = rent.minimumBalance(BigInt(gameAcc!.data.length));
+      const p1EscrowMinRent = rent.minimumBalance(
+        BigInt(p1EscrowAcc!.data.length)
+      );
+      const p2EscrowMinRent = rent.minimumBalance(
+        BigInt(p2EscrowAcc!.data.length)
+      );
+      assert.equal(
+        BigInt(gameAcc!.lamports).toString(),
+        gameMinRent.toString(),
+        "resolved game PDA must hold exact rent-exempt minimum (zero stranded stake)"
+      );
+      assert.equal(
+        BigInt(p1EscrowAcc!.lamports).toString(),
+        p1EscrowMinRent.toString(),
+        "consumed p1 escrow PDA must hold exact rent-exempt minimum (zero stranded stake)"
+      );
+      assert.equal(
+        BigInt(p2EscrowAcc!.lamports).toString(),
+        p2EscrowMinRent.toString(),
+        "consumed p2 escrow PDA must hold exact rent-exempt minimum (zero stranded stake)"
+      );
+
+      const p1ProfileRent = await ctx.rt.getBalance(m.p1Profile);
+      const p2ProfileRent = await ctx.rt.getBalance(m.p2Profile);
+      const p1Net =
+        (await ctx.rt.getBalance(p1.publicKey)) -
+        p1Before +
+        p1ProfileRent +
+        p1EscrowMinRent +
+        gameMinRent;
+      const p2Net =
+        (await ctx.rt.getBalance(p2.publicKey)) -
+        p2Before +
+        p2ProfileRent +
+        p2EscrowMinRent;
+      assert.equal(
+        p1Net.toString(),
+        (payoff.p1Return - STAKE_L).toString(),
+        `${cell.name}: exact p1 lamport delta`
+      );
+      assert.equal(
+        p2Net.toString(),
+        (payoff.p2Return - STAKE_L).toString(),
+        `${cell.name}: exact p2 lamport delta`
+      );
     });
   });
 });
