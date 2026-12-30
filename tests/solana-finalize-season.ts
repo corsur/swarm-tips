@@ -173,7 +173,7 @@ describe("solana finalize-season E2E", () => {
     ]);
 
     const cnow = await chainNow();
-    const fundDeadline = new BN(cnow + 3600);
+    const fundDeadline = new BN(cnow + 4500);
     const matchDeadline = new BN(cnow + 7200);
 
     const legA: CertLeg = {

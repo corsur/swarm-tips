@@ -298,7 +298,7 @@ theorem plan_lock_tranche_clamp_exact
         bitFundedTracked plan.xmatch.flags = bitFundedTracked m.flags ∧
         (plan.xmatch.tranche_lamports.val < tranche_lamports.val →
           is_operator = true ∧
-          m.fund_deadline.val < now.val + 2 * (pool.skew_margin_secs.val : ℤ) ∧
+          m.fund_deadline.val < now.val + (claim_window_secs.val : ℤ) ∧
           plan.xmatch.tranche_lamports = pool.free_lamports ∧
           plan.pool.free_lamports = 0#u64 ∧
           flag_is_mirror_lock_clamped plan.xmatch.flags = ok true ∧
@@ -316,143 +316,23 @@ theorem plan_lock_tranche_clamp_exact
     by_cases hfd0 : m.fund_deadline < 0#i64
     · simp [hfd0]
     · simp only [hfd0, ↓reduceIte, lift, bind_ok]
-      step_ok_or (i64_checked_mul_opt 2#i64 (UScalar.hcast .I64 pool.skew_margin_secs))
-      intro v2s hv2s
-      have h2i : (2#i64 : Std.I64).val = 2 := by decide
-      rw [h2i, u32_hcast_i64_val] at hv2s
-      step_ok_or (i64_checked_add_opt now v2s)
-      intro vlim hvlim
-      cases is_operator with
-      | true =>
-        simp only [↓reduceIte]
-        by_cases hfd : now > m.fund_deadline
-        · simp [hfd]
-        · simp only [hfd, ↓reduceIte]
-          by_cases hmd : now >= m.match_deadline
-          · simp [hmd]
-          · simp only [hmd, ↓reduceIte]
-            by_cases ht0 : tranche_lamports = 0#u64
-            · simp [ht0]
-            · simp only [ht0, ↓reduceIte]
-              by_cases htmax : tranche_lamports > pool.max_tranche_lamports
-              · simp [htmax]
-              · simp only [htmax, ↓reduceIte]
-                by_cases hle_free : tranche_lamports <= pool.free_lamports
-                · simp only [hle_free, ↓reduceIte]
-                  have ht_le_free : tranche_lamports.val ≤ pool.free_lamports.val := by
-                    simpa using hle_free
-                  step_ok_or (u32_checked_mul_opt pool.skew_margin_secs 2#u32)
-                  intro v2u _
-                  by_cases hcw : claim_window_secs <= v2u
-                  · simp [hcw]
-                  · simp only [hcw, ↓reduceIte]
-                    cases hdw : daily_window with
-                    | none =>
-                      step_res (claim_window_end_spec m.match_deadline claim_window_secs pool.max_claim_window_secs)
-                      intro _ _
-                      step_ok_or (u64_checked_sub_opt pool.free_lamports tranche_lamports)
-                      intro _ _
-                      step_ok_or (u64_checked_add_opt pool.locked_lamports tranche_lamports)
-                      intro _ _
-                      open_res
-                      exact ⟨by omega, le_refl _, rfl, fun hlt => by omega, fun _ => rfl⟩
-                    | some w =>
-                      by_cases hexcl : vlim > m.fund_deadline
-                      · simp only [hexcl, ↓reduceIte]
-                        step_res (plan_daily_tranche_rollover_operator_spec w tranche_lamports now)
-                        intro _ _
-                        step_res (claim_window_end_spec m.match_deadline claim_window_secs pool.max_claim_window_secs)
-                        intro _ _
-                        step_ok_or (u64_checked_sub_opt pool.free_lamports tranche_lamports)
-                        intro _ _
-                        step_ok_or (u64_checked_add_opt pool.locked_lamports tranche_lamports)
-                        intro _ _
-                        open_res
-                        exact ⟨by omega, le_refl _, rfl, fun hlt => by omega, fun _ => rfl⟩
-                      · simp only [hexcl, ↓reduceIte]
-                        step_res (plan_daily_tranche_rollover_spec w tranche_lamports now)
-                        intro _ _
-                        step_res (claim_window_end_spec m.match_deadline claim_window_secs pool.max_claim_window_secs)
-                        intro _ _
-                        step_ok_or (u64_checked_sub_opt pool.free_lamports tranche_lamports)
-                        intro _ _
-                        step_ok_or (u64_checked_add_opt pool.locked_lamports tranche_lamports)
-                        intro _ _
-                        open_res
-                        exact ⟨by omega, le_refl _, rfl, fun hlt => by omega, fun _ => rfl⟩
-                · simp only [hle_free, ↓reduceIte]
-                  have hfree_lt : pool.free_lamports.val < tranche_lamports.val := by
-                    have h1 : ¬ (tranche_lamports.val ≤ pool.free_lamports.val) := by
-                      simpa using hle_free
-                    omega
-                  by_cases hcl : vlim > m.fund_deadline
-                  · simp only [hcl, ↓reduceIte]
-                    have hcl_gt : m.fund_deadline.val < now.val + 2 * (pool.skew_margin_secs.val : ℤ) := by
-                      have h1 : m.fund_deadline.val < vlim.val := by simpa [gt_iff_lt] using hcl
-                      omega
-                    step_ok_or (u32_checked_mul_opt pool.skew_margin_secs 2#u32)
-                    intro v2u _
-                    by_cases hcw : claim_window_secs <= v2u
-                    · simp [hcw]
-                    · simp only [hcw, ↓reduceIte]
-                      obtain ⟨f', hf'_eq, hf'_cl, _, _, _, hf'_ft⟩ :=
-                        set_mirror_lock_clamped_flag_5bit_independence m.flags
-                      have hbit_cl : bitMirrorClamped f' = true := by
-                        rw [flag_is_mirror_lock_clamped_spec] at hf'_cl
-                        exact ok_inj hf'_cl
-                      have hbit_ft : bitFundedTracked f' = bitFundedTracked m.flags := by
-                        rw [flag_is_funded_count_tracked_spec, flag_is_funded_count_tracked_spec] at hf'_ft
-                        exact ok_inj hf'_ft
-                      cases hdw : daily_window with
-                      | none =>
-                        step_res (claim_window_end_spec m.match_deadline claim_window_secs pool.max_claim_window_secs)
-                        intro _ _
-                        step_ok_or (u64_checked_sub_opt pool.free_lamports pool.free_lamports)
-                        intro nf ⟨_, hnf⟩
-                        have hnf0 : nf = 0#u64 := UScalar.eq_of_val_eq (by simp; omega)
-                        step_ok_or (u64_checked_add_opt pool.locked_lamports pool.free_lamports)
-                        intro _ _
-                        rw [hf'_eq]
-                        simp only [bind_ok]; open_res
-                        exact ⟨by omega, by omega, hbit_ft,
-                          fun _ => ⟨trivial, hcl_gt, rfl, hnf0, hf'_cl, hbit_cl⟩,
-                          fun heq => False.elim (by
-                            have : pool.free_lamports.val = tranche_lamports.val := by rw [heq]
-                            omega)⟩
-                      | some w =>
-                        step_res (plan_daily_tranche_rollover_operator_spec w pool.free_lamports now)
-                        intro _ _
-                        step_res (claim_window_end_spec m.match_deadline claim_window_secs pool.max_claim_window_secs)
-                        intro _ _
-                        step_ok_or (u64_checked_sub_opt pool.free_lamports pool.free_lamports)
-                        intro nf ⟨_, hnf⟩
-                        have hnf0 : nf = 0#u64 := UScalar.eq_of_val_eq (by simp; omega)
-                        step_ok_or (u64_checked_add_opt pool.locked_lamports pool.free_lamports)
-                        intro _ _
-                        rw [hf'_eq]
-                        simp only [bind_ok]; open_res
-                        exact ⟨by omega, by omega, hbit_ft,
-                          fun _ => ⟨trivial, hcl_gt, rfl, hnf0, hf'_cl, hbit_cl⟩,
-                          fun heq => False.elim (by
-                            have : pool.free_lamports.val = tranche_lamports.val := by rw [heq]
-                            omega)⟩
-                  · simp [hcl]
-      | false =>
-        simp only [Bool.false_eq_true, ↓reduceIte]
-        step_res (check_quote_freshness_spec quote_timestamp quote_max_age_secs now)
-        intro _ _
-        step_ok_or (u128_checked_add_opt (UScalar.cast .U128 quote_timestamp)
-          (UScalar.cast .U128 quote_max_age_secs))
-        intro qvu _
-        by_cases hfd : now > m.fund_deadline
-        · simp [hfd]
-        · simp only [hfd, ↓reduceIte]
-          by_cases hlim : vlim > m.fund_deadline
-          · simp [hlim]
-          · simp only [hlim, ↓reduceIte]
-            by_cases hqgt : qvu > IScalar.hcast .U128 m.fund_deadline
-            · simp [hqgt]
-            · simp only [hqgt, ↓reduceIte]
+      step_ok_or (u32_checked_mul_opt pool.skew_margin_secs 2#u32)
+      intro v2u _
+      by_cases hcw : claim_window_secs <= v2u
+      · simp [hcw]
+      · simp only [hcw, ↓reduceIte]
+        by_cases hcw_max : claim_window_secs > pool.max_claim_window_secs
+        · simp [hcw_max]
+        · simp only [hcw_max, ↓reduceIte]
+          step_ok_or (i64_checked_add_opt now (UScalar.hcast .I64 claim_window_secs))
+          intro vlim hvlim
+          rw [u32_hcast_i64_val] at hvlim
+          cases is_operator with
+          | true =>
+            simp only [↓reduceIte]
+            by_cases hfd : now > m.fund_deadline
+            · simp [hfd]
+            · simp only [hfd, ↓reduceIte]
               by_cases hmd : now >= m.match_deadline
               · simp [hmd]
               · simp only [hmd, ↓reduceIte]
@@ -466,13 +346,21 @@ theorem plan_lock_tranche_clamp_exact
                     · simp only [hle_free, ↓reduceIte]
                       have ht_le_free : tranche_lamports.val ≤ pool.free_lamports.val := by
                         simpa using hle_free
-                      step_ok_or (u32_checked_mul_opt pool.skew_margin_secs 2#u32)
-                      intro v2u _
-                      by_cases hcw : claim_window_secs <= v2u
-                      · simp [hcw]
-                      · simp only [hcw, ↓reduceIte]
-                        cases hdw : daily_window with
-                        | none =>
+                      cases hdw : daily_window with
+                      | none =>
+                        step_res (claim_window_end_spec m.match_deadline claim_window_secs pool.max_claim_window_secs)
+                        intro _ _
+                        step_ok_or (u64_checked_sub_opt pool.free_lamports tranche_lamports)
+                        intro _ _
+                        step_ok_or (u64_checked_add_opt pool.locked_lamports tranche_lamports)
+                        intro _ _
+                        open_res
+                        exact ⟨by omega, le_refl _, rfl, fun hlt => by omega, fun _ => rfl⟩
+                      | some w =>
+                        by_cases hexcl : vlim > m.fund_deadline
+                        · simp only [hexcl, ↓reduceIte]
+                          step_res (plan_daily_tranche_rollover_operator_spec w tranche_lamports now)
+                          intro _ _
                           step_res (claim_window_end_spec m.match_deadline claim_window_secs pool.max_claim_window_secs)
                           intro _ _
                           step_ok_or (u64_checked_sub_opt pool.free_lamports tranche_lamports)
@@ -481,7 +369,7 @@ theorem plan_lock_tranche_clamp_exact
                           intro _ _
                           open_res
                           exact ⟨by omega, le_refl _, rfl, fun hlt => by omega, fun _ => rfl⟩
-                        | some w =>
+                        · simp only [hexcl, ↓reduceIte]
                           step_res (plan_daily_tranche_rollover_spec w tranche_lamports now)
                           intro _ _
                           step_res (claim_window_end_spec m.match_deadline claim_window_secs pool.max_claim_window_secs)
@@ -492,7 +380,109 @@ theorem plan_lock_tranche_clamp_exact
                           intro _ _
                           open_res
                           exact ⟨by omega, le_refl _, rfl, fun hlt => by omega, fun _ => rfl⟩
-                    · simp [hle_free]
+                    · simp only [hle_free, ↓reduceIte]
+                      have hfree_lt : pool.free_lamports.val < tranche_lamports.val := by
+                        have h1 : ¬ (tranche_lamports.val ≤ pool.free_lamports.val) := by
+                          simpa using hle_free
+                        omega
+                      by_cases hcl : vlim > m.fund_deadline
+                      · simp only [hcl, ↓reduceIte]
+                        have hcl_gt : m.fund_deadline.val < now.val + (claim_window_secs.val : ℤ) := by
+                          have h1 : m.fund_deadline.val < vlim.val := by simpa [gt_iff_lt] using hcl
+                          omega
+                        obtain ⟨f', hf'_eq, hf'_cl, _, _, _, hf'_ft⟩ :=
+                          set_mirror_lock_clamped_flag_5bit_independence m.flags
+                        have hbit_cl : bitMirrorClamped f' = true := by
+                          rw [flag_is_mirror_lock_clamped_spec] at hf'_cl
+                          exact ok_inj hf'_cl
+                        have hbit_ft : bitFundedTracked f' = bitFundedTracked m.flags := by
+                          rw [flag_is_funded_count_tracked_spec, flag_is_funded_count_tracked_spec] at hf'_ft
+                          exact ok_inj hf'_ft
+                        cases hdw : daily_window with
+                        | none =>
+                          step_res (claim_window_end_spec m.match_deadline claim_window_secs pool.max_claim_window_secs)
+                          intro _ _
+                          step_ok_or (u64_checked_sub_opt pool.free_lamports pool.free_lamports)
+                          intro nf ⟨_, hnf⟩
+                          have hnf0 : nf = 0#u64 := UScalar.eq_of_val_eq (by simp; omega)
+                          step_ok_or (u64_checked_add_opt pool.locked_lamports pool.free_lamports)
+                          intro _ _
+                          rw [hf'_eq]
+                          simp only [bind_ok]; open_res
+                          exact ⟨by omega, by omega, hbit_ft,
+                            fun _ => ⟨trivial, hcl_gt, rfl, hnf0, hf'_cl, hbit_cl⟩,
+                            fun heq => False.elim (by
+                              have : pool.free_lamports.val = tranche_lamports.val := by rw [heq]
+                              omega)⟩
+                        | some w =>
+                          step_res (plan_daily_tranche_rollover_operator_spec w pool.free_lamports now)
+                          intro _ _
+                          step_res (claim_window_end_spec m.match_deadline claim_window_secs pool.max_claim_window_secs)
+                          intro _ _
+                          step_ok_or (u64_checked_sub_opt pool.free_lamports pool.free_lamports)
+                          intro nf ⟨_, hnf⟩
+                          have hnf0 : nf = 0#u64 := UScalar.eq_of_val_eq (by simp; omega)
+                          step_ok_or (u64_checked_add_opt pool.locked_lamports pool.free_lamports)
+                          intro _ _
+                          rw [hf'_eq]
+                          simp only [bind_ok]; open_res
+                          exact ⟨by omega, by omega, hbit_ft,
+                            fun _ => ⟨trivial, hcl_gt, rfl, hnf0, hf'_cl, hbit_cl⟩,
+                            fun heq => False.elim (by
+                              have : pool.free_lamports.val = tranche_lamports.val := by rw [heq]
+                              omega)⟩
+                      · simp [hcl]
+          | false =>
+            simp only [Bool.false_eq_true, ↓reduceIte]
+            step_res (check_quote_freshness_spec quote_timestamp quote_max_age_secs now)
+            intro _ _
+            step_ok_or (u128_checked_add_opt (UScalar.cast .U128 quote_timestamp)
+              (UScalar.cast .U128 quote_max_age_secs))
+            intro qvu _
+            by_cases hfd : now > m.fund_deadline
+            · simp [hfd]
+            · simp only [hfd, ↓reduceIte]
+              by_cases hlim : vlim > m.fund_deadline
+              · simp [hlim]
+              · simp only [hlim, ↓reduceIte]
+                by_cases hqgt : qvu > IScalar.hcast .U128 m.fund_deadline
+                · simp [hqgt]
+                · simp only [hqgt, ↓reduceIte]
+                  by_cases hmd : now >= m.match_deadline
+                  · simp [hmd]
+                  · simp only [hmd, ↓reduceIte]
+                    by_cases ht0 : tranche_lamports = 0#u64
+                    · simp [ht0]
+                    · simp only [ht0, ↓reduceIte]
+                      by_cases htmax : tranche_lamports > pool.max_tranche_lamports
+                      · simp [htmax]
+                      · simp only [htmax, ↓reduceIte]
+                        by_cases hle_free : tranche_lamports <= pool.free_lamports
+                        · simp only [hle_free, ↓reduceIte]
+                          have ht_le_free : tranche_lamports.val ≤ pool.free_lamports.val := by
+                            simpa using hle_free
+                          cases hdw : daily_window with
+                          | none =>
+                            step_res (claim_window_end_spec m.match_deadline claim_window_secs pool.max_claim_window_secs)
+                            intro _ _
+                            step_ok_or (u64_checked_sub_opt pool.free_lamports tranche_lamports)
+                            intro _ _
+                            step_ok_or (u64_checked_add_opt pool.locked_lamports tranche_lamports)
+                            intro _ _
+                            open_res
+                            exact ⟨by omega, le_refl _, rfl, fun hlt => by omega, fun _ => rfl⟩
+                          | some w =>
+                            step_res (plan_daily_tranche_rollover_spec w tranche_lamports now)
+                            intro _ _
+                            step_res (claim_window_end_spec m.match_deadline claim_window_secs pool.max_claim_window_secs)
+                            intro _ _
+                            step_ok_or (u64_checked_sub_opt pool.free_lamports tranche_lamports)
+                            intro _ _
+                            step_ok_or (u64_checked_add_opt pool.locked_lamports tranche_lamports)
+                            intro _ _
+                            open_res
+                            exact ⟨by omega, le_refl _, rfl, fun hlt => by omega, fun _ => rfl⟩
+                        · simp [hle_free]
 
 /-! ============================================================================
     SECTION 2: TIER 1 — EXACT SPECIFICATIONS FOR ALL 6 SHORTFALL FUNCTIONS

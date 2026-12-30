@@ -244,6 +244,7 @@ pub const EXTRACT_TARGETS: &[ExtractTarget] = &[
             "xchain_core::plan_supersede_xclaim",
             "xchain_core::plan_counter_equivocation",
             "xchain_core::plan_local_equivocation",
+            "xchain_core::plan_downgrade_xclaim_with_cert",
             "xchain_core::plan_settle_xmatch",
             "xchain_core::plan_settle_xclaim",
             "xchain_core::plan_refund_xmatch",
@@ -1073,6 +1074,10 @@ const REQUIRED_CORE_CALLSITES: &[(&str, &str)] = &[
     ),
     (
         "programs/coordination-game/src/instructions/xchain.rs",
+        "xchain_core::plan_downgrade_xclaim_with_cert(",
+    ),
+    (
+        "programs/coordination-game/src/instructions/xchain.rs",
         "xchain_core::plan_settle_xmatch(",
     ),
     (
@@ -1246,7 +1251,10 @@ end protocol_math
         assert!(all[3]
             .start_from
             .contains(&"extension_credit_core::is_default_mature"));
-        assert_eq!(all[4].start_from.len(), 62);
+        assert_eq!(all[4].start_from.len(), 63);
+        assert!(all[4]
+            .start_from
+            .contains(&"xchain_core::plan_downgrade_xclaim_with_cert"));
         assert_eq!(all[5].start_from.len(), 22);
 
         let expected = [

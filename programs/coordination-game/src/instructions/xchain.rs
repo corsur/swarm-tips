@@ -1117,10 +1117,19 @@ fn verify_lock_authorization(
             && (cert.a_is_p1 == 1) == m.is_p1(),
         CoordinationError::XCertMismatch
     );
+    let min_window = pool
+        .skew_margin_secs
+        .checked_mul(2)
+        .ok_or(CoordinationError::ArithmeticOverflow)?;
+    require!(
+        cert.claim_window_secs > min_window && cert.claim_window_secs <= pool.max_claim_window_secs,
+        CoordinationError::XBadConfig
+    );
     if is_operator {
-        // W2-CRIT-1 split lock window: operator/watchtower gets an exclusive
-        // mirror-lock grace window `(fund_deadline - 2*skew, fund_deadline]`,
-        // bypassing `quote_valid_until` and the `2*skew` player buffer.
+        // W2-CRIT-1 split lock window (Bug #2 fix): operator/watchtower gets an
+        // exclusive mirror-lock grace window `(fund_deadline - W, fund_deadline]`
+        // (`W = cert.claim_window_secs > 2*skew`), bypassing `quote_valid_until`
+        // and the `W` player buffer.
         require!(
             m.fund_deadline >= 0 && now <= m.fund_deadline && now < m.match_deadline,
             CoordinationError::XDeadlinePassed
@@ -1131,16 +1140,13 @@ fn verify_lock_authorization(
         let quote_valid_until = u128::from(cert.quote_timestamp)
             .checked_add(u128::from(cert.quote_max_age_secs))
             .ok_or(CoordinationError::ArithmeticOverflow)?;
-        let two_skew = 2i64
-            .checked_mul(i64::from(pool.skew_margin_secs))
-            .ok_or(CoordinationError::ArithmeticOverflow)?;
-        let lock_skew_limit = now
-            .checked_add(two_skew)
+        let lock_window_limit = now
+            .checked_add(i64::from(cert.claim_window_secs))
             .ok_or(CoordinationError::ArithmeticOverflow)?;
         require!(
             m.fund_deadline >= 0
                 && now <= m.fund_deadline
-                && lock_skew_limit <= m.fund_deadline
+                && lock_window_limit <= m.fund_deadline
                 && quote_valid_until <= u128::try_from(m.fund_deadline).unwrap_or(0)
                 && now < m.match_deadline,
             CoordinationError::XDeadlinePassed
@@ -1172,7 +1178,8 @@ pub fn settle_xmatch(
     // - `counter_equivocated` never blocks a 3-of-3 co-signed OutcomeCert.
     // - Even when `local_equivocated`, a 3-of-3 `LoseAll` OutcomeCert is still
     //   accepted so the float pool is reimbursed 100% of stake.
-    // - Non-`LoseAll` OutcomeCerts are gated to `now <= effective_dispute_close_deadline(m)`.
+    // - Non-`LoseAll` OutcomeCerts are gated to `now <= effective_rebuttal_close_deadline(m)`
+    //   (with non-terminal `Claiming(WinAll) -> Claiming(!WinAll)` downgrade allowed past it).
     require!(
         matches!(
             ctx.accounts.xmatch.status,
@@ -1191,16 +1198,36 @@ pub fn settle_xmatch(
             || xchain_core::is_xleg_lose_all(outcome_core, local_is_p1),
         CoordinationError::XInvalidStatus
     );
-    // CHAIN-1 / N2: Gate ALL non-`LoseAll` terminal certs (`WinAll`, `KeepStake`,
-    // `HalfBack`, `ForfeitToTreasury`) to `now <= effective_dispute_close_deadline(m)`
-    // (`min(m.claim_window_end - W, D + 7*W)`); only local `LoseAll` (100% pool
-    // reimbursement) remains allowed past the effective dispute close.
-    if !xchain_core::is_xleg_lose_all(outcome_core, local_is_p1) {
-        let dispute_end =
-            xchain_core::effective_dispute_close_deadline(ctx.accounts.xmatch.to_core())
+    // CHAIN-1 / N2 / Conjecture-1 Bug #1 + Attack 1C' fix:
+    // - Terminal non-`LoseAll` settlement (`WinAll`, `KeepStake`, `HalfBack`,
+    //   `ForfeitToTreasury`) closes at `effective_rebuttal_close_deadline(m)`
+    //   (`min(effective_dispute_close_deadline - W, D + 6*W)`).
+    // - Past `effective_rebuttal_close_deadline(m)`, a verified 3-of-3 non-`WinAll`,
+    //   non-`LoseAll` `OutcomeCert` may STILL non-terminally downgrade an active
+    //   `Claiming(WinAll)` leg (including `counter_equivocated` `best_step == 255`)
+    //   to `Claiming(!WinAll)` via `plan_downgrade_xclaim_with_cert` without moving
+    //   funds or closing `prove_local_equivocation`.
+    // - Local `LoseAll` (100% pool reimbursement) remains allowed terminally past `D + 6*W`.
+    let past_rebuttal = if !xchain_core::is_xleg_lose_all(outcome_core, local_is_p1) {
+        let settle_end =
+            xchain_core::effective_rebuttal_close_deadline(ctx.accounts.xmatch.to_core())
                 .map_err(map_xchain_core_err)?;
-        require!(now <= dispute_end, CoordinationError::XDeadlinePassed);
-    }
+        now > settle_end
+    } else {
+        false
+    };
+    let pending_downgrade = if past_rebuttal {
+        Some(
+            xchain_core::plan_downgrade_xclaim_with_cert(
+                ctx.accounts.xmatch.to_core(),
+                outcome.outcome_kind,
+                outcome.step_count,
+            )
+            .map_err(map_xchain_core_err)?,
+        )
+    } else {
+        None
+    };
     let live_digest = verify_settle_match_live_and_outcome(
         &ctx.accounts.xmatch,
         cert_no_a,
@@ -1209,6 +1236,23 @@ pub fn settle_xmatch(
         &oc_sigs,
         &ctx.accounts.pool,
     )?;
+
+    if let Some(downgraded) = pending_downgrade {
+        ctx.accounts.player_profile.init_if_new(
+            ctx.accounts.xmatch.player,
+            ctx.accounts.xmatch.tournament_id,
+            ctx.bumps.player_profile,
+        );
+        let m = &mut ctx.accounts.xmatch;
+        m.apply_core(downgraded);
+        m.match_live_digest = live_digest;
+        emit!(XClaimSuperseded {
+            match_id: m.match_id,
+            step_count: m.best_step_count,
+            claimed_outcome: m.best_outcome_kind,
+        });
+        return Ok(());
+    }
 
     let rent = Rent::get()?;
     let pool_ai = ctx.accounts.pool.to_account_info();
@@ -2955,17 +2999,47 @@ mod chain_tag_tests {
             CoordinationError::XDeadlinePassed.into()
         );
 
-        // CRIT-2: non-operator lock attempt with now + 2 * skew > fund_deadline (8201 + 1800 > 10000) rejected.
+        // Conjecture-1 Bug #2 fix: invalid claim_window_secs (<= 2*skew or > max_claim_window)
+        // rejected with XBadConfig BEFORE checking lock deadline / exclusive mirror window.
+        let mut bad_cw = base_cert.clone();
+        bad_cw.claim_window_secs = 1_800; // <= 2*900
+        assert_eq!(
+            verify_lock_authorization(&m, &bad_cw, &zero_sig, &pool, chain_tag, 5_000, false)
+                .unwrap_err(),
+            CoordinationError::XBadConfig.into()
+        );
+        bad_cw.claim_window_secs = 3_601; // > max_claim_window_secs
+        assert_eq!(
+            verify_lock_authorization(&m, &bad_cw, &zero_sig, &pool, chain_tag, 5_000, true)
+                .unwrap_err(),
+            CoordinationError::XBadConfig.into()
+        );
+
+        // CRIT-2 / Conjecture-1 Bug #2: non-operator lock attempt with now + W > fund_deadline
+        // (6401 + 3600 > 10000, and old F - 2*S = 8200) rejected.
         let mut late_lock = base_cert.clone();
-        late_lock.quote_timestamp = 8_201;
+        late_lock.quote_timestamp = 6_401;
         late_lock.quote_max_age_secs = 60;
         assert_eq!(
-            verify_lock_authorization(&m, &late_lock, &zero_sig, &pool, chain_tag, 8_201, false)
+            verify_lock_authorization(&m, &late_lock, &zero_sig, &pool, chain_tag, 6_401, false)
                 .unwrap_err(),
             CoordinationError::XDeadlinePassed.into()
         );
+        late_lock.quote_timestamp = 8_200;
+        assert_eq!(
+            verify_lock_authorization(&m, &late_lock, &zero_sig, &pool, chain_tag, 8_200, false)
+                .unwrap_err(),
+            CoordinationError::XDeadlinePassed.into()
+        );
+        // Exact boundary now + W == fund_deadline (6400 + 3600 == 10000) reaches signature recovery.
+        late_lock.quote_timestamp = 6_400;
+        assert_eq!(
+            verify_lock_authorization(&m, &late_lock, &zero_sig, &pool, chain_tag, 6_400, false)
+                .unwrap_err(),
+            CoordinationError::InvalidGameState.into()
+        );
 
-        // W2-CRIT-1: operator bypasses quote_valid_until and 2*skew buffer up to fund_deadline (10_000),
+        // W2-CRIT-1 / Bug #2: operator bypasses quote_valid_until and W buffer inside (6400, 10000],
         // reaching signature recovery (`InvalidGameState` on zero_sig v=0), and is rejected past fund_deadline (10_001).
         let mut op_grace = base_cert;
         op_grace.quote_timestamp = 5_000;

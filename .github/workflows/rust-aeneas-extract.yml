@@ -119,7 +119,7 @@ jobs:
             ChainCoreGame ChainCoreGameSoundness \
             ExtensionCreditCore ExtensionCreditCoreSoundness \
             ShillbotCore ShillbotCoreSoundness \
-            XchainCore XchainCoreSoundness XchainShortfallSoundness
+            XchainCore XchainCoreSoundness XchainShortfallSoundness XchainAsyncSoundness
 
       - name: Reject manifest or source drift
         run: git diff --exit-code proofs/SoftwareFV
