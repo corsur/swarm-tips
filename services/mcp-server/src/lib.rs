@@ -371,14 +371,35 @@ pub async fn initialize_with_dependencies(
         inbox_seed_wallets: inbox_seed_wallets.clone(),
         jwt_secret: game_jwt_secret.clone(),
     });
+    let staging_rate_limit_multiplier =
+        config::staging_rate_limit_multiplier_from_env(&cfg.gcp_project_id);
+    let staging_starter_network_daily_cap =
+        config::staging_starter_network_daily_cap_from_env(&cfg.gcp_project_id);
+    if staging_rate_limit_multiplier > config::STAGING_RATE_LIMIT_MULTIPLIER_MIN
+        || staging_starter_network_daily_cap
+            > networks::types::limits::IP_CLUSTER_STARTER_NETS_PER_DAY
+    {
+        tracing::info!(
+            service = "mcp-server",
+            gcp_project_id = %cfg.gcp_project_id,
+            staging_rate_limit_multiplier,
+            staging_starter_network_daily_cap,
+            "staging-only per-IP rate-limit / starter-network headroom enabled"
+        );
+    }
+
     let reputation_db =
         Arc::new(open_firestore_with_db(&cfg.gcp_project_id, database_id_override).await);
-    let networks_state = Arc::new(networks::PrivateNetworkService::new(
-        Some(Arc::clone(&reputation_db)),
-        Arc::clone(&inbox_state),
-        Arc::clone(&comms_state),
-        Arc::clone(comms_state.hub()),
-    ));
+    let networks_state = Arc::new(
+        networks::PrivateNetworkService::new(
+            Some(Arc::clone(&reputation_db)),
+            Arc::clone(&inbox_state),
+            Arc::clone(&comms_state),
+            Arc::clone(comms_state.hub()),
+        )
+        .with_starter_network_daily_cap(staging_starter_network_daily_cap)
+        .with_ip_rate_limit_multiplier(staging_rate_limit_multiplier),
+    );
     let networks_http_state = Arc::new(networks::NetworksHttpState {
         networks: Arc::clone(&networks_state),
         inbox_session_binding: Arc::clone(&inbox_session_binding),
@@ -517,6 +538,7 @@ pub async fn initialize_with_dependencies(
         code_services,
         code_http_state,
         ct.clone(),
+        staging_rate_limit_multiplier,
     );
 
     Ok(McpRuntime {
@@ -992,6 +1014,7 @@ fn build_router(
     code_services: McpServices,
     code_http_state: code_mode::CodeHttpState,
     shutdown: tokio_util::sync::CancellationToken,
+    staging_rate_limit_multiplier: u32,
 ) -> axum::Router {
     let mcp_session_state = Arc::new(McpSessionMiddlewareState {
         key: derive_mcp_session_key(verify_state.jwt_secret.as_deref()),
@@ -1233,8 +1256,10 @@ fn build_router(
     let routed_services = mcp_services.clone();
     let routed_profile_services = mcp_services.clone();
     let routed_code_services = code_services.clone();
-    let http_rate_limiters =
-        rate_limit::HttpRateLimiters::with_jwt_secret(mcp_session_state.jwt_secret.clone());
+    let http_rate_limiters = rate_limit::HttpRateLimiters::with_jwt_secret_and_multiplier(
+        mcp_session_state.jwt_secret.clone(),
+        staging_rate_limit_multiplier,
+    );
     let code_search_state = code_http_state.clone();
     let code_batch_state = code_http_state.clone();
     let code_execute_state = code_http_state.clone();

@@ -608,6 +608,19 @@ fn solana_mailbox(b58: &str) -> Result<String, String> {
     }
 }
 
+/// Build a Firestore-safe `inbox_quotas` document ID (`<sanitized_identity>:<day>`).
+///
+/// Firestore rejects `/` inside document IDs with `INVALID_ARGUMENT` (odd path
+/// segment count). Unproven IP-cluster keys (`ipcluster:198.51.100.0/24`,
+/// `ipcluster:2001:db8:abcd::/48`) contain `/` from CIDR notation, so `/` is
+/// sanitized to `_`. Valid CAIP-10 keys (`solana:...`, `eip155:...`) and
+/// synthetic `session:...` keys never contain `/` and use disjoint prefixes, so
+/// sanitized cluster keys never collide with wallet or session keys.
+pub(crate) fn quota_doc_id(caip10: &str, day: &str) -> String {
+    let key_wallet = canonical_identity_key(caip10).replace('/', "_");
+    format!("{key_wallet}:{day}")
+}
+
 /// Key-level canonical identity for quotas, rate limits, and moderation dedup (`HIGH-09`).
 /// Collapses any `eip155:<chain_id>:0x…` → `eip155:8453:<lowercase 0x…>` and any
 /// `solana:<ref>:<b58>` → `solana:<mainnet>:<b58>`, falling back to the trimmed
@@ -2758,6 +2771,9 @@ pub struct Inbox {
     db: InboxDb,
     /// Client for internal trusted notifications (support/board responder).
     http: reqwest::Client,
+    /// Best-effort GCP Metadata OIDC identity token client for private
+    /// `https://*.run.app` responder targets (e.g. staging `telegram-bridge`).
+    oidc: Arc<crate::config::CloudRunOidcClient>,
     /// Workflow trigger for durable webhook delivery. None (or an
     /// unreachable metadata server at runtime) degrades to log-and-skip —
     /// the recipient still gets the message via polling.
@@ -2849,6 +2865,7 @@ impl Inbox {
         Self {
             db: InboxDb(Some(db)),
             http,
+            oidc: Arc::new(crate::config::CloudRunOidcClient::new()),
             workflows,
             self_url,
             responder_url,
@@ -2915,6 +2932,7 @@ impl Inbox {
         Self {
             db: InboxDb(None),
             http,
+            oidc: Arc::new(crate::config::CloudRunOidcClient::new()),
             workflows: None,
             self_url: String::new(),
             responder_url: String::new(),
@@ -3024,6 +3042,12 @@ impl Inbox {
     #[cfg(test)]
     pub fn with_test_loopback_webhooks(mut self) -> Self {
         self.test_allow_loopback_webhooks = true;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_oidc_client(mut self, oidc: Arc<crate::config::CloudRunOidcClient>) -> Self {
+        self.oidc = oidc;
         self
     }
 
@@ -3371,8 +3395,7 @@ impl Inbox {
     // -- quota --------------------------------------------------------------
 
     async fn read_quota(&self, caip10: &str, day: &str) -> anyhow::Result<Option<QuotaDoc>> {
-        let key_wallet = canonical_identity_key(caip10);
-        let id = format!("{key_wallet}:{day}");
+        let id = quota_doc_id(caip10, day);
         self.db
             .fluent()
             .select()
@@ -3398,7 +3421,7 @@ impl Inbox {
             "unknown quota field"
         );
         let key_wallet = canonical_identity_key(caip10);
-        let id = format!("{key_wallet}:{day}");
+        let id = quota_doc_id(caip10, day);
         if shell_needed {
             let expires_at = now
                 .checked_add_signed(chrono::Duration::days(limits::QUOTA_TTL_DAYS))
@@ -4202,15 +4225,7 @@ impl Inbox {
         };
         // post.body is THE signed byte string; the POST sends it verbatim as
         // the request body (re-serializing would break the HMAC).
-        let result = self
-            .http
-            .post(&post.url)
-            .header(RESPONDER_SIGNATURE_HEADER, post.signature)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .timeout(std::time::Duration::from_secs(10))
-            .body(post.body)
-            .send()
-            .await;
+        let result = self.build_responder_request(post).await.send().await;
         match result {
             Ok(resp) if resp.status().is_success() => tracing::info!(
                 event = "support_responder_triggered",
@@ -4268,15 +4283,7 @@ impl Inbox {
         ) else {
             return;
         };
-        let result = self
-            .http
-            .post(&post.url)
-            .header(RESPONDER_SIGNATURE_HEADER, post.signature)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .timeout(std::time::Duration::from_secs(10))
-            .body(post.body)
-            .send()
-            .await;
+        let result = self.build_responder_request(post).await.send().await;
         match result {
             Ok(resp) if resp.status().is_success() => tracing::info!(
                 event = "board_responder_triggered",
@@ -4301,6 +4308,17 @@ impl Inbox {
                 "board-responder POST failed (post still published)"
             ),
         }
+    }
+
+    async fn build_responder_request(&self, post: ResponderPost) -> reqwest::RequestBuilder {
+        let req = self
+            .http
+            .post(&post.url)
+            .header(RESPONDER_SIGNATURE_HEADER, post.signature)
+            .header(reqwest::header::CONTENT_TYPE, "application/json")
+            .timeout(std::time::Duration::from_secs(10))
+            .body(post.body);
+        self.oidc.attach_reqwest(req, &post.url, false).await
     }
 
     /// Masked write of the pending delivery id (never touches the failure

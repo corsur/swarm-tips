@@ -1833,4 +1833,131 @@ mod video_and_attestation_flow_tests {
             .expect_err("oversized vendor catalog MUST fail closed");
         assert_eq!(err.code, "mcp_vendors_response_too_large");
     }
+
+    #[tokio::test]
+    async fn shorts_calls_attach_cloud_run_oidc_for_run_app_and_skip_local_urls() {
+        use std::sync::{Arc, Mutex};
+        use wiremock::matchers::query_param;
+
+        struct CaptureShortsTransport {
+            captured_auth: Arc<Mutex<Vec<Option<String>>>>,
+            captured_payment: Arc<Mutex<Vec<Option<String>>>>,
+        }
+
+        impl api_transport::RequestTransport for CaptureShortsTransport {
+            fn execute(&self, request: reqwest::Request) -> api_transport::TransportFuture {
+                let auth = request
+                    .headers()
+                    .get(reqwest::header::AUTHORIZATION)
+                    .map(|v| {
+                        assert!(
+                            v.is_sensitive(),
+                            "OIDC Authorization header must be sensitive"
+                        );
+                        v.to_str().unwrap().to_string()
+                    });
+                let pay = request
+                    .headers()
+                    .get("payment-signature")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                self.captured_auth.lock().unwrap().push(auth);
+                self.captured_payment.lock().unwrap().push(pay);
+                Box::pin(async move {
+                    let resp = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/json")
+                        .body(Vec::from(
+                            br#"{"session_id":"sess-oidc","status":"generating"}"#.as_slice(),
+                        ))
+                        .expect("valid mock response");
+                    Ok(reqwest::Response::from(resp))
+                })
+            }
+        }
+
+        let meta = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/identity"))
+            .and(header("Metadata-Flavor", "Google"))
+            .and(query_param(
+                "audience",
+                "https://shorts-api-485835226250.us-central1.run.app",
+            ))
+            .and(query_param("format", "full"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("oidc-shorts-token"))
+            .expect(1)
+            .mount(&meta)
+            .await;
+
+        let oidc = Arc::new(crate::config::CloudRunOidcClient::with_metadata_url(
+            format!("{}/identity", meta.uri()),
+        ));
+        let auths = Arc::new(Mutex::new(Vec::new()));
+        let payments = Arc::new(Mutex::new(Vec::new()));
+        let transport = Arc::new(CaptureShortsTransport {
+            captured_auth: Arc::clone(&auths),
+            captured_payment: Arc::clone(&payments),
+        });
+
+        // 1. Private `https://*.run.app` shorts-api calls attach OIDC and share cache (`expect(1)`).
+        let proxy = OrchestratorProxy::new(
+            "http://shillbot-api:8080".to_string(),
+            "https://shorts-api-485835226250.us-central1.run.app".to_string(),
+        )
+        .with_shorts_transport(transport)
+        .with_oidc_client(Arc::clone(&oidc));
+
+        let created = proxy
+            .create_short_crypto("test prompt", None, Some("pay-sig-1"))
+            .await
+            .expect("create_short_crypto ok");
+        assert_eq!(created["session_id"], "sess-oidc");
+
+        let status = proxy
+            .get_short_status("sess-oidc")
+            .await
+            .expect("get_short_status ok");
+        assert_eq!(status["status"], "generating");
+
+        assert_eq!(
+            *auths.lock().unwrap(),
+            vec![
+                Some("Bearer oidc-shorts-token".to_string()),
+                Some("Bearer oidc-shorts-token".to_string()),
+            ]
+        );
+        assert_eq!(
+            *payments.lock().unwrap(),
+            vec![Some("pay-sig-1".to_string()), None]
+        );
+
+        // 2. Local non-.run.app URL does NOT call metadata or attach Authorization.
+        let local_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/shorts/sess-local"))
+            .and(wiremock::matchers::header_exists("authorization"))
+            .respond_with(ResponseTemplate::new(500))
+            .expect(0)
+            .mount(&local_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/shorts/sess-local"))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({ "session_id": "sess-local", "status": "done" }),
+                ),
+            )
+            .expect(1)
+            .mount(&local_server)
+            .await;
+
+        let local_proxy =
+            OrchestratorProxy::new(local_server.uri(), local_server.uri()).with_oidc_client(oidc);
+        let local_res = local_proxy
+            .get_short_status("sess-local")
+            .await
+            .expect("local get_short_status ok");
+        assert_eq!(local_res["status"], "done");
+    }
 }
