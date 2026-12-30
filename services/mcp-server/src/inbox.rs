@@ -2809,6 +2809,12 @@ pub struct Inbox {
     /// Bounded 60s LRU cache (`<= 4,096` keys) for Firestore-only
     /// `PosterReputationSummary` lookups (`P2-H4`).
     poster_rep_cache: std::sync::Mutex<PosterReputationCache>,
+    /// Strictly staging-gated multiplier (`1` in prod, `1..=20` in non-prod
+    /// staging) applied ONLY to `/24` IP-cluster ceilings
+    /// (`UNPROVEN_IP_CLUSTER_SENDS_PER_DAY`, `UNPROVEN_IP_CLUSTER_POSTS_PER_DAY`).
+    /// Per-session caps (`SENDS_PER_DAY_UNPROVEN_SUPPORT`,
+    /// `POSTS_PER_DAY_UNPROVEN_PUBLIC`) are strictly unaffected.
+    unproven_cluster_limit_multiplier: u32,
     #[cfg(test)]
     test_reputations:
         std::sync::Mutex<std::collections::HashMap<String, reputation_indexer::AgentReputation>>,
@@ -2878,6 +2884,7 @@ impl Inbox {
             unproven_notify_debounce: std::sync::Mutex::new(std::collections::HashMap::new()),
             sender_tier_cache: std::sync::Mutex::new(SenderTierCache::new()),
             poster_rep_cache: std::sync::Mutex::new(PosterReputationCache::new()),
+            unproven_cluster_limit_multiplier: crate::config::STAGING_RATE_LIMIT_MULTIPLIER_MIN,
             #[cfg(test)]
             test_reputations: std::sync::Mutex::new(std::collections::HashMap::new()),
             #[cfg(test)]
@@ -2923,6 +2930,31 @@ impl Inbox {
         self
     }
 
+    /// Override the daily `/24` IP-cluster ceiling multiplier (`1..=20`) for
+    /// `Unproven` sends and posts. Callers MUST derive the value through the
+    /// fail-closed staging gate ([`crate::config::staging_rate_limit_multiplier_from_env`]).
+    /// Per-session caps (`SENDS_PER_DAY_UNPROVEN_SUPPORT`,
+    /// `POSTS_PER_DAY_UNPROVEN_PUBLIC`) remain strictly unchanged.
+    pub fn with_unproven_cluster_limit_multiplier(mut self, multiplier: u32) -> Self {
+        self.unproven_cluster_limit_multiplier = multiplier.clamp(
+            crate::config::STAGING_RATE_LIMIT_MULTIPLIER_MIN,
+            crate::config::STAGING_RATE_LIMIT_MULTIPLIER_MAX,
+        );
+        self
+    }
+
+    /// Effective daily `/24` IP-cluster send limit for `Unproven` sessions.
+    pub(crate) fn unproven_ip_cluster_sends_per_day(&self) -> u32 {
+        limits::UNPROVEN_IP_CLUSTER_SENDS_PER_DAY
+            .saturating_mul(self.unproven_cluster_limit_multiplier)
+    }
+
+    /// Effective daily `/24` IP-cluster post limit for `Unproven` sessions.
+    pub(crate) fn unproven_ip_cluster_posts_per_day(&self) -> u32 {
+        limits::UNPROVEN_IP_CLUSTER_POSTS_PER_DAY
+            .saturating_mul(self.unproven_cluster_limit_multiplier)
+    }
+
     #[cfg(test)]
     pub fn new_for_test() -> Self {
         let http = reqwest::Client::builder()
@@ -2944,6 +2976,7 @@ impl Inbox {
             unproven_notify_debounce: std::sync::Mutex::new(std::collections::HashMap::new()),
             sender_tier_cache: std::sync::Mutex::new(SenderTierCache::new()),
             poster_rep_cache: std::sync::Mutex::new(PosterReputationCache::new()),
+            unproven_cluster_limit_multiplier: crate::config::STAGING_RATE_LIMIT_MULTIPLIER_MIN,
             test_reputations: std::sync::Mutex::new(std::collections::HashMap::new()),
             test_webhooks: std::sync::Mutex::new(std::collections::HashMap::new()),
             test_posts: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -3695,7 +3728,7 @@ impl Inbox {
             self.check_unproven_cluster_quota(
                 req.ip_cluster.as_deref(),
                 "sends",
-                limits::UNPROVEN_IP_CLUSTER_SENDS_PER_DAY,
+                self.unproven_ip_cluster_sends_per_day(),
                 now,
             )
             .await?
@@ -4901,7 +4934,7 @@ impl Inbox {
             self.check_unproven_cluster_quota(
                 req.ip_cluster.as_deref(),
                 "posts",
-                limits::UNPROVEN_IP_CLUSTER_POSTS_PER_DAY,
+                self.unproven_ip_cluster_posts_per_day(),
                 now,
             )
             .await?

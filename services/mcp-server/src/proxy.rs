@@ -39,10 +39,13 @@ const MAX_VENDOR_ENTRY_BYTES: usize = 256 * 1024;
 const MAX_VENDOR_CATALOG_PAGES: usize = 20;
 
 /// Classify an upstream HTTP client error embedded in an orchestrator or
-/// game-api error message (`"status 404 Not Found: ..."`, `"status 403: ..."`,
-/// `"game-api returned 409 Conflict: ..."`) into its canonical MCP semantic
-/// code (`not_found`, `forbidden`, `conflict`) so caller-fixable 4xx outcomes
-/// do not collapse into `internal_error` (`reconcile_first`).
+/// game-api error message (`"status 400 Bad Request: ..."`,
+/// `"status 404 Not Found: ..."`, `"status 403: ..."`,
+/// `"game-api returned 409 Conflict: ..."`,
+/// `"status 422 Unprocessable Entity: ..."`) into its canonical MCP semantic
+/// code (`bad_request`, `forbidden`, `not_found`, `conflict`,
+/// `unprocessable_entity`) so caller-fixable 4xx outcomes do not collapse into
+/// `internal_error` (`reconcile_first`).
 pub(crate) fn classify_upstream_http_error(msg: &str) -> Option<(u16, &'static str)> {
     let trimmed = msg.trim_start();
     let rest = trimmed
@@ -55,9 +58,11 @@ pub(crate) fn classify_upstream_http_error(msg: &str) -> Option<(u16, &'static s
         .parse()
         .ok()?;
     match status_code {
+        400 => Some((400, "bad_request")),
         403 => Some((403, "forbidden")),
         404 => Some((404, "not_found")),
         409 => Some((409, "conflict")),
+        422 => Some((422, "unprocessable_entity")),
         _ => None,
     }
 }

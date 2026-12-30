@@ -323,7 +323,8 @@ fn envelope(me: &str, m: &InboxMessageDoc, acknowledged: bool, preview: bool) ->
     let mut out = serde_json::json!({
         "msg_id": m.msg_id, "direction": m.direction, "from_wallet": m.from_wallet,
         "to_wallet": if m.to_wallet.is_empty() { None } else { Some(&m.to_wallet) },
-        "sent_at": m.sent_at.0.to_rfc3339(), "expires_at": null,
+        "sent_at": m.sent_at.0.to_rfc3339(),
+        "expires_at": m.expires_at.as_ref().map(|t| t.0.to_rfc3339()),
         "body_bytes": m.body.len(), "intent": parse_intent(m.intent.as_deref()).ok().flatten(),
         "thread_ref": thread_reference(me, &m.thread_id),
         "acknowledged": if m.direction == DIRECTION_SENT { None } else { Some(acknowledged) },
@@ -895,6 +896,17 @@ mod tests {
         assert!(metadata.get("thread_id").is_none());
         assert!(!metadata.to_string().contains("ignore"));
         assert!(metadata["intent"].is_null());
+        // Legacy docs with expires_at=None emit null; docs with a 90d TTL emit RFC3339 matching agent_send_message.
+        assert!(metadata["expires_at"].is_null());
+        let exp = chrono::DateTime::parse_from_rfc3339("2027-03-30T12:34:56Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let mut with_ttl = m.clone();
+        with_ttl.expires_at = Some(FirestoreTimestamp(exp));
+        assert_eq!(
+            envelope("owner", &with_ttl, false, false)["expires_at"],
+            exp.to_rfc3339()
+        );
         let preview = envelope("owner", &m, false, true);
         assert_eq!(preview["preview"].as_str().unwrap().chars().count(), 160);
         assert_eq!(preview["body_bytes"], 644);

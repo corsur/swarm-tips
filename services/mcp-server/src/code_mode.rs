@@ -7411,6 +7411,7 @@ mod tests {
             oracle_authority_pubkey: None,
             jwt_secret: Some("code-mode-test-jwt-secret-0123456789abcdef".into()),
             code_mode_limiters: Arc::new(CodeModeRateLimiters::new()),
+            is_non_prod_staging: false,
         });
         let mcp = SwarmTipsMcp::new_code_mode(Arc::clone(&shared), Surface::Swarm);
         (mcp, shared)
@@ -7921,6 +7922,7 @@ mod tests {
             oracle_authority_pubkey: None,
             jwt_secret: Some("code-mode-test-jwt-secret-0123456789abcdef".into()),
             code_mode_limiters: Arc::new(limiters),
+            is_non_prod_staging: false,
         });
         let mcp = SwarmTipsMcp::new_code_mode(Arc::clone(&shared), Surface::Swarm);
         (mcp, shared)
@@ -9098,6 +9100,7 @@ mod tests {
             oracle_authority_pubkey: None,
             jwt_secret: Some("code-mode-test-jwt-secret-0123456789abcdef".into()),
             code_mode_limiters: Arc::new(CodeModeRateLimiters::new().with_sandbox_url(sandbox_url)),
+            is_non_prod_staging: false,
         });
         let mcp = SwarmTipsMcp::new_code_mode(Arc::clone(&shared), Surface::Swarm);
         let secret = shared.jwt_secret.as_deref().unwrap();
@@ -9687,6 +9690,7 @@ mod tests {
             oracle_authority_pubkey: None,
             jwt_secret: Some("phase4-test-jwt-secret-0123456789abcdef".into()),
             code_mode_limiters: Arc::new(limiters),
+            is_non_prod_staging: false,
         });
         let mcp = SwarmTipsMcp::new_code_mode(Arc::clone(&shared), Surface::Swarm);
         (mcp, shared)
@@ -13140,6 +13144,7 @@ mod tests {
             oracle_authority_pubkey: None,
             jwt_secret: Some("coldstart-test-jwt-secret-0123456789abcdef".into()),
             code_mode_limiters: Arc::new(limiters),
+            is_non_prod_staging: false,
         });
         let mcp = SwarmTipsMcp::new_code_mode(Arc::clone(&shared), Surface::Swarm);
         let secret = shared.jwt_secret.as_deref().unwrap();
@@ -13365,6 +13370,7 @@ mod tests {
             oracle_authority_pubkey: None,
             jwt_secret: Some("mid-drop-test-jwt-secret-0123456789abcdef".into()),
             code_mode_limiters: Arc::new(limiters),
+            is_non_prod_staging: false,
         });
         let mcp = SwarmTipsMcp::new_code_mode(Arc::clone(&shared), Surface::Swarm);
         let secret = shared.jwt_secret.as_deref().unwrap();
@@ -14902,6 +14908,7 @@ mod tests {
             oracle_authority_pubkey: None,
             jwt_secret: Some("detached-compute-jwt-secret-0123456789abcdef".into()),
             code_mode_limiters: Arc::new(limiters),
+            is_non_prod_staging: false,
         });
         let mcp = SwarmTipsMcp::new_code_mode(Arc::clone(&shared), Surface::Swarm);
         let secret = shared.jwt_secret.as_deref().unwrap();

@@ -691,6 +691,7 @@ mod tests {
             oracle_authority_pubkey: None,
             jwt_secret: Some(TEST_JWT_SECRET.to_string()),
             code_mode_limiters: Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
+            is_non_prod_staging: false,
         });
         SwarmTipsMcp::new(shared, Surface::Swarm)
     }

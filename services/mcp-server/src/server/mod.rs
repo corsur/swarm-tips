@@ -110,6 +110,12 @@ pub struct SharedState {
     pub jwt_secret: Option<String>,
     /// Per-tier bounded sliding-window rate limiters for `/mcp/code` & `/v1/code/*`.
     pub code_mode_limiters: Arc<crate::code_mode::CodeModeRateLimiters>,
+    /// Authoritative fail-closed flag computed once at startup from
+    /// `&cfg.gcp_project_id` cross-checked against `ENVIRONMENT`,
+    /// `GCP_PROJECT_ID`, `GOOGLE_CLOUD_PROJECT`, and `GCP_PROJECT`. Always
+    /// `false` in production so devnet proofs can never persist durable
+    /// `inbox_wallet_verifications` outside isolated non-prod staging.
+    pub(crate) is_non_prod_staging: bool,
 }
 
 /// The Swarm Tips MCP server — unified interface for all DAO verticals.

@@ -2798,6 +2798,140 @@ async fn p0_08_unproven_cluster_quota_caps_rotated_sessions_and_debounces_notifi
     assert!(!inbox.should_debounce_unproven_notification("board", "203.0.113.0/24"));
 }
 
+#[tokio::test]
+async fn staging_unproven_cluster_multiplier_scales_only_ip_cluster_caps_not_per_session_limits() {
+    let now = chrono::Utc::now();
+    let cluster = "169.254.169.0/24";
+    let guest_from = synthetic_session_sender("sess-staging-e2e");
+
+    // Default (multiplier = 1, prod): enforces 5/day cluster limit for sends and posts.
+    let prod_inbox = Inbox::new_for_test();
+    assert_eq!(
+        prod_inbox.unproven_ip_cluster_sends_per_day(),
+        limits::UNPROVEN_IP_CLUSTER_SENDS_PER_DAY
+    );
+    assert_eq!(
+        prod_inbox.unproven_ip_cluster_posts_per_day(),
+        limits::UNPROVEN_IP_CLUSTER_POSTS_PER_DAY
+    );
+    for _ in 0..5 {
+        let key = prod_inbox
+            .check_unproven_cluster_quota(
+                Some(cluster),
+                "sends",
+                prod_inbox.unproven_ip_cluster_sends_per_day(),
+                now,
+            )
+            .await
+            .expect("first 5 cluster sends pass at multiplier=1");
+        prod_inbox
+            .consume_unproven_cluster_quota(key.as_ref(), "sends", now)
+            .await
+            .unwrap();
+    }
+    let prod_err = prod_inbox
+        .check_unproven_cluster_quota(
+            Some(cluster),
+            "sends",
+            prod_inbox.unproven_ip_cluster_sends_per_day(),
+            now,
+        )
+        .await
+        .expect_err("6th cluster send rejects at multiplier=1");
+    assert!(matches!(
+        prod_err,
+        InboxError::Rejected(InboxRejection::SendQuotaExceeded { limit: 5 })
+    ));
+
+    // Staging multiplier = 10: raises ONLY /24 IP-cluster caps to 50/day while
+    // per-session unproven support (10/day) and public post (10/day) limits stay unchanged.
+    let staging_inbox = Inbox::new_for_test().with_unproven_cluster_limit_multiplier(10);
+    assert_eq!(staging_inbox.unproven_ip_cluster_sends_per_day(), 50);
+    assert_eq!(staging_inbox.unproven_ip_cluster_posts_per_day(), 50);
+    assert_eq!(
+        effective_send_limit_for_sender(&guest_from, SenderTier::Unproven, true, false),
+        limits::SENDS_PER_DAY_UNPROVEN_SUPPORT
+    );
+    assert_eq!(limits::SENDS_PER_DAY_UNPROVEN_SUPPORT, 10);
+    assert_eq!(
+        effective_post_limit(SenderTier::Unproven, true, false),
+        limits::POSTS_PER_DAY_UNPROVEN_PUBLIC
+    );
+    assert_eq!(limits::POSTS_PER_DAY_UNPROVEN_PUBLIC, 10);
+
+    for i in 0..50 {
+        let key = staging_inbox
+            .check_unproven_cluster_quota(
+                Some(cluster),
+                "sends",
+                staging_inbox.unproven_ip_cluster_sends_per_day(),
+                now,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("send {i} in staging cluster must pass: {e:?}"));
+        staging_inbox
+            .consume_unproven_cluster_quota(key.as_ref(), "sends", now)
+            .await
+            .unwrap();
+    }
+    let staging_send_err = staging_inbox
+        .check_unproven_cluster_quota(
+            Some(cluster),
+            "sends",
+            staging_inbox.unproven_ip_cluster_sends_per_day(),
+            now,
+        )
+        .await
+        .expect_err("51st cluster send rejects at multiplier=10");
+    assert!(matches!(
+        staging_send_err,
+        InboxError::Rejected(InboxRejection::SendQuotaExceeded { limit: 50 })
+    ));
+
+    for i in 0..50 {
+        let key = staging_inbox
+            .check_unproven_cluster_quota(
+                Some(cluster),
+                "posts",
+                staging_inbox.unproven_ip_cluster_posts_per_day(),
+                now,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("post {i} in staging cluster must pass: {e:?}"));
+        staging_inbox
+            .consume_unproven_cluster_quota(key.as_ref(), "posts", now)
+            .await
+            .unwrap();
+    }
+    let staging_post_err = staging_inbox
+        .check_unproven_cluster_quota(
+            Some(cluster),
+            "posts",
+            staging_inbox.unproven_ip_cluster_posts_per_day(),
+            now,
+        )
+        .await
+        .expect_err("51st cluster post rejects at multiplier=10");
+    assert!(matches!(
+        staging_post_err,
+        InboxError::Rejected(InboxRejection::PostQuotaExceeded { limit: 50 })
+    ));
+
+    // Bounds clamping: 0 clamps to 1 (5/day), 999 clamps to 20 (100/day).
+    assert_eq!(
+        Inbox::new_for_test()
+            .with_unproven_cluster_limit_multiplier(0)
+            .unproven_ip_cluster_sends_per_day(),
+        5
+    );
+    assert_eq!(
+        Inbox::new_for_test()
+            .with_unproven_cluster_limit_multiplier(999)
+            .unproven_ip_cluster_sends_per_day(),
+        100
+    );
+}
+
 #[test]
 fn p1_10_and_p2_09_thread_ttl_resets_cap_dm_participants_enforced_and_support_quota_5000() {
     let now = ts("2026-12-22T00:00:00Z").0;

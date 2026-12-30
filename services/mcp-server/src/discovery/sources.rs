@@ -18,14 +18,46 @@ use anyhow::{Context, Result};
 
 const OFFICIAL_REGISTRY_BASE: &str = "https://registry.modelcontextprotocol.io/v0/servers";
 
-/// Maximum servers to pull from the official registry per cycle. The registry
-/// passed 10,000 latest-version servers in July 2026 (both prior caps — 5k
-/// servers, then 100 pages — silently truncated the walk; alphabetical
-/// pagination makes that truncation DETERMINISTIC, so late-alphabet entries
-/// never enter the catalog rather than eventually arriving). 25k servers /
-/// 250 pages gives ~2x headroom; both caps warn! loudly when hit so the
-/// next growth spike is visible instead of silent.
+/// Maximum servers to pull from the official registry per cycle. Kept at
+/// 25,000 servers / 250 pages (~1s/page → bounded within the 300s
+/// `mcp-discovery-refresh` workflow timeout and Cloud Run RAM budget); both
+/// caps warn! loudly when hit, while `first_party_seed_servers()` guarantees
+/// canonical first-party entries never drop out even when the external
+/// registry exceeds pagination caps or degrades.
 const MAX_SERVERS: usize = 25_000;
+
+/// Hard per-page response body ceiling (4 MiB) when pulling from the official
+/// MCP registry so a malformed or oversized upstream page cannot OOM the worker.
+const MAX_OFFICIAL_PAGE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Source label for the deterministic canonical first-party seed batch.
+pub const SOURCE_FIRST_PARTY: &str = "first-party";
+
+/// Deterministic canonical first-party MCP server seed(s) merged into every
+/// discovery refresh so `provenance == "first-party"` never disappears if the
+/// external MCP registry exceeds a pagination cap or degrades. When the
+/// official registry also returns `io.github.corsur/swarm-tips`,
+/// `merge_and_classify` deduplicates by canonical name (preserving live
+/// registry metadata and unioning any missing fields).
+pub fn first_party_seed_servers() -> Vec<RawServer> {
+    vec![RawServer {
+        name: "io.github.corsur/swarm-tips".to_string(),
+        title: Some(
+            "Swarm Tips — Lean 4 Verification, Open Benchmarks & Read-First MCP".to_string(),
+        ),
+        description: Some(
+            "Read-first Lean 4 proofs, $0 AI benchmarks, /mcp/code sandbox & non-custodial A2A/Solana escrow."
+                .to_string(),
+        ),
+        endpoint: Some("https://mcp.swarm.tips/mcp".to_string()),
+        transport: Some("streamable-http".to_string()),
+        npm_package: Some("@swarm-tips/client".to_string()),
+        github_repo: Some("https://github.com/corsur/swarm-tips".to_string()),
+        source: SOURCE_FIRST_PARTY.to_string(),
+        upstream_quality_score: None,
+        upstream_visitors_estimate: None,
+    }]
+}
 
 /// User-Agent so the registry maintainers can identify us if we ever cause
 /// a problem. Per the discovery plan: "we don't want to be the asshole that
@@ -44,16 +76,33 @@ async fn pull_official_registry_from(
     client: &reqwest::Client,
     base: &str,
 ) -> Result<Vec<RawServer>> {
+    // Hard cap on pages to bound time + memory even if pagination loops.
+    // 100 servers/page × 250 pages = 25k servers max (~1s/page observed →
+    // stays within the 300s `mcp-discovery-refresh` workflow timeout).
+    const MAX_PAGES: u32 = 250;
+    pull_official_registry_from_with_caps(
+        client,
+        base,
+        MAX_SERVERS,
+        MAX_PAGES,
+        MAX_OFFICIAL_PAGE_BYTES,
+    )
+    .await
+}
+
+async fn pull_official_registry_from_with_caps(
+    client: &reqwest::Client,
+    base: &str,
+    max_servers: usize,
+    max_pages: u32,
+    max_page_bytes: usize,
+) -> Result<Vec<RawServer>> {
     let mut all = Vec::new();
     let mut cursor: Option<String> = None;
     let mut pages_fetched = 0u32;
-    // Hard cap on pages to bound time + memory even if pagination loops.
-    // 100 servers/page × 250 pages = 25k servers max (~1s/page observed →
-    // a full walk stays under ~5 minutes).
-    const MAX_PAGES: u32 = 250;
 
     loop {
-        if pages_fetched >= MAX_PAGES {
+        if pages_fetched >= max_pages {
             tracing::warn!(
                 source = "official_mcp",
                 pages_fetched,
@@ -61,7 +110,7 @@ async fn pull_official_registry_from(
             );
             break;
         }
-        if all.len() >= MAX_SERVERS {
+        if all.len() >= max_servers {
             tracing::warn!(
                 source = "official_mcp",
                 count = all.len(),
@@ -109,7 +158,7 @@ async fn pull_official_registry_from(
                 if !resp.status().is_success() {
                     anyhow::bail!("official MCP registry returned {} for {url}", resp.status());
                 }
-                resp.json()
+                crate::read_response_json_capped(resp, max_page_bytes)
                     .await
                     .context("parse official registry response")
             }
@@ -159,7 +208,17 @@ async fn pull_official_registry_from(
             break;
         }
 
+        let mut hit_server_cap = false;
         for s in &servers {
+            if all.len() >= max_servers {
+                hit_server_cap = true;
+                tracing::warn!(
+                    source = "official_mcp",
+                    count = all.len(),
+                    "hit MAX_SERVERS safety cap mid-page during registry pull"
+                );
+                break;
+            }
             if let Some(raw) = parse_official_server(s) {
                 all.push(raw);
             }
@@ -174,7 +233,7 @@ async fn pull_official_registry_from(
 
         pages_fetched = pages_fetched.saturating_add(1);
 
-        if cursor.is_none() {
+        if hit_server_cap || cursor.is_none() {
             break;
         }
     }
@@ -189,6 +248,14 @@ async fn pull_official_registry_from(
     Ok(all)
 }
 
+/// Trim an optional string field and collapse empty/whitespace-only values to
+/// `None` so blank upstream registry strings never block seed backfill.
+fn non_empty_trimmed(val: Option<&str>) -> Option<String> {
+    val.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
 /// Parse one server entry from the official registry response.
 /// Schema: `{ "server": { "name", "description", "version", "remotes": [...], ... }, "_meta": {...} }`
 pub fn parse_official_server(entry: &serde_json::Value) -> Option<RawServer> {
@@ -196,19 +263,9 @@ pub fn parse_official_server(entry: &serde_json::Value) -> Option<RawServer> {
     // Handle both gracefully.
     let server_obj = entry.get("server").unwrap_or(entry);
 
-    let name = server_obj.get("name").and_then(|v| v.as_str())?.to_string();
-    if name.is_empty() {
-        return None;
-    }
-
-    let title = server_obj
-        .get("title")
-        .and_then(|v| v.as_str())
-        .map(String::from);
-    let description = server_obj
-        .get("description")
-        .and_then(|v| v.as_str())
-        .map(String::from);
+    let name = non_empty_trimmed(server_obj.get("name").and_then(|v| v.as_str()))?;
+    let title = non_empty_trimmed(server_obj.get("title").and_then(|v| v.as_str()));
+    let description = non_empty_trimmed(server_obj.get("description").and_then(|v| v.as_str()));
 
     // Pull endpoint + transport from the first remote, if any.
     let (endpoint, transport) = server_obj
@@ -216,28 +273,30 @@ pub fn parse_official_server(entry: &serde_json::Value) -> Option<RawServer> {
         .and_then(|r| r.as_array())
         .and_then(|arr| arr.first())
         .map(|first| {
-            let url = first.get("url").and_then(|v| v.as_str()).map(String::from);
-            let transport = first.get("type").and_then(|v| v.as_str()).map(String::from);
+            let url = non_empty_trimmed(first.get("url").and_then(|v| v.as_str()));
+            let transport = non_empty_trimmed(first.get("type").and_then(|v| v.as_str()));
             (url, transport)
         })
         .unwrap_or((None, None));
 
     // npm package + github repo are sometimes embedded in the schema's
     // packages or repository fields.
-    let github_repo = server_obj
-        .get("repository")
-        .and_then(|r| r.get("url"))
-        .and_then(|u| u.as_str())
-        .or_else(|| server_obj.get("repository").and_then(|r| r.as_str()))
-        .map(String::from);
+    let github_repo = non_empty_trimmed(
+        server_obj
+            .get("repository")
+            .and_then(|r| r.get("url"))
+            .and_then(|u| u.as_str())
+            .or_else(|| server_obj.get("repository").and_then(|r| r.as_str())),
+    );
 
-    let npm_package = server_obj
-        .get("packages")
-        .and_then(|p| p.as_array())
-        .and_then(|arr| arr.first())
-        .and_then(|pkg| pkg.get("name").or_else(|| pkg.get("identifier")))
-        .and_then(|n| n.as_str())
-        .map(String::from);
+    let npm_package = non_empty_trimmed(
+        server_obj
+            .get("packages")
+            .and_then(|p| p.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|pkg| pkg.get("name").or_else(|| pkg.get("identifier")))
+            .and_then(|n| n.as_str()),
+    );
 
     Some(RawServer {
         name,
@@ -984,5 +1043,86 @@ mod tests {
             .expect("registry pull must send version=latest");
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].name, "io.github.corsur/swarm");
+    }
+
+    #[test]
+    fn parse_official_server_normalizes_empty_and_whitespace_fields_to_none() {
+        let json = serde_json::json!({
+            "server": {
+                "name": " io.github.corsur/swarm-tips ",
+                "title": "   ",
+                "description": "",
+                "remotes": [{ "type": " ", "url": "" }],
+                "repository": { "url": "   " },
+                "packages": [{ "identifier": "" }]
+            }
+        });
+        let parsed = parse_official_server(&json).expect("valid name should parse");
+        assert_eq!(parsed.name, "io.github.corsur/swarm-tips");
+        assert!(parsed.title.is_none());
+        assert!(parsed.description.is_none());
+        assert!(parsed.endpoint.is_none());
+        assert!(parsed.transport.is_none());
+        assert!(parsed.github_repo.is_none());
+        assert!(parsed.npm_package.is_none());
+
+        let blank_name = serde_json::json!({"server": {"name": "   "}});
+        assert!(parse_official_server(&blank_name).is_none());
+    }
+
+    #[tokio::test]
+    async fn registry_pull_enforces_max_servers_mid_page_and_caps_page_bytes() {
+        use wiremock::matchers::method;
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        // 1. Single oversized page containing 5 entries with max_servers=3 stops at exactly 3.
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(page_body(
+                &["a/1", "a/2", "a/3", "a/4", "a/5"],
+                Some("next-page"),
+            )))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = reqwest::Client::new();
+        let capped = pull_official_registry_from_with_caps(
+            &client,
+            &format!("{}/v0/servers", server.uri()),
+            3,
+            10,
+            MAX_OFFICIAL_PAGE_BYTES,
+        )
+        .await
+        .expect("mid-page server cap should succeed with bounded prefix");
+        assert_eq!(capped.len(), 3);
+        assert_eq!(capped[2].name, "a/3");
+
+        // 2. Oversized page exceeding max_page_bytes is rejected before deserialization.
+        let huge_server = MockServer::start().await;
+        let huge_desc = "x".repeat(4096);
+        let huge_body = serde_json::json!({
+            "servers": [{ "server": { "name": "a/huge", "description": huge_desc } }],
+            "metadata": {}
+        });
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(huge_body))
+            .mount(&huge_server)
+            .await;
+
+        let err = pull_official_registry_from_with_caps(
+            &client,
+            &format!("{}/v0/servers", huge_server.uri()),
+            100,
+            10,
+            512,
+        )
+        .await
+        .expect_err("oversized page exceeding byte cap must fail");
+        assert!(
+            format!("{err:#}").contains("parse official registry response"),
+            "unexpected error: {err:#}"
+        );
     }
 }

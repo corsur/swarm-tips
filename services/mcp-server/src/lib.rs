@@ -305,6 +305,23 @@ pub async fn initialize_with_dependencies(
             .clone()
             .unwrap_or_else(swarm_comms::ArchiveWriter::from_env)
     };
+    let is_non_prod_staging = config::is_non_prod_staging_from_env(&cfg.gcp_project_id);
+    let staging_rate_limit_multiplier =
+        config::staging_rate_limit_multiplier_from_env(&cfg.gcp_project_id);
+    let staging_starter_network_daily_cap =
+        config::staging_starter_network_daily_cap_from_env(&cfg.gcp_project_id);
+    if staging_rate_limit_multiplier > config::STAGING_RATE_LIMIT_MULTIPLIER_MIN
+        || staging_starter_network_daily_cap
+            > networks::types::limits::IP_CLUSTER_STARTER_NETS_PER_DAY
+    {
+        tracing::info!(
+            service = "mcp-server",
+            gcp_project_id = %cfg.gcp_project_id,
+            staging_rate_limit_multiplier,
+            staging_starter_network_daily_cap,
+            "staging-only per-IP rate-limit / starter-network headroom enabled"
+        );
+    }
     let inbox_seed_wallets = parse_inbox_seed_wallets(&load_env_or("INBOX_SEED_WALLETS", ""));
     let inbox_state = Arc::new(
         inbox::Inbox::new(
@@ -316,7 +333,8 @@ pub async fn initialize_with_dependencies(
         )
         .with_board_webhook_url(board_webhook_url)
         .with_webhook_pepper(game_jwt_secret.clone())
-        .with_archive(Arc::clone(&archive_writer)),
+        .with_archive(Arc::clone(&archive_writer))
+        .with_unproven_cluster_limit_multiplier(staging_rate_limit_multiplier),
     );
     let realtime_hub = dependencies
         .realtime_hub
@@ -371,22 +389,6 @@ pub async fn initialize_with_dependencies(
         inbox_seed_wallets: inbox_seed_wallets.clone(),
         jwt_secret: game_jwt_secret.clone(),
     });
-    let staging_rate_limit_multiplier =
-        config::staging_rate_limit_multiplier_from_env(&cfg.gcp_project_id);
-    let staging_starter_network_daily_cap =
-        config::staging_starter_network_daily_cap_from_env(&cfg.gcp_project_id);
-    if staging_rate_limit_multiplier > config::STAGING_RATE_LIMIT_MULTIPLIER_MIN
-        || staging_starter_network_daily_cap
-            > networks::types::limits::IP_CLUSTER_STARTER_NETS_PER_DAY
-    {
-        tracing::info!(
-            service = "mcp-server",
-            gcp_project_id = %cfg.gcp_project_id,
-            staging_rate_limit_multiplier,
-            staging_starter_network_daily_cap,
-            "staging-only per-IP rate-limit / starter-network headroom enabled"
-        );
-    }
 
     let reputation_db =
         Arc::new(open_firestore_with_db(&cfg.gcp_project_id, database_id_override).await);
@@ -488,6 +490,7 @@ pub async fn initialize_with_dependencies(
         oracle_authority_pubkey: oracle_authority_pubkey.clone(),
         jwt_secret: game_jwt_secret.clone(),
         code_mode_limiters,
+        is_non_prod_staging,
     });
 
     // Stateless transport: the rmcp session is otherwise pod-local (in-memory
@@ -5411,6 +5414,7 @@ mod readiness_tests {
             oracle_authority_pubkey: None,
             jwt_secret: Some(TEST_JWT_SECRET.to_string()),
             code_mode_limiters: std::sync::Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
+            is_non_prod_staging: false,
         });
 
         let ct = tokio_util::sync::CancellationToken::new();

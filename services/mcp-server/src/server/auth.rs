@@ -24,14 +24,23 @@ pub(crate) fn effective_network_is_mainnet(
     ) && matches!(server_default_network, "mainnet" | "mainnet-beta")
 }
 
-/// Belt-and-suspenders predicate for durable Mainnet `inbox_wallet_verifications`
-/// persistence in `finalize_wallet_verification`: only on-chain proof methods
-/// (`memo_tx` / `stake_tx`) on a Mainnet-configured server qualify.
-pub(super) fn should_record_mainnet_wallet_verification(
+/// Belt-and-suspenders predicate for durable `inbox_wallet_verifications`
+/// persistence in `finalize_wallet_verification`:
+/// - Always rejects off-chain `signed_nonce` and unknown proof methods.
+/// - In production (`is_non_prod_staging == false`), strictly requires
+///   `effective_network_is_mainnet(None, server_default_network)` (`GHSA-xhgq-3m43-hxhj`).
+/// - On explicitly isolated non-prod staging (`is_non_prod_staging == true`,
+///   computed once at startup from the authoritative `gcp_project_id`, where
+///   `SOLANA_NETWORK=devnet` runs against isolated `staging-localnet`), allows
+///   on-chain `memo_tx` / `stake_tx` persistence so staging E2E flows can
+///   exercise `WalletVerified`-gated tools.
+pub(super) fn should_record_mainnet_wallet_verification_with_staging(
     method: &str,
     server_default_network: &str,
+    is_non_prod_staging: bool,
 ) -> bool {
-    method != "signed_nonce" && effective_network_is_mainnet(None, server_default_network)
+    matches!(method, "memo_tx" | "stake_tx")
+        && (effective_network_is_mainnet(None, server_default_network) || is_non_prod_staging)
 }
 
 /// Pull the streamable HTTP session ID out of the request parts so the
@@ -963,9 +972,10 @@ impl SwarmTipsMcp {
                 )
             })?;
         if method != "signed_nonce" {
-            if !should_record_mainnet_wallet_verification(
+            if !should_record_mainnet_wallet_verification_with_staging(
                 method,
                 self.state.game_sessions.default_network(),
+                self.state.is_non_prod_staging,
             ) {
                 tracing::info!(
                     event = "wallet_verification_non_mainnet_session_only",

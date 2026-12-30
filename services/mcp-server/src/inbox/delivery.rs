@@ -289,7 +289,7 @@ impl Inbox {
             self.check_unproven_cluster_quota(
                 req.ip_cluster.as_deref(),
                 "sends",
-                limits::UNPROVEN_IP_CLUSTER_SENDS_PER_DAY,
+                self.unproven_ip_cluster_sends_per_day(),
                 now,
             )
             .await?
