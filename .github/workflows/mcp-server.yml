@@ -5,43 +5,76 @@ on:
     branches: [main]
     paths:
       - 'services/mcp-server/**'
-      - 'crates/game-api-client/**'
+      - 'services/eigentrust/**'
+      - 'programs/coordination-game/**'
+      - 'programs/shillbot/**'
       - 'crates/api-transport/**'
-      - '.github/workflows/mcp-server.yml'
+      - 'crates/chain-core/**'
+      - 'crates/chain-registry/**'
+      - 'crates/evm-chain/**'
+      - 'crates/game-api-client/**'
       - 'crates/game-chain/**'
+      - 'crates/lean-check/**'
+      - 'crates/mcp-code-sandbox/**'
+      - 'crates/mcp-external-egress/**'
+      - 'crates/protocol-math/**'
+      - 'crates/reputation-indexer/**'
+      - 'crates/safe-http-fetch/**'
+      - 'crates/shared/**'
       - 'crates/shillbot-chain/**'
+      - 'crates/shillbot-core/**'
+      - 'crates/swarm-comms/**'
+      - 'crates/swarm-testkit/**'
+      - 'crates/xchain-core/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'sdk/client/**'
       - 'docs/specs/shillbot-transaction-intent-v1.schema.json'
-      # The MCP server builds cross-chain calldata from these crates, so a
-      # registry address change or chain-seam edit must redeploy it.
-      - 'crates/chain-registry/**'
-      - 'crates/chain-core/**'
-      - 'crates/evm-chain/**'
-      - 'crates/swarm-comms/**'
-      - 'crates/mcp-code-sandbox/**'
-      - 'crates/safe-http-fetch/**'
-      - 'crates/mcp-external-egress/**'
+      - 'docs/verification/selective-inbox-fixture-traces.json'
       - 'policies/swarm-comms-contract.json'
+      - 'policies/platform-constants.json'
+      - 'policies/private-networks-crypto-vectors.json'
+      - 'policies/security-floors.json'
+      - '.github/workflows/mcp-server.yml'
   pull_request:
     paths:
       - 'services/mcp-server/**'
-      - 'crates/game-api-client/**'
+      - 'services/eigentrust/**'
+      - 'programs/coordination-game/**'
+      - 'programs/shillbot/**'
       - 'crates/api-transport/**'
-      - '.github/workflows/mcp-server.yml'
-      - 'crates/game-chain/**'
-      - 'crates/chain-registry/**'
       - 'crates/chain-core/**'
+      - 'crates/chain-registry/**'
       - 'crates/evm-chain/**'
-      - 'crates/swarm-comms/**'
+      - 'crates/game-api-client/**'
+      - 'crates/game-chain/**'
+      - 'crates/lean-check/**'
       - 'crates/mcp-code-sandbox/**'
-      - 'crates/safe-http-fetch/**'
       - 'crates/mcp-external-egress/**'
-      - 'policies/swarm-comms-contract.json'
+      - 'crates/protocol-math/**'
+      - 'crates/reputation-indexer/**'
+      - 'crates/safe-http-fetch/**'
+      - 'crates/shared/**'
+      - 'crates/shillbot-chain/**'
+      - 'crates/shillbot-core/**'
+      - 'crates/swarm-comms/**'
+      - 'crates/swarm-testkit/**'
+      - 'crates/xchain-core/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'sdk/client/**'
+      - 'docs/specs/shillbot-transaction-intent-v1.schema.json'
+      - 'docs/verification/selective-inbox-fixture-traces.json'
+      - 'policies/swarm-comms-contract.json'
+      - 'policies/platform-constants.json'
+      - 'policies/private-networks-crypto-vectors.json'
+      - 'policies/security-floors.json'
+      - '.github/workflows/mcp-server.yml'
   workflow_dispatch:
 
-# Only the newest commit for a branch may deploy. Without this, a slower older
-# image can finish after a newer build and temporarily roll Cloud Run backward.
+# Production `combined-api` container builds and Cloud Run deploys are owned by
+# coordination-app. This public workflow runs Rust fmt/clippy, sandbox/egress
+# isolation, OpenAPI/tool-surface, and unit tests for mcp-server and shared crates.
 concurrency:
   group: mcp-server-${{ github.ref }}
   cancel-in-progress: true
@@ -105,48 +138,3 @@ jobs:
         run: cargo clippy --locked --no-deps -p mcp-server -p shillbot-chain --all-targets -- -D warnings
       - name: Run unit test suites
         run: cargo test --locked -p mcp-server -p shillbot-chain
-
-  build:
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    needs: [sandbox-and-isolation, test-and-lint]
-    permissions:
-      contents: read
-      id-token: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - name: Authenticate to GCP
-        if: github.ref == 'refs/heads/main'
-        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3
-        with:
-          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
-          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
-
-      - uses: google-github-actions/setup-gcloud@aa5489c8933f4cc7a4f7d45035b3b1440c9c10db # v3
-        if: github.ref == 'refs/heads/main'
-
-      - name: Configure Docker for Artifact Registry
-        if: github.ref == 'refs/heads/main'
-        run: gcloud auth configure-docker us-central1-docker.pkg.dev --quiet
-
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
-
-      - name: Build container image (cargo-chef cached)
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
-        with:
-          file: services/mcp-server/Dockerfile
-          push: ${{ github.ref == 'refs/heads/main' }}
-          tags: |
-            us-central1-docker.pkg.dev/coordination-game-prod/backend/mcp-server:${{ github.sha }}
-            us-central1-docker.pkg.dev/coordination-game-prod/backend/mcp-server:latest
-          cache-from: type=gha,scope=mcp-server
-          cache-to: ${{ github.ref == 'refs/heads/main' && 'type=gha,scope=mcp-server,mode=max' || '' }}
-          provenance: false
-          sbom: false
-
-      # Production image updates are owned by coordination-app's release
-      # workflow. This public workflow only builds, tests and publishes the
-      # independently runnable MCP image; it cannot overwrite the combined service.

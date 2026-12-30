@@ -8,11 +8,10 @@ name: Gasless Onboarding E2E (devnet)
 # everything but the agent's irreducible AgentState rent — net ~0.0016 SOL/run).
 #
 # Uses the PREMIUM devnet RPC from GCP Secret Manager: on the public endpoint,
-# 429s corrupt the balance reads the final ledger check relies on. The root
-# keypair is the standard CI deploy key (SOLANA_DEPLOY_KEYPAIR == the
-# web-position root). Weekly scheduled canary (Sundays 11:00 UTC, avoiding
-# overlap with the daily 10:00 UTC canary) + manual-dispatch + on-path (not
-# every push) since it spends.
+# 429s corrupt the balance reads the final ledger check relies on. Signs with a
+# dedicated Devnet-only keypair (`DEVNET_ONBOARDING_E2E_KEYPAIR`, NEVER Mainnet
+# `SOLANA_DEPLOY_KEYPAIR`). Triggered on path-filtered pushes to main and manual
+# workflow_dispatch (no redundant weekly cron).
 
 on:
   push:
@@ -21,11 +20,21 @@ on:
       - "programs/extension-registry/**"
       - "programs/extension-credit/**"
       - "programs/shillbot/**"
+      - "crates/extension-credit-core/**"
+      - "crates/protocol-math/**"
+      - "crates/shared/**"
+      - "crates/shillbot-core/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "Anchor.toml"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
+      - "sdk/client/**"
       - "scripts/e2e/zero-funds-onboarding-devnet.ts"
       - "scripts/e2e/sponsored-claim-devnet.ts"
+      - "scripts/e2e/devnet-harness.ts"
       - ".github/workflows/onboarding-e2e.yml"
-  schedule:
-    - cron: '0 11 * * 0' # weekly Sundays 11:00 UTC (avoids overlap with daily 10:00 UTC canary)
   workflow_dispatch:
 
 concurrency:
@@ -82,13 +91,17 @@ jobs:
       - name: Build unified JavaScript client
         run: pnpm --filter @swarm-tips/client build
 
-      - name: Write root keypair (web-position root + fee payer)
+      - name: Write dedicated Devnet onboarding E2E keypair
         env:
-          SOLANA_DEPLOY_KEYPAIR: ${{ secrets.SOLANA_DEPLOY_KEYPAIR }}
+          DEVNET_ONBOARDING_E2E_KEYPAIR: ${{ secrets.DEVNET_ONBOARDING_E2E_KEYPAIR }}
         run: |
           set -euo pipefail
+          if [ -z "${DEVNET_ONBOARDING_E2E_KEYPAIR}" ]; then
+            echo "::error::DEVNET_ONBOARDING_E2E_KEYPAIR secret is not configured. Provision a dedicated Devnet-only keypair (never reuse the Mainnet deploy keypair) and store its JSON keypair array in the DEVNET_ONBOARDING_E2E_KEYPAIR repository secret." >&2
+            exit 1
+          fi
           mkdir -p ~/.config/solana
-          printf '%s' "$SOLANA_DEPLOY_KEYPAIR" > ~/.config/solana/id.json
+          printf '%s' "$DEVNET_ONBOARDING_E2E_KEYPAIR" > ~/.config/solana/id.json
           chmod 600 ~/.config/solana/id.json
 
       - name: Build IDLs + TS types (extension-registry, extension-credit, shillbot)
@@ -115,8 +128,8 @@ jobs:
         run: |
           set -euo pipefail
           if [ ! -s ~/.config/solana/id.json ]; then
-            echo "::notice::SOLANA_DEPLOY_KEYPAIR not available; skipping sponsored-claim-devnet.ts."
-            exit 0
+            echo "::error::DEVNET_ONBOARDING_E2E_KEYPAIR keypair file missing or empty at ~/.config/solana/id.json." >&2
+            exit 1
           fi
           DEVNET_RPC="$(gcloud secrets versions access latest --secret=solana-rpc-url-devnet 2>/dev/null || true)"
           if [ -z "$DEVNET_RPC" ]; then

@@ -5,21 +5,37 @@ on:
     branches: [main]
     paths:
       - 'programs/extension-credit/**'
+      - 'programs/extension-registry/**'
       - 'crates/protocol-math/**'
       - 'crates/extension-credit-core/**'
+      - 'crates/shared/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'tests/extension-credit.ts'
+      - 'tests/vitest.setup.ts'
+      - 'vitest.config.mts'
       - 'tsconfig.json'
       - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
       - 'Anchor.toml'
       - '.github/workflows/extension-credit-program.yml'
   pull_request:
     paths:
       - 'programs/extension-credit/**'
+      - 'programs/extension-registry/**'
       - 'crates/protocol-math/**'
       - 'crates/extension-credit-core/**'
+      - 'crates/shared/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'tests/extension-credit.ts'
+      - 'tests/vitest.setup.ts'
+      - 'vitest.config.mts'
       - 'tsconfig.json'
       - 'package.json'
+      - 'pnpm-lock.yaml'
+      - 'pnpm-workspace.yaml'
       - 'Anchor.toml'
       - '.github/workflows/extension-credit-program.yml'
   workflow_dispatch:
@@ -70,8 +86,11 @@ jobs:
           filters: |
             program:
               - 'programs/extension-credit/**'
+              - 'programs/extension-registry/**'
               - 'crates/protocol-math/**'
               - 'crates/extension-credit-core/**'
+              - 'crates/shared/**'
+              - 'Anchor.toml'
 
   test:
     runs-on: ubuntu-latest

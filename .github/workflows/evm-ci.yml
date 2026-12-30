@@ -6,6 +6,9 @@ on:
     paths:
       - 'evm/**'
       - 'crates/chain-core/**'
+      - 'crates/chain-registry/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'tests/fixtures/cert-vectors.json'
       - 'tests/fixtures/verify-vectors.json'
       - 'tests/fixtures/task-payout-vectors.json'
@@ -17,12 +20,13 @@ on:
       - 'sdk/client/src/shillbot/payout-oracle.ts'
       - 'policies/**'
       - '.github/workflows/evm-ci.yml'
-      - 'crates/chain-registry/**'
   pull_request:
     paths:
       - 'evm/**'
       - 'crates/chain-core/**'
       - 'crates/chain-registry/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
       - 'tests/fixtures/cert-vectors.json'
       - 'tests/fixtures/verify-vectors.json'
       - 'tests/fixtures/task-payout-vectors.json'

@@ -19,6 +19,8 @@ mod python_guardrail_tests;
 #[cfg(test)]
 mod sdk_boundary_tests;
 mod select_e2e;
+#[cfg(test)]
+mod workflow_parity_tests;
 
 use anyhow::{bail, ensure, Result};
 use fetch_promotion_candidates::FetchCandidatesArgs;
