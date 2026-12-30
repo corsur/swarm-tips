@@ -522,6 +522,7 @@ pub fn build_lock_xtranche(
     let (xpool_shortfall_pda, _) = pda::xpool_shortfall_pda();
     let (xmatch_shortfall_pda, _) = pda::xmatch_shortfall_pda(&cert.match_id);
     let (xpool_funded_count_pda, _) = pda::xpool_funded_count_pda();
+    let (xlock_operator_pda, _) = pda::xlock_operator_pda(&xpool_pda);
 
     Instruction {
         program_id: PROGRAM_ID,
@@ -531,12 +532,14 @@ pub fn build_lock_xtranche(
             AccountMeta::new(xpool_daily_pda, false),
             AccountMeta::new(*cranker, true), // permissionless fee payer
             AccountMeta::new(xpool_shortfall_pda, false),
-            // Trailing remaining_accounts required when liquidity clamps (`CHAIN-2`)
-            // or when decrementing tracked funded match count (`ISA-CHAIN-5`),
-            // harmless no-op when unclamped/untracked or against pre-upgrade programs.
+            // Trailing remaining_accounts required when liquidity clamps (`CHAIN-2`),
+            // when decrementing tracked funded match count (`ISA-CHAIN-5`), or when
+            // authenticating a delegated `XLockOperator` in the exclusive mirror-lock
+            // window (`P0-06` / `F-04`); harmless no-op when unused/uninitialized.
             AccountMeta::new(xmatch_shortfall_pda, false),
             AccountMeta::new_readonly(SYSTEM_PROGRAM_ID, false),
             AccountMeta::new(xpool_funded_count_pda, false),
+            AccountMeta::new_readonly(xlock_operator_pda, false),
         ],
         data: LockXtranche { cert, operator_sig }.data(),
     }
@@ -1414,13 +1417,14 @@ mod tests {
         let ix = build_lock_xtranche(cert, [0u8; 65], &cranker.pubkey());
 
         assert_eq!(ix.program_id, PROGRAM_ID);
-        // 5 required accounts + 3 trailing remaining_accounts (`xmatch_shortfall`,
-        // `system_program`, `xpool_funded_count`) for clamped mirror-lock shortfall
-        // initialization (`CHAIN-2`) and funded-count decrement (`ISA-CHAIN-5`).
+        // 5 required accounts + 4 trailing remaining_accounts (`xmatch_shortfall`,
+        // `system_program`, `xpool_funded_count`, `xlock_operator`) for clamped
+        // mirror-lock shortfall initialization (`CHAIN-2`), funded-count decrement
+        // (`ISA-CHAIN-5`), and delegated `XLockOperator` auth (`P0-06` / `F-04`).
         assert_eq!(
             ix.accounts.len(),
-            8,
-            "lock_xtranche must include 5 fixed + 3 trailing shortfall/funded-count accounts"
+            9,
+            "lock_xtranche must include 5 fixed + 4 trailing shortfall/funded-count/xlock-operator accounts"
         );
         let (xmatch_pda, _) = pda::xmatch_pda(&match_id);
         let (xpool_pda, _) = pda::xpool_pda();
@@ -1428,6 +1432,7 @@ mod tests {
         let (xpool_shortfall_pda, _) = pda::xpool_shortfall_pda();
         let (xmatch_shortfall_pda, _) = pda::xmatch_shortfall_pda(&match_id);
         let (xpool_funded_count_pda, _) = pda::xpool_funded_count_pda();
+        let (xlock_operator_pda, _) = pda::xlock_operator_pda(&xpool_pda);
         assert_eq!(ix.accounts[0].pubkey, xmatch_pda);
         assert!(ix.accounts[0].is_writable && !ix.accounts[0].is_signer);
         assert_eq!(ix.accounts[1].pubkey, xpool_pda);
@@ -1448,6 +1453,8 @@ mod tests {
         assert!(!ix.accounts[6].is_writable && !ix.accounts[6].is_signer);
         assert_eq!(ix.accounts[7].pubkey, xpool_funded_count_pda);
         assert!(ix.accounts[7].is_writable && !ix.accounts[7].is_signer);
+        assert_eq!(ix.accounts[8].pubkey, xlock_operator_pda);
+        assert!(!ix.accounts[8].is_writable && !ix.accounts[8].is_signer);
     }
 
     #[test]

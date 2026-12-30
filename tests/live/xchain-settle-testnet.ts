@@ -233,7 +233,7 @@ const randBytes32 = (): Uint8Array => {
       const now = Number(
         cast(["block", "latest", "--rpc-url", RPC, "-f", "timestamp"])
       );
-      const fundDeadline = now + 3600;
+      const fundDeadline = now + 4500;
       const matchDeadline = now + 7200;
       const tranche = stake; // <= maxTranche; winner counter-value
       const matchId = randBytes32();

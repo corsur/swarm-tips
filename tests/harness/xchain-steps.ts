@@ -293,7 +293,7 @@ export async function lockMatch(
       sessionKey: toArray(ctx.bundle.local.address),
       counterSessionKey: toArray(ctx.bundle.counter.address),
       stakeLamports: ctx.stake,
-      fundDeadline: new BN(now + 3600),
+      fundDeadline: new BN(now + 4500),
       matchDeadline,
     })
     .accountsPartial({

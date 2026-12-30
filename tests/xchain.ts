@@ -262,7 +262,7 @@ describe("coordination-game cross-chain (xchain)", () => {
     ]);
 
     const now = Math.floor(Date.now() / 1000);
-    const fundDeadline = new BN(now + 3600);
+    const fundDeadline = new BN(now + 4500);
     const matchDeadline = new BN(now + 7200);
 
     // create_xmatch — player + matchmaker co-sign.

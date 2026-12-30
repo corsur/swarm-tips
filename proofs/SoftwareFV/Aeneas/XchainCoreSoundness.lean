@@ -2519,9 +2519,9 @@ def LockTranchePost (m : CoreXMatch) (pool : CoreXPool)
   plan.pool.max_tranche_lamports = pool.max_tranche_lamports ∧
   plan.pool.max_claim_window_secs = pool.max_claim_window_secs ∧
   plan.pool.skew_margin_secs = pool.skew_margin_secs ∧
-  -- Non-operator strict skew, quote, unclamped, and daily-cap guarantees
+  -- Non-operator strict mirror-window cutoff (`F - W`), quote, unclamped, and daily-cap guarantees
   (is_operator = false →
-    now.val + 2 * (pool.skew_margin_secs.val : ℤ) ≤ m.fund_deadline.val ∧
+    now.val + (claim_window_secs.val : ℤ) ≤ m.fund_deadline.val ∧
     ((quote_timestamp.val : ℤ) + (quote_max_age_secs.val : ℤ)) ≥ max now.val 0 ∧
     (quote_timestamp.val : ℤ) + (quote_max_age_secs.val : ℤ) ≤ m.fund_deadline.val ∧
     plan.xmatch.tranche_lamports = tranche_lamports ∧
@@ -2537,17 +2537,18 @@ def LockTranchePost (m : CoreXMatch) (pool : CoreXPool)
     ∃ w', plan.daily_window = some w' ∧
       w'.daily_tranche_cap = w.daily_tranche_cap ∧
       w'.window_secs = w.window_secs ∧
-      (now.val + 2 * (pool.skew_margin_secs.val : ℤ) ≤ m.fund_deadline.val →
+      (now.val + (claim_window_secs.val : ℤ) ≤ m.fund_deadline.val →
         w'.locked_in_window.val ≤ w'.daily_tranche_cap.val)) ∧
-  -- ISA-CHAIN-2: Outside the exclusive mirror-lock window, even operator locks are NEVER clamped
-  (now.val + 2 * (pool.skew_margin_secs.val : ℤ) ≤ m.fund_deadline.val →
+  -- ISA-CHAIN-2: Outside the exclusive mirror-lock window (`now + W ≤ F`), even operator locks are NEVER clamped
+  (now.val + (claim_window_secs.val : ℤ) ≤ m.fund_deadline.val →
     plan.xmatch.tranche_lamports = tranche_lamports ∧ plan.xmatch.flags = m.flags)
 
 /-- **Pool & Match Soundness of `plan_lock_tranche`:**
     Strictly conserves `pool.free_lamports + pool.locked_lamports`, initializes the
     unified 8-window `claim_window_end = D + 8 * W`, preserves all orthogonal flags,
-    enforces non-operator skew separation + quote freshness, and enforces `ISA-CHAIN-2`
-    (outside the exclusive mirror-lock grace window `now + 2*skew > fund_deadline`, even
+    enforces non-operator exclusive mirror-window separation (`now + W ≤ fund_deadline`,
+    where `2 * skew < W ≤ max_claim_window_secs`) + quote freshness, and enforces `ISA-CHAIN-2`
+    (outside the exclusive mirror-lock grace window `now + W > fund_deadline`, even
     operator locks strictly enforce both `daily_tranche_cap` and `pool.free_lamports`). -/
 theorem plan_lock_tranche_spec
     (m : CoreXMatch) (pool : CoreXPool)
@@ -2573,200 +2574,30 @@ theorem plan_lock_tranche_spec
       have hfd_nn : 0 ≤ m.fund_deadline.val := by
         have h1 : ¬ (m.fund_deadline.val < 0) := by simpa using hfd0
         omega
-      step_ok_or (i64_checked_mul_opt 2#i64 (UScalar.hcast .I64 pool.skew_margin_secs))
-      intro v2s hv2s
-      have h2i : (2#i64 : Std.I64).val = 2 := by decide
-      rw [h2i, u32_hcast_i64_val] at hv2s
-      step_ok_or (i64_checked_add_opt now v2s)
-      intro vlim hvlim
-      cases is_operator with
-      | true =>
-        simp only [↓reduceIte]
-        by_cases hfd : now > m.fund_deadline
-        · simp [hfd]
-        · simp only [hfd, ↓reduceIte]
-          have hnow_fd : now.val ≤ m.fund_deadline.val := by
-            have h1 : ¬ (m.fund_deadline.val < now.val) := by simpa [gt_iff_lt] using hfd
-            omega
-          by_cases hmd : now >= m.match_deadline
-          · simp [hmd]
-          · simp only [hmd, ↓reduceIte]
-            have hnow_md : now.val < m.match_deadline.val := by
-              have h1 : ¬ (m.match_deadline.val ≤ now.val) := by simpa [ge_iff_le] using hmd
-              omega
-            by_cases ht0 : tranche_lamports = 0#u64
-            · simp [ht0]
-            · simp only [ht0, ↓reduceIte]
-              have ht_pos : 0 < tranche_lamports.val := by
-                by_contra h; exact ht0 (UScalar.eq_of_val_eq (by simp; omega))
-              by_cases htmax : tranche_lamports > pool.max_tranche_lamports
-              · simp [htmax]
-              · simp only [htmax, ↓reduceIte]
-                have ht_le_max : tranche_lamports.val ≤ pool.max_tranche_lamports.val := by
-                  have h1 : ¬ (pool.max_tranche_lamports.val < tranche_lamports.val) := by
-                    simpa [gt_iff_lt] using htmax
-                  omega
-                by_cases hle_free : tranche_lamports <= pool.free_lamports
-                · simp only [hle_free, ↓reduceIte]
-                  have ht_le_free : tranche_lamports.val ≤ pool.free_lamports.val := by
-                    simpa using hle_free
-                  step_ok_or (u32_checked_mul_opt pool.skew_margin_secs 2#u32)
-                  intro v2u hv2u
-                  have h2u : (2#u32 : Std.U32).val = 2 := by decide
-                  rw [h2u] at hv2u
-                  by_cases hcw : claim_window_secs <= v2u
-                  · simp [hcw]
-                  · simp only [hcw, ↓reduceIte]
-                    have hcw_gt : 2 * pool.skew_margin_secs.val < claim_window_secs.val := by
-                      have h1 : ¬ (claim_window_secs.val ≤ v2u.val) := by simpa using hcw
-                      omega
-                    cases hdw : daily_window with
-                    | none =>
-                      step_res (claim_window_end_spec m.match_deadline claim_window_secs pool.max_claim_window_secs)
-                      intro cwe ⟨hcw_le, hcwe⟩
-                      step_ok_or (u64_checked_sub_opt pool.free_lamports tranche_lamports)
-                      intro nf ⟨_, hnf⟩
-                      step_ok_or (u64_checked_add_opt pool.locked_lamports tranche_lamports)
-                      intro nl hnl
-                      open_res; unfold LockTranchePost; dsimp only
-                      refine ⟨hst, hfd_nn, hnow_fd, hnow_md, ht_pos, ht_le_max, hcw_gt, hcw_le,
-                        rfl, rfl, rfl, hcwe, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
-                        rfl, rfl, rfl, ht_le_free, ht_le_max, hnf, hnl, by omega,
-                        rfl, rfl, rfl, fun h => Bool.noConfusion h, fun _ => rfl,
-                        (fun _ hw => by cases hw), fun _ => ⟨rfl, rfl⟩⟩
-                    | some w =>
-                      by_cases hexcl : vlim > m.fund_deadline
-                      · simp only [hexcl, ↓reduceIte]
-                        have hexcl_gt : m.fund_deadline.val < now.val + 2 * (pool.skew_margin_secs.val : ℤ) := by
-                          have h1 : m.fund_deadline.val < vlim.val := by simpa [gt_iff_lt] using hexcl
-                          omega
-                        step_res (plan_daily_tranche_rollover_operator_spec w tranche_lamports now)
-                        intro w' hw'
-                        step_res (claim_window_end_spec m.match_deadline claim_window_secs pool.max_claim_window_secs)
-                        intro cwe ⟨hcw_le, hcwe⟩
-                        step_ok_or (u64_checked_sub_opt pool.free_lamports tranche_lamports)
-                        intro nf ⟨_, hnf⟩
-                        step_ok_or (u64_checked_add_opt pool.locked_lamports tranche_lamports)
-                        intro nl hnl
-                        open_res; unfold LockTranchePost; dsimp only
-                        refine ⟨hst, hfd_nn, hnow_fd, hnow_md, ht_pos, ht_le_max, hcw_gt, hcw_le,
-                          rfl, rfl, rfl, hcwe, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
-                          rfl, rfl, rfl, ht_le_free, ht_le_max, hnf, hnl, by omega,
-                          rfl, rfl, rfl, fun h => Bool.noConfusion h,
-                          (fun h => by cases h),
-                          (fun w0 hw0 => by
-                            injection hw0 with heq; subst heq
-                            exact ⟨w', rfl, hw'.2.1, hw'.2.2.1, fun hle => by omega⟩),
-                          fun _ => ⟨rfl, rfl⟩⟩
-                      · simp only [hexcl, ↓reduceIte]
-                        step_res (plan_daily_tranche_rollover_spec w tranche_lamports now)
-                        intro w' hw'
-                        step_res (claim_window_end_spec m.match_deadline claim_window_secs pool.max_claim_window_secs)
-                        intro cwe ⟨hcw_le, hcwe⟩
-                        step_ok_or (u64_checked_sub_opt pool.free_lamports tranche_lamports)
-                        intro nf ⟨_, hnf⟩
-                        step_ok_or (u64_checked_add_opt pool.locked_lamports tranche_lamports)
-                        intro nl hnl
-                        open_res; unfold LockTranchePost; dsimp only
-                        refine ⟨hst, hfd_nn, hnow_fd, hnow_md, ht_pos, ht_le_max, hcw_gt, hcw_le,
-                          rfl, rfl, rfl, hcwe, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
-                          rfl, rfl, rfl, ht_le_free, ht_le_max, hnf, hnl, by omega,
-                          rfl, rfl, rfl, fun h => Bool.noConfusion h,
-                          (fun h => by cases h),
-                          (fun w0 hw0 => by
-                            injection hw0 with heq; subst heq
-                            exact ⟨w', rfl, hw'.2.1, hw'.2.2.1, fun _ => hw'.2.2.2.1⟩),
-                          fun _ => ⟨rfl, rfl⟩⟩
-                · simp only [hle_free, ↓reduceIte]
-                  have hfree_lt : pool.free_lamports.val < tranche_lamports.val := by
-                    have h1 : ¬ (tranche_lamports.val ≤ pool.free_lamports.val) := by
-                      simpa using hle_free
-                    omega
-                  by_cases hcl : vlim > m.fund_deadline
-                  · simp only [hcl, ↓reduceIte]
-                    have hcl_gt : m.fund_deadline.val < now.val + 2 * (pool.skew_margin_secs.val : ℤ) := by
-                      have h1 : m.fund_deadline.val < vlim.val := by simpa [gt_iff_lt] using hcl
-                      omega
-                    step_ok_or (u32_checked_mul_opt pool.skew_margin_secs 2#u32)
-                    intro v2u hv2u
-                    have h2u : (2#u32 : Std.U32).val = 2 := by decide
-                    rw [h2u] at hv2u
-                    by_cases hcw : claim_window_secs <= v2u
-                    · simp [hcw]
-                    · simp only [hcw, ↓reduceIte]
-                      have hcw_gt : 2 * pool.skew_margin_secs.val < claim_window_secs.val := by
-                        have h1 : ¬ (claim_window_secs.val ≤ v2u.val) := by simpa using hcw
-                        omega
-                      obtain ⟨f', hf'_eq, _, hf'_p1, hf'_ext, hf'_late⟩ :=
-                        set_mirror_lock_clamped_flag_independence m.flags
-                      rw [flag_is_p1_spec, flag_is_p1_spec] at hf'_p1
-                      rw [flag_claim_extended_spec, flag_claim_extended_spec] at hf'_ext
-                      rw [flag_is_late_mirror_claim_spec, flag_is_late_mirror_claim_spec] at hf'_late
-                      cases hdw : daily_window with
-                      | none =>
-                        step_res (claim_window_end_spec m.match_deadline claim_window_secs pool.max_claim_window_secs)
-                        intro cwe ⟨hcw_le, hcwe⟩
-                        step_ok_or (u64_checked_sub_opt pool.free_lamports pool.free_lamports)
-                        intro nf ⟨_, hnf⟩
-                        step_ok_or (u64_checked_add_opt pool.locked_lamports pool.free_lamports)
-                        intro nl hnl
-                        rw [hf'_eq]
-                        simp only [bind_ok]; open_res; unfold LockTranchePost; dsimp only
-                        refine ⟨hst, hfd_nn, hnow_fd, hnow_md, ht_pos, ht_le_max, hcw_gt, hcw_le,
-                          rfl, rfl, rfl, hcwe, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
-                          ok_inj hf'_p1, ok_inj hf'_ext, ok_inj hf'_late,
-                          le_refl _, by omega, hnf, hnl, by omega,
-                          rfl, rfl, rfl, fun h => Bool.noConfusion h, fun _ => rfl,
-                          (fun _ hw => by cases hw), fun hle => by omega⟩
-                      | some w =>
-                        step_res (plan_daily_tranche_rollover_operator_spec w pool.free_lamports now)
-                        intro w' hw'
-                        step_res (claim_window_end_spec m.match_deadline claim_window_secs pool.max_claim_window_secs)
-                        intro cwe ⟨hcw_le, hcwe⟩
-                        step_ok_or (u64_checked_sub_opt pool.free_lamports pool.free_lamports)
-                        intro nf ⟨_, hnf⟩
-                        step_ok_or (u64_checked_add_opt pool.locked_lamports pool.free_lamports)
-                        intro nl hnl
-                        rw [hf'_eq]
-                        simp only [bind_ok]; open_res; unfold LockTranchePost; dsimp only
-                        refine ⟨hst, hfd_nn, hnow_fd, hnow_md, ht_pos, ht_le_max, hcw_gt, hcw_le,
-                          rfl, rfl, rfl, hcwe, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
-                          ok_inj hf'_p1, ok_inj hf'_ext, ok_inj hf'_late,
-                          le_refl _, by omega, hnf, hnl, by omega,
-                          rfl, rfl, rfl, fun h => Bool.noConfusion h,
-                          (fun h => by cases h),
-                          (fun w0 hw0 => by
-                            injection hw0 with heq; subst heq
-                            exact ⟨w', rfl, hw'.2.1, hw'.2.2.1, fun hle => by omega⟩),
-                          fun hle => by omega⟩
-                  · simp [hcl]
-      | false =>
-        simp only [Bool.false_eq_true, ↓reduceIte]
-        step_res (check_quote_freshness_spec quote_timestamp quote_max_age_secs now)
-        intro _ hqf
-        step_ok_or (u128_checked_add_opt (UScalar.cast .U128 quote_timestamp)
-          (UScalar.cast .U128 quote_max_age_secs))
-        intro qvu hqvu
-        rw [u64_cast_u128_val, u32_cast_u128_val] at hqvu
-        by_cases hfd : now > m.fund_deadline
-        · simp [hfd]
-        · simp only [hfd, ↓reduceIte]
-          have hnow_fd : now.val ≤ m.fund_deadline.val := by
-            have h1 : ¬ (m.fund_deadline.val < now.val) := by simpa [gt_iff_lt] using hfd
-            omega
-          by_cases hlim : vlim > m.fund_deadline
-          · simp [hlim]
-          · simp only [hlim, ↓reduceIte]
-            have hlim_le : now.val + 2 * (pool.skew_margin_secs.val : ℤ) ≤ m.fund_deadline.val := by
-              have h1 : ¬ (m.fund_deadline.val < vlim.val) := by simpa [gt_iff_lt] using hlim
-              omega
-            by_cases hqgt : qvu > IScalar.hcast .U128 m.fund_deadline
-            · simp [hqgt]
-            · simp only [hqgt, ↓reduceIte]
-              have hq_le : (quote_timestamp.val : ℤ) + (quote_max_age_secs.val : ℤ) ≤ m.fund_deadline.val := by
-                have h1 : ¬ ((IScalar.hcast .U128 m.fund_deadline).val < qvu.val) := by
-                  simpa [gt_iff_lt] using hqgt
-                rw [i64_hcast_u128_val m.fund_deadline hfd_nn] at h1
+      step_ok_or (u32_checked_mul_opt pool.skew_margin_secs 2#u32)
+      intro v2u hv2u
+      have h2u : (2#u32 : Std.U32).val = 2 := by decide
+      rw [h2u] at hv2u
+      by_cases hcw : claim_window_secs <= v2u
+      · simp [hcw]
+      · simp only [hcw, ↓reduceIte]
+        have hcw_gt : 2 * pool.skew_margin_secs.val < claim_window_secs.val := by
+          have h1 : ¬ (claim_window_secs.val ≤ v2u.val) := by simpa using hcw
+          omega
+        by_cases hcw_max : claim_window_secs > pool.max_claim_window_secs
+        · simp [hcw_max]
+        · simp only [hcw_max, ↓reduceIte]
+          step_ok_or (i64_checked_add_opt now (UScalar.hcast .I64 claim_window_secs))
+          intro vlim hvlim
+          rw [u32_hcast_i64_val] at hvlim
+          cases is_operator with
+          | true =>
+            simp only [↓reduceIte]
+            by_cases hfd : now > m.fund_deadline
+            · simp [hfd]
+            · simp only [hfd, ↓reduceIte]
+              have hnow_fd : now.val ≤ m.fund_deadline.val := by
+                have h1 : ¬ (m.fund_deadline.val < now.val) := by simpa [gt_iff_lt] using hfd
                 omega
               by_cases hmd : now >= m.match_deadline
               · simp [hmd]
@@ -2790,18 +2621,28 @@ theorem plan_lock_tranche_spec
                     · simp only [hle_free, ↓reduceIte]
                       have ht_le_free : tranche_lamports.val ≤ pool.free_lamports.val := by
                         simpa using hle_free
-                      step_ok_or (u32_checked_mul_opt pool.skew_margin_secs 2#u32)
-                      intro v2u hv2u
-                      have h2u : (2#u32 : Std.U32).val = 2 := by decide
-                      rw [h2u] at hv2u
-                      by_cases hcw : claim_window_secs <= v2u
-                      · simp [hcw]
-                      · simp only [hcw, ↓reduceIte]
-                        have hcw_gt : 2 * pool.skew_margin_secs.val < claim_window_secs.val := by
-                          have h1 : ¬ (claim_window_secs.val ≤ v2u.val) := by simpa using hcw
-                          omega
-                        cases hdw : daily_window with
-                        | none =>
+                      cases hdw : daily_window with
+                      | none =>
+                        step_res (claim_window_end_spec m.match_deadline claim_window_secs pool.max_claim_window_secs)
+                        intro cwe ⟨hcw_le, hcwe⟩
+                        step_ok_or (u64_checked_sub_opt pool.free_lamports tranche_lamports)
+                        intro nf ⟨_, hnf⟩
+                        step_ok_or (u64_checked_add_opt pool.locked_lamports tranche_lamports)
+                        intro nl hnl
+                        open_res; unfold LockTranchePost; dsimp only
+                        refine ⟨hst, hfd_nn, hnow_fd, hnow_md, ht_pos, ht_le_max, hcw_gt, hcw_le,
+                          rfl, rfl, rfl, hcwe, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+                          rfl, rfl, rfl, ht_le_free, ht_le_max, hnf, hnl, by omega,
+                          rfl, rfl, rfl, fun h => Bool.noConfusion h, fun _ => rfl,
+                          (fun _ hw => by cases hw), fun _ => ⟨rfl, rfl⟩⟩
+                      | some w =>
+                        by_cases hexcl : vlim > m.fund_deadline
+                        · simp only [hexcl, ↓reduceIte]
+                          have hexcl_gt : m.fund_deadline.val < now.val + (claim_window_secs.val : ℤ) := by
+                            have h1 : m.fund_deadline.val < vlim.val := by simpa [gt_iff_lt] using hexcl
+                            omega
+                          step_res (plan_daily_tranche_rollover_operator_spec w tranche_lamports now)
+                          intro w' hw'
                           step_res (claim_window_end_spec m.match_deadline claim_window_secs pool.max_claim_window_secs)
                           intro cwe ⟨hcw_le, hcwe⟩
                           step_ok_or (u64_checked_sub_opt pool.free_lamports tranche_lamports)
@@ -2812,10 +2653,13 @@ theorem plan_lock_tranche_spec
                           refine ⟨hst, hfd_nn, hnow_fd, hnow_md, ht_pos, ht_le_max, hcw_gt, hcw_le,
                             rfl, rfl, rfl, hcwe, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
                             rfl, rfl, rfl, ht_le_free, ht_le_max, hnf, hnl, by omega,
-                            rfl, rfl, rfl,
-                            fun _ => ⟨hlim_le, hqf, hq_le, rfl, rfl, fun _ hw => by cases hw⟩,
-                            fun _ => rfl, (fun _ hw => by cases hw), fun _ => ⟨rfl, rfl⟩⟩
-                        | some w =>
+                            rfl, rfl, rfl, fun h => Bool.noConfusion h,
+                            (fun h => by cases h),
+                            (fun w0 hw0 => by
+                              injection hw0 with heq; subst heq
+                              exact ⟨w', rfl, hw'.2.1, hw'.2.2.1, fun hle => by omega⟩),
+                            fun _ => ⟨rfl, rfl⟩⟩
+                        · simp only [hexcl, ↓reduceIte]
                           step_res (plan_daily_tranche_rollover_spec w tranche_lamports now)
                           intro w' hw'
                           step_res (claim_window_end_spec m.match_deadline claim_window_secs pool.max_claim_window_secs)
@@ -2828,22 +2672,159 @@ theorem plan_lock_tranche_spec
                           refine ⟨hst, hfd_nn, hnow_fd, hnow_md, ht_pos, ht_le_max, hcw_gt, hcw_le,
                             rfl, rfl, rfl, hcwe, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
                             rfl, rfl, rfl, ht_le_free, ht_le_max, hnf, hnl, by omega,
-                            rfl, rfl, rfl,
-                            fun _ => ⟨hlim_le, hqf, hq_le, rfl, rfl,
-                              fun w0 hw0 => by
-                                injection hw0 with heq; subst heq
-                                exact ⟨w', rfl, hw'.2.1, hw'.2.2.1, hw'.2.2.2.1⟩⟩,
+                            rfl, rfl, rfl, fun h => Bool.noConfusion h,
                             (fun h => by cases h),
                             (fun w0 hw0 => by
                               injection hw0 with heq; subst heq
                               exact ⟨w', rfl, hw'.2.1, hw'.2.2.1, fun _ => hw'.2.2.2.1⟩),
                             fun _ => ⟨rfl, rfl⟩⟩
-                    · simp [hle_free]
+                    · simp only [hle_free, ↓reduceIte]
+                      have hfree_lt : pool.free_lamports.val < tranche_lamports.val := by
+                        have h1 : ¬ (tranche_lamports.val ≤ pool.free_lamports.val) := by
+                          simpa using hle_free
+                        omega
+                      by_cases hcl : vlim > m.fund_deadline
+                      · simp only [hcl, ↓reduceIte]
+                        have hcl_gt : m.fund_deadline.val < now.val + (claim_window_secs.val : ℤ) := by
+                          have h1 : m.fund_deadline.val < vlim.val := by simpa [gt_iff_lt] using hcl
+                          omega
+                        obtain ⟨f', hf'_eq, _, hf'_p1, hf'_ext, hf'_late⟩ :=
+                          set_mirror_lock_clamped_flag_independence m.flags
+                        rw [flag_is_p1_spec, flag_is_p1_spec] at hf'_p1
+                        rw [flag_claim_extended_spec, flag_claim_extended_spec] at hf'_ext
+                        rw [flag_is_late_mirror_claim_spec, flag_is_late_mirror_claim_spec] at hf'_late
+                        cases hdw : daily_window with
+                        | none =>
+                          step_res (claim_window_end_spec m.match_deadline claim_window_secs pool.max_claim_window_secs)
+                          intro cwe ⟨hcw_le, hcwe⟩
+                          step_ok_or (u64_checked_sub_opt pool.free_lamports pool.free_lamports)
+                          intro nf ⟨_, hnf⟩
+                          step_ok_or (u64_checked_add_opt pool.locked_lamports pool.free_lamports)
+                          intro nl hnl
+                          rw [hf'_eq]
+                          simp only [bind_ok]; open_res; unfold LockTranchePost; dsimp only
+                          refine ⟨hst, hfd_nn, hnow_fd, hnow_md, ht_pos, ht_le_max, hcw_gt, hcw_le,
+                            rfl, rfl, rfl, hcwe, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+                            ok_inj hf'_p1, ok_inj hf'_ext, ok_inj hf'_late,
+                            le_refl _, by omega, hnf, hnl, by omega,
+                            rfl, rfl, rfl, fun h => Bool.noConfusion h, fun _ => rfl,
+                            (fun _ hw => by cases hw), fun hle => by omega⟩
+                        | some w =>
+                          step_res (plan_daily_tranche_rollover_operator_spec w pool.free_lamports now)
+                          intro w' hw'
+                          step_res (claim_window_end_spec m.match_deadline claim_window_secs pool.max_claim_window_secs)
+                          intro cwe ⟨hcw_le, hcwe⟩
+                          step_ok_or (u64_checked_sub_opt pool.free_lamports pool.free_lamports)
+                          intro nf ⟨_, hnf⟩
+                          step_ok_or (u64_checked_add_opt pool.locked_lamports pool.free_lamports)
+                          intro nl hnl
+                          rw [hf'_eq]
+                          simp only [bind_ok]; open_res; unfold LockTranchePost; dsimp only
+                          refine ⟨hst, hfd_nn, hnow_fd, hnow_md, ht_pos, ht_le_max, hcw_gt, hcw_le,
+                            rfl, rfl, rfl, hcwe, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+                            ok_inj hf'_p1, ok_inj hf'_ext, ok_inj hf'_late,
+                            le_refl _, by omega, hnf, hnl, by omega,
+                            rfl, rfl, rfl, fun h => Bool.noConfusion h,
+                            (fun h => by cases h),
+                            (fun w0 hw0 => by
+                              injection hw0 with heq; subst heq
+                              exact ⟨w', rfl, hw'.2.1, hw'.2.2.1, fun hle => by omega⟩),
+                            fun hle => by omega⟩
+                      · simp [hcl]
+          | false =>
+            simp only [Bool.false_eq_true, ↓reduceIte]
+            step_res (check_quote_freshness_spec quote_timestamp quote_max_age_secs now)
+            intro _ hqf
+            step_ok_or (u128_checked_add_opt (UScalar.cast .U128 quote_timestamp)
+              (UScalar.cast .U128 quote_max_age_secs))
+            intro qvu hqvu
+            rw [u64_cast_u128_val, u32_cast_u128_val] at hqvu
+            by_cases hfd : now > m.fund_deadline
+            · simp [hfd]
+            · simp only [hfd, ↓reduceIte]
+              have hnow_fd : now.val ≤ m.fund_deadline.val := by
+                have h1 : ¬ (m.fund_deadline.val < now.val) := by simpa [gt_iff_lt] using hfd
+                omega
+              by_cases hlim : vlim > m.fund_deadline
+              · simp [hlim]
+              · simp only [hlim, ↓reduceIte]
+                have hlim_le : now.val + (claim_window_secs.val : ℤ) ≤ m.fund_deadline.val := by
+                  have h1 : ¬ (m.fund_deadline.val < vlim.val) := by simpa [gt_iff_lt] using hlim
+                  omega
+                by_cases hqgt : qvu > IScalar.hcast .U128 m.fund_deadline
+                · simp [hqgt]
+                · simp only [hqgt, ↓reduceIte]
+                  have hq_le : (quote_timestamp.val : ℤ) + (quote_max_age_secs.val : ℤ) ≤ m.fund_deadline.val := by
+                    have h1 : ¬ ((IScalar.hcast .U128 m.fund_deadline).val < qvu.val) := by
+                      simpa [gt_iff_lt] using hqgt
+                    rw [i64_hcast_u128_val m.fund_deadline hfd_nn] at h1
+                    omega
+                  by_cases hmd : now >= m.match_deadline
+                  · simp [hmd]
+                  · simp only [hmd, ↓reduceIte]
+                    have hnow_md : now.val < m.match_deadline.val := by
+                      have h1 : ¬ (m.match_deadline.val ≤ now.val) := by simpa [ge_iff_le] using hmd
+                      omega
+                    by_cases ht0 : tranche_lamports = 0#u64
+                    · simp [ht0]
+                    · simp only [ht0, ↓reduceIte]
+                      have ht_pos : 0 < tranche_lamports.val := by
+                        by_contra h; exact ht0 (UScalar.eq_of_val_eq (by simp; omega))
+                      by_cases htmax : tranche_lamports > pool.max_tranche_lamports
+                      · simp [htmax]
+                      · simp only [htmax, ↓reduceIte]
+                        have ht_le_max : tranche_lamports.val ≤ pool.max_tranche_lamports.val := by
+                          have h1 : ¬ (pool.max_tranche_lamports.val < tranche_lamports.val) := by
+                            simpa [gt_iff_lt] using htmax
+                          omega
+                        by_cases hle_free : tranche_lamports <= pool.free_lamports
+                        · simp only [hle_free, ↓reduceIte]
+                          have ht_le_free : tranche_lamports.val ≤ pool.free_lamports.val := by
+                            simpa using hle_free
+                          cases hdw : daily_window with
+                          | none =>
+                            step_res (claim_window_end_spec m.match_deadline claim_window_secs pool.max_claim_window_secs)
+                            intro cwe ⟨hcw_le, hcwe⟩
+                            step_ok_or (u64_checked_sub_opt pool.free_lamports tranche_lamports)
+                            intro nf ⟨_, hnf⟩
+                            step_ok_or (u64_checked_add_opt pool.locked_lamports tranche_lamports)
+                            intro nl hnl
+                            open_res; unfold LockTranchePost; dsimp only
+                            refine ⟨hst, hfd_nn, hnow_fd, hnow_md, ht_pos, ht_le_max, hcw_gt, hcw_le,
+                              rfl, rfl, rfl, hcwe, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+                              rfl, rfl, rfl, ht_le_free, ht_le_max, hnf, hnl, by omega,
+                              rfl, rfl, rfl,
+                              fun _ => ⟨hlim_le, hqf, hq_le, rfl, rfl, fun _ hw => by cases hw⟩,
+                              fun _ => rfl, (fun _ hw => by cases hw), fun _ => ⟨rfl, rfl⟩⟩
+                          | some w =>
+                            step_res (plan_daily_tranche_rollover_spec w tranche_lamports now)
+                            intro w' hw'
+                            step_res (claim_window_end_spec m.match_deadline claim_window_secs pool.max_claim_window_secs)
+                            intro cwe ⟨hcw_le, hcwe⟩
+                            step_ok_or (u64_checked_sub_opt pool.free_lamports tranche_lamports)
+                            intro nf ⟨_, hnf⟩
+                            step_ok_or (u64_checked_add_opt pool.locked_lamports tranche_lamports)
+                            intro nl hnl
+                            open_res; unfold LockTranchePost; dsimp only
+                            refine ⟨hst, hfd_nn, hnow_fd, hnow_md, ht_pos, ht_le_max, hcw_gt, hcw_le,
+                              rfl, rfl, rfl, hcwe, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+                              rfl, rfl, rfl, ht_le_free, ht_le_max, hnf, hnl, by omega,
+                              rfl, rfl, rfl,
+                              fun _ => ⟨hlim_le, hqf, hq_le, rfl, rfl,
+                                fun w0 hw0 => by
+                                  injection hw0 with heq; subst heq
+                                  exact ⟨w', rfl, hw'.2.1, hw'.2.2.1, hw'.2.2.2.1⟩⟩,
+                              (fun h => by cases h),
+                              (fun w0 hw0 => by
+                                injection hw0 with heq; subst heq
+                                exact ⟨w', rfl, hw'.2.1, hw'.2.2.1, fun _ => hw'.2.2.2.1⟩),
+                              fun _ => ⟨rfl, rfl⟩⟩
+                        · simp [hle_free]
 
 /-- **`ISA-CHAIN-2` Strict Daily-Cap & No-Clamp Guarantee Outside Exclusive Mirror Window:**
-    Whenever `now + 2 * pool.skew_margin_secs ≤ m.fund_deadline` (outside the operator's
-    exclusive mirror-lock grace window), ANY successful `plan_lock_tranche` — **including**
-    when `is_operator = true` — strictly enforces `tranche_lamports ≤ pool.free_lamports`
+    Whenever `now + claim_window_secs ≤ m.fund_deadline` (outside the operator's
+    exclusive mirror-lock grace window `(F - W, F]`), ANY successful `plan_lock_tranche` —
+    **including** when `is_operator = true` — strictly enforces `tranche_lamports ≤ pool.free_lamports`
     (never clamps or sets `MIRROR_LOCK_CLAMPED_FLAG`) AND enforces the rolling daily tranche cap
     `w'.locked_in_window ≤ w'.daily_tranche_cap`. -/
 theorem plan_lock_tranche_isa_chain_2_outside_mirror_window
@@ -2853,7 +2834,7 @@ theorem plan_lock_tranche_isa_chain_2_outside_mirror_window
     (now : Std.I64) (is_operator : Bool) {plan : LockTranchePlan}
     (hlock : plan_lock_tranche m pool daily_window tranche_lamports claim_window_secs
       quote_timestamp quote_max_age_secs now is_operator = ok (core.result.Result.Ok plan))
-    (hnot_excl : now.val + 2 * (pool.skew_margin_secs.val : ℤ) ≤ m.fund_deadline.val) :
+    (hnot_excl : now.val + (claim_window_secs.val : ℤ) ≤ m.fund_deadline.val) :
     plan.xmatch.tranche_lamports = tranche_lamports ∧
     plan.xmatch.flags = m.flags ∧
     tranche_lamports.val ≤ pool.free_lamports.val ∧
@@ -3717,6 +3698,144 @@ theorem plan_execute_settlement_spec
         have hrel := (hs.2.2.2.2.2.2.1 hnw).1
         exact ⟨by omega, hrel, by omega⟩
 
+/-- **Non-Terminal Post-Rebuttal `OutcomeCert` Downgrade Specification (`plan_downgrade_xclaim_with_cert`):**
+    Closes Attack 1C' (`Settled(KeepStake)` at `D + 6*W` vs. `counter_equivocation` at `≤ D + 7*W`)
+    by allowing a verified 3-of-3 non-`WinAll`, non-`LoseAll` `OutcomeCert` to downgrade
+    `Claiming(WinAll) → Claiming(o)` deadline-free without terminating the leg early (so
+    `plan_local_equivocation` remains open, `best_step_count` is bumped to `≥ 4` blocking any
+    checkpoint re-promotion, and `best_step_count = 255` is preserved when equivocated). -/
+theorem plan_downgrade_xclaim_with_cert_spec
+    (m : CoreXMatch) (outcome_kind step_count : Std.U8) :
+    plan_downgrade_xclaim_with_cert m outcome_kind step_count
+      ⦃ resPost fun m' =>
+        m.status = XMatchStatusCore.Claiming ∧
+        m.local_equivocated = false ∧
+        (∃ o prev_o,
+          outcome_from_u8 outcome_kind = ok (some o) ∧
+          (step_count.val = 4 ∨ isTimeoutBool o = true) ∧
+          outcome_from_u8 m.best_outcome_kind = ok (some prev_o) ∧
+          isWinAllBool prev_o (bitIsP1 m.flags) = true ∧
+          isLoseAllBool o (bitIsP1 m.flags) = false ∧
+          isWinAllBool o (bitIsP1 m.flags) = false ∧
+          m'.best_outcome_kind = outcomeCode o ∧
+          outcome_from_u8 m'.best_outcome_kind = ok (some o)) ∧
+        m'.status = XMatchStatusCore.Claiming ∧
+        (m.best_step_count.val < 4 → m'.best_step_count = TERMINAL_STEP_COUNT) ∧
+        (4 ≤ m.best_step_count.val → m'.best_step_count = m.best_step_count) ∧
+        4 ≤ m'.best_step_count.val ∧
+        m'.flags = m.flags ∧
+        m'.stake_lamports = m.stake_lamports ∧
+        m'.tranche_lamports = m.tranche_lamports ∧
+        m'.fund_deadline = m.fund_deadline ∧
+        m'.match_deadline = m.match_deadline ∧
+        m'.locked_at = m.locked_at ∧
+        m'.claim_window_end = m.claim_window_end ∧
+        m'.claim_window_secs = m.claim_window_secs ∧
+        m'.local_equivocated = false ∧
+        m'.counter_equivocated = m.counter_equivocated ⦄ := by
+  unfold plan_downgrade_xclaim_with_cert
+  cases hst : m.status with
+  | None | Funded | Locked | Settled | ClaimSettled | RefundedNoCert | RefundedTimeout =>
+    simp [bind_ok, uncurry]
+  | Claiming =>
+    simp only [bind_ok, uncurry, ↓reduceIte]
+    cases hleq : m.local_equivocated with
+    | true => simp
+    | false =>
+      simp only [Bool.false_eq_true, ↓reduceIte]
+      step_res (validate_terminal_outcome_spec outcome_kind step_count)
+      intro o ⟨ho, hst_ok⟩
+      rw [flag_is_p1_spec]
+      simp only [bind_ok, is_xleg_lose_all_spec]
+      cases hlos : isLoseAllBool o (bitIsP1 m.flags) with
+      | true => simp
+      | false =>
+        simp only [Bool.false_eq_true, ↓reduceIte, is_xleg_win_all_spec, bind_ok]
+        cases hwin : isWinAllBool o (bitIsP1 m.flags) with
+        | true => simp
+        | false =>
+          simp only [Bool.false_eq_true, ↓reduceIte]
+          have hbo_spec : outcome_from_u8 m.best_outcome_kind
+              ⦃ optPost fun prev_o => outcome_from_u8 m.best_outcome_kind = ok (some prev_o) ⦄ := by
+            by_cases hle : m.best_outcome_kind.val ≤ 8
+            · rcases (outcome_to_from_u8 m.best_outcome_kind).1 hle with ⟨po, hpo, _⟩
+              rw [hpo]; simp
+            · rw [(outcome_to_from_u8 m.best_outcome_kind).2 (by omega)]; simp
+          step_m_ok_or hbo_spec
+          intro prev_o hprev_o
+          dsimp only
+          cases hpw : isWinAllBool prev_o (bitIsP1 m.flags) with
+          | false => simp
+          | true =>
+            simp only [↓reduceIte, outcome_to_u8_spec, bind_ok]
+            have hcode_o : outcome_from_u8 (outcomeCode o) = ok (some o) :=
+              (outcome_u8_bijection (outcomeCode o) o).mpr (outcome_to_u8_spec o)
+            have hterm4 : (TERMINAL_STEP_COUNT : Std.U8).val = 4 := by
+              unfold TERMINAL_STEP_COUNT; decide
+            by_cases hlt : m.best_step_count < TERMINAL_STEP_COUNT
+            · simp only [hlt, ↓reduceIte]; open_res
+              have hlt4 : m.best_step_count.val < 4 := by
+                have h1 : m.best_step_count.val < TERMINAL_STEP_COUNT.val := by simpa using hlt
+                omega
+              exact ⟨trivial, trivial, ⟨o, prev_o, ho, hst_ok, hprev_o, hpw, hlos, hwin, rfl, hcode_o⟩,
+                rfl, fun _ => rfl, fun hge => by omega, by omega,
+                rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+            · simp only [hlt, ↓reduceIte]; open_res
+              have hge4 : 4 ≤ m.best_step_count.val := by
+                have h1 : ¬ (m.best_step_count.val < TERMINAL_STEP_COUNT.val) := by simpa using hlt
+                omega
+              exact ⟨trivial, trivial, ⟨o, prev_o, ho, hst_ok, hprev_o, hpw, hlos, hwin, rfl, hcode_o⟩,
+                rfl, fun hlt4 => by omega, fun _ => rfl, hge4,
+                rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+/-- Constructive `plan_downgrade_xclaim_with_cert` execution (deadline-free on any un-equivocated
+    `Claiming(WinAll)` match given a valid 3-of-3 non-`WinAll`, non-`LoseAll` `OutcomeCert`). -/
+theorem plan_downgrade_xclaim_with_cert_ok
+    (m : CoreXMatch) (o prev_o : XOutcomeCore) (step_count : Std.U8)
+    (hst : m.status = XMatchStatusCore.Claiming)
+    (hleq : m.local_equivocated = false)
+    (hstep_ok : step_count = TERMINAL_STEP_COUNT ∨ isTimeoutBool o = true)
+    (hprev : outcome_from_u8 m.best_outcome_kind = ok (some prev_o))
+    (hpw : isWinAllBool prev_o (bitIsP1 m.flags) = true)
+    (hnl : isLoseAllBool o (bitIsP1 m.flags) = false)
+    (hnw : isWinAllBool o (bitIsP1 m.flags) = false) :
+    ∃ m', plan_downgrade_xclaim_with_cert m (outcomeCode o) step_count =
+      ok (core.result.Result.Ok m') ∧
+      m'.status = XMatchStatusCore.Claiming ∧
+      m'.best_outcome_kind = outcomeCode o ∧
+      outcome_from_u8 m'.best_outcome_kind = ok (some o) ∧
+      4 ≤ m'.best_step_count.val ∧
+      m'.local_equivocated = false ∧
+      m'.counter_equivocated = m.counter_equivocated ∧
+      m'.flags = m.flags := by
+  have hcode : outcome_from_u8 (outcomeCode o) = ok (some o) :=
+    (outcome_u8_bijection (outcomeCode o) o).mpr (outcome_to_u8_spec o)
+  have hval_ok : validate_terminal_outcome (outcomeCode o) step_count = ok (core.result.Result.Ok o) := by
+    unfold validate_terminal_outcome
+    rw [hcode]
+    simp only [core.option.Option.ok_or, core.result.Result.Insts.CoreOpsTry.branch, bind_ok]
+    rcases hstep_ok with rfl | ht
+    · simp [bne_self_eq_false]
+    · by_cases hne : step_count != TERMINAL_STEP_COUNT
+      · simp [hne, is_timeout_outcome_spec, ht]
+      · simp [hne]
+  have hterm4 : (TERMINAL_STEP_COUNT : Std.U8).val = 4 := by
+    unfold TERMINAL_STEP_COUNT; decide
+  unfold plan_downgrade_xclaim_with_cert
+  rw [hst, hleq]
+  simp only [bind_ok, uncurry, ↓reduceIte, Bool.false_eq_true, hval_ok,
+    core.result.Result.Insts.CoreOpsTry.branch, flag_is_p1_spec,
+    is_xleg_lose_all_spec, hnl, is_xleg_win_all_spec, hnw, hprev,
+    core.option.Option.ok_or, hpw, outcome_to_u8_spec]
+  by_cases hlt : m.best_step_count < TERMINAL_STEP_COUNT
+  · simp only [hlt, ↓reduceIte]
+    exact ⟨_, rfl, rfl, rfl, hcode, by dsimp only; omega, rfl, rfl, rfl⟩
+  · simp only [hlt, ↓reduceIte]
+    have hge4 : 4 ≤ m.best_step_count.val := by
+      have h1 : ¬ (m.best_step_count.val < TERMINAL_STEP_COUNT.val) := by simpa using hlt
+      omega
+    exact ⟨_, rfl, rfl, rfl, hcode, hge4, rfl, rfl, rfl⟩
+
 theorem plan_settle_xmatch_spec
     (m : CoreXMatch) (pool : CoreXPool) (outcome_kind step_count : Std.U8)
     (now : Std.I64) (treasury_split_bps : Std.U16) (tournament_finalized : Bool)
@@ -3729,8 +3848,10 @@ theorem plan_settle_xmatch_spec
         (m.local_equivocated = true → m.status = XMatchStatusCore.Claiming →
           isLoseAllBool plan.outcome (bitIsP1 m.flags) = true) ∧
         (isLoseAllBool plan.outcome (bitIsP1 m.flags) = false →
-          now.val ≤ min (m.claim_window_end.val - (m.claim_window_secs.val : ℤ))
-                        (m.match_deadline.val + 7 * (m.claim_window_secs.val : ℤ))) ∧
+          now.val ≤ min (min (m.claim_window_end.val - (m.claim_window_secs.val : ℤ))
+                             (m.match_deadline.val + 7 * (m.claim_window_secs.val : ℤ))
+                          - (m.claim_window_secs.val : ℤ))
+                        (m.match_deadline.val + 6 * (m.claim_window_secs.val : ℤ))) ∧
         SettlementPost { m with status := XMatchStatusCore.Settled } pool plan.outcome
           pool_lamports pool_rent_floor xmatch_lamports xmatch_rent_floor plan ⦄ := by
   unfold plan_settle_xmatch
@@ -3753,7 +3874,7 @@ theorem plan_settle_xmatch_spec
         (fun hf => absurd hlos (by rw [hf]; decide)), hsp⟩
     | false =>
       simp only [Bool.false_eq_true, ↓reduceIte]
-      step_res (effective_dispute_close_deadline_spec _)
+      step_res (effective_rebuttal_close_deadline_spec _)
       intro ed hed
       dsimp only at hed
       by_cases hgt : now > ed
@@ -3797,7 +3918,7 @@ theorem plan_settle_xmatch_spec
           (fun hf => absurd hlos (by rw [hf]; decide)), hsp⟩
       | false =>
         simp only [Bool.false_eq_true, ↓reduceIte]
-        step_res (effective_dispute_close_deadline_spec _)
+        step_res (effective_rebuttal_close_deadline_spec _)
         intro ed hed
         dsimp only at hed
         by_cases hgt : now > ed
@@ -4109,9 +4230,9 @@ inductive XchainStep : XchainState → XchainState → Prop where
         pool := plan.pool
         xmatch := some plan.xmatch
         daily_window := plan.daily_window
-        -- ISA-CHAIN-2: only operator locks INSIDE the exclusive mirror window can bypass daily cap!
+        -- ISA-CHAIN-2: only operator locks INSIDE the exclusive mirror window (`F - W, F]`) can bypass daily cap!
         operator_used_daily := s.operator_used_daily ||
-          (is_op && decide (m.fund_deadline.val < now.val + 2 * (s.pool.skew_margin_secs.val : ℤ)))
+          (is_op && decide (m.fund_deadline.val < now.val + (cw.val : ℤ)))
         locked_tranche_peak := s.locked_tranche_peak + plan.xmatch.tranche_lamports.val }
   | open_xclaim (s : XchainState) (m m' : CoreXMatch) (cp : CoreCheckpoint) (now : Std.I64)
       (hm : s.xmatch = some m)
@@ -4350,16 +4471,16 @@ theorem xchainStep_inv {s s' : XchainState} (hinv : XchainInv s) (hstep : Xchain
     · intro m0 hm0 hc; injection hm0 with heq; subst heq; rw [hst'] at hc; cases hc
     · intro m0 hm0 ht; injection hm0 with heq; subst heq; rw [hst'] at ht; simp [isTerminalStatus] at ht
     · intro hop w0 hw0
-      have hnot_excl : now.val + 2 * (s.pool.skew_margin_secs.val : ℤ) ≤ m.fund_deadline.val := by
+      have hnot_excl : now.val + (cw.val : ℤ) ≤ m.fund_deadline.val := by
         cases h1 : is_op with
         | false => exact (hnonop h1).1
         | true =>
           dsimp only at hop
           rw [h1, Bool.true_and] at hop
-          have hdf : decide (m.fund_deadline.val < now.val + 2 * (s.pool.skew_margin_secs.val : ℤ)) = false := by
-            cases hd : decide (m.fund_deadline.val < now.val + 2 * (s.pool.skew_margin_secs.val : ℤ)) <;>
+          have hdf : decide (m.fund_deadline.val < now.val + (cw.val : ℤ)) = false := by
+            cases hd : decide (m.fund_deadline.val < now.val + (cw.val : ℤ)) <;>
               simp_all
-          have hnotlt : ¬ (m.fund_deadline.val < now.val + 2 * (s.pool.skew_margin_secs.val : ℤ)) :=
+          have hnotlt : ¬ (m.fund_deadline.val < now.val + (cw.val : ℤ)) :=
             of_decide_eq_false hdf
           omega
       cases hdw_s : s.daily_window with
@@ -5147,7 +5268,7 @@ inductive MultiMatchStep : MultiMatchState → MultiMatchState → Prop where
         xmatches := pre ++ (id, plan.xmatch) :: post
         daily_window := plan.daily_window
         operator_used_daily := s.operator_used_daily ||
-          (is_op && decide (m.fund_deadline.val < now.val + 2 * (s.pool.skew_margin_secs.val : ℤ))) }
+          (is_op && decide (m.fund_deadline.val < now.val + (cw.val : ℤ))) }
   | open_xclaim (s : MultiMatchState) (pre post : List (ℕ × CoreXMatch))
       (id : ℕ) (m m' : CoreXMatch) (cp : CoreCheckpoint) (now : Std.I64)
       (hsplit : s.xmatches = pre ++ (id, m) :: post)
@@ -5317,16 +5438,16 @@ theorem multiMatchStep_inv {s s' : MultiMatchState}
       simp only [sumActiveStakes, matchActiveStake, hst', hstake']
       omega
     · intro hop w0 hw0
-      have hnot_excl : now.val + 2 * (s.pool.skew_margin_secs.val : ℤ) ≤ m.fund_deadline.val := by
+      have hnot_excl : now.val + (cw.val : ℤ) ≤ m.fund_deadline.val := by
         cases h1 : is_op with
         | false => exact (hnonop h1).1
         | true =>
           dsimp only at hop
           rw [h1, Bool.true_and] at hop
-          have hdf : decide (m.fund_deadline.val < now.val + 2 * (s.pool.skew_margin_secs.val : ℤ)) = false := by
-            cases hd : decide (m.fund_deadline.val < now.val + 2 * (s.pool.skew_margin_secs.val : ℤ)) <;>
+          have hdf : decide (m.fund_deadline.val < now.val + (cw.val : ℤ)) = false := by
+            cases hd : decide (m.fund_deadline.val < now.val + (cw.val : ℤ)) <;>
               simp_all
-          have hnotlt : ¬ (m.fund_deadline.val < now.val + 2 * (s.pool.skew_margin_secs.val : ℤ)) :=
+          have hnotlt : ¬ (m.fund_deadline.val < now.val + (cw.val : ℤ)) :=
             of_decide_eq_false hdf
           omega
       cases hdw_s : s.daily_window with
@@ -5684,7 +5805,7 @@ theorem two_leg_no_split_brain_settlement_vs_mutation
     | true => rfl
     | false =>
       have hle := hsetB.2.2.2.1 hlos
-      rw [hdispB] at hle; omega
+      rw [hsync.cweB, hsync.cwB, hsync.matchB] at hle; omega
 
 /-- **Tier 2 Crown Theorem 10 — Two-Leg Late-Mirror Rebuttal Margin Under Clock Skew:**
     If a non-terminal (`k ≤ 3`) late-mirror `LoseAll` claim is opened on Leg A at `t_A`,
@@ -5780,7 +5901,10 @@ theorem two_leg_lock_vs_refund_nocert_separation
     rw [hsync.fundB, hsync.skewB] at hgt; omega
   · intro hno
     have hlim := (hlp.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.2.1 hno).1
-    rw [hsync.fundA, hsync.skewA] at hlim; omega
+    have hcw_gt := hlp.2.2.2.2.2.2.1
+    rw [hsync.fundA] at hlim
+    rw [hsync.skewA] at hcw_gt
+    omega
 
 /-- **Tier 2 Crown Theorem 14 — Two-Leg Timeout Refund Separation:**
     If `plan_refund_xmatch ... RefundKindCore.Timeout` succeeds on Leg A at `t_A`, then

@@ -13,7 +13,8 @@ defaultTargets = [
   "ShillbotCoreSoundness",
   "XchainCore",
   "XchainCoreSoundness",
-  "XchainShortfallSoundness"
+  "XchainShortfallSoundness",
+  "XchainAsyncSoundness"
 ]
 
 [leanOptions]
@@ -69,3 +70,6 @@ name = "XchainCoreSoundness"
 
 [[lean_lib]]
 name = "XchainShortfallSoundness"
+
+[[lean_lib]]
+name = "XchainAsyncSoundness"

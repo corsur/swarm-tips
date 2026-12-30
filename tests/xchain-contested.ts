@@ -871,7 +871,7 @@ describe("coordination-game cross-chain contested (bankrun, harness)", () => {
         sessionKey: toArray(isoBundle.local.address),
         counterSessionKey: toArray(isoBundle.counter.address),
         stakeLamports: STAKE,
-        fundDeadline: new BN(nowPre + 3600),
+        fundDeadline: new BN(nowPre + 4500),
         matchDeadline: new BN(nowPre + 7200),
       })
       .accountsPartial({
@@ -933,7 +933,7 @@ describe("coordination-game cross-chain contested (bankrun, harness)", () => {
           sessionKey: toArray(isoBundle.local.address),
           counterSessionKey: toArray(isoBundle.counter.address),
           stakeLamports: STAKE,
-          fundDeadline: new BN(now1 + 3600),
+          fundDeadline: new BN(now1 + 4500),
           matchDeadline: new BN(now1 + 7200),
         })
         .accountsPartial({
@@ -981,7 +981,7 @@ describe("coordination-game cross-chain contested (bankrun, harness)", () => {
         sessionKey: toArray(isoBundle.local.address),
         counterSessionKey: toArray(isoBundle.counter.address),
         stakeLamports: STAKE,
-        fundDeadline: new BN(now1 + 3600),
+        fundDeadline: new BN(now1 + 4500),
         matchDeadline: m1MatchDeadline,
       })
       .accountsPartial({
@@ -1239,7 +1239,7 @@ describe("coordination-game cross-chain contested (bankrun, harness)", () => {
     const m2Id = Array.from(keccak256(enc("isa-chain-5-refund-nocert-match")));
     const m2Pda = rt.pda([Buffer.from("xmatch"), Buffer.from(m2Id)]);
     const now2 = await rt.now();
-    const m2FundDeadline = now2 + 3600;
+    const m2FundDeadline = now2 + 4500;
     await rt.program.methods
       .createXmatch(m2Id, {
         tournamentId: activeTid,
