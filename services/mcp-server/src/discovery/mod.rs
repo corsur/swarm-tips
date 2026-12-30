@@ -25,8 +25,8 @@ use crate::discovery::models::{
     MCP_SERVERS_COLLECTION,
 };
 use crate::discovery::sources::{
-    pull_awesome_mcp, pull_best_of_mcp, pull_official_registry, SOURCE_AWESOME_APPCYPHER,
-    SOURCE_AWESOME_WONG2, SOURCE_BEST_OF_MCP,
+    first_party_seed_servers, pull_awesome_mcp, pull_best_of_mcp, pull_official_registry,
+    SOURCE_AWESOME_APPCYPHER, SOURCE_AWESOME_WONG2, SOURCE_BEST_OF_MCP, SOURCE_FIRST_PARTY,
 };
 use anyhow::{Context, Result};
 use firestore::FirestoreDb;
@@ -542,8 +542,41 @@ async fn pull_all_discovery_sources(
     );
 
     let mut all_sources: Vec<Vec<crate::discovery::models::RawServer>> = Vec::new();
+    match official {
+        Ok(batch) => {
+            tracing::info!(
+                source = "official",
+                count = batch.len(),
+                "pulled discovery source"
+            );
+            all_sources.push(batch);
+        }
+        Err(e) => {
+            tracing::error!(
+                source = "official",
+                error = %e,
+                "discovery source pull failed — continuing without it"
+            );
+        }
+    }
+
+    // Merge canonical first-party seed servers right after the official
+    // registry pull: when the official registry already returned them,
+    // `merge_and_classify` deduplicates by canonical name and keeps live
+    // registry metadata while filling any missing fields; when the registry
+    // truncates or degrades, canonical first-party metadata wins over
+    // community markdown scrapes and guarantees >= 1 first-party hit.
+    let first_party = first_party_seed_servers();
+    if !first_party.is_empty() {
+        tracing::info!(
+            source = SOURCE_FIRST_PARTY,
+            count = first_party.len(),
+            "loaded canonical first-party seed servers"
+        );
+        all_sources.push(first_party);
+    }
+
     for (label, result) in [
-        ("official", official),
         (SOURCE_AWESOME_WONG2, wong2),
         (SOURCE_AWESOME_APPCYPHER, appcypher),
         (SOURCE_BEST_OF_MCP, best_of),
@@ -566,10 +599,9 @@ async fn pull_all_discovery_sources(
             }
         }
     }
-    // Postcondition: at most one batch per source label. All_sources is bounded
-    // by the static label list above (4) so callers never see unexpected growth.
+    // Postcondition: at most one batch per source label (4 upstream + 1 first-party seed).
     debug_assert!(
-        all_sources.len() <= 4,
+        all_sources.len() <= 5,
         "expected at most one batch per source"
     );
     all_sources
@@ -1842,5 +1874,119 @@ mod tests {
             assert_eq!(servers.len(), 2);
         }
         assert_eq!(load_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn first_party_seed_servers_guarantee_first_party_search_hit_and_dedupe_with_official() {
+        // 1. Even when external registries omit io.github.corsur/swarm-tips (e.g.
+        //    truncated before alphabetical reach or degraded), merging the
+        //    deterministic first-party seed produces >= 1 `first-party` hit with
+        //    positive ranking signals.
+        let external_only = vec![crate::discovery::models::RawServer {
+            name: "com.example/other-server".to_string(),
+            title: Some("Other MCP Server".to_string()),
+            description: Some("General developer utilities".to_string()),
+            endpoint: Some("https://other.example/mcp".to_string()),
+            transport: Some("streamable-http".to_string()),
+            npm_package: None,
+            github_repo: None,
+            source: "official".to_string(),
+            upstream_quality_score: None,
+            upstream_visitors_estimate: None,
+        }];
+        let merged = merge_and_classify(vec![external_only, first_party_seed_servers()]);
+        let index = search::SearchIndex::build(merged, chrono::Utc::now());
+
+        let browse_hits = index.search(
+            "",
+            &search::SearchFilters {
+                provenance: Some("first-party"),
+                ..Default::default()
+            },
+            10,
+        );
+        assert!(
+            !browse_hits.is_empty(),
+            "first-party provenance browse must return >= 1 hit"
+        );
+        let fp = &browse_hits[0];
+        assert_eq!(fp.name, "io.github.corsur/swarm-tips");
+        assert_eq!(fp.provenance, "first-party");
+        assert_eq!(fp.endpoint.as_deref(), Some("https://mcp.swarm.tips/mcp"));
+        assert_eq!(fp.npm_package.as_deref(), Some("@swarm-tips/client"));
+        assert_eq!(
+            fp.github_repo.as_deref(),
+            Some("https://github.com/corsur/swarm-tips")
+        );
+        assert!(fp.ranking_signals.has_live_endpoint);
+        assert!(fp.ranking_signals.bm25_score > 0.0);
+        assert!(fp.ranking_signals.quality_prior > 1.0);
+        assert!(fp.ranking_signals.final_score > 0.0);
+
+        let query_hits = index.search(
+            "lean solana escrow",
+            &search::SearchFilters {
+                provenance: Some("first-party"),
+                ..Default::default()
+            },
+            10,
+        );
+        assert_eq!(query_hits.len(), 1);
+        assert_eq!(query_hits[0].name, "io.github.corsur/swarm-tips");
+        assert!(query_hits[0].ranking_signals.bm25_score > 0.0);
+        assert!(query_hits[0].ranking_signals.final_score > 0.0);
+
+        // 2. When the official registry ALSO returns `io.github.corsur/swarm-tips`,
+        //    `merge_and_classify` deduplicates into a single entry, preserving live
+        //    official metadata while backfilling any fields missing from upstream.
+        let official_swarm = crate::discovery::models::RawServer {
+            name: "io.github.corsur/swarm-tips".to_string(),
+            title: Some("Swarm Tips Live Registry Title".to_string()),
+            description: Some("Live official registry description for Solana proofs.".to_string()),
+            endpoint: Some("https://mcp.swarm.tips/mcp".to_string()),
+            transport: Some("streamable-http".to_string()),
+            npm_package: None,
+            github_repo: None,
+            source: "official".to_string(),
+            upstream_quality_score: None,
+            upstream_visitors_estimate: None,
+        };
+        let deduped = merge_and_classify(vec![vec![official_swarm], first_party_seed_servers()]);
+        assert_eq!(
+            deduped.len(),
+            1,
+            "official + first-party seed must deduplicate to a single catalog entry"
+        );
+        let entry = &deduped[0];
+        assert_eq!(entry.name, "io.github.corsur/swarm-tips");
+        assert_eq!(
+            entry.title.as_deref(),
+            Some("Swarm Tips Live Registry Title"),
+            "live official registry metadata must win on tie-break"
+        );
+        assert_eq!(
+            entry.npm_package.as_deref(),
+            Some("@swarm-tips/client"),
+            "missing fields must be filled from canonical first-party seed"
+        );
+        assert_eq!(
+            entry.github_repo.as_deref(),
+            Some("https://github.com/corsur/swarm-tips")
+        );
+        assert!(entry.sources.contains(&"official".to_string()));
+        assert!(entry.sources.contains(&SOURCE_FIRST_PARTY.to_string()));
+
+        let deduped_idx = search::SearchIndex::build(deduped, chrono::Utc::now());
+        let deduped_fp = deduped_idx.search(
+            "",
+            &search::SearchFilters {
+                provenance: Some("first-party"),
+                ..Default::default()
+            },
+            10,
+        );
+        assert_eq!(deduped_fp.len(), 1);
+        assert_eq!(deduped_fp[0].provenance, "first-party");
+        assert!(deduped_fp[0].ranking_signals.final_score > 0.0);
     }
 }

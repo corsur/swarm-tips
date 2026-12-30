@@ -24,14 +24,38 @@ pub(crate) fn effective_network_is_mainnet(
     ) && matches!(server_default_network, "mainnet" | "mainnet-beta")
 }
 
-/// Belt-and-suspenders predicate for durable Mainnet `inbox_wallet_verifications`
+/// Pure predicate for durable `inbox_wallet_verifications` persistence in
+/// `finalize_wallet_verification`:
+/// - Always rejects off-chain `signed_nonce` and unknown proof methods.
+/// - In production (`is_non_prod_staging == false`), strictly requires
+///   `effective_network_is_mainnet(None, server_default_network)` (`GHSA-xhgq-3m43-hxhj`).
+/// - On explicitly isolated non-prod staging (`is_non_prod_staging == true`, where
+///   `SOLANA_NETWORK=devnet` runs against isolated `staging-localnet`), allows
+///   on-chain `memo_tx` / `stake_tx` persistence so staging E2E flows can
+///   exercise `WalletVerified`-gated tools.
+pub(super) fn should_record_mainnet_wallet_verification_with_staging(
+    method: &str,
+    server_default_network: &str,
+    is_non_prod_staging: bool,
+) -> bool {
+    matches!(method, "memo_tx" | "stake_tx")
+        && (effective_network_is_mainnet(None, server_default_network) || is_non_prod_staging)
+}
+
+/// Belt-and-suspenders predicate for durable `inbox_wallet_verifications`
 /// persistence in `finalize_wallet_verification`: only on-chain proof methods
-/// (`memo_tx` / `stake_tx`) on a Mainnet-configured server qualify.
+/// (`memo_tx` / `stake_tx`) on a Mainnet-configured server — or an isolated
+/// non-prod staging runtime verified via [`crate::config::is_non_prod_staging_from_env`] —
+/// qualify.
 pub(super) fn should_record_mainnet_wallet_verification(
     method: &str,
     server_default_network: &str,
 ) -> bool {
-    method != "signed_nonce" && effective_network_is_mainnet(None, server_default_network)
+    should_record_mainnet_wallet_verification_with_staging(
+        method,
+        server_default_network,
+        crate::config::is_non_prod_staging_from_env(),
+    )
 }
 
 /// Pull the streamable HTTP session ID out of the request parts so the

@@ -4587,6 +4587,89 @@ fn ghsa_xhgq_3m43_hxhj_effective_network_is_mainnet_truth_table() {
     ));
 }
 
+#[test]
+fn wallet_verification_persistence_fail_closed_in_prod_and_allows_devnet_only_in_non_prod_staging()
+{
+    let eval = |method: &str,
+                net: &str,
+                env: Option<&str>,
+                gcp_project: Option<&str>,
+                google_project: Option<&str>| {
+        let staging =
+            crate::config::is_non_prod_staging_with_projects(env, gcp_project, google_project);
+        should_record_mainnet_wallet_verification_with_staging(method, net, staging)
+    };
+
+    // Production: ENVIRONMENT != "staging" OR prod GCP_PROJECT_ID / GOOGLE_CLOUD_PROJECT
+    // (ID or project number) strictly rejects devnet memo_tx and stake_tx persistence.
+    for (env, gcp, google) in [
+        (None, Some("coordination-game-staging"), None),
+        (Some("production"), Some("coordination-game-staging"), None),
+        (Some("prod"), Some("coordination-game-staging"), None),
+        (
+            Some("staging"),
+            Some(crate::config::PROD_GCP_PROJECT_ID),
+            None,
+        ),
+        (
+            Some("staging"),
+            Some(crate::config::PROD_GCP_PROJECT_NUMBER),
+            None,
+        ),
+        (
+            Some("staging"),
+            Some("coordination-game-staging"),
+            Some(crate::config::PROD_GCP_PROJECT_ID),
+        ),
+        (
+            Some("staging"),
+            Some("coordination-game-staging"),
+            Some(crate::config::PROD_GCP_PROJECT_NUMBER),
+        ),
+        (Some("staging"), None, None),
+        (Some("staging"), Some(""), Some("")),
+    ] {
+        assert!(
+            !eval("memo_tx", "devnet", env, gcp, google),
+            "prod/fail-closed ({env:?}, {gcp:?}, {google:?}) must reject devnet memo_tx"
+        );
+        assert!(
+            !eval("stake_tx", "devnet", env, gcp, google),
+            "prod/fail-closed ({env:?}, {gcp:?}, {google:?}) must reject devnet stake_tx"
+        );
+        assert!(
+            eval("memo_tx", "mainnet", env, gcp, google),
+            "mainnet memo_tx must remain allowed"
+        );
+        assert!(
+            !eval("signed_nonce", "mainnet", env, gcp, google),
+            "signed_nonce must never persist durable WalletVerified"
+        );
+    }
+
+    // Isolated non-prod staging: allows devnet memo_tx / stake_tx persistence
+    // while continuing to reject off-chain signed_nonce and unknown methods.
+    for (gcp, google) in [
+        (Some("coordination-game-staging"), None),
+        (None, Some("coordination-game-staging")),
+        (
+            Some("coordination-game-staging"),
+            Some("coordination-game-staging"),
+        ),
+    ] {
+        assert!(eval("memo_tx", "devnet", Some("staging"), gcp, google));
+        assert!(eval("stake_tx", "devnet", Some("staging"), gcp, google));
+        assert!(!eval(
+            "signed_nonce",
+            "devnet",
+            Some("staging"),
+            gcp,
+            google
+        ));
+        assert!(!eval("unknown", "devnet", Some("staging"), gcp, google));
+    }
+}
+
 #[tokio::test]
 async fn ghsa_xhgq_3m43_hxhj_piggyback_stake_verification_gates_mainnet_only_and_rejects_unknown_network(
 ) {
@@ -5169,6 +5252,20 @@ async fn p2_08_upstream_404_403_409_map_to_semantic_errors_not_internal_reconcil
     for (err, msg, expected_status, expected_code) in [
         (
             McpServiceError::OrchestratorError(
+                "status 400 Bad Request: {\"error\":\"pre_onboard_required\"}".to_string(),
+            ),
+            "status 400 Bad Request: {\"error\":\"pre_onboard_required\"}",
+            400,
+            "bad_request",
+        ),
+        (
+            McpServiceError::GameApiError("game-api returned 400 Bad Request: invalid".to_string()),
+            "game-api returned 400 Bad Request: invalid",
+            400,
+            "bad_request",
+        ),
+        (
+            McpServiceError::OrchestratorError(
                 "status 404 Not Found: {\"error\":\"not_found\"}".to_string(),
             ),
             "status 404 Not Found: {\"error\":\"not_found\"}",
@@ -5192,6 +5289,22 @@ async fn p2_08_upstream_404_403_409_map_to_semantic_errors_not_internal_reconcil
             "conflict",
         ),
         (
+            McpServiceError::OrchestratorError(
+                "status 422 Unprocessable Entity: {\"error\":\"unprocessable_entity\"}".to_string(),
+            ),
+            "status 422 Unprocessable Entity: {\"error\":\"unprocessable_entity\"}",
+            422,
+            "unprocessable_entity",
+        ),
+        (
+            McpServiceError::GameApiError(
+                "game-api returned 422 Unprocessable Entity: bad schema".to_string(),
+            ),
+            "game-api returned 422 Unprocessable Entity: bad schema",
+            422,
+            "unprocessable_entity",
+        ),
+        (
             McpServiceError::GameApiError("game-api returned 404 Not Found: missing".to_string()),
             "game-api returned 404 Not Found: missing",
             404,
@@ -5213,16 +5326,28 @@ async fn p2_08_upstream_404_403_409_map_to_semantic_errors_not_internal_reconcil
         assert_eq!(data["retry"], "after_correction");
     }
 
-    // 500 still maps to internal_error + reconcile_first for write ops.
-    let err_500 = to_mcp_error(&McpServiceError::OrchestratorError(
-        "status 500 Internal Server Error: boom".to_string(),
-    ));
-    assert_eq!(err_500.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
-    let ctx_500 = crate::request_errors::ErrorContext::new("shillbot_reject_task", "mcp", false);
-    let dec_500 = crate::request_errors::decorate(err_500, &ctx_500);
-    let data_500 = dec_500.data.expect("500 data");
-    assert_eq!(data_500["error_code"], "internal_error");
-    assert_eq!(data_500["retry"], "reconcile_first");
+    // 500/502/503 still map to None / internal_error + reconcile_first for write ops.
+    for msg_5xx in [
+        "status 500 Internal Server Error: boom",
+        "status 502 Bad Gateway: upstream down",
+        "status 503 Service Unavailable: overloaded",
+        "game-api returned 502 Bad Gateway: proxy error",
+        "game-api returned 503 Service Unavailable: retry",
+    ] {
+        assert_eq!(
+            crate::proxy::classify_upstream_http_error(msg_5xx),
+            None,
+            "{msg_5xx} must not map to -32602"
+        );
+        let err_5xx = to_mcp_error(&McpServiceError::OrchestratorError(msg_5xx.to_string()));
+        assert_eq!(err_5xx.code, rmcp::model::ErrorCode::INTERNAL_ERROR);
+        let ctx_5xx =
+            crate::request_errors::ErrorContext::new("shillbot_reject_task", "mcp", false);
+        let dec_5xx = crate::request_errors::decorate(err_5xx, &ctx_5xx);
+        let data_5xx = dec_5xx.data.expect("5xx data");
+        assert_eq!(data_5xx["error_code"], "internal_error");
+        assert_eq!(data_5xx["retry"], "reconcile_first");
+    }
 
     // 2. End-to-end shillbot_reject_task dispatch against wiremock returning 404, 403, 409.
     let orch = MockServer::start().await;

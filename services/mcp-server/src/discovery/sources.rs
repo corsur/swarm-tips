@@ -19,13 +19,43 @@ use anyhow::{Context, Result};
 const OFFICIAL_REGISTRY_BASE: &str = "https://registry.modelcontextprotocol.io/v0/servers";
 
 /// Maximum servers to pull from the official registry per cycle. The registry
-/// passed 10,000 latest-version servers in July 2026 (both prior caps — 5k
-/// servers, then 100 pages — silently truncated the walk; alphabetical
-/// pagination makes that truncation DETERMINISTIC, so late-alphabet entries
-/// never enter the catalog rather than eventually arriving). 25k servers /
-/// 250 pages gives ~2x headroom; both caps warn! loudly when hit so the
-/// next growth spike is visible instead of silent.
-const MAX_SERVERS: usize = 25_000;
+/// passed 25,000 latest-version servers in late 2026 (prior caps — 5k, then
+/// 25k servers / 250 pages — silently truncated the alphabetical walk before
+/// reaching `io.github.corsur/swarm-tips`). 50k servers / 500 pages gives ~2x
+/// headroom; both caps warn! loudly when hit so the next growth spike is
+/// visible instead of silent, and `first_party_seed_servers()` ensures
+/// canonical first-party entries never drop out even if the external registry
+/// exceeds any cap or degrades.
+const MAX_SERVERS: usize = 50_000;
+
+/// Source label for the deterministic canonical first-party seed batch.
+pub const SOURCE_FIRST_PARTY: &str = "first-party";
+
+/// Deterministic canonical first-party MCP server seed(s) merged into every
+/// discovery refresh so `provenance == "first-party"` never disappears if the
+/// external MCP registry exceeds a pagination cap or degrades. When the
+/// official registry also returns `io.github.corsur/swarm-tips`,
+/// `merge_and_classify` deduplicates by canonical name (preserving live
+/// registry metadata and unioning any missing fields).
+pub fn first_party_seed_servers() -> Vec<RawServer> {
+    vec![RawServer {
+        name: "io.github.corsur/swarm-tips".to_string(),
+        title: Some(
+            "Swarm Tips — Lean 4 Verification, Open Benchmarks & Read-First MCP".to_string(),
+        ),
+        description: Some(
+            "Read-first Lean 4 proofs, $0 AI benchmarks, /mcp/code sandbox & non-custodial A2A/Solana escrow."
+                .to_string(),
+        ),
+        endpoint: Some("https://mcp.swarm.tips/mcp".to_string()),
+        transport: Some("streamable-http".to_string()),
+        npm_package: Some("@swarm-tips/client".to_string()),
+        github_repo: Some("https://github.com/corsur/swarm-tips".to_string()),
+        source: SOURCE_FIRST_PARTY.to_string(),
+        upstream_quality_score: None,
+        upstream_visitors_estimate: None,
+    }]
+}
 
 /// User-Agent so the registry maintainers can identify us if we ever cause
 /// a problem. Per the discovery plan: "we don't want to be the asshole that
@@ -48,9 +78,8 @@ async fn pull_official_registry_from(
     let mut cursor: Option<String> = None;
     let mut pages_fetched = 0u32;
     // Hard cap on pages to bound time + memory even if pagination loops.
-    // 100 servers/page × 250 pages = 25k servers max (~1s/page observed →
-    // a full walk stays under ~5 minutes).
-    const MAX_PAGES: u32 = 250;
+    // 100 servers/page × 500 pages = 50k servers max.
+    const MAX_PAGES: u32 = 500;
 
     loop {
         if pages_fetched >= MAX_PAGES {
