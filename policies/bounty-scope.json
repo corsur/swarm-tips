@@ -37,32 +37,37 @@
     {
       "id": "coordination-game-solana",
       "name": "Coordination Game & Cross-Chain Float (Solana)",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
-      "networks": [],
+      "networks": [
+        "solana:mainnet"
+      ],
       "paths": [
         "programs/coordination-game",
         "crates/xchain-core",
         "crates/game-chain"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-30",
+      "audit_commit": "af0722535d599dfb7a1c6ebb15267731937ce002",
       "required_checks": [
         "coordination-game.yml",
         "rust-aeneas-extract.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Live Solana Mainnet Coordination Game, unified 8-window cross-chain schedule, XPoolDailyWindow/XPoolShortfall/XPoolFundedCount companion PDAs. Staged as `pre_audit` during Conjecture-1 Bug #1 (`D + 6*W` non-LoseAll `settle_xmatch` cap) & Bug #2 (`F - W` non-operator lock cutoff + pre-window `claim_window_secs` validation) patch + Aeneas `XchainAsyncConjecture1.lean` formal proof promotion; blind internal patch audit + post-squash `audit_commit` re-promotion follows immediately."
+      "notes": "Live Solana Mainnet Coordination Game, unified 8-window cross-chain schedule, XPoolDailyWindow/XPoolShortfall/XPoolFundedCount companion PDAs. Hardened in Conjecture-1 Bug #1 + Attack 1C' (`plan_downgrade_xclaim_with_cert`) + Bug #2 (`F - W` non-operator cutoff + pre-window validation) + `build_lock_xtranche` `xlock_operator_pda` + promoted `XchainAsyncSoundness.lean` (`70` theorems, zero `hfix1`, `[propext, Classical.choice, Quot.sound]`) in PR #158 (dual independent blind audits + Round-2 re-audit CLEAN 0/0/0/0, 19/19 CI green) and promoted to in_scope at af072253."
     },
     {
       "id": "coordination-game-evm",
       "name": "Coordination Game & Cross-Chain Float (EVM Mainnets)",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
-      "networks": [],
+      "networks": [
+        "eip155:8453",
+        "eip155:1"
+      ],
       "paths": [
         "evm/src/CoordinationGameV4.sol",
         "evm/src/CrossChainGame.sol",
@@ -71,14 +76,14 @@
         "evm/src/VerifyLib.sol",
         "evm/src/base"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-30",
+      "audit_commit": "af0722535d599dfb7a1c6ebb15267731937ce002",
       "required_checks": [
         "evm-ci.yml",
         "solidity-verity-extract.yml"
       ],
-      "notes": "Live Base & Ethereum Mainnet UUPS proxies (CoordinationGameV4 and CrossChainGame.sol). Staged as `pre_audit` during Conjecture-1 Bug #1 (`D + 6*W` non-LoseAll `settle()` cap) & Bug #2 (`F - W` non-operator lock cutoff + pre-window `claimWindowSecs` & operator-sig validation) patch; blind internal patch audit + post-squash `audit_commit` re-promotion follows immediately."
+      "notes": "Live Base & Ethereum Mainnet UUPS proxies (CoordinationGameV4 and CrossChainGame.sol). Hardened in Conjecture-1 Bug #1 + Attack 1C' (non-terminal post-rebuttal `Claiming(WinAll) -> Claiming(!WinAll)` downgrade) + Bug #2 (`F - W` non-operator cutoff + pre-window `claimWindowSecs` & operator-sig validation) in PR #158 (dual independent blind audits + Round-2 re-audit CLEAN 0/0/0/0, Forge 86/86 w/ 0 invariant reverts, Halmos, Slither 0 findings, Verity green, zero storage-slot shift) and promoted to in_scope at af072253."
     },
     {
       "id": "mcp-server-and-reputation",
