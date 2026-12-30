@@ -1140,11 +1140,7 @@ mod tests {
     use super::*;
 
     fn workspace_root() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(Path::parent)
-            .unwrap()
-            .to_path_buf()
+        crate::workspace_root::resolve_workspace_root()
     }
 
     #[test]

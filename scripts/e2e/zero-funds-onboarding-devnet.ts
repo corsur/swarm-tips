@@ -40,6 +40,7 @@ import {
   SystemProgram,
   SYSVAR_SLOT_HASHES_PUBKEY,
   Transaction,
+  TransactionInstruction,
 } from "@solana/web3.js";
 import { createHash, randomBytes } from "crypto";
 import { existsSync, readFileSync } from "fs";
@@ -85,6 +86,67 @@ function loadIdl(name: string): anchor.Idl {
       "utf8"
     )
   ) as anchor.Idl;
+}
+
+/**
+ * Send & confirm a multi-signer transaction with fresh `finalized` blockhash retries
+ * so load-balanced Devnet RPC replicas never flake on transient `Blockhash not found`.
+ */
+async function sendCosignedWithRetry(
+  connection: Connection,
+  ixs: TransactionInstruction[],
+  feePayer: PublicKey,
+  signers: Keypair[],
+  maxAttempts = 4
+): Promise<string> {
+  let lastErr: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const { blockhash, lastValidBlockHeight } =
+        await connection.getLatestBlockhash("finalized");
+      const tx = new Transaction().add(...ixs);
+      tx.feePayer = feePayer;
+      tx.recentBlockhash = blockhash;
+      for (const s of signers) tx.partialSign(s);
+      const sig = await connection.sendRawTransaction(tx.serialize(), {
+        preflightCommitment: "confirmed",
+      });
+      await connection.confirmTransaction(
+        { signature: sig, blockhash, lastValidBlockHeight },
+        "confirmed"
+      );
+      return sig;
+    } catch (err) {
+      lastErr = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (attempt < maxAttempts && /Blockhash not found|429/i.test(msg)) {
+        await new Promise((r) => setTimeout(r, 1_500 * attempt));
+        continue;
+      }
+      throw err;
+    }
+  }
+  throw lastErr;
+}
+
+/**
+ * Poll `shillbot.account.task.fetch(taskPda)` briefly after confirmation so
+ * multi-node Devnet RPC pools converge to the newly confirmed task state.
+ */
+async function fetchTaskInState(
+  shillbot: anchor.Program<Shillbot>,
+  taskPda: PublicKey,
+  expectedState: Record<string, unknown>,
+  maxAttempts = 10
+) {
+  const expectedJson = JSON.stringify(expectedState);
+  let task = await shillbot.account.task.fetch(taskPda);
+  for (let attempt = 1; attempt < maxAttempts; attempt++) {
+    if (JSON.stringify(task.state) === expectedJson) return task;
+    await new Promise((r) => setTimeout(r, 500));
+    task = await shillbot.account.task.fetch(taskPda);
+  }
+  return task;
 }
 
 async function main(): Promise<void> {
@@ -364,16 +426,13 @@ async function main(): Promise<void> {
       agent: agent.publicKey,
     })
     .instruction();
-  const tx = new Transaction().add(claimIx, routeIx);
-  tx.feePayer = onbAuth.publicKey;
-  tx.recentBlockhash = (
-    await connection.getLatestBlockhash("confirmed")
-  ).blockhash;
-  tx.partialSign(onbAuth);
-  tx.partialSign(agent);
   const onbBefore = await bal(onbAuth.publicKey);
-  const sig = await connection.sendRawTransaction(tx.serialize());
-  await connection.confirmTransaction(sig, "confirmed");
+  const sig = await sendCosignedWithRetry(
+    connection,
+    [claimIx, routeIx],
+    onbAuth.publicKey,
+    [onbAuth, agent]
+  );
   let txInfo = null;
   for (let attempt = 0; attempt < 10; attempt++) {
     txInfo = await connection.getTransaction(sig, {
@@ -390,7 +449,7 @@ async function main(): Promise<void> {
   }
   const fee = txInfo.meta.fee;
 
-  let task = await shillbot.account.task.fetch(taskPda);
+  let task = await fetchTaskInState(shillbot, taskPda, { claimed: {} });
   check(
     JSON.stringify(task.state) === JSON.stringify({ claimed: {} }),
     "task is Claimed"
@@ -426,16 +485,11 @@ async function main(): Promise<void> {
       agent: agent.publicKey,
     })
     .instruction();
-  const submitTx = new Transaction().add(submitIx);
-  submitTx.feePayer = onbAuth.publicKey;
-  submitTx.recentBlockhash = (
-    await connection.getLatestBlockhash("confirmed")
-  ).blockhash;
-  submitTx.partialSign(onbAuth);
-  submitTx.partialSign(agent);
-  const submitSig = await connection.sendRawTransaction(submitTx.serialize());
-  await connection.confirmTransaction(submitSig, "confirmed");
-  task = await shillbot.account.task.fetch(taskPda);
+  await sendCosignedWithRetry(connection, [submitIx], onbAuth.publicKey, [
+    onbAuth,
+    agent,
+  ]);
+  task = await fetchTaskInState(shillbot, taskPda, { submitted: {} });
   check(
     JSON.stringify(task.state) === JSON.stringify({ submitted: {} }),
     "task is Submitted"
@@ -460,19 +514,14 @@ async function main(): Promise<void> {
       switchboardFeed: root.publicKey,
     })
     .instruction();
-  const verifyTx = new Transaction().add(verifyIx);
-  verifyTx.feePayer = onbAuth.publicKey;
-  verifyTx.recentBlockhash = (
-    await connection.getLatestBlockhash("confirmed")
-  ).blockhash;
-  verifyTx.partialSign(onbAuth);
-  verifyTx.partialSign(root);
   const onbBeforeVerify = await bal(onbAuth.publicKey);
   const rootBeforeVerify = await bal(root.publicKey);
-  const verifySig = await connection.sendRawTransaction(verifyTx.serialize());
-  await connection.confirmTransaction(verifySig, "confirmed");
+  await sendCosignedWithRetry(connection, [verifyIx], onbAuth.publicKey, [
+    onbAuth,
+    root,
+  ]);
 
-  task = await shillbot.account.task.fetch(taskPda);
+  task = await fetchTaskInState(shillbot, taskPda, { verified: {} });
   check(
     JSON.stringify(task.state) === JSON.stringify({ verified: {} }),
     "task is Verified via first-party authority co-signing"
