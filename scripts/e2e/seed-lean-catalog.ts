@@ -3188,6 +3188,7 @@ export function verifyNonVacuousWitness(
     verityLakeRoot?: string;
     timeoutMs?: number;
     strictFvEnv?: boolean;
+    skipCompile?: boolean;
     env?: NodeJS.ProcessEnv;
   } = {}
 ): void {
@@ -3232,6 +3233,12 @@ export function verifyNonVacuousWitness(
           `[NON-VACUITY GUARD] ${entry.name}: witness ${policyEntry.nonvacuous_witness} has disallowed Policy v${effectivePolicy} import '${modName}'`
         );
       }
+    }
+    if (opts.skipCompile) {
+      console.log(
+        `  [nonvacuous PASS (static, Policy v${effectivePolicy})] ${entry.name}: ${policyEntry.nonvacuous_witness} passed static/import/token checks (compilation verified in isolated job)`
+      );
+      return;
     }
     const extLakeRoot = resolveExternalPolicyLakeRoot(effectivePolicy, opts);
     const strictFv = isStrictFvEnvEnabled(opts.strictFvEnv, opts.env);
@@ -3291,6 +3298,13 @@ export function verifyNonVacuousWitness(
       `  [nonvacuous PASS (Policy v${effectivePolicy})] ${entry.name}: ${
         policyEntry.nonvacuous_witness
       } verified cleanly in ${extLakeRoot} (${Date.now() - t0}ms)`
+    );
+    return;
+  }
+
+  if (opts.skipCompile) {
+    console.log(
+      `  [nonvacuous PASS (static)] ${entry.name}: ${policyEntry.nonvacuous_witness} passed static/token checks (compilation verified in isolated job)`
     );
     return;
   }
