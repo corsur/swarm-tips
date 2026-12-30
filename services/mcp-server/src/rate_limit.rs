@@ -158,6 +158,11 @@ impl RateLimiter {
     }
 
     #[cfg(test)]
+    pub fn max_requests(&self) -> usize {
+        self.max_requests
+    }
+
+    #[cfg(test)]
     pub fn bucket_count(&self) -> usize {
         self.buckets
             .lock()
@@ -275,21 +280,61 @@ impl Default for HttpRateLimiters {
 
 impl HttpRateLimiters {
     pub fn with_jwt_secret(jwt_secret: Option<String>) -> Self {
+        Self::with_jwt_secret_and_multiplier(jwt_secret, 1)
+    }
+
+    /// Construct rate limiters with a bounded per-IP capacity multiplier (`1..=20`).
+    /// Production callers MUST pass `1` (or derive via [`Self::with_jwt_secret_for_env`] /
+    /// [`crate::config::staging_rate_limit_multiplier_from_env`], which fails closed to `1`
+    /// unless `ENVIRONMENT == "staging"` and `GCP_PROJECT_ID != "coordination-game-prod"`).
+    /// Per-wallet caps (such as `networks_invite_redeem_wallet`) are never multiplied.
+    pub fn with_jwt_secret_and_multiplier(jwt_secret: Option<String>, ip_multiplier: u32) -> Self {
+        let mult = usize::try_from(ip_multiplier.clamp(
+            crate::config::STAGING_RATE_LIMIT_MULTIPLIER_MIN,
+            crate::config::STAGING_RATE_LIMIT_MULTIPLIER_MAX,
+        ))
+        .unwrap_or(1);
         let window = Duration::from_secs(WINDOW_SECS);
         Self {
-            read: Arc::new(RateLimiter::new(PUBLIC_GET_PER_MINUTE, window)),
-            write: Arc::new(RateLimiter::new(PUBLIC_WRITE_PER_MINUTE, window)),
-            comms_write_ip: Arc::new(RateLimiter::new(COMMS_WRITE_IP_PER_MINUTE, window)),
+            read: Arc::new(RateLimiter::new(
+                PUBLIC_GET_PER_MINUTE.saturating_mul(mult),
+                window,
+            )),
+            write: Arc::new(RateLimiter::new(
+                PUBLIC_WRITE_PER_MINUTE.saturating_mul(mult),
+                window,
+            )),
+            comms_write_ip: Arc::new(RateLimiter::new(
+                COMMS_WRITE_IP_PER_MINUTE.saturating_mul(mult),
+                window,
+            )),
             networks_invite_redeem_wallet: Arc::new(RateLimiter::new(
                 NETWORKS_INVITE_REDEEM_WALLET_PER_MINUTE,
                 window,
             )),
             networks_invite_redeem_ip: Arc::new(RateLimiter::new(
-                NETWORKS_INVITE_REDEEM_IP_PER_MINUTE,
+                NETWORKS_INVITE_REDEEM_IP_PER_MINUTE.saturating_mul(mult),
                 window,
             )),
             jwt_secret,
         }
+    }
+
+    /// Pure staging-gated constructor honoring `MCP_STAGING_RATE_LIMIT_MULTIPLIER`
+    /// ONLY when `ENVIRONMENT == "staging"` and `GCP_PROJECT_ID != "coordination-game-prod"`.
+    #[cfg(test)]
+    pub fn with_jwt_secret_for_env(
+        jwt_secret: Option<String>,
+        environment: Option<&str>,
+        gcp_project_id: Option<&str>,
+        raw_multiplier: Option<&str>,
+    ) -> Self {
+        let mult = crate::config::resolve_staging_rate_limit_multiplier(
+            environment,
+            gcp_project_id,
+            raw_multiplier,
+        );
+        Self::with_jwt_secret_and_multiplier(jwt_secret, mult)
     }
 }
 
@@ -1638,5 +1683,106 @@ mod tests {
 
         server_in.abort();
         server_ext.abort();
+    }
+
+    #[test]
+    fn staging_rate_limit_multiplier_strictly_gated_to_non_prod_staging() {
+        // 1. ENVIRONMENT != "staging" strictly ignores multiplier and keeps exact prod defaults.
+        for env_val in [
+            None,
+            Some(""),
+            Some("prod"),
+            Some("production"),
+            Some("dev"),
+        ] {
+            let lim = HttpRateLimiters::with_jwt_secret_for_env(
+                None,
+                env_val,
+                Some("coordination-game-staging"),
+                Some("10"),
+            );
+            assert_eq!(lim.read.max_requests(), PUBLIC_GET_PER_MINUTE);
+            assert_eq!(lim.write.max_requests(), PUBLIC_WRITE_PER_MINUTE);
+            assert_eq!(lim.comms_write_ip.max_requests(), COMMS_WRITE_IP_PER_MINUTE);
+            assert_eq!(
+                lim.networks_invite_redeem_ip.max_requests(),
+                NETWORKS_INVITE_REDEEM_IP_PER_MINUTE
+            );
+            assert_eq!(
+                lim.networks_invite_redeem_wallet.max_requests(),
+                NETWORKS_INVITE_REDEEM_WALLET_PER_MINUTE
+            );
+        }
+
+        // 2. GCP_PROJECT_ID == "coordination-game-prod" (or missing/empty) strictly ignores multiplier
+        //    even when ENVIRONMENT == "staging".
+        for proj in [
+            None,
+            Some(""),
+            Some("coordination-game-prod"),
+            Some("COORDINATION-GAME-PROD"),
+        ] {
+            let lim =
+                HttpRateLimiters::with_jwt_secret_for_env(None, Some("staging"), proj, Some("10"));
+            assert_eq!(lim.read.max_requests(), PUBLIC_GET_PER_MINUTE);
+            assert_eq!(lim.write.max_requests(), PUBLIC_WRITE_PER_MINUTE);
+            assert_eq!(lim.comms_write_ip.max_requests(), COMMS_WRITE_IP_PER_MINUTE);
+            assert_eq!(
+                lim.networks_invite_redeem_ip.max_requests(),
+                NETWORKS_INVITE_REDEEM_IP_PER_MINUTE
+            );
+            assert_eq!(
+                lim.networks_invite_redeem_wallet.max_requests(),
+                NETWORKS_INVITE_REDEEM_WALLET_PER_MINUTE
+            );
+        }
+
+        // 3. ENVIRONMENT == "staging" + non-prod project scales per-IP buckets cleanly and clamps 1..=20,
+        //    while leaving per-wallet invite cap at exact prod default (10).
+        let staging_5 = HttpRateLimiters::with_jwt_secret_for_env(
+            None,
+            Some("staging"),
+            Some("coordination-game-staging"),
+            Some("5"),
+        );
+        assert_eq!(
+            staging_5.read.max_requests(),
+            PUBLIC_GET_PER_MINUTE.saturating_mul(5)
+        );
+        assert_eq!(
+            staging_5.write.max_requests(),
+            PUBLIC_WRITE_PER_MINUTE.saturating_mul(5)
+        );
+        assert_eq!(
+            staging_5.comms_write_ip.max_requests(),
+            COMMS_WRITE_IP_PER_MINUTE.saturating_mul(5)
+        );
+        assert_eq!(
+            staging_5.networks_invite_redeem_ip.max_requests(),
+            NETWORKS_INVITE_REDEEM_IP_PER_MINUTE.saturating_mul(5)
+        );
+        assert_eq!(
+            staging_5.networks_invite_redeem_wallet.max_requests(),
+            NETWORKS_INVITE_REDEEM_WALLET_PER_MINUTE
+        );
+
+        let clamped_high = HttpRateLimiters::with_jwt_secret_for_env(
+            None,
+            Some("staging"),
+            Some("coordination-game-staging"),
+            Some("999"),
+        );
+        assert_eq!(
+            clamped_high.write.max_requests(),
+            PUBLIC_WRITE_PER_MINUTE.saturating_mul(20)
+        );
+
+        let clamped_low = HttpRateLimiters::with_jwt_secret_for_env(
+            None,
+            Some("staging"),
+            Some("coordination-game-staging"),
+            Some("0"),
+        );
+        assert_eq!(clamped_low.write.max_requests(), PUBLIC_WRITE_PER_MINUTE);
     }
 }

@@ -5255,3 +5255,83 @@ async fn ghsa_4qwf_oversized_wallet_sig_and_manifest_sig_rejected_before_crypto(
         "oversized wallet_sig/manifest_sig must reject immediately"
     );
 }
+
+#[tokio::test]
+async fn staging_starter_network_daily_cap_strictly_gated_to_non_prod_staging() {
+    let mk_req = |idx: usize| CreateNetworkRequest {
+        name: format!("Staging Cap Net {idx}"),
+        description: None,
+        privacy_mode: Some(PrivacyMode::E2eeV1),
+        channels: vec![],
+        min_tier: None,
+        min_eigentrust: None,
+        owner_alias: None,
+        owner_capabilities: vec![],
+        create_invite: None,
+        initial_invites: vec![],
+        ttl_hours: Some(24),
+    };
+
+    // 1. Prod project or non-staging ENVIRONMENT MUST strictly ignore MCP_STAGING_STARTER_NETWORK_DAILY_CAP
+    //    and enforce exact prod cap (2/day/IP).
+    for (env_val, proj_val) in [
+        (Some("production"), Some("coordination-game-staging")),
+        (None, Some("coordination-game-staging")),
+        (Some("staging"), Some("coordination-game-prod")),
+        (Some("staging"), None),
+    ] {
+        let (_nets_default, inbox, comms, hub, _sink, _archive) = make_test_env();
+        let nets = PrivateNetworkService::new_for_test(inbox, comms, hub).with_staging_overrides(
+            env_val,
+            proj_val,
+            Some("10"),
+            Some("50"),
+        );
+        let (_, w1, _) = test_sol_keypair(201);
+        let (_, w2, _) = test_sol_keypair(202);
+        let (_, w3, _) = test_sol_keypair(203);
+        assert!(nets
+            .create_network(&w1, mk_req(1), Some("198.51.100.0/24"))
+            .await
+            .is_ok());
+        assert!(nets
+            .create_network(&w2, mk_req(2), Some("198.51.100.0/24"))
+            .await
+            .is_ok());
+        let err = nets
+            .create_network(&w3, mk_req(3), Some("198.51.100.0/24"))
+            .await
+            .expect_err("3rd starter network must hit exact prod cap=2");
+        assert_eq!(err.code(), "starter_network_ip_limit");
+    }
+
+    // 2. ENVIRONMENT == "staging" + non-prod project applies MCP_STAGING_STARTER_NETWORK_DAILY_CAP cleanly.
+    let (_nets_default, inbox, comms, hub, _sink, _archive) = make_test_env();
+    let staging_nets = PrivateNetworkService::new_for_test(inbox, comms, hub)
+        .with_staging_overrides(
+            Some("staging"),
+            Some("coordination-game-staging"),
+            Some("5"),
+            Some("4"),
+        );
+    for i in 0..4u8 {
+        let (_, wallet, _) = test_sol_keypair(210u8.saturating_add(i));
+        let res = staging_nets
+            .create_network(&wallet, mk_req(i as usize), Some("198.51.100.0/24"))
+            .await;
+        assert!(
+            res.is_ok(),
+            "staging starter net {i} within cap=4 must succeed: {res:?}"
+        );
+    }
+    let (_, w5, _) = test_sol_keypair(215);
+    let err = staging_nets
+        .create_network(&w5, mk_req(5), Some("198.51.100.0/24"))
+        .await
+        .expect_err("5th starter network must hit staging cap=4");
+    assert_eq!(err.code(), "starter_network_ip_limit");
+    assert!(
+        err.to_string().contains("(4)"),
+        "error message should report effective staging cap (4), got: {err}"
+    );
+}

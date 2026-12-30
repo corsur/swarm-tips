@@ -128,6 +128,9 @@ pub struct OrchestratorProxy {
     client_header: Option<String>,
     client: api_transport::Client,
     shorts_client: api_transport::Client,
+    /// Best-effort GCP Metadata OIDC identity token client for private
+    /// `https://*.run.app` `shorts-api` deployments (e.g. staging).
+    oidc: std::sync::Arc<crate::config::CloudRunOidcClient>,
     base_url: String,
     /// Base URL for the shorts/video service (shorts-api), which was split out
     /// of shillbot-api. mcp-server calls sibling services directly over their
@@ -569,6 +572,7 @@ impl OrchestratorProxy {
             access_token: String::new(),
             client_header: None,
             shorts_client: client.clone(),
+            oidc: std::sync::Arc::new(crate::config::CloudRunOidcClient::new()),
             client,
             base_url,
             shorts_base_url,
@@ -580,6 +584,24 @@ impl OrchestratorProxy {
         transport: std::sync::Arc<dyn api_transport::RequestTransport>,
     ) -> Self {
         self.client = self.client.with_transport(transport);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_shorts_transport(
+        mut self,
+        transport: std::sync::Arc<dyn api_transport::RequestTransport>,
+    ) -> Self {
+        self.shorts_client = self.shorts_client.with_transport(transport);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_oidc_client(
+        mut self,
+        oidc: std::sync::Arc<crate::config::CloudRunOidcClient>,
+    ) -> Self {
+        self.oidc = oidc;
         self
     }
 
@@ -1790,6 +1812,8 @@ impl OrchestratorProxy {
             req = req.header("Payment-Signature", sig);
         }
 
+        req = self.oidc.attach_transport(req, &endpoint, false).await;
+
         let response = req.send().await.map_err(|e| match e {
             api_transport::TransportError::Http(error) => {
                 log_create_short_request_failure(&error, tx_signature)
@@ -1835,7 +1859,11 @@ impl OrchestratorProxy {
 
         let url = format!("{}/shorts/{encoded_session_id}", self.shorts_base_url);
 
-        let response = self.shorts_client.get(&url).send().await.map_err(|e| {
+        let req = self
+            .oidc
+            .attach_transport(self.shorts_client.get(&url), &url, false)
+            .await;
+        let response = req.send().await.map_err(|e| {
             tracing::error!(service = "mcp-server", error = %e, session_id = %session_id, "orchestrator get_short_status failed");
             McpServiceError::OrchestratorError(format!("request failed: {e}"))
         })?;

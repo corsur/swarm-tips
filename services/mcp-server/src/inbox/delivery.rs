@@ -62,7 +62,7 @@ impl Accounting {
             .parent_path(MAILBOXES_COLLECTION, &doc.to_wallet)
             .map_err(Permanent)?;
         let day = quota_day(doc.sent_at.0);
-        let quota_id = format!("{}:{day}", doc.from_wallet);
+        let quota_id = quota_doc_id(&doc.from_wallet, &day);
         let quota: Option<QuotaDoc> = db
             .fluent()
             .select()

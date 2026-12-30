@@ -54,6 +54,12 @@ pub struct PrivateNetworkService {
     invite_redeem_wallet_buckets: Mutex<HashMap<String, VecDeque<Instant>>>,
     invite_redeem_ip_buckets: Mutex<HashMap<String, VecDeque<Instant>>>,
     webhook_debounce: Mutex<HashMap<(String, String), Instant>>,
+    /// Per-IP daily cap on `$0` `SessionVerified` starter network creations.
+    /// Production ALWAYS uses `limits::IP_CLUSTER_STARTER_NETS_PER_DAY` (`2`);
+    /// non-prod staging may override (`2..=100`) via `MCP_STAGING_STARTER_NETWORK_DAILY_CAP`.
+    starter_network_daily_cap: u32,
+    /// Per-IP sliding-window multiplier (`1..=20`, production ALWAYS `1`).
+    ip_rate_limit_multiplier: u32,
 }
 
 const MAX_KV_JSON_DEPTH: usize = 32;
@@ -219,7 +225,55 @@ impl PrivateNetworkService {
             invite_redeem_wallet_buckets: Mutex::new(HashMap::new()),
             invite_redeem_ip_buckets: Mutex::new(HashMap::new()),
             webhook_debounce: Mutex::new(HashMap::new()),
+            starter_network_daily_cap: limits::IP_CLUSTER_STARTER_NETS_PER_DAY,
+            ip_rate_limit_multiplier: crate::config::STAGING_RATE_LIMIT_MULTIPLIER_MIN,
         }
+    }
+
+    /// Override the per-IP daily `SessionVerified` starter network cap (`2..=100`).
+    /// Callers MUST derive the value through the fail-closed staging gate
+    /// ([`crate::config::staging_starter_network_daily_cap_from_env`]).
+    pub fn with_starter_network_daily_cap(mut self, cap: u32) -> Self {
+        self.starter_network_daily_cap = cap.clamp(
+            crate::config::STAGING_STARTER_NETWORK_DAILY_CAP_MIN,
+            crate::config::STAGING_STARTER_NETWORK_DAILY_CAP_MAX,
+        );
+        self
+    }
+
+    /// Override the per-IP hourly/minute bucket multiplier (`1..=20`).
+    /// Callers MUST derive the value through the fail-closed staging gate
+    /// ([`crate::config::staging_rate_limit_multiplier_from_env`]).
+    pub fn with_ip_rate_limit_multiplier(mut self, multiplier: u32) -> Self {
+        self.ip_rate_limit_multiplier = multiplier.clamp(
+            crate::config::STAGING_RATE_LIMIT_MULTIPLIER_MIN,
+            crate::config::STAGING_RATE_LIMIT_MULTIPLIER_MAX,
+        );
+        self
+    }
+
+    /// Apply strictly staging-gated overrides (honored ONLY when `ENVIRONMENT == "staging"`
+    /// AND `GCP_PROJECT_ID != "coordination-game-prod"`; exact prod defaults otherwise).
+    #[cfg(test)]
+    pub fn with_staging_overrides(
+        self,
+        environment: Option<&str>,
+        gcp_project_id: Option<&str>,
+        raw_rate_limit_multiplier: Option<&str>,
+        raw_starter_cap: Option<&str>,
+    ) -> Self {
+        let mult = crate::config::resolve_staging_rate_limit_multiplier(
+            environment,
+            gcp_project_id,
+            raw_rate_limit_multiplier,
+        );
+        let cap = crate::config::resolve_staging_starter_network_daily_cap(
+            environment,
+            gcp_project_id,
+            raw_starter_cap,
+        );
+        self.with_ip_rate_limit_multiplier(mult)
+            .with_starter_network_daily_cap(cap)
     }
 
     #[cfg(test)]
@@ -269,11 +323,18 @@ impl PrivateNetworkService {
         now: DateTime<Utc>,
     ) -> Result<(), NetworkError> {
         if let Some(ip) = ip_cluster {
+            let mult = usize::try_from(self.ip_rate_limit_multiplier).unwrap_or(1);
             let ip_cap = match tier {
                 SenderTier::Unproven => 0,
-                SenderTier::SessionVerified => limits::IP_CLUSTER_WRITES_PER_HOUR_SESSION,
-                SenderTier::WalletVerified => limits::IP_CLUSTER_WRITES_PER_HOUR_WALLET,
-                SenderTier::Reputable => limits::IP_CLUSTER_WRITES_PER_HOUR_REPUTABLE,
+                SenderTier::SessionVerified => {
+                    limits::IP_CLUSTER_WRITES_PER_HOUR_SESSION.saturating_mul(mult)
+                }
+                SenderTier::WalletVerified => {
+                    limits::IP_CLUSTER_WRITES_PER_HOUR_WALLET.saturating_mul(mult)
+                }
+                SenderTier::Reputable => {
+                    limits::IP_CLUSTER_WRITES_PER_HOUR_REPUTABLE.saturating_mul(mult)
+                }
             };
             if let Err(retry_after) = check_sliding_bucket(
                 &self.ip_write_buckets,
@@ -793,15 +854,14 @@ impl PrivateNetworkService {
         // Strict /24 IP-cluster cap on $0-SOL SessionVerified starter network creations.
         if tier == SenderTier::SessionVerified {
             if let Some(ip) = ip_cluster {
+                let cap = self.starter_network_daily_cap;
                 let ip_day_key = starter_ip_quota_key(ip, &day_key(now));
                 if let Some(q) = self.store.get_quota(&ip_day_key).await? {
-                    if q.starter_nets_created >= u64::from(limits::IP_CLUSTER_STARTER_NETS_PER_DAY)
-                    {
+                    if q.starter_nets_created >= u64::from(cap) {
                         return Err(NetworkError::QuotaExceeded {
                             code: "starter_network_ip_limit",
                             message: format!(
-                                "IP cluster reached daily SessionVerified starter network cap ({}); verify wallet on-chain for durable networks",
-                                limits::IP_CLUSTER_STARTER_NETS_PER_DAY
+                                "IP cluster reached daily SessionVerified starter network cap ({cap}); verify wallet on-chain for durable networks"
                             ),
                             retry_after_secs: Some(3600),
                         });
@@ -1048,26 +1108,18 @@ impl PrivateNetworkService {
         // Atomically enforce /24 IP-cluster cap on $0-SOL SessionVerified starter creations.
         if tier == SenderTier::SessionVerified {
             if let Some(ip) = ip_cluster {
+                let cap = self.starter_network_daily_cap;
                 let ip_day_key = starter_ip_quota_key(ip, &day_key(now));
                 if self
                     .store
-                    .try_bump_quota(
-                        &ip_day_key,
-                        0,
-                        None,
-                        0,
-                        1,
-                        Some(u64::from(limits::IP_CLUSTER_STARTER_NETS_PER_DAY)),
-                        now,
-                    )
+                    .try_bump_quota(&ip_day_key, 0, None, 0, 1, Some(u64::from(cap)), now)
                     .await?
                     .is_none()
                 {
                     return Err(NetworkError::QuotaExceeded {
                         code: "starter_network_ip_limit",
                         message: format!(
-                            "IP cluster reached daily SessionVerified starter network cap ({}); verify wallet on-chain for durable networks",
-                            limits::IP_CLUSTER_STARTER_NETS_PER_DAY
+                            "IP cluster reached daily SessionVerified starter network cap ({cap}); verify wallet on-chain for durable networks"
                         ),
                         retry_after_secs: Some(3600),
                     });
@@ -1635,10 +1687,11 @@ impl PrivateNetworkService {
             });
         }
         if let Some(ip) = ip_cluster {
+            let mult = usize::try_from(self.ip_rate_limit_multiplier).unwrap_or(1);
             if let Err(retry_after) = check_sliding_bucket(
                 &self.invite_redeem_ip_buckets,
                 ip,
-                limits::INVITE_REDEEM_PER_IP_PER_MIN,
+                limits::INVITE_REDEEM_PER_IP_PER_MIN.saturating_mul(mult),
                 std::time::Duration::from_secs(60),
             ) {
                 return Err(NetworkError::QuotaExceeded {

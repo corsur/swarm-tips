@@ -3096,3 +3096,129 @@ fn ghsa_4qwf_oversized_base58_rejected_in_o1_and_non_ascii_thread_id_never_panic
         );
     }
 }
+
+#[test]
+fn quota_doc_id_sanitizes_cidr_ip_clusters_without_colliding_with_caip10_keys() {
+    use crate::networks::store::validate_firestore_doc_id;
+
+    let day = "20261230";
+    let ipv4_id = quota_doc_id("ipcluster:198.51.100.0/24", day);
+    let ipv6_id = quota_doc_id("ipcluster:2001:db8:abcd::/48", day);
+
+    assert_eq!(ipv4_id, "ipcluster:198.51.100.0_24:20261230");
+    assert_eq!(ipv6_id, "ipcluster:2001:db8:abcd::_48:20261230");
+    assert!(
+        !ipv4_id.contains('/'),
+        "IPv4 cluster quota_doc_id must not contain '/': {ipv4_id}"
+    );
+    assert!(
+        !ipv6_id.contains('/'),
+        "IPv6 cluster quota_doc_id must not contain '/': {ipv6_id}"
+    );
+    assert!(validate_firestore_doc_id(&ipv4_id).is_ok());
+    assert!(validate_firestore_doc_id(&ipv6_id).is_ok());
+
+    // Valid CAIP-10 keys (Solana, EVM across chains) and synthetic session keys stay intact
+    // and never collide with sanitized ipcluster keys.
+    let sol_id = quota_doc_id(SOL_B58, day);
+    let evm_base_id = quota_doc_id(&format!("eip155:8453:{EVM_ADDR}"), day);
+    let evm_eth_id = quota_doc_id(
+        &format!(
+            "eip155:1:0x{}",
+            EVM_ADDR.trim_start_matches("0x").to_uppercase()
+        ),
+        day,
+    );
+    let session_id = quota_doc_id("session:deadbeef01234567", day);
+
+    assert_eq!(
+        sol_id,
+        format!("{}:{SOL_B58}:{day}", chain_registry::SOLANA_MAINNET_CAIP2)
+    );
+    assert_eq!(evm_base_id, evm_eth_id);
+    assert_eq!(session_id, "session:deadbeef01234567:20261230");
+
+    for id in [&sol_id, &evm_base_id, &session_id] {
+        assert!(!id.contains('/'));
+        assert!(validate_firestore_doc_id(id).is_ok());
+        assert_ne!(id, &ipv4_id);
+        assert_ne!(id, &ipv6_id);
+    }
+    assert_ne!(ipv4_id, ipv6_id);
+}
+
+#[tokio::test]
+async fn responder_request_attaches_cloud_run_oidc_for_run_app_and_skips_loopback() {
+    use wiremock::matchers::{header, method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let meta = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/identity"))
+        .and(header("Metadata-Flavor", "Google"))
+        .and(query_param(
+            "audience",
+            "https://telegram-bridge-485835226250.us-central1.run.app",
+        ))
+        .and(query_param("format", "full"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("oidc-bridge-token"))
+        .expect(1)
+        .mount(&meta)
+        .await;
+
+    let oidc = Arc::new(crate::config::CloudRunOidcClient::with_metadata_url(
+        format!("{}/identity", meta.uri()),
+    ));
+    let inbox = Inbox::new_for_test().with_oidc_client(oidc);
+
+    // 1. Both `/webhook/inbox` and `/webhook/board` on `.run.app` get `Authorization: Bearer <oidc>`
+    //    and share the cached token (`expect(1)` on metadata server).
+    for url in [
+        "https://telegram-bridge-485835226250.us-central1.run.app/webhook/inbox",
+        "https://telegram-bridge-485835226250.us-central1.run.app/webhook/board",
+    ] {
+        let req = inbox
+            .build_responder_request(ResponderPost {
+                url: url.to_string(),
+                body: r#"{"hello":"world"}"#.to_string(),
+                signature: "sha256=deadbeef".to_string(),
+            })
+            .await
+            .build()
+            .expect("build request");
+        assert_eq!(
+            req.headers()
+                .get(reqwest::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("Bearer oidc-bridge-token")
+        );
+        assert_eq!(
+            req.headers()
+                .get(RESPONDER_SIGNATURE_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("sha256=deadbeef")
+        );
+    }
+
+    // 2. Non-.run.app local URL does NOT attach Authorization or hit metadata.
+    let local_req = inbox
+        .build_responder_request(ResponderPost {
+            url: "http://127.0.0.1:9090/webhook/inbox".to_string(),
+            body: r#"{"hello":"local"}"#.to_string(),
+            signature: "sha256=cafebabe".to_string(),
+        })
+        .await
+        .build()
+        .expect("build local request");
+    assert!(local_req
+        .headers()
+        .get(reqwest::header::AUTHORIZATION)
+        .is_none());
+    assert_eq!(
+        local_req
+            .headers()
+            .get(RESPONDER_SIGNATURE_HEADER)
+            .and_then(|v| v.to_str().ok()),
+        Some("sha256=cafebabe")
+    );
+}
