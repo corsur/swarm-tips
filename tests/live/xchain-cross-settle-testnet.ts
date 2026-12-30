@@ -422,7 +422,7 @@ function ocForAbi(o: OutcomeCert) {
       const treasury = gcAccount.treasury as PublicKey;
 
       const nowSol = Math.floor(Date.now() / 1000);
-      const fundDeadline = nowSol + 3600;
+      const fundDeadline = nowSol + 4500;
       const matchDeadline = nowSol + 7200;
 
       // a_is_p1 = 1 (Solana player is P1). EVM playerIsP1 must be the opposite

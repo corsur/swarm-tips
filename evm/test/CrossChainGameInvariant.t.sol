@@ -272,7 +272,7 @@ contract Handler is Test {
         uint256 quoteValidUntil = uint256(mm.quoteTimestamp) + 600;
         if (
             quoteValidUntil < nowTs || quoteValidUntil > fundDeadline || nowTs > fundDeadline
-                || nowTs + 2 * uint256(matchSkew) > fundDeadline || nowTs >= matchDeadline
+                || nowTs + uint256(mm.claimWindowSecs) > fundDeadline || nowTs >= matchDeadline
         ) return;
 
         uint128 tranche = uint128(bound(trancheSeed, 1, mm.maxTrancheAtCreate));
@@ -313,9 +313,9 @@ contract Handler is Test {
 
         // If we are still before the exclusive mirror window and pause, daily cap,
         // or pool availability requires exclusive mirror-lock exemptions, advance
-        // into `(fundDeadline - 2*matchSkew, fundDeadline]`!
+        // into `(fundDeadline - mm.claimWindowSecs, fundDeadline]`!
         uint128 tranche = uint128(bound(trancheSeed, 1, mm.maxTrancheAtCreate));
-        uint256 exclusiveStart = uint256(fundDeadline) - 2 * uint256(matchSkew) + 1;
+        uint256 exclusiveStart = uint256(fundDeadline) - uint256(mm.claimWindowSecs) + 1;
         if (nowTs < exclusiveStart) {
             uint256 avail = game.poolFree() > game.totalShortfallWei() ? game.poolFree() - game.totalShortfallWei() : 0;
             bool newWindow = nowTs >= uint256(game.trancheWindowStart()) + 1 days;
@@ -334,7 +334,7 @@ contract Handler is Test {
 
         // F-02: inside exclusive mirror window, compromised `operatorSigner()` MUST
         // NEVER succeed (must revert EnforcedPause, StaleQuote, or DeadlinePassed).
-        if (vm.getBlockTimestamp() + 2 * uint256(matchSkew) > uint256(fundDeadline)) {
+        if (vm.getBlockTimestamp() + uint256(mm.claimWindowSecs) > uint256(fundDeadline)) {
             vm.prank(game.operatorSigner());
             try game.lockTranche(cert, opSig) {
                 ghost_operatorSignerBypassedLockGuard++;
@@ -351,13 +351,18 @@ contract Handler is Test {
         if (openMatches.length == 0) return;
         idx = bound(idx, 0, openMatches.length - 1);
         bytes32 id = openMatches[idx];
-        (CrossChainGame.Status status,,,, bool isP1, bool localEq,,,,, uint64 matchDeadline,,,,,,) = game.matches(id);
+        (CrossChainGame.Status status,,,, bool isP1, bool localEq,,,,, uint64 matchDeadline,,,,, uint8 bestOut,) =
+            game.matches(id);
         if (status != CrossChainGame.Status.Locked && status != CrossChainGame.Status.Claiming) return;
 
         uint8 kind = rawKind % 9;
         bool p1Wins = kind == CertLib.HETERO_P1_WINS || kind == CertLib.TIMEOUT_P1_WINS;
         bool p2Wins = kind == CertLib.HETERO_P2_WINS || kind == CertLib.TIMEOUT_P2_WINS;
         bool isLoseAll = (p1Wins && !isP1) || (p2Wins && isP1);
+        bool isWinAll = (p1Wins && isP1) || (p2Wins && !isP1);
+        bool bestP1Wins = bestOut == CertLib.HETERO_P1_WINS || bestOut == CertLib.TIMEOUT_P1_WINS;
+        bool bestP2Wins = bestOut == CertLib.HETERO_P2_WINS || bestOut == CertLib.TIMEOUT_P2_WINS;
+        bool bestIsWinAll = (bestP1Wins && isP1) || (bestP2Wins && !isP1);
         bool anyLocalEq = localEq || game.localEquivocated(id);
         if (status == CrossChainGame.Status.Claiming && anyLocalEq && !isLoseAll) return;
 
@@ -381,11 +386,12 @@ contract Handler is Test {
         bytes[3] memory ocSigs =
             [_sign(counterPk, ocDigest), _sign(localPk, ocDigest), _sign(mm.operatorPkAtCreate, ocDigest)];
 
-        uint256 disputeClose = uint256(matchDeadline) + 7 * uint256(mm.claimWindowSecs);
-        if (!isLoseAll && vm.getBlockTimestamp() > disputeClose) {
-            // CHAIN-1 / F-01: ANY non-LoseAll settle() (WinAll, KeepStake, HalfBack,
-            // ForfeitToTreasury) MUST revert DeadlinePassed past D + 7*W and
-            // MUST NEVER override Claiming(LoseAll).
+        uint256 rebuttalClose = uint256(matchDeadline) + 6 * uint256(mm.claimWindowSecs);
+        bool isPostRebuttalDowngrade =
+            status == CrossChainGame.Status.Claiming && !anyLocalEq && bestIsWinAll && !isWinAll && !isLoseAll;
+        if (!isLoseAll && !isPostRebuttalDowngrade && vm.getBlockTimestamp() > rebuttalClose) {
+            // CHAIN-1 / F-01 / Conjecture-1 Bug #1 + Attack 1C': ANY non-LoseAll,
+            // non-downgrade settle() MUST revert DeadlinePassed past D + 6*W.
             try game.settle(cert, oc, liveSigs, ocSigs) {
                 ghost_lateNonLoseAllSettleSucceeded++;
             } catch (bytes memory err) {
@@ -1138,10 +1144,11 @@ contract CrossChainGameTwoLegHandler is Test {
     {
         if (matchIds.length >= MAX_MATCHES) return;
         uint64 baseNow = tA > tB ? tA : tB;
-        // Keep fundDeadline / matchDeadline tight (2500s / 2600s, strictly > 2*S = 1800s)
-        // so short invariant sequences exercise ALL 8 dispute windows + settlement + timeout!
-        uint64 fd = baseNow + 2500;
-        uint64 md = baseNow + 2600;
+        // Keep fundDeadline / matchDeadline tight (4500s / 4800s, strictly >= W + 900)
+        // so both legs satisfy `now + W <= fundDeadline` under clock skew and short
+        // invariant sequences exercise ALL 8 dispute windows + settlement + timeout!
+        uint64 fd = baseNow + 4500;
+        uint64 md = baseNow + 4800;
         bytes32 id = keccak256(abi.encode("coupled", matchIds.length));
         bytes32 rMatchup = bytes32(((matchIds.length + 1) << 1) | (hetero ? 1 : 0));
 
@@ -1364,7 +1371,7 @@ contract CrossChainGameTwoLegHandler is Test {
         CertLib.OutcomeCert memory oc = _outcomeFor(cm, ld);
         bool isLose = _isLoseAll(oc.outcomeKind, onA);
         if (st == CrossChainGame.Status.Claiming && (localEq || target.localEquivocated(cm.id)) && !isLose) return;
-        if (!isLose && nowTs > uint256(cm.matchDeadline) + 7 * uint256(W)) return;
+        if (!isLose && nowTs > uint256(cm.matchDeadline) + 6 * uint256(W)) return;
 
         target.settle(cert, oc, _liveSigsFor(ld, onA), _liveSigsFor(CertLib.outcomeDigest(oc), onA));
         cm.pubOutcomeCert = true;
@@ -1461,11 +1468,18 @@ contract CrossChainGameTwoLegHandler is Test {
         if (cm.pubOutcomeCert) {
             CertLib.OutcomeCert memory oc = _outcomeFor(cm, ld);
             bool isLose = _isLoseAll(oc.outcomeKind, targetIsA);
-            bool canSettle = (st == CrossChainGame.Status.Locked || !localEq || isLose)
-                && (isLose || nowTs <= uint256(cm.matchDeadline) + 7 * uint256(W));
+            bool isWin = _isWinAll(oc.outcomeKind, targetIsA);
+            bool anyLocalEq = localEq || target.localEquivocated(cm.id);
+            bool isPostRebuttalDowngrade = st == CrossChainGame.Status.Claiming && !anyLocalEq
+                && _isWinAll(bestOut, targetIsA) && !isWin && !isLose;
+            bool canSettle = (st == CrossChainGame.Status.Locked || !anyLocalEq || isLose)
+                && (isLose || nowTs <= uint256(cm.matchDeadline) + 6 * uint256(W) || isPostRebuttalDowngrade);
             if (canSettle) {
                 target.settle(cert, oc, _liveSigsFor(ld, targetIsA), _liveSigsFor(CertLib.outcomeDigest(oc), targetIsA));
-                _recordTerminal(cm, targetIsA, oc.outcomeKind, false);
+                (CrossChainGame.Status stAfter,,,,,,,,,,,,,,,,) = target.matches(cm.id);
+                if (stAfter == CrossChainGame.Status.Settled) {
+                    _recordTerminal(cm, targetIsA, oc.outcomeKind, false);
+                }
                 return;
             }
         }

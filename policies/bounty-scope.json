@@ -50,13 +50,13 @@
       ],
       "approved_by": "corsur",
       "approved_at": "2026-12-30",
-      "audit_commit": "6064a063b96a108f4e45e3cab54ccd33ca968262",
+      "audit_commit": "af0722535d599dfb7a1c6ebb15267731937ce002",
       "required_checks": [
         "coordination-game.yml",
         "rust-aeneas-extract.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Live Solana Mainnet Coordination Game, unified 8-window cross-chain schedule, XPoolDailyWindow/XPoolShortfall/XPoolFundedCount companion PDAs. Hardened in Wave C PR #127 (ISA-CHAIN-1, ISA-CHAIN-2, ISA-CHAIN-5, ISA-CHAIN-GAP-1 fuzzer, regenerated XchainCore.lean, game-chain builders & Bankrun SBF E2E; blind patch audit CLEAN) and promoted to in_scope at 1a43ab5a. Hardened in Dec 29 security PR #152 (blind patch audit + re-audit CLEAN 0/0/0/0 at 6064a063)."
+      "notes": "Live Solana Mainnet Coordination Game, unified 8-window cross-chain schedule, XPoolDailyWindow/XPoolShortfall/XPoolFundedCount companion PDAs. Hardened in Conjecture-1 Bug #1 + Attack 1C' (`plan_downgrade_xclaim_with_cert`) + Bug #2 (`F - W` non-operator cutoff + pre-window validation) + `build_lock_xtranche` `xlock_operator_pda` + promoted `XchainAsyncSoundness.lean` (`70` theorems, zero `hfix1`, `[propext, Classical.choice, Quot.sound]`) in PR #158 (dual independent blind audits + Round-2 re-audit CLEAN 0/0/0/0, 19/19 CI green) and promoted to in_scope at af072253."
     },
     {
       "id": "coordination-game-evm",
@@ -77,13 +77,13 @@
         "evm/src/base"
       ],
       "approved_by": "corsur",
-      "approved_at": "2026-12-28",
-      "audit_commit": "1a43ab5a5ad02078a6fef0a7748a2bb17e23f29c",
+      "approved_at": "2026-12-30",
+      "audit_commit": "af0722535d599dfb7a1c6ebb15267731937ce002",
       "required_checks": [
         "evm-ci.yml",
         "solidity-verity-extract.yml"
       ],
-      "notes": "Live Base & Ethereum Mainnet UUPS proxies (CoordinationGameV4 and CrossChainGame.sol). Hardened in Wave C PR #127 (ISA-CHAIN-1, ISA-CHAIN-6, ISA-CHAIN-7, ISA-CHAIN-GAP-1..2 invariant suites, zero storage-slot shift; blind patch audit CLEAN) and promoted to in_scope at 1a43ab5a."
+      "notes": "Live Base & Ethereum Mainnet UUPS proxies (CoordinationGameV4 and CrossChainGame.sol). Hardened in Conjecture-1 Bug #1 + Attack 1C' (non-terminal post-rebuttal `Claiming(WinAll) -> Claiming(!WinAll)` downgrade) + Bug #2 (`F - W` non-operator cutoff + pre-window `claimWindowSecs` & operator-sig validation) in PR #158 (dual independent blind audits + Round-2 re-audit CLEAN 0/0/0/0, Forge 86/86 w/ 0 invariant reverts, Halmos, Slither 0 findings, Verity green, zero storage-slot shift) and promoted to in_scope at af072253."
     },
     {
       "id": "mcp-server-and-reputation",

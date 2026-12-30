@@ -142,15 +142,16 @@ contract CrossChainGame is
     // deadlines that outlive incident response.
     uint64 private constant MAX_FUND_WINDOW_SECS = 7 days;
     uint64 private constant MAX_MATCH_DURATION_SECS = 14 days;
-    // Fixed global late-mirror rebuttal multiplier (in multiples of
-    // `claimWindowSecs` after `matchDeadline`): step `k ∈ 0..=4` closes at
-    // `D + (k + 1) * W`; late-mirror `LoseAll` opens/supersedes close at
-    // `min(D + (k + 2) * W, D + 6 * W)`; rebuttals on a `lateMirrorClaim` leg
-    // close at `D + 6 * W`, leaving a full `W` for opposite-leg downgrades.
+    // Fixed global late-mirror rebuttal & non-`LoseAll` settlement multiplier
+    // (in multiples of `claimWindowSecs` after `matchDeadline`): step `k ∈ 0..=4`
+    // closes at `D + (k + 1) * W`; late-mirror `LoseAll` opens/supersedes close
+    // at `min(D + (k + 2) * W, D + 6 * W)`; rebuttals on a `lateMirrorClaim` leg
+    // and non-`LoseAll` `settle()` close at `D + 6 * W`, leaving a full `W` for
+    // opposite-leg downgrades before dispute close at `D + 7 * W`.
     uint256 private constant LATE_MIRROR_REBUTTAL_WINDOW_MULTIPLIER = 6;
     // Fixed global dispute-close multiplier (in multiples of `claimWindowSecs`
-    // after `matchDeadline`): `WinAll -> non-WinAll` downgrades, non-`LoseAll`
-    // `settle()`, and counter-equivocation proofs close at `D + 7 * W`.
+    // after `matchDeadline`): `WinAll -> non-WinAll` downgrades and
+    // counter-equivocation proofs close at `D + 7 * W`.
     uint256 private constant DISPUTE_CLOSE_WINDOW_MULTIPLIER = 7;
     // Fixed global settlement-open multiplier (in multiples of `claimWindowSecs`
     // after `matchDeadline`): un-equivocated `settleClaim` opens strictly after
@@ -374,28 +375,28 @@ contract CrossChainGame is
         Match storage m = matches[cert.matchId];
         if (m.status != Status.Funded) revert InvalidStatus();
 
-        // Split lock window (W2-CRIT-1 / E1-1 / F2-1 / F3-1 / F-P0-02 / F-02):
+        // Split lock window (W2-CRIT-1 / E1-1 / F2-1 / F3-1 / F-P0-02 / F-02 / Conjecture-1 Bug #2):
         // - Dedicated `lockOperator` (distinct from `operatorSigner()`) or `owner()`
-        //   gets an exclusive mirror-lock grace window `(fundDeadline - 2*skew, fundDeadline]`
-        //   up to `block.timestamp <= m.fundDeadline`, where ONLY `isOperator &&
-        //   inExclusiveMirrorWindow` bypasses `whenNotPaused`, `dailyTrancheCapWei`,
-        //   and `PoolInsufficient` (clamping to available `poolFree` net of
-        //   `totalShortfallWei`) so an incident pause or cap/float saturation can
+        //   gets an exclusive mirror-lock grace window `(fundDeadline - W, fundDeadline]`
+        //   (`W = cert.claimWindowSecs > 2*matchSkew`) up to `block.timestamp <= m.fundDeadline`,
+        //   where ONLY `isOperator && inExclusiveMirrorWindow` bypasses `whenNotPaused`,
+        //   `dailyTrancheCapWei`, and `PoolInsufficient` (clamping to available `poolFree`
+        //   net of `totalShortfallWei`) so an incident pause or cap/float saturation can
         //   never orphan an already-locked opposite leg while `refundNoCert` remains
-        //   unpaused.
+        //   unpaused, and operators retain a full `W` mirror-lock window under per-chain
+        //   UTC clock skew `|t_i - tau| <= S` and single-chain censorship `C`.
         // - Outside `inExclusiveMirrorWindow` (normal locks), EVERY caller — including
         //   `operatorSigner()`, `lockOperator`, and `owner()` — is strictly bound by
         //   `whenNotPaused`, `dailyTrancheCapWei`, and `poolFree >= totalShortfallWei + trancheWei`.
-        // - Non-operator callers (including `operatorSigner()`) are additionally bound
-        //   by `quoteValidUntil` and the `2*skew` player buffer.
+        // - Cert binding, operator signature, and `claimWindowSecs` bounds
+        //   (`2*matchSkew < W <= matchMaxClaimWindow`) are validated BEFORE computing
+        //   `inExclusiveMirrorWindow` or bypassing `_requireNotPaused()`, so an
+        //   unauthenticated or bogus `claimWindowSecs` can never trigger the exclusive window.
         bool isOperator = msg.sender == owner() || (lockOperator != address(0) && msg.sender == lockOperator);
         uint32 matchSkew = matchSkewMarginSecs[cert.matchId];
         if (matchSkew == 0) matchSkew = skewMarginSecs;
         uint64 matchMaxClaimWindow = matchMaxClaimWindowSecs[cert.matchId];
         if (matchMaxClaimWindow == 0) matchMaxClaimWindow = maxClaimWindowSecs;
-        bool inExclusiveMirrorWindow = uint256(block.timestamp) + 2 * uint256(matchSkew) > uint256(m.fundDeadline);
-        bool isExclusiveMirrorLock = isOperator && inExclusiveMirrorWindow;
-        if (!isExclusiveMirrorLock) _requireNotPaused();
 
         CertLib.Leg calldata leg = cert.legB; // leg B is ALWAYS the EVM leg
         // Bind the cert to the funded match — identical to _verifyMatchLive
@@ -406,6 +407,19 @@ contract CrossChainGame is
                 || cert.legA.sessionKey != m.counterSessionKey || leg.stake != m.stakeWei
                 || cert.matchDeadline != m.matchDeadline || cert.aIsP1 > 1 || (cert.aIsP1 == 1) == m.playerIsP1
         ) revert CertMismatch();
+
+        // Validate `cert.claimWindowSecs` against the create-time snapshotted bounds
+        // AND verify the operator's signature over `cert` BEFORE computing
+        // `inExclusiveMirrorWindow` or checking `_requireNotPaused()`.
+        uint64 snapClaimWindowEnd =
+            _claimWindowEnd(m.matchDeadline, cert.claimWindowSecs, matchMaxClaimWindow, matchSkew);
+        bytes32 liveDigest = cert.matchLiveDigest();
+        _requireMatchOperatorSig(cert.matchId, liveDigest, operatorSig);
+
+        bool inExclusiveMirrorWindow =
+            uint256(block.timestamp) + uint256(cert.claimWindowSecs) > uint256(m.fundDeadline);
+        bool isExclusiveMirrorLock = isOperator && inExclusiveMirrorWindow;
+        if (!isExclusiveMirrorLock) _requireNotPaused();
 
         if (isOperator) {
             if (block.timestamp > m.fundDeadline || block.timestamp >= m.matchDeadline) {
@@ -419,11 +433,6 @@ contract CrossChainGame is
                     || block.timestamp >= m.matchDeadline
             ) revert DeadlinePassed();
         }
-        // Only the operator signature is required — the lock precedes the
-        // players' match-live session signatures. Verified against the signer
-        // snapshotted at createMatch (A2 / N1).
-        bytes32 liveDigest = cert.matchLiveDigest();
-        _requireMatchOperatorSig(cert.matchId, liveDigest, operatorSig);
 
         uint128 signedTranche = leg.tranche;
         if (signedTranche == 0) revert BadConfig();
@@ -474,11 +483,9 @@ contract CrossChainGame is
             * uint256(matchMaxClaimWindow) + 2 * uint256(matchSkew);
         if (timeoutOpensAt256 > type(uint64).max) revert BadConfig();
         m.timeoutOpensAt = uint64(timeoutOpensAt256);
-        // Snapshot the claim window too (M2 / CHAIN-4): validate cert.claimWindowSecs
-        // against the create-time snapshotted bounds ONCE, here, so a later setConfig
-        // can neither orphan a Funded match before lockTranche nor DoS openClaim/
-        // submitEquivocationProof after lockTranche.
-        m.claimWindowEnd = _claimWindowEnd(m.matchDeadline, cert.claimWindowSecs, matchMaxClaimWindow, matchSkew);
+        // Snapshot the validated claim window end (computed above before
+        // `inExclusiveMirrorWindow` / `_requireNotPaused()`).
+        m.claimWindowEnd = snapClaimWindowEnd;
         // Snapshot the operator-signed cert digest (NEW-CRIT-01) so openClaim,
         // supersedeClaim, and submitEquivocationProof cannot substitute a
         // different unauthenticated cert while Status == Locked.
@@ -521,22 +528,39 @@ contract CrossChainGame is
         if (oc.stepCount != CertLib.TERMINAL_STEP_COUNT && !CertLib.isTimeoutKind(oc.outcomeKind)) {
             revert BadOutcome();
         }
-        // CRIT-1 / CHAIN-1 / N2: Gate all non-LoseAll settle() outcomes (WinAll,
-        // KeepStake, HalfBack, ForfeitToTreasury) to the match's effective
-        // dispute-close deadline (`min(claimWindowEnd - W, D + 7*W)`) so
-        // watchtowers always get >= W - S to mirror LoseAll settle() before
-        // settleClaim() opens after `m.claimWindowEnd` on both pre-upgrade and
-        // post-upgrade legs; local LoseAll (100% float reimbursement) remains
-        // allowed past dispute close.
-        if (
-            outcomeResult != Result.LoseAll && block.timestamp > _effectiveDisputeCloseDeadline(m, cert.claimWindowSecs)
-        ) {
-            revert DeadlinePassed();
+        // CRIT-1 / CHAIN-1 / N2 / Conjecture-1 Bug #1 + Attack 1C' fix:
+        // - Terminal non-LoseAll settle() outcomes (WinAll, KeepStake, HalfBack,
+        //   ForfeitToTreasury) close at `_effectiveRebuttalCloseDeadline`
+        //   (`min(_effectiveDisputeCloseDeadline - W, D + 6*W)`).
+        // - Past `_effectiveRebuttalCloseDeadline`, a verified 3-of-3 non-WinAll,
+        //   non-LoseAll OutcomeCert may STILL non-terminally downgrade an active
+        //   `Claiming(WinAll)` leg (including `counterEquivocated` `bestStepCount == 255`)
+        //   to `Claiming(!WinAll)` without moving funds or closing `proveLocalEquivocation`.
+        // - Local LoseAll (100% float reimbursement) remains allowed terminally past `D + 6*W`.
+        bool pastRebuttal = outcomeResult != Result.LoseAll
+            && block.timestamp > _effectiveRebuttalCloseDeadline(m, cert.claimWindowSecs);
+        if (pastRebuttal) {
+            if (
+                m.status != Status.Claiming || localEq || _classify(m.bestOutcomeKind, m.playerIsP1) != Result.WinAll
+                    || outcomeResult == Result.WinAll
+            ) {
+                revert DeadlinePassed();
+            }
         }
         bytes32 ocDigest = oc.outcomeDigest();
         _requireSigner(ocDigest, ocSigs[0], cert.legA.sessionKey);
         _requireSigner(ocDigest, ocSigs[1], cert.legB.sessionKey);
         _requireMatchOperatorSig(cert.matchId, ocDigest, ocSigs[2]);
+
+        if (pastRebuttal) {
+            m.bestOutcomeKind = oc.outcomeKind;
+            if (m.bestStepCount < CertLib.TERMINAL_STEP_COUNT) {
+                m.bestStepCount = CertLib.TERMINAL_STEP_COUNT;
+            }
+            m.matchLiveDigest = liveDigest;
+            emit ClaimSuperseded(cert.matchId, m.bestStepCount, m.bestOutcomeKind);
+            return;
+        }
 
         m.status = Status.Settled;
         m.matchLiveDigest = liveDigest;
