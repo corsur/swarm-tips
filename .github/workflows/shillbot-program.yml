@@ -313,10 +313,12 @@ jobs:
         run: rm -rf ~/.config/solana target/deploy/shillbot-keypair.json
 
   deploy-mainnet:
-    # G-02 / P1-39: Mainnet Solana BPF upgrades are restricted strictly to
-    # manual `workflow_dispatch` (target=mainnet) on `refs/heads/main`, gated
-    # on `needs: test`, `.github/mainnet-auto-deploy.yml`, and
-    # `scripts/check-mainnet-bounty-scope.sh shillbot-solana`.
+    # CI-gated Mainnet Solana BPF auto-deploy on `refs/heads/main`: runs
+    # automatically on `push` to `main` once `test` + `deploy-devnet` succeed
+    # (when `changes.outputs.program == 'true'`), or via manual
+    # `workflow_dispatch` (`target=mainnet`). Still strictly gated on
+    # `.github/mainnet-auto-deploy.yml`, Mainnet `GlobalState` invariants, and
+    # `scripts/check-mainnet-bounty-scope.sh shillbot-solana --fail-on-stale`.
     # Premium RPC from GCP Secret Manager; fails loud, never falls back to the
     # public endpoint (a685cdf silent failure).
     needs: [test, changes, deploy-devnet]
@@ -326,8 +328,10 @@ jobs:
       always() &&
       github.ref == 'refs/heads/main' &&
       needs.test.result == 'success' &&
-      github.event_name == 'workflow_dispatch' &&
-      inputs.target == 'mainnet'
+      ((github.event_name == 'push' &&
+        needs.changes.outputs.program == 'true' &&
+        needs.deploy-devnet.result == 'success') ||
+       (github.event_name == 'workflow_dispatch' && inputs.target == 'mainnet'))
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: mainnet
@@ -349,7 +353,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Mainnet bounty-scope gate
-        run: bash scripts/check-mainnet-bounty-scope.sh shillbot-solana
+        run: bash scripts/check-mainnet-bounty-scope.sh shillbot-solana --fail-on-stale
 
       # Premium mainnet RPC lives in GCP Secret Manager (`solana-rpc-url-mainnet`)
       # — single source of truth; never duplicated into GitHub Secrets.
