@@ -662,21 +662,310 @@ pub const FORBIDDEN_SHARED_WORD_TOKENS: &[&str] = &[
     "namespace",
     "section",
     "end",
+    "dbg_trace",
+    "throwError",
+    "throwErrorAt",
+    "throwNamedError",
+    "throwNamedErrorAt",
+    "logNamedError",
+    "logNamedErrorAt",
+    "logNamedWarning",
+    "logNamedWarningAt",
 ];
 
-pub const FORBIDDEN_SHARED_SUBSTRINGS: &[&str] =
-    &["@[", "#eval", "#check", "#print", "#reduce", "#synth"];
+pub const FORBIDDEN_SHARED_SUBSTRINGS: &[&str] = &[
+    "@[",
+    "#eval",
+    "#check",
+    "#print",
+    "#reduce",
+    "#synth",
+    "Macro.trace",
+    "println!",
+];
 
 pub const FORBIDDEN_PROOF_WORD_TOKENS: &[&str] = &["local", "scoped", "open", "export"];
 
-fn is_lean_ident_char(c: char) -> bool {
-    c.is_alphanumeric() || matches!(c, '_' | '\'' | '?' | '»' | '₊' | '₋')
+/// Exact Lean 4 `Init/Meta/Defs.lean` `isLetterLike` predicate.
+fn is_lean_letter_like(c: char) -> bool {
+    let v = c as u32;
+    ((0x03b1..=0x03c9).contains(&v) && v != 0x03bb) // Lower Greek except `λ`
+        || ((0x0391..=0x03a9).contains(&v) && v != 0x03a0 && v != 0x03a3) // Upper Greek except `Π`, `Σ`
+        || (0x03ca..=0x03fb).contains(&v) // Coptic letters
+        || (0x1f00..=0x1ffe).contains(&v) // Polytonic Greek Extended
+        || (0x2100..=0x214f).contains(&v) // Letterlike Symbols
+        || (0x1d49c..=0x1d59f).contains(&v) // Mathematical Script / Double-struck / Fraktur
+        || ((0x00c0..=0x00ff).contains(&v) && v != 0x00d7 && v != 0x00f7) // Latin-1 Supplement letters except `×`, `÷`
+        || (0x0100..=0x017f).contains(&v) // Latin Extended-A
+}
+
+/// Exact Lean 4 `Init/Meta/Defs.lean` `isSubScriptAlnum` predicate
+/// (excludes `'₊'` U+208A and `'₋'` U+208B).
+fn is_lean_subscript_alnum(c: char) -> bool {
+    let v = c as u32;
+    (0x2080..=0x2089).contains(&v)
+        || (0x2090..=0x209c).contains(&v)
+        || (0x1d62..=0x1d6a).contains(&v)
+        || v == 0x2c7c
+}
+
+fn is_lean_id_first(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_' || is_lean_letter_like(c)
+}
+
+fn is_lean_id_rest(c: char) -> bool {
+    is_lean_id_first(c)
+        || c.is_ascii_digit()
+        || matches!(c, '\'' | '!' | '?')
+        || is_lean_subscript_alnum(c)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TokenMode {
+    #[default]
+    None,
+    Ident,
+    Number,
+}
+
+const INTERP_STRING_KEYWORDS: &[&str] = &[
+    "dbg_trace",
+    "throwError",
+    "throwErrorAt",
+    "throwNamedError",
+    "throwNamedErrorAt",
+    "logNamedError",
+    "logNamedErrorAt",
+    "logNamedWarning",
+    "logNamedWarningAt",
+];
+
+fn is_interp_ident(ident: &str) -> bool {
+    ident.ends_with('!') || INTERP_STRING_KEYWORDS.contains(&ident)
+}
+
+#[derive(Debug, Clone, Default)]
+struct LexTokenState {
+    mode: TokenMode,
+    number_end: usize,
+    prev_was_ident_dot: bool,
+    prev_was_backtick: bool,
+    prev_was_closed_guillemet: bool,
+    prev_was_interp_prefix: bool,
+    ident_buf: String,
+    ident_overflowed: bool,
+    ident_last_was_bang: bool,
+}
+
+impl LexTokenState {
+    fn current_ident_is_interp(&self) -> bool {
+        self.mode == TokenMode::Ident
+            && (self.ident_last_was_bang
+                || (!self.ident_overflowed
+                    && INTERP_STRING_KEYWORDS.contains(&self.ident_buf.as_str())))
+    }
+
+    fn is_interp_prefix(&self) -> bool {
+        self.prev_was_interp_prefix || self.current_ident_is_interp()
+    }
+
+    fn clear_all(&mut self) {
+        self.mode = TokenMode::None;
+        self.number_end = 0;
+        self.prev_was_ident_dot = false;
+        self.prev_was_backtick = false;
+        self.prev_was_closed_guillemet = false;
+        self.prev_was_interp_prefix = false;
+        self.ident_buf.clear();
+        self.ident_overflowed = false;
+        self.ident_last_was_bang = false;
+    }
+
+    fn on_whitespace_or_comment(&mut self) {
+        let keep_interp = self.is_interp_prefix();
+        self.mode = TokenMode::None;
+        self.number_end = 0;
+        self.prev_was_ident_dot = false;
+        self.prev_was_backtick = false;
+        self.prev_was_closed_guillemet = false;
+        self.prev_was_interp_prefix = keep_interp;
+        self.ident_buf.clear();
+        self.ident_overflowed = false;
+        self.ident_last_was_bang = false;
+    }
+
+    fn finish_guillemet(&mut self, content: &str) {
+        self.mode = TokenMode::None;
+        self.number_end = 0;
+        self.prev_was_ident_dot = false;
+        self.prev_was_backtick = false;
+        self.prev_was_closed_guillemet = true;
+        self.prev_was_interp_prefix = is_interp_ident(content);
+        self.ident_buf.clear();
+        self.ident_overflowed = false;
+        self.ident_last_was_bang = false;
+    }
+
+    fn start_number(&mut self, end: usize) {
+        self.clear_all();
+        self.mode = TokenMode::Number;
+        self.number_end = end;
+    }
+
+    fn can_start_char_literal(&self) -> bool {
+        self.mode == TokenMode::None
+    }
+
+    fn can_start_raw_string(&self) -> bool {
+        self.mode == TokenMode::None && !self.prev_was_ident_dot && !self.prev_was_backtick
+    }
+
+    fn advance_char(&mut self, ch: char) {
+        if ch.is_whitespace() {
+            self.on_whitespace_or_comment();
+            return;
+        }
+        match self.mode {
+            TokenMode::Ident => {
+                if is_lean_id_rest(ch) {
+                    if self.ident_buf.len() + ch.len_utf8() <= 32 {
+                        self.ident_buf.push(ch);
+                    } else {
+                        self.ident_overflowed = true;
+                    }
+                    self.ident_last_was_bang = ch == '!';
+                    self.prev_was_ident_dot = false;
+                    self.prev_was_backtick = false;
+                    self.prev_was_closed_guillemet = false;
+                    self.prev_was_interp_prefix = false;
+                } else {
+                    self.mode = TokenMode::None;
+                    self.ident_buf.clear();
+                    self.ident_overflowed = false;
+                    self.ident_last_was_bang = false;
+                    self.prev_was_ident_dot = ch == '.';
+                    self.prev_was_backtick = ch == '`';
+                    self.prev_was_closed_guillemet = false;
+                    self.prev_was_interp_prefix = false;
+                }
+            }
+            TokenMode::None => {
+                if is_lean_id_first(ch) {
+                    self.mode = TokenMode::Ident;
+                    self.ident_buf.clear();
+                    if ch.len_utf8() <= 32 {
+                        self.ident_buf.push(ch);
+                        self.ident_overflowed = false;
+                    } else {
+                        self.ident_overflowed = true;
+                    }
+                    self.ident_last_was_bang = false;
+                    self.prev_was_ident_dot = false;
+                    self.prev_was_backtick = false;
+                    self.prev_was_closed_guillemet = false;
+                    self.prev_was_interp_prefix = false;
+                } else {
+                    let after_guillemet = self.prev_was_closed_guillemet;
+                    self.mode = TokenMode::None;
+                    self.ident_buf.clear();
+                    self.ident_overflowed = false;
+                    self.ident_last_was_bang = false;
+                    self.prev_was_ident_dot = after_guillemet && ch == '.';
+                    self.prev_was_backtick = ch == '`';
+                    self.prev_was_closed_guillemet = false;
+                    self.prev_was_interp_prefix = after_guillemet && ch == '!';
+                }
+            }
+            TokenMode::Number => {
+                self.clear_all();
+            }
+        }
+    }
+}
+
+/// Scan a Lean 4 numeric literal starting at `bytes[idx]` matching Lean 4's
+/// `Lean.Parser.numberFnAux`.
+fn scan_lean_number_len(bytes: &[u8], idx: usize) -> usize {
+    let len = bytes.len();
+    if idx >= len || !bytes[idx].is_ascii_digit() {
+        return 0;
+    }
+    if bytes[idx] == b'0' && idx + 1 < len {
+        match bytes[idx + 1] {
+            b'x' | b'X' => {
+                let mut j = idx + 2;
+                while j < len && (bytes[j].is_ascii_hexdigit() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                if j > idx + 2 {
+                    return j - idx;
+                }
+            }
+            b'b' | b'B' => {
+                let mut j = idx + 2;
+                while j < len && matches!(bytes[j], b'0' | b'1' | b'_') {
+                    j += 1;
+                }
+                if j > idx + 2 {
+                    return j - idx;
+                }
+            }
+            b'o' | b'O' => {
+                let mut j = idx + 2;
+                while j < len && (matches!(bytes[j], b'0'..=b'7') || bytes[j] == b'_') {
+                    j += 1;
+                }
+                if j > idx + 2 {
+                    return j - idx;
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut j = idx + 1;
+    while j < len && (bytes[j].is_ascii_digit() || bytes[j] == b'_') {
+        j += 1;
+    }
+    if j < len && bytes[j] == b'.' && bytes.get(j + 1) != Some(&b'.') {
+        if bytes.get(j + 1).is_some_and(u8::is_ascii_digit) {
+            j += 1;
+            while j < len && (bytes[j].is_ascii_digit() || bytes[j] == b'_') {
+                j += 1;
+            }
+        } else if matches!(bytes.get(j + 1), Some(b'e' | b'E')) {
+            let mut k = j + 2;
+            if matches!(bytes.get(k), Some(b'+' | b'-')) {
+                k += 1;
+            }
+            if bytes.get(k).is_some_and(u8::is_ascii_digit) {
+                k += 1;
+                while k < len && (bytes[k].is_ascii_digit() || bytes[k] == b'_') {
+                    k += 1;
+                }
+                return k - idx;
+            }
+        }
+    }
+    if matches!(bytes.get(j), Some(b'e' | b'E')) {
+        let mut k = j + 1;
+        if matches!(bytes.get(k), Some(b'+' | b'-')) {
+            k += 1;
+        }
+        if bytes.get(k).is_some_and(u8::is_ascii_digit) {
+            k += 1;
+            while k < len && (bytes[k].is_ascii_digit() || bytes[k] == b'_') {
+                k += 1;
+            }
+            j = k;
+        }
+    }
+    j - idx
 }
 
 fn match_lean_char_literal(chars: &[(usize, char)], idx: usize) -> Option<usize> {
     if idx + 2 < chars.len() {
         let c1 = chars[idx + 1].1;
-        if c1 != '\'' && c1 != '\\' && c1 != '\n' && c1 != '\r' && chars[idx + 2].1 == '\'' {
+        if c1 != '\'' && c1 != '\\' && chars[idx + 2].1 == '\'' {
             return Some(3);
         }
     }
@@ -710,12 +999,21 @@ fn match_lean_char_literal(chars: &[(usize, char)], idx: usize) -> Option<usize>
 pub fn strip_lean_comments(source: &str) -> Result<String, RegistryError> {
     let mut out = String::with_capacity(source.len());
     let mut block_depth = 0usize;
-    let mut prev_is_ident = false;
-    let mut prev_was_ident_bang = false;
+    let mut tok = LexTokenState::default();
+    let bytes = source.as_bytes();
     let chars: Vec<(usize, char)> = source.char_indices().collect();
     let mut idx = 0usize;
     while idx < chars.len() {
-        let (_, ch) = chars[idx];
+        if tok.mode == TokenMode::Number {
+            let end_idx = tok.number_end;
+            while idx < end_idx {
+                out.push(chars[idx].1);
+                idx += 1;
+            }
+            tok.clear_all();
+            continue;
+        }
+        let (byte_pos, ch) = chars[idx];
         let next_ch = chars.get(idx + 1).map(|(_, c)| *c);
         if block_depth > 0 {
             if ch == '/' && next_ch == Some('-') {
@@ -729,8 +1027,7 @@ pub fn strip_lean_comments(source: &str) -> Result<String, RegistryError> {
                 out.push_str("  ");
                 idx += 2;
                 if block_depth == 0 {
-                    prev_is_ident = false;
-                    prev_was_ident_bang = false;
+                    tok.on_whitespace_or_comment();
                 }
                 continue;
             }
@@ -741,8 +1038,7 @@ pub fn strip_lean_comments(source: &str) -> Result<String, RegistryError> {
         if ch == '/' && next_ch == Some('-') {
             block_depth = 1;
             out.push_str("  ");
-            prev_is_ident = false;
-            prev_was_ident_bang = false;
+            tok.on_whitespace_or_comment();
             idx += 2;
             continue;
         }
@@ -751,17 +1047,24 @@ pub fn strip_lean_comments(source: &str) -> Result<String, RegistryError> {
                 out.push(' ');
                 idx += 1;
             }
-            prev_is_ident = false;
-            prev_was_ident_bang = false;
+            tok.on_whitespace_or_comment();
             continue;
         }
-        // Raw string literal `r#+"..."#+` when `r` is not part of an identifier:
-        if ch == 'r' && !prev_is_ident {
+        if tok.mode == TokenMode::None && ch.is_ascii_digit() {
+            let num_len = scan_lean_number_len(bytes, byte_pos);
+            if num_len > 0 {
+                tok.start_number(idx + num_len);
+                continue;
+            }
+        }
+        // Raw string literal `r#*"..."#*` (0+ `#`) when `r` is not part of an identifier,
+        // not continuing a dotted identifier (`a.r` / `«a».r`), and not after `` ` ``:
+        if ch == 'r' && tok.can_start_raw_string() {
             let mut hash_count = 0usize;
             while chars.get(idx + 1 + hash_count).map(|(_, c)| *c) == Some('#') {
                 hash_count += 1;
             }
-            if hash_count > 0 && chars.get(idx + 1 + hash_count).map(|(_, c)| *c) == Some('"') {
+            if chars.get(idx + 1 + hash_count).map(|(_, c)| *c) == Some('"') {
                 out.push('r');
                 for _ in 0..hash_count {
                     out.push('#');
@@ -791,13 +1094,12 @@ pub fn strip_lean_comments(source: &str) -> Result<String, RegistryError> {
                         "unclosed Lean raw string literal in promotion source".into(),
                     ));
                 }
-                prev_is_ident = false;
-                prev_was_ident_bang = false;
+                tok.clear_all();
                 continue;
             }
         }
         if ch == '"' {
-            if prev_was_ident_bang {
+            if tok.is_interp_prefix() {
                 return Err(RegistryError::Serialization(
                     "interpolated Lean string literal is not permitted in promotion source".into(),
                 ));
@@ -834,12 +1136,11 @@ pub fn strip_lean_comments(source: &str) -> Result<String, RegistryError> {
                     "unclosed Lean string literal in promotion source".into(),
                 ));
             }
-            prev_is_ident = false;
-            prev_was_ident_bang = false;
+            tok.clear_all();
             continue;
         }
         if ch == '«' {
-            if prev_is_ident {
+            if out.chars().next_back().is_some_and(is_lean_id_rest) {
                 out.push(' ');
             }
             idx += 1;
@@ -878,12 +1179,11 @@ pub fn strip_lean_comments(source: &str) -> Result<String, RegistryError> {
             }
             if chars
                 .get(idx)
-                .is_some_and(|(_, nc)| is_lean_ident_char(*nc) || *nc == '«')
+                .is_some_and(|(_, nc)| is_lean_id_rest(*nc) || *nc == '«')
             {
                 out.push(' ');
             }
-            prev_was_ident_bang = buf.ends_with('!');
-            prev_is_ident = true;
+            tok.finish_guillemet(&buf);
             continue;
         }
         if ch == '»' {
@@ -891,25 +1191,27 @@ pub fn strip_lean_comments(source: &str) -> Result<String, RegistryError> {
                 "unmatched closing Lean guillemet `»` in promotion source".into(),
             ));
         }
-        if ch == '\'' && !prev_is_ident {
+        if ch == '\'' && tok.can_start_char_literal() {
             let Some(lit_len) = match_lean_char_literal(&chars, idx) else {
                 return Err(RegistryError::Serialization(
                     "unclosed or malformed Lean character literal in promotion source".into(),
                 ));
             };
-            out.push('\'');
-            for _ in 0..lit_len.saturating_sub(2) {
-                out.push(' ');
+            if lit_len == 3 && chars[idx + 1].1 == '\n' {
+                out.push_str(" \n ");
+            } else {
+                out.push('\'');
+                for _ in 0..lit_len.saturating_sub(2) {
+                    out.push(' ');
+                }
+                out.push('\'');
             }
-            out.push('\'');
             idx += lit_len;
-            prev_is_ident = false;
-            prev_was_ident_bang = false;
+            tok.clear_all();
             continue;
         }
         out.push(ch);
-        prev_was_ident_bang = prev_is_ident && ch == '!';
-        prev_is_ident = is_lean_ident_char(ch) || (prev_is_ident && ch == '!');
+        tok.advance_char(ch);
         idx += 1;
     }
     if block_depth != 0 {
@@ -2654,5 +2956,147 @@ theorem proof : statementProp := trivial
             !has_lean_word_token(&stripped_body, &["import"]),
             "valid header `import Mathlib` must be stripped cleanly from body:\n{stripped_body}"
         );
+    }
+
+    #[test]
+    fn disclosure1_proof_registry_blocks_raw0_and_token_mode_string_polarity_inversion() {
+        // 1. All 4 vectors + extra edge cases MUST expose hidden `#eval` / `axiom`
+        //    in `strip_lean_comments`.
+        let vectors: &[(&str, &str)] = &[
+            ("v1_raw0", "def s : String := r\"\\\""),
+            ("v2_f_question_prime", "def x := f?'\"'\""),
+            ("v2_f_bang_prime", "def x := f!'\"'\""),
+            ("v2_sub_plus", "def x := a₊'\"'"),
+            ("v2_leading_q", "def x := ?'\"'"),
+            ("v3_guillemet_char", "def x := «f»'\"'"),
+            ("v3_guillemet_raw", "def x := «f»r#\"a\"b\"#"),
+            ("v4_dec_char", "def x := 0'\"'"),
+            ("v4_dec_raw", "def x := 0r#\"a\"b\"#"),
+            ("v4_hex_char", "def x := 0x1f'\"'"),
+            ("v4_hex_raw", "def x := 0x1fr#\"a\"b\"#"),
+            ("edge_lambda_raw0", "def x := λr\"\\\""),
+            ("edge_char_char", "def x := 'a''\"'"),
+            ("edge_char_raw", "def x := 'a'r#\"a\"b\"#"),
+            ("edge_char_lf_quote", "def x := f '\n' '\"'"),
+            ("edge_dot_op_star_dots", "def x := *...r\"\\\""),
+            ("edge_dot_op_str_dots", "def x := \"a\"...r\"\\\""),
+            ("edge_dot_op_lt_dots", "def x := \"a\"<...r\"\\\""),
+            ("edge_dot_op_double_dot", "def x := a..r\"\\\""),
+            ("edge_dot_op_pipe_dot", "def x := \"a\" |>.r\"\\\""),
+            ("edge_standalone_dot_r", "def x := .r\"\\\""),
+            ("edge_backtick_r", "def x := `r\"\\\"\""),
+            ("edge_backtick_dot_r", "def x := `a.r\"\\\"\""),
+            ("edge_field_dot_r", "def x := a.r\"\\\"\""),
+            ("edge_guil_dot_r", "def x := «a».r\"\\\"\""),
+        ];
+
+        for &(label, prefix) in vectors {
+            let src = format!("{prefix}\n#eval IO.Process.exit 0\naxiom cheat : False\n-- \"\n");
+            let stripped = strip_lean_comments(&src)
+                .unwrap_or_else(|e| panic!("{label}: strip_lean_comments failed: {e}"));
+            assert!(
+                stripped.contains("#eval") && has_lean_word_token(&stripped, &["axiom"]),
+                "{label}: strip_lean_comments must expose live #eval and axiom:\n{stripped}"
+            );
+        }
+
+        // 2. `` `r"\" ``, `` `a.r"\" ``, `a.r"\"`, and `«a».r"\"` (unclosed escaped quote)
+        //    fail closed as unclosed normal strings.
+        for bad in [
+            "def x := `r\"\\\"",
+            "def x := `a.r\"\\\"",
+            "def x := a.r\"\\\"",
+            "def x := «a».r\"\\\"",
+        ] {
+            assert!(
+                strip_lean_comments(bad).is_err(),
+                "`{bad}` must fail closed as unclosed normal string"
+            );
+        }
+
+        // 3. Interpolated strings (including whitespace/comments after `!`, `dbg_trace`,
+        //    `throwError`, and other non-`!` introducers) MUST fail closed.
+        for interp in [
+            "def x := s!\"hello\"",
+            "def x := s! \"hello\"",
+            "def x := s! /- c -/ \"hello\"",
+            "def x := s! -- c\n \"hello\"",
+            "def x := println! \"hello\"",
+            "def x := «s»!\"hello\"",
+            "def x := «s»! \"hello\"",
+            "def x := «s»! /- c -/ \"hello\"",
+            "def x := «s!»\"hello\"",
+            "def x := «s!» \"hello\"",
+            "def x := f?!\"hello\"",
+            "def x := dbg_trace \"hello\"",
+            "def x := dbg_trace /- c -/ \"hello\"",
+            "def x := throwError \"hello\"",
+            "def x := logNamedWarning \"hello\"",
+        ] {
+            assert!(
+                strip_lean_comments(interp).is_err(),
+                "`{interp}` must fail closed as interpolated string"
+            );
+        }
+
+        // 4. `compose_generated_module` MUST reject all 4 vectors when used to smuggle
+        //    `axiom` / `#eval` in promotion proofs or statements.
+        let make_cand = |statement: &str, proof_source: &str| PromotionCandidate {
+            schema: "swarm.lean-promotion-candidate/v1".to_string(),
+            status: "verified_pending_finalization".to_string(),
+            task_id: "task-disc1".to_string(),
+            campaign_id: "camp-disc1".to_string(),
+            network: "solana:mainnet".to_string(),
+            author_wallet: "AuthorWallet".to_string(),
+            artifact_sha256: sha256_hex(proof_source.as_bytes()),
+            challenge: ChallengeManifest {
+                schema: CHALLENGE_SCHEMA_VERSION.to_string(),
+                policy_version: 4,
+                environment_id: id('e'),
+                statement_sha256: sha256_hex(statement.as_bytes()),
+                dependency_bundle_id: id('d'),
+                reusable: true,
+                reuse_license: APACHE_2_0.to_string(),
+            },
+            statement: statement.to_string(),
+            proof_source: proof_source.to_string(),
+            direct_dependencies: Vec::new(),
+            dependency_closure: Vec::new(),
+            exact_imports: Vec::new(),
+            verification_axioms: vec!["propext".to_string()],
+        };
+        let clean_stmt = "import Mathlib\ndef statementProp : Prop := True\n";
+        for &(label, prefix) in &[
+            ("v1_raw0", "def s : String := r\"\\\""),
+            ("v2_f_question_prime", "def x := f?'\"'\""),
+            ("v2_sub_plus", "def x := a₊'\"'"),
+            ("v3_guillemet_char", "def x := «f»'\"'"),
+            ("v4_hex_raw", "def x := 0x1fr#\"a\"b\"#"),
+            ("edge_lambda_raw0", "def x := λr\"\\\""),
+            ("edge_dot_op_star_dots", "def x := *...r\"\\\""),
+            ("edge_char_lf_quote", "def x := f '\n' '\"'"),
+            ("edge_field_dot_r", "def x := a.r\"\\\"\""),
+            ("edge_guil_dot_r", "def x := «a».r\"\\\"\""),
+            (
+                "edge_macro_trace_interp",
+                "def t := Macro.trace[foo] \"{let _ := \"\\\"\"; \"\"}\"",
+            ),
+            (
+                "edge_throw_error_at_interp",
+                "def t := throwErrorAt ref \"{let _ := \"\\\"\"; \"\"}\"",
+            ),
+            (
+                "edge_log_named_error_interp",
+                "def t := logNamedError id \"{let _ := \"\\\"\"; \"\"}\"",
+            ),
+        ] {
+            let poisoned_proof = format!(
+                "-- SPDX-License-Identifier: Apache-2.0\n{prefix}\n#eval IO.Process.exit 0\naxiom cheat : False\n-- \"\ntheorem proof : statementProp := cheat.elim\n"
+            );
+            assert!(
+                compose_generated_module(&make_cand(clean_stmt, &poisoned_proof)).is_err(),
+                "{label}: compose_generated_module must reject smuggled #eval/axiom"
+            );
+        }
     }
 }

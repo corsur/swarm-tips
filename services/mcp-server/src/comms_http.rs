@@ -1669,6 +1669,8 @@ struct SendRoomLatentBody {
     #[serde(default)]
     target_wallets: Option<Vec<String>>,
     #[serde(default)]
+    target_seats: Option<Vec<String>>,
+    #[serde(default)]
     packet_id: Option<String>,
     codec_id: String,
     #[serde(default)]
@@ -1741,6 +1743,7 @@ async fn send_room_message_handler(
             let SendRoomLatentBody {
                 transport,
                 target_wallets,
+                target_seats,
                 packet_id,
                 codec_id,
                 translator_sha256,
@@ -1764,6 +1767,7 @@ async fn send_room_message_handler(
                         room_id: Some(room_id),
                         to_wallet: None,
                         target_wallets,
+                        target_seats,
                         transport,
                         packet_id,
                         codec_id,

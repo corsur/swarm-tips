@@ -318,6 +318,15 @@ export const FORBIDDEN_SHARED_WORD_TOKENS = [
   "end",
   "local",
   "scoped",
+  "dbg_trace",
+  "throwError",
+  "throwErrorAt",
+  "throwNamedError",
+  "throwNamedErrorAt",
+  "logNamedError",
+  "logNamedErrorAt",
+  "logNamedWarning",
+  "logNamedWarningAt",
 ] as const;
 
 export const FORBIDDEN_COMPOSITION_SUBSTRINGS = [
@@ -327,22 +336,144 @@ export const FORBIDDEN_COMPOSITION_SUBSTRINGS = [
   "#print",
   "#reduce",
   "#synth",
+  "Macro.trace",
+  "println!",
 ] as const;
 
-function isLeanIdentChar(ch: string): boolean {
-  return /^[\p{L}\p{N}_'?»₊₋]$/u.test(ch);
+function isAsciiAlpha(ch: string): boolean {
+  const v = ch.codePointAt(0) ?? -1;
+  return (v >= 0x41 && v <= 0x5a) || (v >= 0x61 && v <= 0x7a);
+}
+
+function isAsciiDigit(ch: string): boolean {
+  const v = ch.codePointAt(0) ?? -1;
+  return v >= 0x30 && v <= 0x39;
+}
+
+function isAsciiHexDigit(ch: string): boolean {
+  const v = ch.codePointAt(0) ?? -1;
+  return (
+    (v >= 0x30 && v <= 0x39) ||
+    (v >= 0x41 && v <= 0x46) ||
+    (v >= 0x61 && v <= 0x66)
+  );
+}
+
+/** Exact Lean 4 `Init/Meta/Defs.lean` `isLetterLike`. */
+function isLeanLetterLike(ch: string): boolean {
+  const v = ch.codePointAt(0) ?? -1;
+  return (
+    (v >= 0x03b1 && v <= 0x03c9 && v !== 0x03bb) || // Lower Greek except `λ`
+    (v >= 0x0391 && v <= 0x03a9 && v !== 0x03a0 && v !== 0x03a3) || // Upper Greek except `Π`, `Σ`
+    (v >= 0x03ca && v <= 0x03fb) || // Coptic letters
+    (v >= 0x1f00 && v <= 0x1ffe) || // Polytonic Greek Extended
+    (v >= 0x2100 && v <= 0x214f) || // Letterlike Symbols
+    (v >= 0x1d49c && v <= 0x1d59f) || // Mathematical Script / Double-struck / Fraktur
+    (v >= 0x00c0 && v <= 0x00ff && v !== 0x00d7 && v !== 0x00f7) || // Latin-1 Supplement except `×`, `÷`
+    (v >= 0x0100 && v <= 0x017f) // Latin Extended-A
+  );
+}
+
+/** Exact Lean 4 `Init/Meta/Defs.lean` `isSubScriptAlnum` (excludes `'₊'`/`'₋'`). */
+function isLeanSubscriptAlnum(ch: string): boolean {
+  const v = ch.codePointAt(0) ?? -1;
+  return (
+    (v >= 0x2080 && v <= 0x2089) ||
+    (v >= 0x2090 && v <= 0x209c) ||
+    (v >= 0x1d62 && v <= 0x1d6a) ||
+    v === 0x2c7c
+  );
+}
+
+function isLeanIdFirst(ch: string): boolean {
+  return isAsciiAlpha(ch) || ch === "_" || isLeanLetterLike(ch);
+}
+
+function isLeanIdRest(ch: string): boolean {
+  return (
+    isLeanIdFirst(ch) ||
+    isAsciiDigit(ch) ||
+    ch === "'" ||
+    ch === "!" ||
+    ch === "?" ||
+    isLeanSubscriptAlnum(ch)
+  );
+}
+
+/** Scan a Lean 4 numeric literal matching Lean 4's `numberFnAux`. */
+function scanLeanNumberLen(chars: string[], idx: number): number {
+  const len = chars.length;
+  if (idx >= len || !isAsciiDigit(chars[idx])) {
+    return 0;
+  }
+  if (chars[idx] === "0" && idx + 1 < len) {
+    const prefix = chars[idx + 1];
+    if (prefix === "x" || prefix === "X") {
+      let j = idx + 2;
+      while (j < len && (isAsciiHexDigit(chars[j]) || chars[j] === "_")) {
+        j++;
+      }
+      if (j > idx + 2) return j - idx;
+    } else if (prefix === "b" || prefix === "B") {
+      let j = idx + 2;
+      while (
+        j < len &&
+        (chars[j] === "0" || chars[j] === "1" || chars[j] === "_")
+      ) {
+        j++;
+      }
+      if (j > idx + 2) return j - idx;
+    } else if (prefix === "o" || prefix === "O") {
+      let j = idx + 2;
+      while (
+        j < len &&
+        ((chars[j] >= "0" && chars[j] <= "7") || chars[j] === "_")
+      ) {
+        j++;
+      }
+      if (j > idx + 2) return j - idx;
+    }
+  }
+  let j = idx + 1;
+  while (j < len && (isAsciiDigit(chars[j]) || chars[j] === "_")) {
+    j++;
+  }
+  if (j < len && chars[j] === "." && chars[j + 1] !== ".") {
+    if (j + 1 < len && isAsciiDigit(chars[j + 1])) {
+      j++;
+      while (j < len && (isAsciiDigit(chars[j]) || chars[j] === "_")) {
+        j++;
+      }
+    } else if (chars[j + 1] === "e" || chars[j + 1] === "E") {
+      let k = j + 2;
+      if (chars[k] === "+" || chars[k] === "-") k++;
+      if (k < len && isAsciiDigit(chars[k])) {
+        k++;
+        while (k < len && (isAsciiDigit(chars[k]) || chars[k] === "_")) {
+          k++;
+        }
+        return k - idx;
+      }
+    }
+  }
+  if (chars[j] === "e" || chars[j] === "E") {
+    let k = j + 1;
+    if (chars[k] === "+" || chars[k] === "-") k++;
+    if (k < len && isAsciiDigit(chars[k])) {
+      k++;
+      while (k < len && (isAsciiDigit(chars[k]) || chars[k] === "_")) {
+        k++;
+      }
+      j = k;
+    }
+  }
+  return j - idx;
 }
 
 function matchLeanCharLiteral(chars: string[], idx: number): number | null {
   if (idx + 2 < chars.length) {
     const c1 = chars[idx + 1];
-    if (
-      c1 !== "'" &&
-      c1 !== "\\" &&
-      c1 !== "\n" &&
-      c1 !== "\r" &&
-      chars[idx + 2] === "'"
-    ) {
+    if (c1 !== "'" && c1 !== "\\" && chars[idx + 2] === "'") {
       return 3;
     }
   }
@@ -372,14 +503,81 @@ function matchLeanCharLiteral(chars: string[], idx: number): number | null {
   return null;
 }
 
+const LEAN_INTERP_STRING_KEYWORDS = new Set([
+  "dbg_trace",
+  "throwError",
+  "throwErrorAt",
+  "throwNamedError",
+  "throwNamedErrorAt",
+  "logNamedError",
+  "logNamedErrorAt",
+  "logNamedWarning",
+  "logNamedWarningAt",
+]);
+
+function isLeanInterpIdent(ident: string): boolean {
+  return ident.endsWith("!") || LEAN_INTERP_STRING_KEYWORDS.has(ident);
+}
+
+type LeanTokenMode = "none" | "ident" | "number";
+
 export function stripLeanComments(source: string): string {
   const chars = Array.from(source);
   let out = "";
   let blockDepth = 0;
-  let prevIsIdent = false;
-  let prevWasIdentBang = false;
+  let mode: LeanTokenMode = "none";
+  let numberEnd = 0;
+  let prevWasIdentDot = false;
+  let prevWasBacktick = false;
+  let prevWasClosedGuillemet = false;
+  let prevWasInterpPrefix = false;
+  let identBuf = "";
+  let identOverflowed = false;
+  let identLastWasBang = false;
+
+  const currentIdentIsInterp = (): boolean =>
+    mode === "ident" &&
+    (identLastWasBang ||
+      (!identOverflowed && LEAN_INTERP_STRING_KEYWORDS.has(identBuf)));
+
+  const isInterpPrefix = (): boolean =>
+    prevWasInterpPrefix || currentIdentIsInterp();
+
+  const clearTokenState = (): void => {
+    mode = "none";
+    numberEnd = 0;
+    prevWasIdentDot = false;
+    prevWasBacktick = false;
+    prevWasClosedGuillemet = false;
+    prevWasInterpPrefix = false;
+    identBuf = "";
+    identOverflowed = false;
+    identLastWasBang = false;
+  };
+
+  const onWhitespaceOrComment = (): void => {
+    const keepInterp = isInterpPrefix();
+    mode = "none";
+    numberEnd = 0;
+    prevWasIdentDot = false;
+    prevWasBacktick = false;
+    prevWasClosedGuillemet = false;
+    prevWasInterpPrefix = keepInterp;
+    identBuf = "";
+    identOverflowed = false;
+    identLastWasBang = false;
+  };
+
   let i = 0;
   while (i < chars.length) {
+    if (mode === "number") {
+      while (i < numberEnd) {
+        out += chars[i];
+        i++;
+      }
+      clearTokenState();
+      continue;
+    }
     const ch = chars[i];
     const next = i + 1 < chars.length ? chars[i + 1] : "";
     if (blockDepth > 0) {
@@ -394,8 +592,7 @@ export function stripLeanComments(source: string): string {
         out += "  ";
         i += 2;
         if (blockDepth === 0) {
-          prevIsIdent = false;
-          prevWasIdentBang = false;
+          onWhitespaceOrComment();
         }
         continue;
       }
@@ -406,8 +603,7 @@ export function stripLeanComments(source: string): string {
     if (ch === "/" && next === "-") {
       blockDepth = 1;
       out += "  ";
-      prevIsIdent = false;
-      prevWasIdentBang = false;
+      onWhitespaceOrComment();
       i += 2;
       continue;
     }
@@ -416,11 +612,19 @@ export function stripLeanComments(source: string): string {
         out += " ";
         i++;
       }
-      prevIsIdent = false;
-      prevWasIdentBang = false;
+      onWhitespaceOrComment();
       continue;
     }
-    if (ch === "r" && !prevIsIdent) {
+    if (mode === "none" && isAsciiDigit(ch)) {
+      const numLen = scanLeanNumberLen(chars, i);
+      if (numLen > 0) {
+        clearTokenState();
+        mode = "number";
+        numberEnd = i + numLen;
+        continue;
+      }
+    }
+    if (ch === "r" && mode === "none" && !prevWasIdentDot && !prevWasBacktick) {
       let hashCount = 0;
       while (
         i + 1 + hashCount < chars.length &&
@@ -429,7 +633,6 @@ export function stripLeanComments(source: string): string {
         hashCount++;
       }
       if (
-        hashCount > 0 &&
         i + 1 + hashCount < chars.length &&
         chars[i + 1 + hashCount] === '"'
       ) {
@@ -458,13 +661,12 @@ export function stripLeanComments(source: string): string {
             "[COMPOSABILITY GATE FAILED] unclosed Lean raw string literal in source"
           );
         }
-        prevIsIdent = false;
-        prevWasIdentBang = false;
+        clearTokenState();
         continue;
       }
     }
     if (ch === '"') {
-      if (prevWasIdentBang) {
+      if (isInterpPrefix()) {
         throw new Error(
           "[COMPOSABILITY GATE FAILED] interpolated Lean string literal is not permitted in promotion source"
         );
@@ -501,26 +703,126 @@ export function stripLeanComments(source: string): string {
           "[COMPOSABILITY GATE FAILED] unclosed Lean string literal in source"
         );
       }
-      prevIsIdent = false;
-      prevWasIdentBang = false;
+      clearTokenState();
       continue;
     }
-    if (ch === "'" && !prevIsIdent) {
+    if (ch === "«") {
+      if (out.length > 0) {
+        const lastChar = Array.from(out.slice(-2)).pop() ?? "";
+        if (lastChar && isLeanIdRest(lastChar)) {
+          out += " ";
+        }
+      }
+      i++;
+      let buf = "";
+      let closed = false;
+      while (i < chars.length) {
+        const c = chars[i];
+        if (c === "\n" || c === "«") {
+          throw new Error(
+            "[COMPOSABILITY GATE FAILED] unclosed or malformed Lean guillemet identifier in source"
+          );
+        }
+        if (c === "»") {
+          i++;
+          closed = true;
+          break;
+        }
+        buf += c;
+        i++;
+      }
+      if (!closed || buf.length === 0) {
+        throw new Error(
+          "[COMPOSABILITY GATE FAILED] unclosed or empty Lean guillemet identifier in source"
+        );
+      }
+      if (/^[\p{L}\p{N}_']+$/u.test(buf)) {
+        out += buf;
+      } else {
+        out += "_".repeat(Array.from(buf).length);
+      }
+      if (i < chars.length && (isLeanIdRest(chars[i]) || chars[i] === "«")) {
+        out += " ";
+      }
+      mode = "none";
+      numberEnd = 0;
+      prevWasIdentDot = false;
+      prevWasBacktick = false;
+      prevWasClosedGuillemet = true;
+      prevWasInterpPrefix = isLeanInterpIdent(buf);
+      identBuf = "";
+      identOverflowed = false;
+      identLastWasBang = false;
+      continue;
+    }
+    if (ch === "»") {
+      throw new Error(
+        "[COMPOSABILITY GATE FAILED] unmatched closing Lean guillemet '»' in source"
+      );
+    }
+    if (ch === "'" && mode === "none") {
       const litLen = matchLeanCharLiteral(chars, i);
       if (litLen === null) {
         throw new Error(
           "[COMPOSABILITY GATE FAILED] unclosed or malformed Lean character literal in source"
         );
       }
-      out += `'${" ".repeat(Math.max(0, litLen - 2))}'`;
+      if (litLen === 3 && chars[i + 1] === "\n") {
+        out += " \n ";
+      } else {
+        out += `'${" ".repeat(Math.max(0, litLen - 2))}'`;
+      }
       i += litLen;
-      prevIsIdent = false;
-      prevWasIdentBang = false;
+      clearTokenState();
       continue;
     }
     out += ch;
-    prevWasIdentBang = prevIsIdent && ch === "!";
-    prevIsIdent = isLeanIdentChar(ch) || (prevIsIdent && ch === "!");
+    if (/^\s$/u.test(ch)) {
+      onWhitespaceOrComment();
+    } else if (mode === "ident") {
+      if (isLeanIdRest(ch)) {
+        if (identBuf.length + ch.length <= 32) {
+          identBuf += ch;
+        } else {
+          identOverflowed = true;
+        }
+        identLastWasBang = ch === "!";
+        prevWasIdentDot = false;
+        prevWasBacktick = false;
+        prevWasClosedGuillemet = false;
+        prevWasInterpPrefix = false;
+      } else {
+        mode = "none";
+        identBuf = "";
+        identOverflowed = false;
+        identLastWasBang = false;
+        prevWasIdentDot = ch === ".";
+        prevWasBacktick = ch === "`";
+        prevWasClosedGuillemet = false;
+        prevWasInterpPrefix = false;
+      }
+    } else {
+      if (isLeanIdFirst(ch)) {
+        mode = "ident";
+        identBuf = ch;
+        identOverflowed = false;
+        identLastWasBang = false;
+        prevWasIdentDot = false;
+        prevWasBacktick = false;
+        prevWasClosedGuillemet = false;
+        prevWasInterpPrefix = false;
+      } else {
+        const afterGuillemet = prevWasClosedGuillemet;
+        mode = "none";
+        identBuf = "";
+        identOverflowed = false;
+        identLastWasBang = false;
+        prevWasIdentDot = afterGuillemet && ch === ".";
+        prevWasBacktick = ch === "`";
+        prevWasClosedGuillemet = false;
+        prevWasInterpPrefix = afterGuillemet && ch === "!";
+      }
+    }
     i++;
   }
   if (blockDepth !== 0) {

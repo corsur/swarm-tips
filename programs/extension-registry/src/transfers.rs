@@ -1,5 +1,4 @@
 use anchor_lang::prelude::*;
-use anchor_lang::solana_program::{bpf_loader_upgradeable, sysvar};
 
 use crate::errors::ExtensionRegistryError;
 
@@ -43,54 +42,9 @@ pub fn transfer_lamports(from: &AccountInfo, to: &AccountInfo, amount: u64) -> R
 /// Rejects zero, program IDs, native loaders, builtin programs, and sysvars
 /// (covering every non-executable account whose write lock Agave demotes).
 pub fn is_forbidden_pubkey(pk: &Pubkey) -> bool {
-    const ED25519_ID: Pubkey =
-        Pubkey::from_str_const("Ed25519SigVerify111111111111111111111111111");
-    const SECP256K1_ID: Pubkey =
-        Pubkey::from_str_const("KeccakSecp256k11111111111111111111111111111");
-    const BPF_LOADER_ID: Pubkey =
-        Pubkey::from_str_const("BPFLoader2111111111111111111111111111111111");
-    const BPF_LOADER_DEPRECATED_ID: Pubkey =
-        Pubkey::from_str_const("BPFLoader1111111111111111111111111111111111");
-    const LOADER_V4_ID: Pubkey =
-        Pubkey::from_str_const("LoaderV411111111111111111111111111111111111");
-    const COMPUTE_BUDGET_ID: Pubkey =
-        Pubkey::from_str_const("ComputeBudget111111111111111111111111111111");
-    const CONFIG_ID: Pubkey = Pubkey::from_str_const("Config1111111111111111111111111111111111111");
-    const STAKE_ID: Pubkey = Pubkey::from_str_const("Stake11111111111111111111111111111111111111");
-    const VOTE_ID: Pubkey = Pubkey::from_str_const("Vote111111111111111111111111111111111111111");
-    const ADDRESS_LOOKUP_TABLE_ID: Pubkey =
-        Pubkey::from_str_const("AddressLookupTab1e1111111111111111111111111");
-    const LAST_RESTART_SLOT_SYSVAR_ID: Pubkey =
-        Pubkey::from_str_const("SysvarLastRestartS1ot1111111111111111111111");
-    const EPOCH_REWARDS_SYSVAR_ID: Pubkey =
-        Pubkey::from_str_const("SysvarEpochRewards1111111111111111111111111");
-
     *pk == Pubkey::default()
         || *pk == crate::ID
-        || *pk == anchor_lang::system_program::ID
-        || *pk == sysvar::clock::ID
-        || *pk == sysvar::rent::ID
-        || *pk == sysvar::slot_hashes::ID
-        || *pk == sysvar::instructions::ID
-        || *pk == sysvar::epoch_schedule::ID
-        || *pk == sysvar::stake_history::ID
-        || *pk == sysvar::recent_blockhashes::ID
-        || *pk == sysvar::fees::ID
-        || *pk == sysvar::rewards::ID
-        || *pk == sysvar::slot_history::ID
-        || *pk == LAST_RESTART_SLOT_SYSVAR_ID
-        || *pk == EPOCH_REWARDS_SYSVAR_ID
-        || *pk == ED25519_ID
-        || *pk == SECP256K1_ID
-        || *pk == BPF_LOADER_ID
-        || *pk == BPF_LOADER_DEPRECATED_ID
-        || *pk == LOADER_V4_ID
-        || *pk == COMPUTE_BUDGET_ID
-        || *pk == CONFIG_ID
-        || *pk == STAKE_ID
-        || *pk == VOTE_ID
-        || *pk == ADDRESS_LOOKUP_TABLE_ID
-        || *pk == bpf_loader_upgradeable::ID
+        || shared::is_agave_reserved_account_bytes(&pk.to_bytes())
 }
 
 /// Returns `true` iff `dest` cannot receive `amount` lamports under any write-lock
@@ -175,8 +129,24 @@ pub fn close_pda_with_fallback(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anchor_lang::solana_program::bpf_loader_upgradeable;
+    use std::str::FromStr;
 
     const ZERO_BYTE_RENT: u64 = 890_880;
+
+    #[test]
+    fn forbidden_pubkey_rejects_all_31_agave_reserved_account_keys() {
+        for &b58 in &shared::AGAVE_RESERVED_ACCOUNT_KEY_B58 {
+            let pk = Pubkey::from_str(b58).expect("valid Agave reserved Base58 pubkey");
+            assert!(
+                is_forbidden_pubkey(&pk),
+                "extension-registry must reject Agave reserved key {b58}"
+            );
+        }
+        assert!(is_forbidden_pubkey(&Pubkey::default()));
+        assert!(is_forbidden_pubkey(&crate::ID));
+        assert!(!is_forbidden_pubkey(&Pubkey::new_unique()));
+    }
 
     #[test]
     fn f_p0_03_close_pda_with_fallback_routes_executable_extender_rent_to_treasury_and_blocks_ro_grief(

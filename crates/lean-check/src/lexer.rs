@@ -66,6 +66,17 @@ pub(crate) const FORBIDDEN_META_ESCAPE_TOKENS: &[&str] = &[
     "run_tac",
     "run_elab",
     "by_elab",
+    "dbg_trace",
+    "println!",
+    "Macro.trace",
+    "throwError",
+    "throwErrorAt",
+    "throwNamedError",
+    "throwNamedErrorAt",
+    "logNamedError",
+    "logNamedErrorAt",
+    "logNamedWarning",
+    "logNamedWarningAt",
     "elab",
     "elab_rules",
     "macro",
@@ -227,6 +238,17 @@ pub const STATEMENT_FORBIDDEN: &[&str] = &[
     "run_tac",
     "run_elab",
     "by_elab",
+    "dbg_trace",
+    "println!",
+    "Macro.trace",
+    "throwError",
+    "throwErrorAt",
+    "throwNamedError",
+    "throwNamedErrorAt",
+    "logNamedError",
+    "logNamedErrorAt",
+    "logNamedWarning",
+    "logNamedWarningAt",
     "elab",
     "elab_rules",
     "macro",
@@ -403,6 +425,17 @@ pub const PROOF_FORBIDDEN: &[&str] = &[
     "run_tac",
     "run_elab",
     "by_elab",
+    "dbg_trace",
+    "println!",
+    "Macro.trace",
+    "throwError",
+    "throwErrorAt",
+    "throwNamedError",
+    "throwNamedErrorAt",
+    "logNamedError",
+    "logNamedErrorAt",
+    "logNamedWarning",
+    "logNamedWarningAt",
     "elab",
     "elab_rules",
     "macro",
@@ -593,6 +626,17 @@ pub const PROOF_FORBIDDEN_TWO_STAGE: &[&str] = &[
     "run_tac",
     "run_elab",
     "by_elab",
+    "dbg_trace",
+    "println!",
+    "Macro.trace",
+    "throwError",
+    "throwErrorAt",
+    "throwNamedError",
+    "throwNamedErrorAt",
+    "logNamedError",
+    "logNamedErrorAt",
+    "logNamedWarning",
+    "logNamedWarningAt",
     "elab",
     "elab_rules",
     "macro",
@@ -912,12 +956,309 @@ pub(crate) fn is_ident_continue_char(c: char) -> bool {
     c.is_alphanumeric() || matches!(c, '_' | '\'')
 }
 
+/// Exact Lean 4 `Init/Meta/Defs.lean` `isLetterLike` predicate.
+pub(crate) fn is_lean_letter_like(c: char) -> bool {
+    let v = c as u32;
+    ((0x03b1..=0x03c9).contains(&v) && v != 0x03bb) // Lower Greek except `λ`
+        || ((0x0391..=0x03a9).contains(&v) && v != 0x03a0 && v != 0x03a3) // Upper Greek except `Π`, `Σ`
+        || (0x03ca..=0x03fb).contains(&v) // Coptic letters
+        || (0x1f00..=0x1ffe).contains(&v) // Polytonic Greek Extended
+        || (0x2100..=0x214f).contains(&v) // Letterlike Symbols
+        || (0x1d49c..=0x1d59f).contains(&v) // Mathematical Script / Double-struck / Fraktur
+        || ((0x00c0..=0x00ff).contains(&v) && v != 0x00d7 && v != 0x00f7) // Latin-1 Supplement letters except `×`, `÷`
+        || (0x0100..=0x017f).contains(&v) // Latin Extended-A
+}
+
+/// Exact Lean 4 `Init/Meta/Defs.lean` `isSubScriptAlnum` predicate.
+/// Deliberately excludes subscript operators like `'₊'` (U+208A) and `'₋'` (U+208B).
+pub(crate) fn is_lean_subscript_alnum(c: char) -> bool {
+    let v = c as u32;
+    (0x2080..=0x2089).contains(&v)
+        || (0x2090..=0x209c).contains(&v)
+        || (0x1d62..=0x1d6a).contains(&v)
+        || v == 0x2c7c
+}
+
+/// Exact Lean 4 `Init/Meta/Defs.lean` + `Init/Data/Char/Basic.lean` `isIdFirst`.
+pub(crate) fn is_lean_id_first(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_' || is_lean_letter_like(c)
+}
+
+/// Exact Lean 4 `Init/Meta/Defs.lean` + `Init/Data/Char/Basic.lean` `isIdRest`.
+pub(crate) fn is_lean_id_rest(c: char) -> bool {
+    is_lean_id_first(c)
+        || c.is_ascii_digit()
+        || matches!(c, '\'' | '!' | '?')
+        || is_lean_subscript_alnum(c)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TokenMode {
+    #[default]
+    None,
+    Ident,
+    Number,
+}
+
+/// Lean 4 standalone keywords/macros (without a trailing `!`) that accept an
+/// `interpolatedStr` directly after whitespace/comments.
+const INTERP_STRING_KEYWORDS: &[&str] = &[
+    "dbg_trace",
+    "throwError",
+    "throwErrorAt",
+    "throwNamedError",
+    "throwNamedErrorAt",
+    "logNamedError",
+    "logNamedErrorAt",
+    "logNamedWarning",
+    "logNamedWarningAt",
+];
+
+fn is_interp_ident(ident: &str) -> bool {
+    ident.ends_with('!') || INTERP_STRING_KEYWORDS.contains(&ident)
+}
+
+#[derive(Debug, Clone, Default)]
+struct LexTokenState {
+    mode: TokenMode,
+    number_end: usize,
+    /// True iff `.` was immediately preceded by `TokenMode::Ident` or a closed
+    /// guillemet (`a.r`, `«a».r`, `` `a.r ``, `` `«a».r ``), NOT by operators
+    /// like `*...r`, `"a"...r`, `"a"<...r`, `a..r`, `|>.r`, or standalone `.r`.
+    prev_was_ident_dot: bool,
+    /// True iff the immediately preceding char was `` ` `` (Name literal start).
+    prev_was_backtick: bool,
+    /// True iff the immediately preceding token was a cleanly closed guillemet `»`.
+    prev_was_closed_guillemet: bool,
+    /// True iff the last non-whitespace/non-comment token can introduce a Lean 4
+    /// interpolated string (`s!`, `m!`, `f!`, `println!`, `«s»!`, `«s!»`,
+    /// `dbg_trace`, `throwError`, etc.). Preserved across whitespace & comments.
+    prev_was_interp_prefix: bool,
+    /// Prefix of the active `TokenMode::Ident` (capped at 32 bytes) for exact
+    /// keyword matching against [`INTERP_STRING_KEYWORDS`].
+    ident_buf: String,
+    /// True iff the active `TokenMode::Ident` exceeded 32 bytes.
+    ident_overflowed: bool,
+    /// True iff the most recent char of the active `TokenMode::Ident` was `'!'`.
+    ident_last_was_bang: bool,
+}
+
+impl LexTokenState {
+    fn current_ident_is_interp(&self) -> bool {
+        self.mode == TokenMode::Ident
+            && (self.ident_last_was_bang
+                || (!self.ident_overflowed
+                    && INTERP_STRING_KEYWORDS.contains(&self.ident_buf.as_str())))
+    }
+
+    fn is_interp_prefix(&self) -> bool {
+        self.prev_was_interp_prefix || self.current_ident_is_interp()
+    }
+
+    fn clear_all(&mut self) {
+        self.mode = TokenMode::None;
+        self.number_end = 0;
+        self.prev_was_ident_dot = false;
+        self.prev_was_backtick = false;
+        self.prev_was_closed_guillemet = false;
+        self.prev_was_interp_prefix = false;
+        self.ident_buf.clear();
+        self.ident_overflowed = false;
+        self.ident_last_was_bang = false;
+    }
+
+    /// Preserve `prev_was_interp_prefix` across ASCII/Unicode whitespace and
+    /// `--` / `/- ... -/` comments while clearing identifier/dot/backtick state.
+    fn on_whitespace_or_comment(&mut self) {
+        let keep_interp = self.is_interp_prefix();
+        self.mode = TokenMode::None;
+        self.number_end = 0;
+        self.prev_was_ident_dot = false;
+        self.prev_was_backtick = false;
+        self.prev_was_closed_guillemet = false;
+        self.prev_was_interp_prefix = keep_interp;
+        self.ident_buf.clear();
+        self.ident_overflowed = false;
+        self.ident_last_was_bang = false;
+    }
+
+    fn finish_guillemet(&mut self, closed_cleanly: bool, content: &str) {
+        self.mode = TokenMode::None;
+        self.number_end = 0;
+        self.prev_was_ident_dot = false;
+        self.prev_was_backtick = false;
+        self.prev_was_closed_guillemet = closed_cleanly;
+        self.prev_was_interp_prefix = closed_cleanly && is_interp_ident(content);
+        self.ident_buf.clear();
+        self.ident_overflowed = false;
+        self.ident_last_was_bang = false;
+    }
+
+    fn start_number(&mut self, end: usize) {
+        self.clear_all();
+        self.mode = TokenMode::Number;
+        self.number_end = end;
+    }
+
+    fn can_start_char_literal(&self) -> bool {
+        self.mode == TokenMode::None
+    }
+
+    fn can_start_raw_string(&self) -> bool {
+        self.mode == TokenMode::None && !self.prev_was_ident_dot && !self.prev_was_backtick
+    }
+
+    fn advance_char(&mut self, ch: char) {
+        if ch.is_whitespace() {
+            self.on_whitespace_or_comment();
+            return;
+        }
+        match self.mode {
+            TokenMode::Ident => {
+                if is_lean_id_rest(ch) {
+                    if self.ident_buf.len() + ch.len_utf8() <= 32 {
+                        self.ident_buf.push(ch);
+                    } else {
+                        self.ident_overflowed = true;
+                    }
+                    self.ident_last_was_bang = ch == '!';
+                    self.prev_was_ident_dot = false;
+                    self.prev_was_backtick = false;
+                    self.prev_was_closed_guillemet = false;
+                    self.prev_was_interp_prefix = false;
+                } else {
+                    self.mode = TokenMode::None;
+                    self.ident_buf.clear();
+                    self.ident_overflowed = false;
+                    self.ident_last_was_bang = false;
+                    self.prev_was_ident_dot = ch == '.';
+                    self.prev_was_backtick = ch == '`';
+                    self.prev_was_closed_guillemet = false;
+                    self.prev_was_interp_prefix = false;
+                }
+            }
+            TokenMode::None => {
+                if is_lean_id_first(ch) {
+                    self.mode = TokenMode::Ident;
+                    self.ident_buf.clear();
+                    if ch.len_utf8() <= 32 {
+                        self.ident_buf.push(ch);
+                        self.ident_overflowed = false;
+                    } else {
+                        self.ident_overflowed = true;
+                    }
+                    self.ident_last_was_bang = false;
+                    self.prev_was_ident_dot = false;
+                    self.prev_was_backtick = false;
+                    self.prev_was_closed_guillemet = false;
+                    self.prev_was_interp_prefix = false;
+                } else {
+                    let after_guillemet = self.prev_was_closed_guillemet;
+                    self.mode = TokenMode::None;
+                    self.ident_buf.clear();
+                    self.ident_overflowed = false;
+                    self.ident_last_was_bang = false;
+                    self.prev_was_ident_dot = after_guillemet && ch == '.';
+                    self.prev_was_backtick = ch == '`';
+                    self.prev_was_closed_guillemet = false;
+                    self.prev_was_interp_prefix = after_guillemet && ch == '!';
+                }
+            }
+            TokenMode::Number => {
+                self.clear_all();
+            }
+        }
+    }
+}
+
+/// Scan a Lean 4 numeric literal starting at `bytes[idx]` matching Lean 4's
+/// `Lean.Parser.numberFnAux`: `0x[0-9a-fA-F_]+`, `0b[01_]+`, `0o[0-7_]+`, or
+/// `[0-9][0-9_]*` with optional `.[0-9_]+` (never consuming `..`) and optional
+/// `[eE][+-]?[0-9_]+` (or bare `.[eE][+-]?[0-9_]+`).
+fn scan_lean_number_len(bytes: &[u8], idx: usize) -> usize {
+    let len = bytes.len();
+    if idx >= len || !bytes[idx].is_ascii_digit() {
+        return 0;
+    }
+    if bytes[idx] == b'0' && idx + 1 < len {
+        match bytes[idx + 1] {
+            b'x' | b'X' => {
+                let mut j = idx + 2;
+                while j < len && (bytes[j].is_ascii_hexdigit() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                if j > idx + 2 {
+                    return j - idx;
+                }
+            }
+            b'b' | b'B' => {
+                let mut j = idx + 2;
+                while j < len && matches!(bytes[j], b'0' | b'1' | b'_') {
+                    j += 1;
+                }
+                if j > idx + 2 {
+                    return j - idx;
+                }
+            }
+            b'o' | b'O' => {
+                let mut j = idx + 2;
+                while j < len && (matches!(bytes[j], b'0'..=b'7') || bytes[j] == b'_') {
+                    j += 1;
+                }
+                if j > idx + 2 {
+                    return j - idx;
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut j = idx + 1;
+    while j < len && (bytes[j].is_ascii_digit() || bytes[j] == b'_') {
+        j += 1;
+    }
+    if j < len && bytes[j] == b'.' && bytes.get(j + 1) != Some(&b'.') {
+        if bytes.get(j + 1).is_some_and(u8::is_ascii_digit) {
+            j += 1;
+            while j < len && (bytes[j].is_ascii_digit() || bytes[j] == b'_') {
+                j += 1;
+            }
+        } else if matches!(bytes.get(j + 1), Some(b'e' | b'E')) {
+            let mut k = j + 2;
+            if matches!(bytes.get(k), Some(b'+' | b'-')) {
+                k += 1;
+            }
+            if bytes.get(k).is_some_and(u8::is_ascii_digit) {
+                k += 1;
+                while k < len && (bytes[k].is_ascii_digit() || bytes[k] == b'_') {
+                    k += 1;
+                }
+                return k - idx;
+            }
+        }
+    }
+    if matches!(bytes.get(j), Some(b'e' | b'E')) {
+        let mut k = j + 1;
+        if matches!(bytes.get(k), Some(b'+' | b'-')) {
+            k += 1;
+        }
+        if bytes.get(k).is_some_and(u8::is_ascii_digit) {
+            k += 1;
+            while k < len && (bytes[k].is_ascii_digit() || bytes[k] == b'_') {
+                k += 1;
+            }
+            j = k;
+        }
+    }
+    j - idx
+}
+
 fn match_char_literal_len(s: &str) -> Option<usize> {
-    // `s` starts at `'`. Match `'c'`, `'\c'`, `'\xHH'`, or `'\uHHHH'` without crossing `\n`.
+    // `s` starts at `'`. Match `'c'` (including literal `'\n'` / `'\r'`,
+    // matching Lean 4 `charLitFnAux`), `'\c'`, `'\xHH'`, or `'\uHHHH'`.
     let rest = s.strip_prefix('\'')?;
     let mut chars = rest.char_indices();
     let (_, c1) = chars.next()?;
-    if c1 == '\n' || c1 == '\'' {
+    if c1 == '\'' {
         return None;
     }
     if c1 != '\\' {
@@ -928,7 +1269,7 @@ fn match_char_literal_len(s: &str) -> Option<usize> {
         return None;
     }
     let (_, esc) = chars.next()?;
-    if esc == '\n' {
+    if esc == '\n' || esc == '\r' {
         return None;
     }
     let hex_digits = match esc {
@@ -956,7 +1297,7 @@ fn match_raw_string_opener_bytes(bytes: &[u8]) -> Option<usize> {
     while hashes < after_r.len() && after_r[hashes] == b'#' {
         hashes = hashes.saturating_add(1);
     }
-    if hashes >= 1 && after_r.get(hashes) == Some(&b'"') {
+    if after_r.get(hashes) == Some(&b'"') {
         Some(hashes)
     } else {
         None
@@ -964,7 +1305,7 @@ fn match_raw_string_opener_bytes(bytes: &[u8]) -> Option<usize> {
 }
 
 fn match_raw_string_opener(s: &str) -> Option<usize> {
-    // Lean 4 raw string literal: `r` followed by 1+ `#` and `"`. Returns hash count.
+    // Lean 4 raw string literal: `r` followed by 0+ `#` and `"`. Returns hash count.
     match_raw_string_opener_bytes(s.as_bytes())
 }
 
@@ -980,9 +1321,7 @@ fn scan_lean_comments(source: &str) -> LexScanResult {
     let mut in_guillemet = false;
     let mut malformed_guillemet = false;
     let mut guillemet_buf = String::new();
-    let mut prev_src_char: Option<char> = None;
-    let mut prev_is_ident = false;
-    let mut prev_was_ident_bang = false;
+    let mut tok = LexTokenState::default();
     let mut has_interpolated_string = false;
 
     const GUILLEMET_OPAQUE_KEYWORDS: &[&str] = &[
@@ -997,17 +1336,14 @@ fn scan_lean_comments(source: &str) -> LexScanResult {
                 block_depth += 1;
                 out.push_str("  ");
                 i += 2;
-                prev_src_char = Some('-');
                 continue;
             }
             if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'/' {
                 block_depth -= 1;
                 out.push_str("  ");
                 i += 2;
-                prev_src_char = Some(' ');
                 if block_depth == 0 {
-                    prev_is_ident = false;
-                    prev_was_ident_bang = false;
+                    tok.on_whitespace_or_comment();
                 }
                 continue;
             }
@@ -1018,7 +1354,6 @@ fn scan_lean_comments(source: &str) -> LexScanResult {
                 out.push(' ');
             }
             i += ch.len_utf8();
-            prev_src_char = Some(' ');
             continue;
         }
 
@@ -1034,9 +1369,7 @@ fn scan_lean_comments(source: &str) -> LexScanResult {
                 }
                 i += 1 + hashes;
                 raw_string_hashes = None;
-                prev_src_char = Some('#');
-                prev_is_ident = false;
-                prev_was_ident_bang = false;
+                tok.clear_all();
                 continue;
             }
             if ch == '\n' {
@@ -1045,7 +1378,6 @@ fn scan_lean_comments(source: &str) -> LexScanResult {
                 out.push(' ');
             }
             i += ch.len_utf8();
-            prev_src_char = Some(' ');
             continue;
         }
 
@@ -1061,16 +1393,13 @@ fn scan_lean_comments(source: &str) -> LexScanResult {
                     out.push_str("  ");
                 }
                 i += next_ch.len_utf8();
-                prev_src_char = Some(' ');
                 continue;
             }
             if ch == '"' {
                 in_string = false;
                 out.push('"');
                 i += 1;
-                prev_src_char = Some('"');
-                prev_is_ident = false;
-                prev_was_ident_bang = false;
+                tok.clear_all();
                 continue;
             }
             if ch == '\n' {
@@ -1079,7 +1408,6 @@ fn scan_lean_comments(source: &str) -> LexScanResult {
                 out.push(' ');
             }
             i += ch.len_utf8();
-            prev_src_char = Some(' ');
             continue;
         }
 
@@ -1091,16 +1419,14 @@ fn scan_lean_comments(source: &str) -> LexScanResult {
                 guillemet_buf.clear();
                 out.push(if ch == '\n' { '\n' } else { ' ' });
                 i += ch.len_utf8();
-                prev_src_char = Some(' ');
-                prev_is_ident = false;
-                prev_was_ident_bang = false;
+                tok.clear_all();
                 continue;
             }
             if ch == '»' {
                 in_guillemet = false;
                 i += ch.len_utf8();
-                let ended_with_bang = guillemet_buf.ends_with('!');
-                if guillemet_buf.is_empty() {
+                let was_empty = guillemet_buf.is_empty();
+                if was_empty {
                     malformed_guillemet = true;
                     out.push(' ');
                 } else if guillemet_buf
@@ -1123,19 +1449,24 @@ fn scan_lean_comments(source: &str) -> LexScanResult {
                         out.push('_');
                     }
                 }
-                guillemet_buf.clear();
                 let next_ch = source[i..].chars().next();
-                if next_ch.is_some_and(|nc| is_ident_continue_char(nc) || nc == '«') {
+                if next_ch.is_some_and(|nc| is_lean_id_rest(nc) || nc == '«') {
                     out.push(' ');
                 }
-                prev_src_char = Some('_');
-                prev_is_ident = true;
-                prev_was_ident_bang = ended_with_bang;
+                tok.finish_guillemet(!was_empty, &guillemet_buf);
+                guillemet_buf.clear();
                 continue;
             }
             guillemet_buf.push(ch);
             i += ch.len_utf8();
-            prev_src_char = Some(ch);
+            continue;
+        }
+
+        if tok.mode == TokenMode::Number {
+            let end = tok.number_end;
+            out.push_str(&source[i..end]);
+            i = end;
+            tok.clear_all();
             continue;
         }
 
@@ -1145,9 +1476,7 @@ fn scan_lean_comments(source: &str) -> LexScanResult {
             block_start_src_idx = i;
             out.push_str("  ");
             i += 2;
-            prev_src_char = Some(' ');
-            prev_is_ident = false;
-            prev_was_ident_bang = false;
+            tok.on_whitespace_or_comment();
             continue;
         }
         if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
@@ -1155,14 +1484,18 @@ fn scan_lean_comments(source: &str) -> LexScanResult {
                 out.push(' ');
                 i += 1;
             }
-            prev_src_char = Some(' ');
-            prev_is_ident = false;
-            prev_was_ident_bang = false;
+            tok.on_whitespace_or_comment();
             continue;
         }
 
-        let prev_ident = prev_src_char.is_some_and(is_ident_continue_char);
-        if !prev_ident {
+        if tok.mode == TokenMode::None && bytes[i].is_ascii_digit() {
+            let num_len = scan_lean_number_len(bytes, i);
+            if num_len > 0 {
+                tok.start_number(i + num_len);
+                continue;
+            }
+        }
+        if tok.can_start_raw_string() {
             if let Some(hashes) = match_raw_string_opener(&source[i..]) {
                 raw_string_hashes = Some(hashes);
                 out.push('r');
@@ -1171,69 +1504,61 @@ fn scan_lean_comments(source: &str) -> LexScanResult {
                 }
                 out.push('"');
                 i += 1 + hashes + 1;
-                prev_src_char = Some('"');
-                prev_is_ident = false;
-                prev_was_ident_bang = false;
+                tok.clear_all();
                 continue;
             }
-            if bytes[i] == b'\'' {
-                if let Some(lit_len) = match_char_literal_len(&source[i..]) {
+        }
+        if tok.can_start_char_literal() && bytes[i] == b'\'' {
+            if let Some(lit_len) = match_char_literal_len(&source[i..]) {
+                if &bytes[i + 1..i + lit_len - 1] == b"\n" {
+                    out.push_str(" \n ");
+                } else {
                     out.push('\'');
                     out.push(' ');
                     out.push('\'');
-                    i += lit_len;
-                    prev_src_char = Some('\'');
-                    prev_is_ident = false;
-                    prev_was_ident_bang = false;
-                    continue;
                 }
+                i += lit_len;
+                tok.clear_all();
+                continue;
             }
         }
 
         let ch = source[i..].chars().next().unwrap_or('\0');
         if ch == '"' {
-            if prev_was_ident_bang {
+            if tok.is_interp_prefix() {
                 has_interpolated_string = true;
             }
             if has_interpolated_string {
                 // Fail-closed: refuse to mask quoted spans after detecting an
-                // interpolated string (`s!"..."` / `m!"..."` / `f!"..."`), so
-                // lexer-inversion payloads can neither hide forbidden tokens
-                // nor zero out `compute_proof_metrics` code lines/bytes.
+                // interpolated string (`s!"..."`, `s! "..."`, `dbg_trace "..."`,
+                // `throwError "..."`, etc.), so lexer-inversion payloads can
+                // neither hide forbidden tokens nor zero out `compute_proof_metrics`.
                 out.push('"');
                 i += 1;
-                prev_src_char = Some('"');
-                prev_is_ident = false;
-                prev_was_ident_bang = false;
+                tok.clear_all();
                 continue;
             }
             in_string = true;
             out.push('"');
             i += 1;
-            prev_src_char = Some('"');
-            prev_is_ident = false;
-            prev_was_ident_bang = false;
+            tok.clear_all();
             continue;
         }
         if ch == '«' {
-            if prev_ident {
+            if out.chars().next_back().is_some_and(is_lean_id_rest) {
                 out.push(' ');
             }
             in_guillemet = true;
             guillemet_buf.clear();
             i += ch.len_utf8();
-            prev_src_char = Some('«');
-            prev_is_ident = false;
-            prev_was_ident_bang = false;
+            tok.clear_all();
             continue;
         }
         if ch == '»' {
             malformed_guillemet = true;
             out.push(' ');
             i += ch.len_utf8();
-            prev_src_char = Some(' ');
-            prev_is_ident = false;
-            prev_was_ident_bang = false;
+            tok.clear_all();
             continue;
         }
         if ch == '@' && i + 1 < bytes.len() && bytes[i + 1] == b'[' {
@@ -1242,17 +1567,13 @@ fn scan_lean_comments(source: &str) -> LexScanResult {
             while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') {
                 i += 1;
             }
-            prev_src_char = Some('[');
-            prev_is_ident = false;
-            prev_was_ident_bang = false;
+            tok.clear_all();
             continue;
         }
 
         out.push(ch);
         i += ch.len_utf8();
-        prev_src_char = Some(ch);
-        prev_was_ident_bang = prev_is_ident && ch == '!';
-        prev_is_ident = is_ident_continue_char(ch) || (prev_is_ident && ch == '!');
+        tok.advance_char(ch);
     }
 
     if in_guillemet {
@@ -1368,48 +1689,57 @@ fn scan_raw_string_preserving_offsets(
     }
 }
 
-fn copy_guillemet_preserving_offsets(source: &str, out: &mut String, i: &mut usize) -> bool {
+fn copy_guillemet_preserving_offsets<'a>(
+    source: &'a str,
+    out: &mut String,
+    i: &mut usize,
+) -> (bool, &'a str) {
     let bytes = source.as_bytes();
-    let mut ended_with_bang = false;
-    let mut prev_ch = '«';
     out.push('«');
     *i += '«'.len_utf8();
+    let inner_start = *i;
     while *i < bytes.len() {
         let Some(gc) = source[*i..].chars().next() else {
             break;
         };
+        if gc == '»' {
+            let inner = &source[inner_start..*i];
+            out.push('»');
+            *i += gc.len_utf8();
+            return (!inner.is_empty(), inner);
+        }
         out.push(gc);
         *i += gc.len_utf8();
-        if gc == '»' {
-            ended_with_bang = prev_ch == '!';
-            break;
+        if gc == '\n' || gc == '«' {
+            return (false, "");
         }
-        if gc == '\n' {
-            break;
-        }
-        prev_ch = gc;
     }
-    ended_with_bang
+    (false, "")
 }
 
 /// Mask Lean comments (`--` and nested `/- ... -/`), string literals (`"..."`,
-/// `r#"..."#`), and char literal interiors with ASCII spaces while keeping
+/// `r"..."`, `r#"..."#`), and char literal interiors with ASCII spaces while keeping
 /// exact 1:1 UTF-8 byte offsets and preserving `«guillemet»` identifiers.
 pub(crate) fn mask_comments_and_strings_preserving_offsets(source: &str) -> String {
     let bytes = source.as_bytes();
     let mut out = String::with_capacity(source.len());
     let mut i = 0usize;
-    let mut prev_src_char: Option<char> = None;
-    let mut prev_is_ident = false;
-    let mut prev_was_ident_bang = false;
+    let mut tok = LexTokenState::default();
     let mut has_interpolated_string = false;
 
     while i < bytes.len() {
+        if tok.mode == TokenMode::Number {
+            let end = tok.number_end;
+            out.push_str(&source[i..end]);
+            i = end;
+            tok.clear_all();
+            continue;
+        }
         if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
             if !scan_block_comment_preserving_offsets(source, &mut out, &mut i) {
                 break;
             }
-            (prev_src_char, prev_is_ident, prev_was_ident_bang) = (Some(' '), false, false);
+            tok.on_whitespace_or_comment();
             continue;
         }
         if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
@@ -1417,34 +1747,52 @@ pub(crate) fn mask_comments_and_strings_preserving_offsets(source: &str) -> Stri
                 out.push(' ');
                 i += 1;
             }
-            (prev_src_char, prev_is_ident, prev_was_ident_bang) = (Some(' '), false, false);
+            tok.on_whitespace_or_comment();
             continue;
         }
-        if !prev_src_char.is_some_and(is_ident_continue_char) {
-            if let Some(hashes) = match_raw_string_opener(&source[i..]) {
-                scan_raw_string_preserving_offsets(source, hashes, &mut out, &mut i);
-                (prev_src_char, prev_is_ident, prev_was_ident_bang) = (Some('#'), false, false);
+        if tok.mode == TokenMode::None && bytes[i].is_ascii_digit() {
+            let num_len = scan_lean_number_len(bytes, i);
+            if num_len > 0 {
+                tok.start_number(i + num_len);
                 continue;
             }
-            if bytes[i] == b'\'' {
-                if let Some(lit_len) = match_char_literal_len(&source[i..]) {
+        }
+        if tok.can_start_raw_string() {
+            if let Some(hashes) = match_raw_string_opener(&source[i..]) {
+                scan_raw_string_preserving_offsets(source, hashes, &mut out, &mut i);
+                tok.clear_all();
+                continue;
+            }
+        }
+        if tok.can_start_char_literal() && bytes[i] == b'\'' {
+            if let Some(lit_len) = match_char_literal_len(&source[i..]) {
+                let inner = &source[i + 1..i + lit_len - 1];
+                if inner.contains('\n') {
+                    // Preserve literal `\n` at its exact byte position and mask
+                    // the enclosing `'` quotes to spaces so line-by-line scanners
+                    // never see unmatched `'` while keeping exact 1:1 byte offsets.
+                    out.push(' ');
+                    for inner_ch in inner.chars() {
+                        push_masked_preserving_bytes(&mut out, inner_ch);
+                    }
+                    out.push(' ');
+                } else {
                     out.push('\'');
                     for _ in 0..lit_len.saturating_sub(2) {
                         out.push(' ');
                     }
                     out.push('\'');
-                    i += lit_len;
-                    (prev_src_char, prev_is_ident, prev_was_ident_bang) =
-                        (Some('\''), false, false);
-                    continue;
                 }
+                i += lit_len;
+                tok.clear_all();
+                continue;
             }
         }
         let Some(ch) = source[i..].chars().next() else {
             break;
         };
         if ch == '"' {
-            if prev_was_ident_bang {
+            if tok.is_interp_prefix() {
                 has_interpolated_string = true;
             }
             if !has_interpolated_string {
@@ -1453,19 +1801,17 @@ pub(crate) fn mask_comments_and_strings_preserving_offsets(source: &str) -> Stri
                 out.push('"');
                 i += 1;
             }
-            (prev_src_char, prev_is_ident, prev_was_ident_bang) = (Some('"'), false, false);
+            tok.clear_all();
             continue;
         }
         if ch == '«' {
-            prev_was_ident_bang = copy_guillemet_preserving_offsets(source, &mut out, &mut i);
-            (prev_src_char, prev_is_ident) = (Some('_'), true);
+            let (closed, inner) = copy_guillemet_preserving_offsets(source, &mut out, &mut i);
+            tok.finish_guillemet(closed, inner);
             continue;
         }
         out.push(ch);
         i += ch.len_utf8();
-        prev_src_char = Some(ch);
-        prev_was_ident_bang = prev_is_ident && ch == '!';
-        prev_is_ident = is_ident_continue_char(ch) || (prev_is_ident && ch == '!');
+        tok.advance_char(ch);
     }
     out
 }
@@ -1476,8 +1822,9 @@ pub(crate) fn mask_comments_and_strings_preserving_offsets(source: &str) -> Stri
 /// unwraps `«guillemets»` for static regex checks), this function strips ONLY
 /// `-- ...` line comments and nested `/- ... -/` (including `/--` and `/-!`)
 /// block comments while preserving normal strings (`"..."`), raw strings
-/// (`r#"..."#`), char literals (`'c'`), and `«guillemet»` identifiers verbatim
-/// so the output compiles identically under `lake build` and `SwarmProofs`.
+/// (`r"..."`, `r#"..."#`), char literals (`'c'`), and `«guillemet»` identifiers
+/// verbatim so the output compiles identically under `lake build` and
+/// `SwarmProofs`.
 pub fn strip_lean_comments_preserving_syntax(source: &str) -> String {
     let bytes = source.as_bytes();
     let mut out = String::with_capacity(source.len());
@@ -1489,33 +1836,36 @@ pub fn strip_lean_comments_preserving_syntax(source: &str) -> String {
     let mut in_string = false;
     let mut raw_string_hashes: Option<usize> = None;
     let mut in_guillemet = false;
-    let mut prev_src_char: Option<char> = None;
+    let mut guillemet_start_src_idx = 0usize;
+    let mut has_interpolated_string = false;
+    let mut tok = LexTokenState::default();
 
     while i < bytes.len() {
         if block_depth > 0 {
             if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'-' {
                 block_depth += 1;
                 i += 2;
-                prev_src_char = Some('-');
                 continue;
             }
             if i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'/' {
                 block_depth -= 1;
                 i += 2;
-                if block_depth == 0 && !block_emitted_newline {
-                    let next_is_ws = source[i..]
-                        .chars()
-                        .next()
-                        .is_some_and(|c| c == ' ' || c == '\t');
-                    if !out.ends_with(|c: char| c.is_whitespace()) && !next_is_ws {
-                        // Emit a single space so `foo/-c-/bar` never merges tokens.
-                        out.push(' ');
-                    } else if out.ends_with(' ') && bytes.get(i) == Some(&b' ') {
-                        // Collapse `foo /- c -/ bar` -> `foo bar` cleanly.
-                        i += 1;
+                if block_depth == 0 {
+                    if !block_emitted_newline {
+                        let next_is_ws = source[i..]
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c == ' ' || c == '\t');
+                        if !out.ends_with(|c: char| c.is_whitespace()) && !next_is_ws {
+                            // Emit a single space so `foo/-c-/bar` never merges tokens.
+                            out.push(' ');
+                        } else if out.ends_with(' ') && bytes.get(i) == Some(&b' ') {
+                            // Collapse `foo /- c -/ bar` -> `foo bar` cleanly.
+                            i += 1;
+                        }
                     }
+                    tok.on_whitespace_or_comment();
                 }
-                prev_src_char = Some(' ');
                 continue;
             }
             let ch = source[i..].chars().next().unwrap_or('\0');
@@ -1524,7 +1874,6 @@ pub fn strip_lean_comments_preserving_syntax(source: &str) -> String {
                 block_emitted_newline = true;
             }
             i += ch.len_utf8();
-            prev_src_char = Some(' ');
             continue;
         }
 
@@ -1540,12 +1889,11 @@ pub fn strip_lean_comments_preserving_syntax(source: &str) -> String {
                 }
                 i += 1 + hashes;
                 raw_string_hashes = None;
-                prev_src_char = Some('#');
+                tok.clear_all();
                 continue;
             }
             out.push(ch);
             i += ch.len_utf8();
-            prev_src_char = Some(ch);
             continue;
         }
 
@@ -1557,30 +1905,43 @@ pub fn strip_lean_comments_preserving_syntax(source: &str) -> String {
                 let next_ch = source[i..].chars().next().unwrap_or('\0');
                 out.push(next_ch);
                 i += next_ch.len_utf8();
-                prev_src_char = Some(next_ch);
                 continue;
             }
             if ch == '"' {
                 in_string = false;
                 out.push('"');
                 i += 1;
-                prev_src_char = Some('"');
+                tok.clear_all();
                 continue;
             }
             out.push(ch);
             i += ch.len_utf8();
-            prev_src_char = Some(ch);
             continue;
         }
 
         if in_guillemet {
             let ch = source[i..].chars().next().unwrap_or('\0');
             out.push(ch);
-            i += ch.len_utf8();
-            if ch == '»' || ch == '\n' {
+            if ch == '»' {
+                let inner = &source[guillemet_start_src_idx..i];
+                i += ch.len_utf8();
                 in_guillemet = false;
+                tok.finish_guillemet(!inner.is_empty(), inner);
+                continue;
             }
-            prev_src_char = Some(ch);
+            i += ch.len_utf8();
+            if ch == '\n' || ch == '«' {
+                in_guillemet = false;
+                tok.clear_all();
+            }
+            continue;
+        }
+
+        if tok.mode == TokenMode::Number {
+            let end = tok.number_end;
+            out.push_str(&source[i..end]);
+            i = end;
+            tok.clear_all();
             continue;
         }
 
@@ -1590,7 +1951,7 @@ pub fn strip_lean_comments_preserving_syntax(source: &str) -> String {
             block_start_src_idx = i;
             block_emitted_newline = false;
             i += 2;
-            prev_src_char = Some(' ');
+            tok.on_whitespace_or_comment();
             continue;
         }
 
@@ -1610,7 +1971,7 @@ pub fn strip_lean_comments_preserving_syntax(source: &str) -> String {
                 && source[line_start..i].trim() == "-- SPDX-License-Identifier: Apache-2.0"
             {
                 out.push_str("-- SPDX-License-Identifier: Apache-2.0");
-                prev_src_char = Some('0');
+                tok.on_whitespace_or_comment();
                 continue;
             }
             // Trim horizontal spaces directly before the stripped line comment
@@ -1618,49 +1979,61 @@ pub fn strip_lean_comments_preserving_syntax(source: &str) -> String {
             while out.ends_with(' ') || out.ends_with('\t') {
                 out.pop();
             }
-            prev_src_char = Some(' ');
+            tok.on_whitespace_or_comment();
             continue;
         }
 
-        let prev_ident = prev_src_char.is_some_and(is_ident_continue_char);
-        if !prev_ident {
+        if tok.mode == TokenMode::None && bytes[i].is_ascii_digit() {
+            let num_len = scan_lean_number_len(bytes, i);
+            if num_len > 0 {
+                tok.start_number(i + num_len);
+                continue;
+            }
+        }
+        if tok.can_start_raw_string() {
             if let Some(hashes) = match_raw_string_opener(&source[i..]) {
                 raw_string_hashes = Some(hashes);
                 let opener_len = 1 + hashes + 1;
                 out.push_str(&source[i..i + opener_len]);
                 i += opener_len;
-                prev_src_char = Some('"');
+                tok.clear_all();
                 continue;
             }
-            if bytes[i] == b'\'' {
-                if let Some(lit_len) = match_char_literal_len(&source[i..]) {
-                    out.push_str(&source[i..i + lit_len]);
-                    i += lit_len;
-                    prev_src_char = Some('\'');
-                    continue;
-                }
+        }
+        if tok.can_start_char_literal() && bytes[i] == b'\'' {
+            if let Some(lit_len) = match_char_literal_len(&source[i..]) {
+                out.push_str(&source[i..i + lit_len]);
+                i += lit_len;
+                tok.clear_all();
+                continue;
             }
         }
 
         let ch = source[i..].chars().next().unwrap_or('\0');
         if ch == '"' {
-            in_string = true;
+            if tok.is_interp_prefix() {
+                has_interpolated_string = true;
+            }
+            if !has_interpolated_string {
+                in_string = true;
+            }
             out.push('"');
             i += 1;
-            prev_src_char = Some('"');
+            tok.clear_all();
             continue;
         }
         if ch == '«' {
             in_guillemet = true;
             out.push('«');
             i += ch.len_utf8();
-            prev_src_char = Some('«');
+            guillemet_start_src_idx = i;
+            tok.clear_all();
             continue;
         }
 
         out.push(ch);
         i += ch.len_utf8();
-        prev_src_char = Some(ch);
+        tok.advance_char(ch);
     }
 
     if block_depth > 0 {
@@ -3310,13 +3683,13 @@ mod kani_proofs {
 
         /// Exhaustive over all 2^40 arbitrary 5-byte arrays:
         /// `match_raw_string_opener_bytes` is panic-free and only accepts
-        /// `r` followed by 1+ `#` followed by `"`.
+        /// `r` followed by 0+ `#` followed by `"`.
         #[kani::proof]
         #[kani::unwind(8)]
         fn verify_raw_string_opener_sound_and_panic_free() {
             let buf: [u8; 5] = kani::any();
             if let Some(hashes) = match_raw_string_opener_bytes(&buf) {
-                assert!(hashes >= 1 && hashes + 2 <= buf.len());
+                assert!(hashes + 2 <= buf.len());
                 assert!(buf[0] == b'r');
                 assert!(buf[hashes + 1] == b'"');
                 let mut i = 1usize;

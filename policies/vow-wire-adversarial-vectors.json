@@ -1662,6 +1662,645 @@
       },
       "expected_valid": true,
       "expected_mode": "live_pda"
+    },
+    {
+      "id": "disc4_a_leading_precompiles_on_valid_finalize",
+      "finding": "DISC-4",
+      "description": "Valid finalized vow/v2 receipt with unlogged Ed25519SigVerify, KeccakSecp256k1, and Secp256r1SigVerify precompiles on create_tx, verify_tx, and finalize_tx must verify cleanly in both TS and Python",
+      "attestation": {
+        "version": "vow/v2",
+        "chain": "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+        "network": "mainnet",
+        "program_id": "2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi",
+        "account": "33jdHK54eEY6Ux94u4mcMByqxQL3ZLYvBCc8Q51V9LFT",
+        "account_kind": "Task",
+        "task_id": "42",
+        "client": "3DpTLLwnVbLZUpy9nenjYabYYKeSJMMvGdBJcSEqnYrf",
+        "agent": "3HiryqfsPRqGtX68JA4BSWLmoLDD1JTprVVC7dYqWMX4",
+        "state": "finalized",
+        "platform": 10,
+        "verification_kind": 1,
+        "policy_id": "8758cb2d03124b3254c52fe8c1bcb9e87c321d175d86c99653853ad2e83ee32c",
+        "statement_commitment": "25938e99546596e35ee74fead9244a67a567990172fb89b2d9947277af3757e9",
+        "artifact_hash": "20c4e7a44b96c9667f64c5f2d85c34f33fa6bc21d74da5058a6eae40267a11d4",
+        "composite_score": "1000000",
+        "score_max": "1000000",
+        "verified_at": "2025-12-06T05:46:40Z",
+        "verification_hash": "9583ed5f0b56a1280038e21af2313dd35e79ebfa9c317bf066280b0520e810ce",
+        "content_hash": "25938e99546596e35ee74fead9244a67a567990172fb89b2d9947277af3757e9",
+        "content_id_hash": "4ac6ad0bc94eed15d38da4fceb86622280243cc2de777c4db945b16afa6437f4",
+        "oracle_feed": null,
+        "attester": "3RXgGq83B6phhuL5KAb5EMqEKMLkRCfe2E6y82Apwxqe",
+        "settlement": {
+          "state": "finalized",
+          "verify_tx_signature": "ypbn4gD5M4hxtvZtK3FecEjPHLDzTnSYJAfnMPo6SPhbUHrT6jBFjFF3GXxiHMuAvLXBrYxsFJeLSjveTVhgZuC",
+          "finalize_tx_signature": "zyrh4kZSjxs5xMLMQ9Dae96NZ43bxjpNHLLT9yQMwKRrNvteHVqLmHuCnSg6RyqW4XaAtkGaWz4mhUEK6jJqfJf",
+          "payment_amount": "9500000",
+          "fee_amount": "500000",
+          "finalized_at": "2025-12-06T05:56:40Z",
+          "create_tx_signature": "xfLs4brhxAYqqVoRDwHiaLNQ1cQNxq4iK117YpBpwTyLZepFuxXAhCaskdFL8jxqn9UCpMf9ydDuC1cypG6XUVf"
+        }
+      },
+      "rpc": {
+        "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
+        "account_info": null,
+        "txs": {
+          "xfLs4brhxAYqqVoRDwHiaLNQ1cQNxq4iK117YpBpwTyLZepFuxXAhCaskdFL8jxqn9UCpMf9ydDuC1cypG6XUVf": {
+            "slot": 300000010,
+            "blockTime": 1764999700,
+            "version": "legacy",
+            "transaction": [
+              "AaoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAMGIQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIQeart5YfwQLj4KlzoxI4lYSFTUwUuAkdXG5hmcxYHHcikAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACMBpIN7C/qcbW3I4FNdC2pAxyD51/beV1WjnVHgCAAAADXNpGu0Jw5un36Xn+RLD7mf0vFEl9CzCyPmTR8h5DdCBwHfIFKE+SofkLBq3QLDf1R7KaPUBB5QfxyG3B6f6iJEQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAALQCAwABAAUEBAECAF/CUAa06H8wqyoAAAAAAAAAgJaYAAAAAAAlk46ZVGWW417nT+rZJEpnpWeZAXL7ibLZlHJ3rzdX6cAUNWkAAAAAWAIAAAAAAACwBAAAAAAAAAoAAAAAAAAAAAAAAAAAAQ==",
+              "base64"
+            ],
+            "meta": {
+              "err": null,
+              "logMessages": [
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi invoke [1]",
+                "Program data: Ma4GB0efRa8qAAAAAAAAACEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACEgJaYAAAAAADAFDVpAAAAAAAAAAAAAAAAAAAAAAAAAAAK",
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi success"
+              ],
+              "loadedAddresses": {
+                "writable": [],
+                "readonly": []
+              },
+              "innerInstructions": []
+            }
+          },
+          "ypbn4gD5M4hxtvZtK3FecEjPHLDzTnSYJAfnMPo6SPhbUHrT6jBFjFF3GXxiHMuAvLXBrYxsFJeLSjveTVhgZuC": {
+            "slot": 300000100,
+            "blockTime": 1765000000,
+            "version": "legacy",
+            "transaction": [
+              "AqoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACrAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgEDByIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACHJAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIEeart5YfwQLj4KlzoxI4lYSFTUwUuAkdXG5hmcxYHHcioAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACPA31G1nyT+74S+UKPg41A/wVwdEkn9Ipk/MpwRIAAAADXNpGu0Jw5un36Xn+RLD7mf0vFEl9CzCyPmTR8h5DdCBwHfIFKE+SofkLBq3QLDf1R7KaPUBB5QfxyG3B6f6iJEQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAALQDBAABAAYEAgUDABWeUGUzcoJl/QkAAABnczovL2RlbW8GAwIFATC1ZyLeDLMROkBCDwAAAAAAlYPtXwtWoSgAOOIa8jE901556/qcMXvwZigLBSDoEM4=",
+              "base64"
+            ],
+            "meta": {
+              "err": null,
+              "logMessages": [
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi invoke [1]",
+                "Program data: iLnSrtiMQH0qAAAAAAAAACIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACHSsatC8lO7RXTjaT864ZiIoAkPMLed3xNuUWxavpkN/Q=",
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi success",
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi invoke [1]",
+                "Program data: CINfdiYqhGoqAAAAAAAAAEBCDwAAAAAAYPWQAAAAAAAgoQcAAAAAAJWD7V8LVqEoADjiGvIxPdNeeev6nDF78GYoCwUg6BDO",
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi success"
+              ],
+              "loadedAddresses": {
+                "writable": [],
+                "readonly": []
+              },
+              "innerInstructions": []
+            }
+          },
+          "zyrh4kZSjxs5xMLMQ9Dae96NZ43bxjpNHLLT9yQMwKRrNvteHVqLmHuCnSg6RyqW4XaAtkGaWz4mhUEK6jJqfJf": {
+            "slot": 300000250,
+            "blockTime": 1765000600,
+            "version": "legacy",
+            "transaction": [
+              "AaoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAUKIgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIceart5YfwQLj4KlzoxI4lYSFTUwUuAkdXG5hmcxYHHciMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACGIQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIQlAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAN9RtZ8k/u+EvlCj4ONQP8FcHRJJ/SKZPzKcESAAAAABMb8IPBQzPBVhNchHJ+M9Z7BR4W7FmoeKDDoEiAAAADXNpGu0Jw5un36Xn+RLD7mf0vFEl9CzCyPmTR8h5DdCBwHfIFKE+SofkLBq3QLDf1R7KaPUBB5QfxyG3B6f6iJBpIN7C/qcbW3I4FNdC2pAxyD51/beV1WjnVHgCAAAAARAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAtAQFAAEABgABAAgFAQcCAwQIfifSIE3TG8cJAAEA",
+              "base64"
+            ],
+            "meta": {
+              "err": null,
+              "logMessages": [
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi invoke [1]",
+                "Program data: mvLht1d8ZYAqAAAAAAAAACIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACHYPWQAAAAAAAgoQcAAAAAAA==",
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi success"
+              ],
+              "loadedAddresses": {
+                "writable": [],
+                "readonly": []
+              },
+              "innerInstructions": []
+            }
+          }
+        },
+        "signatures_between_create_and_verify": [],
+        "signatures_between_verify_and_finalize": []
+      },
+      "expected_valid": true,
+      "expected_mode": "tx_finalized"
+    },
+    {
+      "id": "disc4_b1_precompile_bundled_submit_work_cross_task_misbinding",
+      "finding": "DISC-4",
+      "description": "Bundled [Ed25519SigVerify, submit_work(TaskA), submit_work(TaskB)] must not misbind TaskB WorkSubmitted content_id_hash onto TaskA",
+      "attestation": {
+        "version": "vow/v2",
+        "chain": "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+        "network": "mainnet",
+        "program_id": "2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi",
+        "account": "33jdHK54eEY6Ux94u4mcMByqxQL3ZLYvBCc8Q51V9LFT",
+        "account_kind": "Task",
+        "task_id": "42",
+        "client": "3DpTLLwnVbLZUpy9nenjYabYYKeSJMMvGdBJcSEqnYrf",
+        "agent": "3HiryqfsPRqGtX68JA4BSWLmoLDD1JTprVVC7dYqWMX4",
+        "state": "finalized",
+        "platform": 10,
+        "verification_kind": 1,
+        "policy_id": "8758cb2d03124b3254c52fe8c1bcb9e87c321d175d86c99653853ad2e83ee32c",
+        "statement_commitment": "25938e99546596e35ee74fead9244a67a567990172fb89b2d9947277af3757e9",
+        "artifact_hash": "20c4e7a44b96c9667f64c5f2d85c34f33fa6bc21d74da5058a6eae40267a11d4",
+        "composite_score": "1000000",
+        "score_max": "1000000",
+        "verified_at": "2025-12-06T05:46:40Z",
+        "verification_hash": "9583ed5f0b56a1280038e21af2313dd35e79ebfa9c317bf066280b0520e810ce",
+        "content_hash": "25938e99546596e35ee74fead9244a67a567990172fb89b2d9947277af3757e9",
+        "content_id_hash": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+        "oracle_feed": null,
+        "attester": "3RXgGq83B6phhuL5KAb5EMqEKMLkRCfe2E6y82Apwxqe",
+        "settlement": {
+          "state": "finalized",
+          "verify_tx_signature": "ypbn4gD5M4hxtvZtK3FecEjPHLDzTnSYJAfnMPo6SPhbUHrT6jBFjFF3GXxiHMuAvLXBrYxsFJeLSjveTVhgZuC",
+          "finalize_tx_signature": "zyrh4kZSjxs5xMLMQ9Dae96NZ43bxjpNHLLT9yQMwKRrNvteHVqLmHuCnSg6RyqW4XaAtkGaWz4mhUEK6jJqfJf",
+          "payment_amount": "9500000",
+          "fee_amount": "500000",
+          "finalized_at": "2025-12-06T05:56:40Z",
+          "create_tx_signature": "xfLs4brhxAYqqVoRDwHiaLNQ1cQNxq4iK117YpBpwTyLZepFuxXAhCaskdFL8jxqn9UCpMf9ydDuC1cypG6XUVf",
+          "submit_tx_signature": "wW5x4XWLZGPin52x8qKnYS1QjtamTsgtKqLSkEaZSYF5f1n4jBs5f9viEiXwz82WdxRDnAMShwoTwHKKB2VNP6L"
+        }
+      },
+      "rpc": {
+        "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
+        "account_info": null,
+        "txs": {
+          "xfLs4brhxAYqqVoRDwHiaLNQ1cQNxq4iK117YpBpwTyLZepFuxXAhCaskdFL8jxqn9UCpMf9ydDuC1cypG6XUVf": {
+            "slot": 300000010,
+            "blockTime": 1764999700,
+            "version": "legacy",
+            "transaction": [
+              "AaoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAIFIQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIQeart5YfwQLj4KlzoxI4lYSFTUwUuAkdXG5hmcxYHHcikAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACM1zaRrtCcObp9+l5/kSw+5n9LxRJfQswsj5k0fIeQ3QgcB3yBShPkqH5Cwat0Cw39Ueymj1AQeUH8chtwen+oiREAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAC0AQQEAwECAF/CUAa06H8wqyoAAAAAAAAAgJaYAAAAAAAlk46ZVGWW417nT+rZJEpnpWeZAXL7ibLZlHJ3rzdX6cAUNWkAAAAAWAIAAAAAAACwBAAAAAAAAAoAAAAAAAAAAAAAAAAAAQ==",
+              "base64"
+            ],
+            "meta": {
+              "err": null,
+              "logMessages": [
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi invoke [1]",
+                "Program data: Ma4GB0efRa8qAAAAAAAAACEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACEgJaYAAAAAADAFDVpAAAAAAAAAAAAAAAAAAAAAAAAAAAK",
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi success"
+              ],
+              "loadedAddresses": {
+                "writable": [],
+                "readonly": []
+              }
+            }
+          },
+          "wW5x4XWLZGPin52x8qKnYS1QjtamTsgtKqLSkEaZSYF5f1n4jBs5f9viEiXwz82WdxRDnAMShwoTwHKKB2VNP6L": {
+            "slot": 300000050,
+            "blockTime": 1764999880,
+            "version": "legacy",
+            "transaction": [
+              "AaoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAMHIgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIceart5YfwQLj4KlzoxI4lYSFTUwUuAkdXG5hmcxYHHcioAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACPmobK9yAI3knl+g8w2QwwS+9Zxtg2xRQX64z7PmlZblkDfUbWfJP7vhL5Qo+DjUD/BXB0SSf0imT8ynBEgAAAANc2ka7QnDm6ffpef5EsPuZ/S8USX0LMLI+ZNHyHkN0IHAd8gUoT5Kh+QsGrdAsN/VHspo9QEHlB/HIbcHp/qIkRAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAtAMEAAEABgQBBQIAFZ5QZTNygmX9CQAAAGdzOi8vZGVtbwYEAwUCABeeUGUzcoJl/QsAAABnczovL2ZvcmdlZA==",
+              "base64"
+            ],
+            "meta": {
+              "err": null,
+              "logMessages": [
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi invoke [1]",
+                "Program data: iLnSrtiMQH0qAAAAAAAAACIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACHSsatC8lO7RXTjaT864ZiIoAkPMLed3xNuUWxavpkN/Q=",
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi success",
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi invoke [1]",
+                "Program data: iLnSrtiMQH0qAAAAAAAAACIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACH7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u7u4=",
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi success"
+              ],
+              "loadedAddresses": {
+                "writable": [],
+                "readonly": []
+              },
+              "innerInstructions": []
+            }
+          },
+          "ypbn4gD5M4hxtvZtK3FecEjPHLDzTnSYJAfnMPo6SPhbUHrT6jBFjFF3GXxiHMuAvLXBrYxsFJeLSjveTVhgZuC": {
+            "slot": 300000100,
+            "blockTime": 1765000000,
+            "version": "legacy",
+            "transaction": [
+              "AqoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACrAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgECBSIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACHJAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIEeart5YfwQLj4KlzoxI4lYSFTUwUuAkdXG5hmcxYHHctc2ka7QnDm6ffpef5EsPuZ/S8USX0LMLI+ZNHyHkN0IHAd8gUoT5Kh+QsGrdAsN/VHspo9QEHlB/HIbcHp/qIkRAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAtAEEAwIDATC1ZyLeDLMROkBCDwAAAAAAlYPtXwtWoSgAOOIa8jE901556/qcMXvwZigLBSDoEM4=",
+              "base64"
+            ],
+            "meta": {
+              "err": null,
+              "logMessages": [
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi invoke [1]",
+                "Program data: CINfdiYqhGoqAAAAAAAAAEBCDwAAAAAAYPWQAAAAAAAgoQcAAAAAAJWD7V8LVqEoADjiGvIxPdNeeev6nDF78GYoCwUg6BDO",
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi success"
+              ],
+              "loadedAddresses": {
+                "writable": [],
+                "readonly": []
+              }
+            }
+          },
+          "zyrh4kZSjxs5xMLMQ9Dae96NZ43bxjpNHLLT9yQMwKRrNvteHVqLmHuCnSg6RyqW4XaAtkGaWz4mhUEK6jJqfJf": {
+            "slot": 300000250,
+            "blockTime": 1765000600,
+            "version": "legacy",
+            "transaction": [
+              "AaoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAIHIgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIceart5YfwQLj4KlzoxI4lYSFTUwUuAkdXG5hmcxYHHciMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACGIQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIQlAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgNc2ka7QnDm6ffpef5EsPuZ/S8USX0LMLI+ZNHyHkN0IHAd8gUoT5Kh+QsGrdAsN/VHspo9QEHlB/HIbcHp/qIkRAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAtAEGBQEFAgMECH4n0iBN0xvH",
+              "base64"
+            ],
+            "meta": {
+              "err": null,
+              "logMessages": [
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi invoke [1]",
+                "Program data: mvLht1d8ZYAqAAAAAAAAACIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACHYPWQAAAAAAAgoQcAAAAAAA==",
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi success"
+              ],
+              "loadedAddresses": {
+                "writable": [],
+                "readonly": []
+              }
+            }
+          }
+        },
+        "signatures_between_create_and_verify": [
+          {
+            "signature": "wW5x4XWLZGPin52x8qKnYS1QjtamTsgtKqLSkEaZSYF5f1n4jBs5f9viEiXwz82WdxRDnAMShwoTwHKKB2VNP6L",
+            "slot": 300000050,
+            "err": null
+          }
+        ],
+        "signatures_between_verify_and_finalize": []
+      },
+      "expected_valid": false,
+      "expected_failure_reason": "field_mismatch:content_id_hash"
+    },
+    {
+      "id": "disc4_b2_precompile_bundled_finalize_task_cross_task_misbinding",
+      "finding": "DISC-4",
+      "description": "Bundled [Ed25519SigVerify, finalize_task(TaskA), finalize_task(TaskB)] must not misbind TaskB TaskFinalized agent onto TaskA",
+      "attestation": {
+        "version": "vow/v2",
+        "chain": "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+        "network": "mainnet",
+        "program_id": "2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi",
+        "account": "33jdHK54eEY6Ux94u4mcMByqxQL3ZLYvBCc8Q51V9LFT",
+        "account_kind": "Task",
+        "task_id": "42",
+        "client": "3DpTLLwnVbLZUpy9nenjYabYYKeSJMMvGdBJcSEqnYrf",
+        "agent": "7bYxMY7GawWy2nnUrT6kjp3QMxNYC6yrE1E2L7QXdqrE",
+        "state": "finalized",
+        "platform": 10,
+        "verification_kind": 1,
+        "policy_id": "8758cb2d03124b3254c52fe8c1bcb9e87c321d175d86c99653853ad2e83ee32c",
+        "statement_commitment": "25938e99546596e35ee74fead9244a67a567990172fb89b2d9947277af3757e9",
+        "artifact_hash": "20c4e7a44b96c9667f64c5f2d85c34f33fa6bc21d74da5058a6eae40267a11d4",
+        "composite_score": "1000000",
+        "score_max": "1000000",
+        "verified_at": "2025-12-06T05:46:40Z",
+        "verification_hash": "9583ed5f0b56a1280038e21af2313dd35e79ebfa9c317bf066280b0520e810ce",
+        "content_hash": "25938e99546596e35ee74fead9244a67a567990172fb89b2d9947277af3757e9",
+        "content_id_hash": null,
+        "oracle_feed": null,
+        "attester": "3RXgGq83B6phhuL5KAb5EMqEKMLkRCfe2E6y82Apwxqe",
+        "settlement": {
+          "state": "finalized",
+          "verify_tx_signature": "ypbn4gD5M4hxtvZtK3FecEjPHLDzTnSYJAfnMPo6SPhbUHrT6jBFjFF3GXxiHMuAvLXBrYxsFJeLSjveTVhgZuC",
+          "finalize_tx_signature": "zyrh4kZSjxs5xMLMQ9Dae96NZ43bxjpNHLLT9yQMwKRrNvteHVqLmHuCnSg6RyqW4XaAtkGaWz4mhUEK6jJqfJf",
+          "payment_amount": "9500000",
+          "fee_amount": "500000",
+          "finalized_at": "2025-12-06T05:56:40Z",
+          "create_tx_signature": "xfLs4brhxAYqqVoRDwHiaLNQ1cQNxq4iK117YpBpwTyLZepFuxXAhCaskdFL8jxqn9UCpMf9ydDuC1cypG6XUVf"
+        }
+      },
+      "rpc": {
+        "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
+        "account_info": null,
+        "txs": {
+          "xfLs4brhxAYqqVoRDwHiaLNQ1cQNxq4iK117YpBpwTyLZepFuxXAhCaskdFL8jxqn9UCpMf9ydDuC1cypG6XUVf": {
+            "slot": 300000010,
+            "blockTime": 1764999700,
+            "version": "legacy",
+            "transaction": [
+              "AaoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAIFIQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIQeart5YfwQLj4KlzoxI4lYSFTUwUuAkdXG5hmcxYHHcikAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACM1zaRrtCcObp9+l5/kSw+5n9LxRJfQswsj5k0fIeQ3QgcB3yBShPkqH5Cwat0Cw39Ueymj1AQeUH8chtwen+oiREAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAC0AQQEAwECAF/CUAa06H8wqyoAAAAAAAAAgJaYAAAAAAAlk46ZVGWW417nT+rZJEpnpWeZAXL7ibLZlHJ3rzdX6cAUNWkAAAAAWAIAAAAAAACwBAAAAAAAAAoAAAAAAAAAAAAAAAAAAQ==",
+              "base64"
+            ],
+            "meta": {
+              "err": null,
+              "logMessages": [
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi invoke [1]",
+                "Program data: Ma4GB0efRa8qAAAAAAAAACEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACEgJaYAAAAAADAFDVpAAAAAAAAAAAAAAAAAAAAAAAAAAAK",
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi success"
+              ],
+              "loadedAddresses": {
+                "writable": [],
+                "readonly": []
+              }
+            }
+          },
+          "ypbn4gD5M4hxtvZtK3FecEjPHLDzTnSYJAfnMPo6SPhbUHrT6jBFjFF3GXxiHMuAvLXBrYxsFJeLSjveTVhgZuC": {
+            "slot": 300000100,
+            "blockTime": 1765000000,
+            "version": "legacy",
+            "transaction": [
+              "AqoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACrAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgECBSIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACHJAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIEeart5YfwQLj4KlzoxI4lYSFTUwUuAkdXG5hmcxYHHctc2ka7QnDm6ffpef5EsPuZ/S8USX0LMLI+ZNHyHkN0IHAd8gUoT5Kh+QsGrdAsN/VHspo9QEHlB/HIbcHp/qIkRAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAtAEEAwIDATC1ZyLeDLMROkBCDwAAAAAAlYPtXwtWoSgAOOIa8jE901556/qcMXvwZigLBSDoEM4=",
+              "base64"
+            ],
+            "meta": {
+              "err": null,
+              "logMessages": [
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi invoke [1]",
+                "Program data: CINfdiYqhGoqAAAAAAAAAEBCDwAAAAAAYPWQAAAAAAAgoQcAAAAAAJWD7V8LVqEoADjiGvIxPdNeeev6nDF78GYoCwUg6BDO",
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi success"
+              ],
+              "loadedAddresses": {
+                "writable": [],
+                "readonly": []
+              }
+            }
+          },
+          "zyrh4kZSjxs5xMLMQ9Dae96NZ43bxjpNHLLT9yQMwKRrNvteHVqLmHuCnSg6RyqW4XaAtkGaWz4mhUEK6jJqfJf": {
+            "slot": 300000250,
+            "blockTime": 1765000600,
+            "version": "legacy",
+            "transaction": [
+              "AaoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAMLIgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIceart5YfwQLj4KlzoxI4lYSFTUwUuAkdXG5hmcxYHHciMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACGIQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIQlAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgJqGyvcgCN5J5foPMNkMMEvvWcbYNsUUF+uM+z5pWW5ZYgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMdhAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAxAN9RtZ8k/u+EvlCj4ONQP8FcHRJJ/SKZPzKcESAAAAA1zaRrtCcObp9+l5/kSw+5n9LxRJfQswsj5k0fIeQ3QgcB3yBShPkqH5Cwat0Cw39Ueymj1AQeUH8chtwen+oiREAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAC0AwgAAQAKBQEJAgMECH4n0iBN0xvHCgUFCQYHBAh+J9IgTdMbxw==",
+              "base64"
+            ],
+            "meta": {
+              "err": null,
+              "logMessages": [
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi invoke [1]",
+                "Program data: mvLht1d8ZYAqAAAAAAAAACIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACHYPWQAAAAAAAgoQcAAAAAAA==",
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi success",
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi invoke [1]",
+                "Program data: mvLht1d8ZYAqAAAAAAAAAGIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAADHYPWQAAAAAAAgoQcAAAAAAA==",
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi success"
+              ],
+              "loadedAddresses": {
+                "writable": [],
+                "readonly": []
+              },
+              "innerInstructions": []
+            }
+          }
+        },
+        "signatures_between_create_and_verify": [],
+        "signatures_between_verify_and_finalize": []
+      },
+      "expected_valid": false,
+      "expected_failure_reason": "field_mismatch:agent"
+    },
+    {
+      "id": "disc4_c_precompile_history_poison_dos_no_false_rejection",
+      "finding": "DISC-4",
+      "description": "Intervening tx [Ed25519SigVerify, benign shillbot ix touching victim Task PDA writable, expire_task(attacker task same task_id)] must NOT cause false pda_lifecycle_discontinuous DoS",
+      "attestation": {
+        "version": "vow/v2",
+        "chain": "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+        "network": "mainnet",
+        "program_id": "2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi",
+        "account": "33jdHK54eEY6Ux94u4mcMByqxQL3ZLYvBCc8Q51V9LFT",
+        "account_kind": "Task",
+        "task_id": "42",
+        "client": "3DpTLLwnVbLZUpy9nenjYabYYKeSJMMvGdBJcSEqnYrf",
+        "agent": "3HiryqfsPRqGtX68JA4BSWLmoLDD1JTprVVC7dYqWMX4",
+        "state": "finalized",
+        "platform": 10,
+        "verification_kind": 1,
+        "policy_id": "8758cb2d03124b3254c52fe8c1bcb9e87c321d175d86c99653853ad2e83ee32c",
+        "statement_commitment": "25938e99546596e35ee74fead9244a67a567990172fb89b2d9947277af3757e9",
+        "artifact_hash": "20c4e7a44b96c9667f64c5f2d85c34f33fa6bc21d74da5058a6eae40267a11d4",
+        "composite_score": "1000000",
+        "score_max": "1000000",
+        "verified_at": "2025-12-06T05:46:40Z",
+        "verification_hash": "9583ed5f0b56a1280038e21af2313dd35e79ebfa9c317bf066280b0520e810ce",
+        "content_hash": "25938e99546596e35ee74fead9244a67a567990172fb89b2d9947277af3757e9",
+        "content_id_hash": "4ac6ad0bc94eed15d38da4fceb86622280243cc2de777c4db945b16afa6437f4",
+        "oracle_feed": null,
+        "attester": "3RXgGq83B6phhuL5KAb5EMqEKMLkRCfe2E6y82Apwxqe",
+        "settlement": {
+          "state": "finalized",
+          "verify_tx_signature": "ypbn4gD5M4hxtvZtK3FecEjPHLDzTnSYJAfnMPo6SPhbUHrT6jBFjFF3GXxiHMuAvLXBrYxsFJeLSjveTVhgZuC",
+          "finalize_tx_signature": "zyrh4kZSjxs5xMLMQ9Dae96NZ43bxjpNHLLT9yQMwKRrNvteHVqLmHuCnSg6RyqW4XaAtkGaWz4mhUEK6jJqfJf",
+          "payment_amount": "9500000",
+          "fee_amount": "500000",
+          "finalized_at": "2025-12-06T05:56:40Z",
+          "create_tx_signature": "xfLs4brhxAYqqVoRDwHiaLNQ1cQNxq4iK117YpBpwTyLZepFuxXAhCaskdFL8jxqn9UCpMf9ydDuC1cypG6XUVf"
+        }
+      },
+      "rpc": {
+        "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
+        "account_info": null,
+        "txs": {
+          "xfLs4brhxAYqqVoRDwHiaLNQ1cQNxq4iK117YpBpwTyLZepFuxXAhCaskdFL8jxqn9UCpMf9ydDuC1cypG6XUVf": {
+            "slot": 300000010,
+            "blockTime": 1764999700,
+            "version": "legacy",
+            "transaction": [
+              "AaoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAIFIQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIQeart5YfwQLj4KlzoxI4lYSFTUwUuAkdXG5hmcxYHHcikAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACM1zaRrtCcObp9+l5/kSw+5n9LxRJfQswsj5k0fIeQ3QgcB3yBShPkqH5Cwat0Cw39Ueymj1AQeUH8chtwen+oiREAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAC0AQQEAwECAF/CUAa06H8wqyoAAAAAAAAAgJaYAAAAAAAlk46ZVGWW417nT+rZJEpnpWeZAXL7ibLZlHJ3rzdX6cAUNWkAAAAAWAIAAAAAAACwBAAAAAAAAAoAAAAAAAAAAAAAAAAAAQ==",
+              "base64"
+            ],
+            "meta": {
+              "err": null,
+              "logMessages": [
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi invoke [1]",
+                "Program data: Ma4GB0efRa8qAAAAAAAAACEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACEgJaYAAAAAADAFDVpAAAAAAAAAAAAAAAAAAAAAAAAAAAK",
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi success"
+              ],
+              "loadedAddresses": {
+                "writable": [],
+                "readonly": []
+              }
+            }
+          },
+          "ypbn4gD5M4hxtvZtK3FecEjPHLDzTnSYJAfnMPo6SPhbUHrT6jBFjFF3GXxiHMuAvLXBrYxsFJeLSjveTVhgZuC": {
+            "slot": 300000100,
+            "blockTime": 1765000000,
+            "version": "legacy",
+            "transaction": [
+              "AqoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACrAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgECBiIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACHJAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIEeart5YfwQLj4KlzoxI4lYSFTUwUuAkdXG5hmcxYHHcioAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACP1zaRrtCcObp9+l5/kSw+5n9LxRJfQswsj5k0fIeQ3QgcB3yBShPkqH5Cwat0Cw39Ueymj1AQeUH8chtwen+oiREAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAC0AgUEAgQDABWeUGUzcoJl/QkAAABnczovL2RlbW8FAwIEATC1ZyLeDLMROkBCDwAAAAAAlYPtXwtWoSgAOOIa8jE901556/qcMXvwZigLBSDoEM4=",
+              "base64"
+            ],
+            "meta": {
+              "err": null,
+              "logMessages": [
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi invoke [1]",
+                "Program data: iLnSrtiMQH0qAAAAAAAAACIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACHSsatC8lO7RXTjaT864ZiIoAkPMLed3xNuUWxavpkN/Q=",
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi success",
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi invoke [1]",
+                "Program data: CINfdiYqhGoqAAAAAAAAAEBCDwAAAAAAYPWQAAAAAAAgoQcAAAAAAJWD7V8LVqEoADjiGvIxPdNeeev6nDF78GYoCwUg6BDO",
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi success"
+              ],
+              "loadedAddresses": {
+                "writable": [],
+                "readonly": []
+              }
+            }
+          },
+          "2297c4pup8s2D1n6pVFBWg3TMpmsDThCCGW17xZ1dSFA7HZvqUGVRoLZNJMPUabmqCid9vwaHnfVCxCXyjxuzkiC": {
+            "slot": 300000150,
+            "blockTime": 1765000060,
+            "version": "legacy",
+            "transaction": [
+              "AaoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAMHIgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIceart5YfwQLj4KlzoxI4lYSFTUwUuAkdXG5hmcxYHHcpqGyvcgCN5J5foPMNkMMEvvWcbYNsUUF+uM+z5pWW5ZYQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAMQDfUbWfJP7vhL5Qo+DjUD/BXB0SSf0imT8ynBEgAAAABwHfIFKE+SofkLBq3QLDf1R7KaPUBB5QfxyG3B6f6iJ1zaRrtCcObp9+l5/kSw+5n9LxRJfQswsj5k0fIeQ3QgRAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAtAMEAAEABQIBACis8b1F1qQ8QCMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACGBQMCBgMIdF7OzaoznGI=",
+              "base64"
+            ],
+            "meta": {
+              "err": null,
+              "logMessages": [
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi invoke [1]",
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi success",
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi invoke [1]",
+                "Program data: JIK9mm755y0qAAAAAAAAAAEK",
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi success"
+              ],
+              "loadedAddresses": {
+                "writable": [],
+                "readonly": []
+              },
+              "innerInstructions": []
+            }
+          },
+          "zyrh4kZSjxs5xMLMQ9Dae96NZ43bxjpNHLLT9yQMwKRrNvteHVqLmHuCnSg6RyqW4XaAtkGaWz4mhUEK6jJqfJf": {
+            "slot": 300000250,
+            "blockTime": 1765000600,
+            "version": "legacy",
+            "transaction": [
+              "AaoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAIHIgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIceart5YfwQLj4KlzoxI4lYSFTUwUuAkdXG5hmcxYHHciMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACGIQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIQlAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgNc2ka7QnDm6ffpef5EsPuZ/S8USX0LMLI+ZNHyHkN0IHAd8gUoT5Kh+QsGrdAsN/VHspo9QEHlB/HIbcHp/qIkRAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAtAEGBQEFAgMECH4n0iBN0xvH",
+              "base64"
+            ],
+            "meta": {
+              "err": null,
+              "logMessages": [
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi invoke [1]",
+                "Program data: mvLht1d8ZYAqAAAAAAAAACIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACHYPWQAAAAAAAgoQcAAAAAAA==",
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi success"
+              ],
+              "loadedAddresses": {
+                "writable": [],
+                "readonly": []
+              }
+            }
+          }
+        },
+        "signatures_between_create_and_verify": [],
+        "signatures_between_verify_and_finalize": [
+          {
+            "signature": "2297c4pup8s2D1n6pVFBWg3TMpmsDThCCGW17xZ1dSFA7HZvqUGVRoLZNJMPUabmqCid9vwaHnfVCxCXyjxuzkiC",
+            "slot": 300000150,
+            "err": null
+          }
+        ]
+      },
+      "expected_valid": true,
+      "expected_mode": "tx_finalized"
+    },
+    {
+      "id": "disc4_d_missing_invoke_log_non_precompile_rejected",
+      "finding": "DISC-4",
+      "description": "Transaction with a non-precompile instruction missing its invoke log frame (without Log truncated marker) must fail closed with logs_truncated in both TS and Python",
+      "attestation": {
+        "version": "vow/v2",
+        "chain": "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp",
+        "network": "mainnet",
+        "program_id": "2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi",
+        "account": "33jdHK54eEY6Ux94u4mcMByqxQL3ZLYvBCc8Q51V9LFT",
+        "account_kind": "Task",
+        "task_id": "42",
+        "client": "3DpTLLwnVbLZUpy9nenjYabYYKeSJMMvGdBJcSEqnYrf",
+        "agent": "3HiryqfsPRqGtX68JA4BSWLmoLDD1JTprVVC7dYqWMX4",
+        "state": "finalized",
+        "platform": 10,
+        "verification_kind": 1,
+        "policy_id": "8758cb2d03124b3254c52fe8c1bcb9e87c321d175d86c99653853ad2e83ee32c",
+        "statement_commitment": "25938e99546596e35ee74fead9244a67a567990172fb89b2d9947277af3757e9",
+        "artifact_hash": "20c4e7a44b96c9667f64c5f2d85c34f33fa6bc21d74da5058a6eae40267a11d4",
+        "composite_score": "1000000",
+        "score_max": "1000000",
+        "verified_at": "2025-12-06T05:46:40Z",
+        "verification_hash": "9583ed5f0b56a1280038e21af2313dd35e79ebfa9c317bf066280b0520e810ce",
+        "content_hash": "25938e99546596e35ee74fead9244a67a567990172fb89b2d9947277af3757e9",
+        "content_id_hash": "4ac6ad0bc94eed15d38da4fceb86622280243cc2de777c4db945b16afa6437f4",
+        "oracle_feed": null,
+        "attester": "3RXgGq83B6phhuL5KAb5EMqEKMLkRCfe2E6y82Apwxqe",
+        "settlement": {
+          "state": "finalized",
+          "verify_tx_signature": "ypbn4gD5M4hxtvZtK3FecEjPHLDzTnSYJAfnMPo6SPhbUHrT6jBFjFF3GXxiHMuAvLXBrYxsFJeLSjveTVhgZuC",
+          "finalize_tx_signature": "zyrh4kZSjxs5xMLMQ9Dae96NZ43bxjpNHLLT9yQMwKRrNvteHVqLmHuCnSg6RyqW4XaAtkGaWz4mhUEK6jJqfJf",
+          "payment_amount": "9500000",
+          "fee_amount": "500000",
+          "finalized_at": "2025-12-06T05:56:40Z",
+          "create_tx_signature": "xfLs4brhxAYqqVoRDwHiaLNQ1cQNxq4iK117YpBpwTyLZepFuxXAhCaskdFL8jxqn9UCpMf9ydDuC1cypG6XUVf"
+        }
+      },
+      "rpc": {
+        "genesis_hash": "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
+        "account_info": null,
+        "txs": {
+          "xfLs4brhxAYqqVoRDwHiaLNQ1cQNxq4iK117YpBpwTyLZepFuxXAhCaskdFL8jxqn9UCpMf9ydDuC1cypG6XUVf": {
+            "slot": 300000010,
+            "blockTime": 1764999700,
+            "version": "legacy",
+            "transaction": [
+              "AaoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAIFIQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIQeart5YfwQLj4KlzoxI4lYSFTUwUuAkdXG5hmcxYHHcikAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACM1zaRrtCcObp9+l5/kSw+5n9LxRJfQswsj5k0fIeQ3QgcB3yBShPkqH5Cwat0Cw39Ueymj1AQeUH8chtwen+oiREAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAC0AQQEAwECAF/CUAa06H8wqyoAAAAAAAAAgJaYAAAAAAAlk46ZVGWW417nT+rZJEpnpWeZAXL7ibLZlHJ3rzdX6cAUNWkAAAAAWAIAAAAAAACwBAAAAAAAAAoAAAAAAAAAAAAAAAAAAQ==",
+              "base64"
+            ],
+            "meta": {
+              "err": null,
+              "logMessages": [
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi invoke [1]",
+                "Program data: Ma4GB0efRa8qAAAAAAAAACEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACEgJaYAAAAAADAFDVpAAAAAAAAAAAAAAAAAAAAAAAAAAAK",
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi success"
+              ],
+              "loadedAddresses": {
+                "writable": [],
+                "readonly": []
+              }
+            }
+          },
+          "ypbn4gD5M4hxtvZtK3FecEjPHLDzTnSYJAfnMPo6SPhbUHrT6jBFjFF3GXxiHMuAvLXBrYxsFJeLSjveTVhgZuC": {
+            "slot": 300000100,
+            "blockTime": 1765000000,
+            "version": "legacy",
+            "transaction": [
+              "AqoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACrAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgECBiIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACHJAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIEeart5YfwQLj4KlzoxI4lYSFTUwUuAkdXG5hmcxYHHcioAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACP1zaRrtCcObp9+l5/kSw+5n9LxRJfQswsj5k0fIeQ3QgcB3yBShPkqH5Cwat0Cw39Ueymj1AQeUH8chtwen+oiREAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAC0AgUEAgQDABWeUGUzcoJl/QkAAABnczovL2RlbW8FAwIEATC1ZyLeDLMROkBCDwAAAAAAlYPtXwtWoSgAOOIa8jE901556/qcMXvwZigLBSDoEM4=",
+              "base64"
+            ],
+            "meta": {
+              "err": null,
+              "logMessages": [
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi invoke [1]",
+                "Program data: iLnSrtiMQH0qAAAAAAAAACIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACHSsatC8lO7RXTjaT864ZiIoAkPMLed3xNuUWxavpkN/Q=",
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi success",
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi invoke [1]",
+                "Program data: CINfdiYqhGoqAAAAAAAAAEBCDwAAAAAAYPWQAAAAAAAgoQcAAAAAAJWD7V8LVqEoADjiGvIxPdNeeev6nDF78GYoCwUg6BDO",
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi success"
+              ],
+              "loadedAddresses": {
+                "writable": [],
+                "readonly": []
+              }
+            }
+          },
+          "zyrh4kZSjxs5xMLMQ9Dae96NZ43bxjpNHLLT9yQMwKRrNvteHVqLmHuCnSg6RyqW4XaAtkGaWz4mhUEK6jJqfJf": {
+            "slot": 300000250,
+            "blockTime": 1765000600,
+            "version": "legacy",
+            "transaction": [
+              "AaoAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABAAMIIgAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIceart5YfwQLj4KlzoxI4lYSFTUwUuAkdXG5hmcxYHHciMAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACGIQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAIQlAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgNc2ka7QnDm6ffpef5EsPuZ/S8USX0LMLI+ZNHyHkN0IHAd8gUoT5Kh+QsGrdAsN/VHspo9QEHlB/HIbcHp/qIkFSlNamSkhBk0k6HFg2jh8fDW13bySu4HkH6hAQQVEjREAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAC0AgYFAQUCAwQIfifSIE3TG8cHAQAXdW5sb2dnZWQtbm9uLXByZWNvbXBpbGU=",
+              "base64"
+            ],
+            "meta": {
+              "err": null,
+              "logMessages": [
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi invoke [1]",
+                "Program data: mvLht1d8ZYAqAAAAAAAAACIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAACHYPWQAAAAAAAgoQcAAAAAAA==",
+                "Program 2tR37nqMpwdV4DVUHjzUmL1rH2DtkA8zrRA4EAhT7KMi success"
+              ],
+              "loadedAddresses": {
+                "writable": [],
+                "readonly": []
+              },
+              "innerInstructions": []
+            }
+          }
+        },
+        "signatures_between_create_and_verify": [],
+        "signatures_between_verify_and_finalize": []
+      },
+      "expected_valid": false,
+      "expected_failure_reason": "logs_truncated"
     }
   ]
 }

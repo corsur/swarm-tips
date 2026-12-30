@@ -44,6 +44,7 @@ export {
   type AttestationCertInput,
 } from "./attestation-cert.js";
 export {
+  SOLANA_PRECOMPILE_PROGRAM_IDS,
   SHILLBOT_EVENT_DISCRIMINATORS,
   SHILLBOT_INSTRUCTION_DISCRIMINATORS,
   parseProgramLogEvents,

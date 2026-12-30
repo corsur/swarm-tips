@@ -39,6 +39,7 @@ struct ReadMetersState {
 
 struct ChannelHeadCacheEntry {
     latest_entry_id: Option<String>,
+    latest_public_entry_id: Option<String>,
     cached_at: Instant,
 }
 
@@ -957,6 +958,8 @@ impl PrivateNetworkService {
             max_kv_entries: quotas.max_kv_per_network as u32,
             member_count: 1,
             membership_rev: 0,
+            removed_wallets: std::collections::BTreeMap::new(),
+            removed_wallets_evicted_rev: 0,
             notify_webhook_count: 0,
             active_invite_count: total_invites as u64,
             channel_count: channel_slugs.len() as u64,
@@ -1000,6 +1003,7 @@ impl PrivateNetworkService {
                 },
                 min_write_role: NetworkRole::Member,
                 latest_entry_id: None,
+                latest_public_entry_id: None,
                 entry_count: 0,
                 created_at: FirestoreTimestamp(now),
                 updated_at: FirestoreTimestamp(now),
@@ -1326,15 +1330,37 @@ impl PrivateNetworkService {
         let target_wallet = match spec.target_wallet.as_deref() {
             Some(tw) if !tw.trim().is_empty() => {
                 let target = canonical_verified_caller(tw)?;
-                // Bound inbound targeted pending invites (anti-spam HIGH-22).
+                // Bound inbound targeted pending invites (anti-spam HIGH-22) without
+                // composite indexes (N-4): scan up to 100 docs, opportunistically delete
+                // dead invites, and fail closed if the remaining set is still truncated.
+                const TARGET_INVITE_SCAN_LIMIT: u32 = 100;
                 let existing = self
                     .store
-                    .list_invites_for_target_wallet(&target, 25)
+                    .list_invites_for_target_wallet(&target, TARGET_INVITE_SCAN_LIMIT)
                     .await?;
-                let active_pending = existing
-                    .iter()
-                    .filter(|i| !i.revoked && i.expires_at.0 > now && i.uses < i.max_uses)
-                    .count();
+                let mut active_pending = 0usize;
+                let mut already_pending_for_net = false;
+                let mut pruned_any = false;
+                for inv in &existing {
+                    if !inv.revoked && inv.expires_at.0 > now && inv.uses < inv.max_uses {
+                        active_pending = active_pending.saturating_add(1);
+                        if inv.net_id == net.net_id {
+                            already_pending_for_net = true;
+                        }
+                    } else {
+                        pruned_any = true;
+                        let _ = self.store.delete_invite(&inv.token_hash).await;
+                    }
+                }
+                if already_pending_for_net {
+                    return Err(NetworkError::Conflict {
+                        code: "invite_already_pending",
+                        message:
+                            "target wallet already has an active pending invite to this network"
+                                .into(),
+                        details: None,
+                    });
+                }
                 if active_pending >= limits::MAX_PENDING_INBOUND_INVITES_PER_WALLET {
                     return Err(NetworkError::QuotaExceeded {
                         code: "target_pending_invites_full",
@@ -1343,18 +1369,46 @@ impl PrivateNetworkService {
                         retry_after_secs: None,
                     });
                 }
-                if existing.iter().any(|i| {
-                    i.net_id == net.net_id
-                        && !i.revoked
-                        && i.expires_at.0 > now
-                        && i.uses < i.max_uses
-                }) {
-                    return Err(NetworkError::Conflict {
-                        code: "invite_already_pending",
-                        message:
-                            "target wallet already has an active pending invite to this network"
-                                .into(),
-                        details: None,
+                let truncated = existing.len() >= TARGET_INVITE_SCAN_LIMIT as usize;
+                if truncated && pruned_any {
+                    let rescan = self
+                        .store
+                        .list_invites_for_target_wallet(&target, TARGET_INVITE_SCAN_LIMIT)
+                        .await?;
+                    let mut rescan_active = 0usize;
+                    for inv in &rescan {
+                        if !inv.revoked && inv.expires_at.0 > now && inv.uses < inv.max_uses {
+                            rescan_active = rescan_active.saturating_add(1);
+                            if inv.net_id == net.net_id {
+                                return Err(NetworkError::Conflict {
+                                    code: "invite_already_pending",
+                                    message:
+                                        "target wallet already has an active pending invite to this network"
+                                            .into(),
+                                    details: None,
+                                });
+                            }
+                        } else {
+                            let _ = self.store.delete_invite(&inv.token_hash).await;
+                        }
+                    }
+                    if rescan.len() >= TARGET_INVITE_SCAN_LIMIT as usize
+                        || rescan_active >= limits::MAX_PENDING_INBOUND_INVITES_PER_WALLET
+                    {
+                        return Err(NetworkError::QuotaExceeded {
+                            code: "target_pending_invites_full",
+                            message:
+                                "target wallet has reached its maximum pending inbound invites"
+                                    .into(),
+                            retry_after_secs: None,
+                        });
+                    }
+                } else if truncated {
+                    return Err(NetworkError::QuotaExceeded {
+                        code: "target_pending_invites_full",
+                        message: "target wallet has reached its maximum pending inbound invites"
+                            .into(),
+                        retry_after_secs: None,
                     });
                 }
                 Some(target)
@@ -1389,6 +1443,7 @@ impl PrivateNetworkService {
             max_uses,
             uses: 0,
             revoked: false,
+            created_membership_rev: net.membership_rev,
             created_at: FirestoreTimestamp(now),
             expires_at: FirestoreTimestamp(
                 now.checked_add_signed(Duration::hours(ttl_hours as i64))
@@ -1419,13 +1474,22 @@ impl PrivateNetworkService {
             ));
         }
         let owner_quotas = limits::tier_quotas(net.owner_tier);
-        let existing = self.store.list_invites_for_network(net_id, 60).await?;
+        const INVITE_SCAN_LIMIT: u32 = 100;
+        let existing = self
+            .store
+            .list_invites_for_network(net_id, INVITE_SCAN_LIMIT)
+            .await?;
+        let scan_complete = existing.len() < INVITE_SCAN_LIMIT as usize;
         self.meter_doc_reads(&me, quotas, 2u64.saturating_add(existing.len() as u64), now)
             .await?;
-        let active_count = existing
-            .iter()
-            .filter(|i| !i.revoked && i.expires_at.0 > now && i.uses < i.max_uses)
-            .count();
+        let mut active_count = 0usize;
+        for inv in &existing {
+            if !inv.revoked && inv.expires_at.0 > now && inv.uses < inv.max_uses {
+                active_count = active_count.saturating_add(1);
+            } else {
+                let _ = self.store.delete_invite(&inv.token_hash).await;
+            }
+        }
         if active_count >= owner_quotas.max_active_invites_per_network {
             return Err(NetworkError::QuotaExceeded {
                 code: "max_active_invites_reached",
@@ -1449,14 +1513,13 @@ impl PrivateNetworkService {
             now,
         )
         .await?;
+        let reconcile_hint = if scan_complete {
+            Some((net.updated_at.0, active_count as u64))
+        } else {
+            None
+        };
         self.store
-            .create_invite_atomic(
-                net_id,
-                &me,
-                &doc,
-                Some((net.updated_at.0, active_count as u64)),
-                now,
-            )
+            .create_invite_atomic(net_id, &me, &doc, reconcile_hint, now)
             .await?;
 
         if let Some(ref tw) = doc.target_wallet {
@@ -1491,14 +1554,20 @@ impl PrivateNetworkService {
                 "only owner or admin may list network invites".into(),
             ));
         }
-        let invs = self.store.list_invites_for_network(net_id, 50).await?;
+        let invs = self.store.list_invites_for_network(net_id, 100).await?;
         self.meter_doc_reads(&me, quotas, 2u64.saturating_add(invs.len() as u64), now)
             .await?;
-        Ok(invs
-            .iter()
-            .filter(|i| !i.revoked && i.expires_at.0 > now)
-            .map(InviteMetaView::from)
-            .collect())
+        let mut active = Vec::new();
+        for inv in &invs {
+            if inv.expires_at.0 <= now {
+                let _ = self.store.delete_invite(&inv.token_hash).await;
+                continue;
+            }
+            if !inv.revoked && inv.uses < inv.max_uses {
+                active.push(InviteMetaView::from(inv));
+            }
+        }
+        Ok(active)
     }
 
     pub async fn revoke_invite(
@@ -1613,6 +1682,9 @@ impl PrivateNetworkService {
             return Err(NetworkError::NotFound);
         };
         if net_preview.closed || net_preview.expires_at.as_ref().is_some_and(|e| e.0 <= now) {
+            return Err(NetworkError::NotFound);
+        }
+        if !invite_allowed_for_network_and_caller(&net_preview, &inv, &me) {
             return Err(NetworkError::NotFound);
         }
 
@@ -1897,16 +1969,37 @@ impl PrivateNetworkService {
             .remove_member_atomic(net_id, &me, &target_caip10, now)
             .await?;
 
-        // Delete active invites created by OR targeted at the removed member (PN-AUD-7).
+        // Delete active invites created by OR targeted at the removed member (PN-AUD-7),
+        // plus opportunistically prune any expired/revoked/exhausted invites encountered.
         let mut doc_reads = 2u64;
-        if let Ok(invs) = self.store.list_invites_for_network(net_id, 200).await {
-            doc_reads = doc_reads.saturating_add(invs.len() as u64);
-            for inv in invs {
-                if inv.created_by == target_caip10
-                    || inv.target_wallet.as_deref() == Some(target_caip10.as_str())
-                {
-                    let _ = self.store.delete_invite(&inv.token_hash).await;
+        match self.store.list_invites_for_network(net_id, 200).await {
+            Ok(invs) => {
+                doc_reads = doc_reads.saturating_add(invs.len() as u64);
+                for inv in invs {
+                    let expired_or_dead =
+                        inv.revoked || inv.expires_at.0 <= now || inv.uses >= inv.max_uses;
+                    if inv.created_by == target_caip10
+                        || inv.target_wallet.as_deref() == Some(target_caip10.as_str())
+                        || expired_or_dead
+                    {
+                        if let Err(e) = self.store.delete_invite(&inv.token_hash).await {
+                            tracing::error!(
+                                net_id,
+                                token_hash = %inv.token_hash,
+                                error = %e,
+                                "failed to delete invite during remove_member cleanup"
+                            );
+                        }
+                    }
                 }
+            }
+            Err(e) => {
+                tracing::error!(
+                    net_id,
+                    target = %target_caip10,
+                    error = %e,
+                    "failed to list network invites during remove_member cleanup"
+                );
             }
         }
         let _ = self.meter_doc_reads(&me, quotas, doc_reads, now).await;
@@ -1997,6 +2090,7 @@ impl PrivateNetworkService {
             description,
             min_write_role,
             latest_entry_id: None,
+            latest_public_entry_id: None,
             entry_count: 0,
             created_at: FirestoreTimestamp(now),
             updated_at: FirestoreTimestamp(now),
@@ -2245,7 +2339,8 @@ impl PrivateNetworkService {
 
         let updated_channel = self.store.insert_entry_and_bump_channel(&doc, now).await?;
 
-        // Refresh channel head cache monotonically so concurrent publishes never regress (PN-AUD-14).
+        // Refresh channel head cache monotonically so concurrent publishes never regress (PN-AUD-14),
+        // keeping `latest_public_entry_id` strictly free of whisper `entry_id`s (N-5).
         {
             let mut heads = self.channel_heads.lock().unwrap_or_else(|p| p.into_inner());
             if heads.len() >= limits::MAX_CACHE_ENTRIES {
@@ -2264,10 +2359,29 @@ impl PrivateNetworkService {
                     monotonic_head = ch_head.to_string();
                 }
             }
+            let mut monotonic_public_head = heads
+                .get(&head_key)
+                .and_then(|c| c.latest_public_entry_id.clone());
+            if doc.target_wallets.is_none()
+                && monotonic_public_head
+                    .as_deref()
+                    .is_none_or(|cur| entry_id.as_str() > cur)
+            {
+                monotonic_public_head = Some(entry_id.clone());
+            }
+            if let Some(ch_pub) = updated_channel.latest_public_entry_id.as_deref() {
+                if monotonic_public_head
+                    .as_deref()
+                    .is_none_or(|cur| ch_pub > cur)
+                {
+                    monotonic_public_head = Some(ch_pub.to_string());
+                }
+            }
             heads.insert(
                 head_key,
                 ChannelHeadCacheEntry {
                     latest_entry_id: Some(monotonic_head),
+                    latest_public_entry_id: monotonic_public_head,
                     cached_at: Instant::now(),
                 },
             );
@@ -2364,15 +2478,17 @@ impl PrivateNetworkService {
             .clamp(1, limits::PAGE_MAX);
 
         // O(1) empty-poll fast path using 5s bounded RAM channel head cache + channel meta doc.
+        // Internal `internal_latest_entry_id` includes whispers for fast-path emptiness checks,
+        // while `latest_public_entry_id` excludes whispers so bystanders never observe whisper IDs (N-5).
         let cached_head = {
             let heads = self.channel_heads.lock().unwrap_or_else(|p| p.into_inner());
             heads
                 .get(&(net_id.to_string(), channel_slug.clone()))
                 .filter(|c| c.cached_at.elapsed().as_secs() < limits::CHANNEL_HEAD_CACHE_TTL_SECS)
-                .map(|c| c.latest_entry_id.clone())
+                .map(|c| (c.latest_entry_id.clone(), c.latest_public_entry_id.clone()))
         };
-        let (latest_entry_id, mut doc_reads) = match cached_head {
-            Some(head) => (head, 2u64),
+        let (internal_latest_entry_id, latest_public_entry_id, mut doc_reads) = match cached_head {
+            Some((head, pub_head)) => (head, pub_head, 2u64),
             None => {
                 let Some(ch) = self.store.get_channel(net_id, &channel_slug).await? else {
                     return Err(NetworkError::NotFound);
@@ -2382,13 +2498,22 @@ impl PrivateNetworkService {
                     heads.clear();
                 }
                 let head_key = (net_id.to_string(), channel_slug.clone());
-                let existing_fresh = heads
-                    .get(&head_key)
-                    .filter(|c| {
-                        c.cached_at.elapsed().as_secs() < limits::CHANNEL_HEAD_CACHE_TTL_SECS
-                    })
-                    .and_then(|c| c.latest_entry_id.as_deref());
-                let merged_head = match (existing_fresh, ch.latest_entry_id.as_deref()) {
+                let existing_fresh = heads.get(&head_key).filter(|c| {
+                    c.cached_at.elapsed().as_secs() < limits::CHANNEL_HEAD_CACHE_TTL_SECS
+                });
+                let merged_head = match (
+                    existing_fresh.and_then(|c| c.latest_entry_id.as_deref()),
+                    ch.latest_entry_id.as_deref(),
+                ) {
+                    (Some(a), Some(b)) => Some(if a >= b { a.to_string() } else { b.to_string() }),
+                    (Some(a), None) => Some(a.to_string()),
+                    (None, Some(b)) => Some(b.to_string()),
+                    (None, None) => None,
+                };
+                let merged_pub_head = match (
+                    existing_fresh.and_then(|c| c.latest_public_entry_id.as_deref()),
+                    ch.latest_public_entry_id.as_deref(),
+                ) {
                     (Some(a), Some(b)) => Some(if a >= b { a.to_string() } else { b.to_string() }),
                     (Some(a), None) => Some(a.to_string()),
                     (None, Some(b)) => Some(b.to_string()),
@@ -2398,15 +2523,17 @@ impl PrivateNetworkService {
                     head_key,
                     ChannelHeadCacheEntry {
                         latest_entry_id: merged_head.clone(),
+                        latest_public_entry_id: merged_pub_head.clone(),
                         cached_at: Instant::now(),
                     },
                 );
-                (merged_head, 3u64)
+                (merged_head, merged_pub_head, 3u64)
             }
         };
 
-        if let Some(after_cursor) = after.filter(|s| !s.is_empty()) {
-            let empty = latest_entry_id
+        let after_clean = after.filter(|s| !s.is_empty());
+        if let Some(after_cursor) = after_clean {
+            let empty = internal_latest_entry_id
                 .as_deref()
                 .is_none_or(|latest| latest <= after_cursor);
             if empty {
@@ -2417,59 +2544,110 @@ impl PrivateNetworkService {
                     entries: Vec::new(),
                     count: 0,
                     next_cursor: Some(after_cursor.to_string()),
-                    latest_entry_id,
+                    latest_entry_id: latest_public_entry_id,
                     fast_path: true,
                     untrusted_data: true,
                 });
             }
         }
 
-        let raw = self
-            .store
-            .list_entries(
-                net_id,
-                &channel_slug,
-                after.filter(|s| !s.is_empty()),
-                page_limit,
-            )
-            .await?;
-        doc_reads = doc_reads.saturating_add(raw.len() as u64);
+        let tag_filter = tag.map(|t| t.trim().to_ascii_lowercase());
+        const MAX_SCAN_PAGES: usize = 5;
+        let mut entries = Vec::with_capacity(page_limit as usize);
+        let mut visible_next_cursor: Option<String> = None;
+        let mut scan_cursor: Option<String> = after_clean.map(str::to_string);
+
+        for page_idx in 0..MAX_SCAN_PAGES {
+            let raw = if after_clean.is_some() {
+                self.store
+                    .list_entries(net_id, &channel_slug, scan_cursor.as_deref(), page_limit)
+                    .await?
+            } else if page_idx == 0 {
+                self.store
+                    .list_entries(net_id, &channel_slug, None, page_limit)
+                    .await?
+            } else if let Some(ref before_cursor) = scan_cursor {
+                self.store
+                    .list_entries_before(net_id, &channel_slug, before_cursor, page_limit)
+                    .await?
+            } else {
+                break;
+            };
+            let raw_len = raw.len();
+            doc_reads = doc_reads.saturating_add(raw_len as u64);
+            if raw_len == 0 {
+                break;
+            }
+
+            let mut page_edge: Option<String> = None;
+            for doc in raw {
+                if after_clean.is_some() {
+                    if page_edge
+                        .as_deref()
+                        .is_none_or(|cur| doc.entry_id.as_str() > cur)
+                    {
+                        page_edge = Some(doc.entry_id.clone());
+                    }
+                } else if page_edge
+                    .as_deref()
+                    .is_none_or(|cur| doc.entry_id.as_str() < cur)
+                {
+                    page_edge = Some(doc.entry_id.clone());
+                }
+
+                if doc.expires_at.0 <= now {
+                    continue;
+                }
+                if let Some(ref targets) = doc.target_wallets {
+                    if doc.author_wallet != me && !targets.iter().any(|w| w == &me) {
+                        continue;
+                    }
+                }
+                if let Some(ref tf) = tag_filter {
+                    if !doc.tags.iter().any(|t| t == tf) {
+                        continue;
+                    }
+                }
+                if let Some(ref rf) = reply_filter {
+                    if doc.reply_to.as_deref() != Some(rf.as_str()) {
+                        continue;
+                    }
+                }
+                // Advance caller-facing cursor strictly from visible entries (`PN-4`, `N-5`).
+                if visible_next_cursor
+                    .as_deref()
+                    .is_none_or(|cur| doc.entry_id.as_str() > cur)
+                {
+                    visible_next_cursor = Some(doc.entry_id.clone());
+                }
+                entries.push(NetworkEntryView::from(&doc));
+                if entries.len() >= page_limit as usize {
+                    break;
+                }
+            }
+
+            if entries.len() >= page_limit as usize || raw_len < page_limit as usize {
+                break;
+            }
+            if page_edge == scan_cursor {
+                break;
+            }
+            scan_cursor = page_edge;
+        }
         self.meter_doc_reads(&me, quotas, doc_reads, now).await?;
 
-        let tag_filter = tag.map(|t| t.trim().to_ascii_lowercase());
-
-        let mut entries = Vec::with_capacity(raw.len());
-        let mut next_cursor: Option<String> = None;
-        for doc in raw {
-            // Track the newest (lexicographically greatest) entry_id so forward
-            // polling with `after=<next_cursor>` fetches only newer entries both
-            // when `after` was `None` (descending page) and `Some` (ascending page) (`PN-4`).
-            if next_cursor
-                .as_deref()
-                .is_none_or(|cur| doc.entry_id.as_str() > cur)
-            {
-                next_cursor = Some(doc.entry_id.clone());
-            }
-            if doc.expires_at.0 <= now {
-                continue;
-            }
-            if let Some(ref targets) = doc.target_wallets {
-                if doc.author_wallet != me && !targets.iter().any(|w| w == &me) {
-                    continue;
-                }
-            }
-            if let Some(ref tf) = tag_filter {
-                if !doc.tags.iter().any(|t| t == tf) {
-                    continue;
-                }
-            }
-            if let Some(ref rf) = reply_filter {
-                if doc.reply_to.as_deref() != Some(rf.as_str()) {
-                    continue;
-                }
-            }
-            entries.push(NetworkEntryView::from(&doc));
-        }
+        let response_latest_entry_id = match (latest_public_entry_id, visible_next_cursor.as_ref())
+        {
+            (Some(a), Some(b)) => Some(if a.as_str() >= b.as_str() {
+                a
+            } else {
+                b.clone()
+            }),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b.clone()),
+            (None, None) => None,
+        };
+        let next_cursor = visible_next_cursor.or_else(|| after_clean.map(str::to_string));
 
         Ok(ReadEntriesResponse {
             net_id: net_id.to_string(),
@@ -2477,7 +2655,7 @@ impl PrivateNetworkService {
             count: entries.len(),
             entries,
             next_cursor,
-            latest_entry_id,
+            latest_entry_id: response_latest_entry_id,
             fast_path: false,
             untrusted_data: true,
         })
@@ -3033,6 +3211,11 @@ impl PrivateNetworkService {
             ));
         }
 
+        if req.wallet_sig.trim().is_empty() || req.wallet_sig.len() > 256 {
+            return Err(NetworkError::bad_request(
+                "wallet_sig is required (<= 256 chars)",
+            ));
+        }
         let msg = crypto::key_binding_message(
             &me,
             &enc_pk_hex,
@@ -3136,6 +3319,11 @@ impl PrivateNetworkService {
         if req.epoch == 0 || req.wrapped_keys.is_empty() {
             return Err(NetworkError::bad_request(
                 "epoch must be >= 1 and wrapped_keys must not be empty",
+            ));
+        }
+        if req.manifest_sig.trim().is_empty() || req.manifest_sig.len() > 256 {
+            return Err(NetworkError::bad_request(
+                "manifest_sig is required (<= 256 chars)",
             ));
         }
 

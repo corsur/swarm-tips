@@ -3068,3 +3068,31 @@ fn game8_bug_report_thread_quarantine_persists_stickily_on_follow_up_messages() 
         "explicit bug_report_responder_enabled=true override remains functional"
     );
 }
+
+#[test]
+fn ghsa_4qwf_oversized_base58_rejected_in_o1_and_non_ascii_thread_id_never_panics() {
+    let huge = "1".repeat(100 * 1024);
+    let t0 = std::time::Instant::now();
+    assert!(mailbox_address(&huge).is_err());
+    assert!(solana_mailbox(&huge).is_err());
+    assert!(mailbox_address(&format!("solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:{huge}")).is_err());
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed < std::time::Duration::from_millis(50),
+        "100 KiB base58 mailbox rejection took {elapsed:?} (expected O(1))"
+    );
+    // 48-char valid base58 decoding to >32 bytes (BufferTooSmall) rejected without panic.
+    let over32 = "z".repeat(48);
+    assert!(solana_mailbox(&over32).is_err());
+    assert!(solana_mailbox("").is_err());
+
+    // Non-ASCII UTF-8 thread_ids whose byte index 3 falls mid-codepoint MUST NOT panic!
+    let from = format!("{}:{}", chain_registry::SOLANA_MAINNET_CAIP2, SOL_B58);
+    let to = format!("{}:{}", chain_registry::BASE_MAINNET_CAIP2, EVM_ADDR);
+    for token in ["éé", "abé", "€€€", "🦀🦀", "aé:foo"] {
+        assert!(
+            validate_thread_id_for_send(token, &from, &to).is_ok(),
+            "non-ASCII thread_id {token:?} should validate cleanly without panicking"
+        );
+    }
+}

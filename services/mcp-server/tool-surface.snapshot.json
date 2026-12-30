@@ -639,6 +639,17 @@
             "null"
           ]
         },
+        "target_seats": {
+          "default": null,
+          "description": "Subset of room seat aliases.",
+          "items": {
+            "type": "string"
+          },
+          "type": [
+            "array",
+            "null"
+          ]
+        },
         "target_wallets": {
           "description": "Subset of room member wallets.",
           "items": {

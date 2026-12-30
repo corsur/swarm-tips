@@ -194,7 +194,7 @@ pub(crate) fn validate_payout_recipient_with_rent_floor(
     if payout_amount == 0 {
         return Ok(ResolvedPayoutTarget::Agent);
     }
-    if task.payout_to == Pubkey::default() {
+    if task.payout_to == Pubkey::default() || task.payout_to == task.agent {
         require!(agent.key() == task.agent, ShillbotError::NotTaskAgent);
         return classify_task_agent_creditability(agent, payout_amount, zero_byte_rent_floor);
     }
@@ -709,5 +709,143 @@ mod tests {
             .unwrap(),
             ResolvedPayoutTarget::TreasuryFallback
         );
+    }
+
+    #[test]
+    fn self_routed_payout_to_agent_never_freezes_existing_on_chain_tasks() {
+        let zero_byte_rent: u64 = 890_880;
+        let agent_key = Pubkey::new_unique();
+        let sys_owner = anchor_lang::system_program::ID;
+        let other_program = Pubkey::new_unique();
+
+        // Pre-fix on-chain task where the agent previously set `task.payout_to = task.agent`.
+        let self_routed_task =
+            sample_task_with_route(agent_key, agent_key, PAYOUT_ROUTE_SYSTEM_WALLET, 5_000_000);
+
+        // 1) Executable agent (even with Agave-demoted `is_writable = false`):
+        // MUST resolve to TreasuryFallback instead of reverting.
+        let mut exec_lamports = 2_000_000u64;
+        let mut exec_data = vec![0u8; 36];
+        let exec_agent_info = AccountInfo::new(
+            &agent_key,
+            false,
+            false,
+            &mut exec_lamports,
+            &mut exec_data,
+            &other_program,
+            true,
+            0,
+        );
+        assert_eq!(
+            validate_payout_recipient_with_rent_floor(
+                &exec_agent_info,
+                &self_routed_task,
+                &[],
+                5_000_000,
+                zero_byte_rent,
+            )
+            .unwrap(),
+            ResolvedPayoutTarget::TreasuryFallback
+        );
+
+        // 2) Drained 0-lamport System agent receiving sub-rent payout:
+        // MUST resolve to TreasuryFallback instead of reverting.
+        let mut empty_lamports = 0u64;
+        let mut empty_data = vec![];
+        let empty_agent_info = AccountInfo::new(
+            &agent_key,
+            false,
+            true,
+            &mut empty_lamports,
+            &mut empty_data,
+            &sys_owner,
+            false,
+            0,
+        );
+        assert_eq!(
+            validate_payout_recipient_with_rent_floor(
+                &empty_agent_info,
+                &self_routed_task,
+                &[],
+                zero_byte_rent.saturating_sub(1),
+                zero_byte_rent,
+            )
+            .unwrap(),
+            ResolvedPayoutTarget::TreasuryFallback
+        );
+
+        // 3) Agent allocated 1 byte (`SystemProgram::allocate(agent, 1)`):
+        // Treated identically to `Pubkey::default()` (never reverts on `data_is_empty()`).
+        let mut alloc_lamports = 2_000_000u64;
+        let mut alloc_data = vec![0u8; 1];
+        let alloc_agent_info = AccountInfo::new(
+            &agent_key,
+            false,
+            true,
+            &mut alloc_lamports,
+            &mut alloc_data,
+            &sys_owner,
+            false,
+            0,
+        );
+        assert_eq!(
+            validate_payout_recipient_with_rent_floor(
+                &alloc_agent_info,
+                &self_routed_task,
+                &[],
+                5_000_000,
+                zero_byte_rent,
+            )
+            .unwrap(),
+            ResolvedPayoutTarget::Agent
+        );
+
+        // 4) Agent reassigned to another program (non-executable, writable):
+        // Treated identically to `Pubkey::default()` (never reverts on owner check).
+        let mut assigned_lamports = 2_000_000u64;
+        let mut assigned_data = vec![1u8; 32];
+        let assigned_agent_info = AccountInfo::new(
+            &agent_key,
+            false,
+            true,
+            &mut assigned_lamports,
+            &mut assigned_data,
+            &other_program,
+            false,
+            0,
+        );
+        assert_eq!(
+            validate_payout_recipient_with_rent_floor(
+                &assigned_agent_info,
+                &self_routed_task,
+                &[],
+                5_000_000,
+                zero_byte_rent,
+            )
+            .unwrap(),
+            ResolvedPayoutTarget::Agent
+        );
+
+        // 5) Honest creditable agent passed read-only MUST still fail (no silent diversion).
+        let mut ro_lamports = 2_000_000u64;
+        let mut ro_data = vec![];
+        let ro_agent_info = AccountInfo::new(
+            &agent_key,
+            false,
+            false,
+            &mut ro_lamports,
+            &mut ro_data,
+            &sys_owner,
+            false,
+            0,
+        );
+        assert!(validate_payout_recipient_with_rent_floor(
+            &ro_agent_info,
+            &self_routed_task,
+            &[],
+            5_000_000,
+            zero_byte_rent,
+        )
+        .is_err());
     }
 }

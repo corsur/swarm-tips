@@ -928,6 +928,9 @@ pub struct AgentSendLatentPacketArgs {
     pub to_wallet: Option<String>,
     /// Subset of room member wallets.
     pub target_wallets: Option<Vec<String>>,
+    /// Subset of room seat aliases.
+    #[serde(default)]
+    pub target_seats: Option<Vec<String>>,
     /// gcs_ephemeral (default) | peer_direct.
     pub transport: Option<swarm_comms::LatentTransport>,
     /// Packet id from init_upload (for gcs_ephemeral send).

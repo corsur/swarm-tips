@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0",
   "openapi": "3.1.0",
-  "version": "0.4.75",
+  "version": "0.4.76",
   "full_spec_url": "https://mcp.swarm.tips/.well-known/openapi.json",
   "filter_url_template": "https://mcp.swarm.tips/.well-known/openapi.json?host={host}&tag={tag}",
   "hosts": {"swarm":"https://mcp.swarm.tips","shillbot":"https://api.shillbot.org","game":"https://api.coordination.game"},

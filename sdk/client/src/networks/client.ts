@@ -8,11 +8,13 @@
 
 import { HttpClient, type FetchLike } from "../http.js";
 import {
+  MAX_E2EE_EPOCH,
   canonicalNetworkCaip10,
   decryptPayloadV1,
   encryptPayloadV1,
   epochManifestMessage,
   generateEpochKey,
+  isValidE2eeEpoch,
   isVerifiedEpochKey,
   keyBindingMessage,
   sanitizeUntrustedJsonValue,
@@ -328,6 +330,11 @@ function resolveEncryptEpochKey(params: {
   epoch: number;
   senderCaip10: string;
 }): Uint8Array {
+  if (!isValidE2eeEpoch(params.epoch)) {
+    throw new RangeError(
+      `Invalid e2ee_v1 epoch ${String(params.epoch)}: must be an integer in [1, ${MAX_E2EE_EPOCH}]`,
+    );
+  }
   if (!isVerifiedEpochKey(params.epochKey32)) {
     return params.epochKey32;
   }
@@ -563,6 +570,11 @@ export class SwarmNetworksClient {
   }
 
   async publishEpoch(netId: string, input: PublishEpochInput): Promise<EpochBundleDoc> {
+    if (!isValidE2eeEpoch(input.epoch)) {
+      throw new RangeError(
+        `Invalid epoch "${String(input.epoch)}": must be an integer in [1, ${MAX_E2EE_EPOCH}]`,
+      );
+    }
     return this.req<EpochBundleDoc>(
       "POST",
       `/v1/networks/${encodeURIComponent(netId)}/epochs`,
@@ -571,8 +583,10 @@ export class SwarmNetworksClient {
   }
 
   async getEpoch(netId: string, epoch: number): Promise<EpochBundleDoc> {
-    if (!Number.isSafeInteger(epoch) || epoch < 1) {
-      throw new Error(`Invalid epoch "${String(epoch)}": must be a positive safe integer (>= 1)`);
+    if (!isValidE2eeEpoch(epoch)) {
+      throw new RangeError(
+        `Invalid epoch "${String(epoch)}": must be an integer in [1, ${MAX_E2EE_EPOCH}]`,
+      );
     }
     return this.req<EpochBundleDoc>(
       "GET",
@@ -643,8 +657,10 @@ export class SwarmNetworksClient {
     bundle: EpochBundleDoc;
     skippedMembers: string[];
   }> {
-    if (!Number.isSafeInteger(params.nextEpoch) || params.nextEpoch < 1) {
-      throw new Error(`Invalid nextEpoch "${String(params.nextEpoch)}": must be a positive safe integer (>= 1)`);
+    if (!isValidE2eeEpoch(params.nextEpoch)) {
+      throw new RangeError(
+        `Invalid nextEpoch "${String(params.nextEpoch)}": must be an integer in [1, ${MAX_E2EE_EPOCH}]`,
+      );
     }
     const members =
       params.memberWallets ??

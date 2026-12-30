@@ -44,6 +44,7 @@ from vow_verifier import (
     verify_v2_offline,
     verify_vow,
 )
+from vow_verifier.events import SOLANA_PRECOMPILE_PROGRAM_IDS
 
 LEAN_POLICY_V1_ID = "d52a2aa68bdbc5f34d3acb0bc4dcdfd4936ea8ab930e6d0cd37174df19db1eab"
 LEAN_POLICY_V8_ID = "8758cb2d03124b3254c52fe8c1bcb9e87c321d175d86c99653853ad2e83ee32c"
@@ -693,6 +694,118 @@ def test_v0_alt_wire_decoding_and_svm_log_parser():
         SHILLBOT_PROGRAM_ID,
     )
     assert spoof.ok and len(spoof.events) == 0
+
+
+def test_disc4_precompile_log_parser_index_alignment():
+    """DISC-4: parse_program_log_events aligns top_level_index across precompiles & fails closed."""
+    ed25519_pid = "Ed25519SigVerify111111111111111111111111111"
+    keccak_pid = "KeccakSecp256k11111111111111111111111111111"
+    secp256r1_pid = "Secp256r1SigVerify1111111111111111111111111"
+    wrapper_pid = _make_pubkey(0x77)
+
+    assert ed25519_pid in SOLANA_PRECOMPILE_PROGRAM_IDS
+    assert keccak_pid in SOLANA_PRECOMPILE_PROGRAM_IDS
+    assert secp256r1_pid in SOLANA_PRECOMPILE_PROGRAM_IDS
+    assert MEMO_PROGRAM_ID not in SOLANA_PRECOMPILE_PROGRAM_IDS
+
+    ev_a = _encode_task_verified_ev(1, 1_000_000, 9_500_000, 500_000, V2_CERT_DIGEST)
+    ev_b = _encode_task_verified_ev(2, 1_000_000, 9_500_000, 500_000, V2_CERT_DIGEST)
+
+    # 1. Unlogged precompiles at start (0), middle (2), and end (4) -> Shillbot events align to 1 and 3.
+    aligned = parse_program_log_events(
+        [
+            f"Program {SHILLBOT_PROGRAM_ID} invoke [1]",
+            ev_a,
+            f"Program {SHILLBOT_PROGRAM_ID} success",
+            f"Program {SHILLBOT_PROGRAM_ID} invoke [1]",
+            ev_b,
+            f"Program {SHILLBOT_PROGRAM_ID} success",
+        ],
+        SHILLBOT_PROGRAM_ID,
+        [ed25519_pid, SHILLBOT_PROGRAM_ID, keccak_pid, SHILLBOT_PROGRAM_ID, secp256r1_pid],
+    )
+    assert aligned.ok is True
+    assert len(aligned.events) == 2
+    assert aligned.events[0].top_level_index == 1 and aligned.events[0].depth == 1
+    assert aligned.events[1].top_level_index == 3 and aligned.events[1].depth == 1
+
+    # 2. Precompile-only tx with empty logs [] succeeds; None / empty program list / non-precompile fails closed.
+    pre_only = parse_program_log_events([], SHILLBOT_PROGRAM_ID, [ed25519_pid, keccak_pid])
+    assert pre_only.ok is True and pre_only.events == ()
+    assert parse_program_log_events(None, SHILLBOT_PROGRAM_ID, [ed25519_pid]).reason == "logs_truncated"
+    assert parse_program_log_events([], SHILLBOT_PROGRAM_ID, []).reason == "logs_truncated"
+    assert (
+        parse_program_log_events([], SHILLBOT_PROGRAM_ID, [ed25519_pid, SHILLBOT_PROGRAM_ID]).reason
+        == "logs_truncated"
+    )
+
+    # 3. Logged precompile consumes cursor cleanly without shifting subsequent top_level_index.
+    logged_pre = parse_program_log_events(
+        [
+            f"Program {ed25519_pid} invoke [1]",
+            f"Program {ed25519_pid} success",
+            f"Program {SHILLBOT_PROGRAM_ID} invoke [1]",
+            ev_a,
+            f"Program {SHILLBOT_PROGRAM_ID} success",
+        ],
+        SHILLBOT_PROGRAM_ID,
+        [ed25519_pid, SHILLBOT_PROGRAM_ID],
+    )
+    assert logged_pre.ok is True
+    assert len(logged_pre.events) == 1 and logged_pre.events[0].top_level_index == 1
+
+    # 4. CPI innerInstructions alignment: [Ed25519, Wrapper -> CPI(Shillbot)] -> depth=2, top_level_index=1, cpi_ordinal=0.
+    cpi_aligned = parse_program_log_events(
+        [
+            f"Program {wrapper_pid} invoke [1]",
+            f"Program {SHILLBOT_PROGRAM_ID} invoke [2]",
+            ev_a,
+            f"Program {SHILLBOT_PROGRAM_ID} success",
+            f"Program {wrapper_pid} success",
+        ],
+        SHILLBOT_PROGRAM_ID,
+        [ed25519_pid, wrapper_pid],
+    )
+    assert cpi_aligned.ok is True
+    assert len(cpi_aligned.events) == 1
+    assert cpi_aligned.events[0].depth == 2
+    assert cpi_aligned.events[0].top_level_index == 1
+    assert cpi_aligned.events[0].cpi_ordinal == 0
+
+    # 5. Mismatched program ID / missing leading or trailing non-precompile invoke fails closed.
+    bad_lead = parse_program_log_events(
+        [
+            f"Program {SHILLBOT_PROGRAM_ID} invoke [1]",
+            ev_a,
+            f"Program {SHILLBOT_PROGRAM_ID} success",
+        ],
+        SHILLBOT_PROGRAM_ID,
+        [MEMO_PROGRAM_ID, SHILLBOT_PROGRAM_ID],
+    )
+    assert bad_lead.ok is False and bad_lead.reason == "malformed_invoke_stack"
+
+    bad_trail = parse_program_log_events(
+        [
+            f"Program {SHILLBOT_PROGRAM_ID} invoke [1]",
+            ev_a,
+            f"Program {SHILLBOT_PROGRAM_ID} success",
+        ],
+        SHILLBOT_PROGRAM_ID,
+        [SHILLBOT_PROGRAM_ID, MEMO_PROGRAM_ID],
+    )
+    assert bad_trail.ok is False and bad_trail.reason == "logs_truncated"
+
+    extra_frame = parse_program_log_events(
+        [
+            f"Program {SHILLBOT_PROGRAM_ID} invoke [1]",
+            f"Program {SHILLBOT_PROGRAM_ID} success",
+            f"Program {MEMO_PROGRAM_ID} invoke [1]",
+            f"Program {MEMO_PROGRAM_ID} success",
+        ],
+        SHILLBOT_PROGRAM_ID,
+        [SHILLBOT_PROGRAM_ID],
+    )
+    assert extra_frame.ok is False and extra_frame.reason == "malformed_invoke_stack"
 
 
 # ---------------------------------------------------------------------------
@@ -3036,7 +3149,16 @@ def test_isa_sdk_4_and_5_shared_vow_v2_adversarial_vectors():
     )
     doc = json.loads(vectors_path.read_text(encoding="utf-8"))
     v2_vectors = doc["vow_v2_adversarial_vectors"]
-    assert len(v2_vectors) >= 15
+    assert len(v2_vectors) >= 20
+    vec_ids = {v["id"] for v in v2_vectors}
+    for expected_id in (
+        "disc4_a_leading_precompiles_on_valid_finalize",
+        "disc4_b1_precompile_bundled_submit_work_cross_task_misbinding",
+        "disc4_b2_precompile_bundled_finalize_task_cross_task_misbinding",
+        "disc4_c_precompile_history_poison_dos_no_false_rejection",
+        "disc4_d_missing_invoke_log_non_precompile_rejected",
+    ):
+        assert expected_id in vec_ids
 
     for vec in v2_vectors:
         att = vec["attestation"]
