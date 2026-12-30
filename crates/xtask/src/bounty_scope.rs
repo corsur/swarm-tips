@@ -799,11 +799,7 @@ mod tests {
     use super::*;
 
     fn repo_root() -> std::path::PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(Path::parent)
-            .expect("xtask crate under <repo>/crates/xtask")
-            .to_path_buf()
+        crate::workspace_root::resolve_workspace_root()
     }
 
     #[test]

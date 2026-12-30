@@ -604,13 +604,9 @@ pub fn fetch_promotion_candidates_with<T: HttpTransport>(
         !args.allowed_posters.is_empty(),
         "allowed_posters must be non-empty"
     );
-    let public_swarm_proofs_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .map(|r| r.join("proofs").join("SwarmProofs"))
-        .ok_or_else(|| {
-            anyhow::anyhow!("cannot resolve proofs/SwarmProofs from CARGO_MANIFEST_DIR")
-        })?;
+    let public_swarm_proofs_dir = crate::workspace_root::resolve_workspace_root()
+        .join("proofs")
+        .join("SwarmProofs");
     let effective_registry_path = if let Some(ref dry_root) = args.dry_run_registry {
         crate::promote_pipeline::assert_dry_run_isolation_for_network(
             &args.network,
@@ -1296,7 +1292,6 @@ mod tests {
     use serde_json::json;
     use std::cell::RefCell;
     use std::collections::HashMap;
-    use std::path::Path;
 
     struct MapTransport {
         routes: HashMap<String, std::result::Result<Vec<u8>, HttpFailure>>,
@@ -1329,11 +1324,7 @@ mod tests {
     }
 
     fn repo_root() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(Path::parent)
-            .unwrap()
-            .to_path_buf()
+        crate::workspace_root::resolve_workspace_root()
     }
 
     fn default_args(

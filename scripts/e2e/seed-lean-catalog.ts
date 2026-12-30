@@ -716,6 +716,17 @@ function isLeanSubscriptAlnum(ch: string): boolean {
   );
 }
 
+/** Unicode superscript characters that can take a trailing prime `'` in Lean/Mathlib notation (e.g. `f ⁻¹' s`, `f⁻¹' s`, `x²'`). */
+function isLeanSuperscriptChar(ch: string): boolean {
+  const v = ch.codePointAt(0) ?? -1;
+  return (
+    v === 0x00b2 || // ²
+    v === 0x00b3 || // ³
+    v === 0x00b9 || // ¹
+    (v >= 0x2070 && v <= 0x207f) // ⁰, ⁱ, ⁴..⁹, ⁺, ⁻, ⁼, ⁽, ⁾, ⁿ
+  );
+}
+
 function isLeanIdFirst(ch: string): boolean {
   return isAsciiAlpha(ch) || ch === "_" || isLeanLetterLike(ch);
 }
@@ -1091,9 +1102,13 @@ export function stripLeanComments(source: string): string {
         "[COMPOSABILITY GATE FAILED] unmatched closing Lean guillemet '»' in source"
       );
     }
-    const prevIsTsumOp =
-      i > 0 && (chars[i - 1] === "∑" || chars[i - 1] === "∏");
-    if (ch === "'" && mode === "none" && prevIsTsumOp) {
+    const prevIsPrimeSuffixHost =
+      i > 0 &&
+      (chars[i - 1] === "∑" ||
+        chars[i - 1] === "∏" ||
+        isLeanSuperscriptChar(chars[i - 1]) ||
+        (chars[i - 1] === "'" && i > 1 && isLeanSuperscriptChar(chars[i - 2])));
+    if (ch === "'" && mode === "none" && prevIsPrimeSuffixHost) {
       out += "' ";
       i++;
       clearTokenState();

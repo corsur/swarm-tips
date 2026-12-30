@@ -4,13 +4,25 @@ on:
   push:
     branches: [main]
     paths:
-      - 'evm/src/**'
+      - 'evm/src/ShillbotEscrow.sol'
+      - 'evm/src/SeasonPot.sol'
+      - 'evm/src/VerifyLib.sol'
+      - 'evm/src/base/AttesterGated.sol'
+      - 'evm/src/base/ChainTagged.sol'
+      - 'evm/src/base/PullPayment.sol'
+      - 'evm/src/interfaces/**'
       - 'crates/xtask/src/extract_verity.rs'
       - 'proofs/SoftwareFV/Verity/**'
       - '.github/workflows/solidity-verity-extract.yml'
   pull_request:
     paths:
-      - 'evm/src/**'
+      - 'evm/src/ShillbotEscrow.sol'
+      - 'evm/src/SeasonPot.sol'
+      - 'evm/src/VerifyLib.sol'
+      - 'evm/src/base/AttesterGated.sol'
+      - 'evm/src/base/ChainTagged.sol'
+      - 'evm/src/base/PullPayment.sol'
+      - 'evm/src/interfaces/**'
       - 'crates/xtask/src/extract_verity.rs'
       - 'proofs/SoftwareFV/Verity/**'
       - '.github/workflows/solidity-verity-extract.yml'
@@ -30,6 +42,7 @@ env:
   SOLC_LONG_VERSION: "0.8.30+commit.73712a01"
   SOLC_LINUX_AMD64_SHA256: "f3e987dc6ecebd4bd350c48edcbc320b46cf9e3109bd3fc3d88f1acaf4c428f7"
   CARGO_TERM_COLOR: always
+  LEAN_OPTS: "-M 4096"
 
 jobs:
   extract-check:

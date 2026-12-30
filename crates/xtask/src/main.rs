@@ -21,6 +21,7 @@ mod sdk_boundary_tests;
 mod select_e2e;
 #[cfg(test)]
 mod workflow_parity_tests;
+mod workspace_root;
 
 use anyhow::{bail, ensure, Result};
 use fetch_promotion_candidates::FetchCandidatesArgs;
@@ -68,17 +69,13 @@ fn main() -> ExitCode {
 }
 
 fn workspace_root() -> Result<PathBuf> {
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let root = manifest_dir
-        .parent()
-        .and_then(Path::parent)
-        .ok_or_else(|| anyhow::anyhow!("cannot resolve workspace root from CARGO_MANIFEST_DIR"))?;
+    let root = workspace_root::resolve_workspace_root();
     ensure!(
         root.is_dir(),
         "workspace root does not exist: {}",
         root.display()
     );
-    Ok(root.to_path_buf())
+    Ok(root)
 }
 
 fn dispatch(args: &[String]) -> Result<()> {

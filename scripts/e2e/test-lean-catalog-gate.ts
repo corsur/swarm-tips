@@ -366,10 +366,12 @@ async function runUnitTests(): Promise<void> {
       `Expected assertRegistryComposableStatement to reject:\n${badToken}`
     );
   }
-  // SF3 positive cases: identifier primes (`local'`, `f' x`) and benign char/string literals pass cleanly:
+  // SF3 positive cases: identifier primes (`local'`, `f' x`), Unicode superscript primes (`f ⁻¹' s`, `f⁻¹' s`), and benign char/string literals pass cleanly:
   for (const okSnippet of [
     "def local' : Prop := True\ndef f' (x : Nat) : Nat := x\ntheorem okPrime : f' 0 = 0 := rfl",
     "def dashChar : Char := '-'\ndef quoteChar : Char := '\\''\ndef slashStr : String := \"\\\\\"",
+    "theorem preimageSpaced : f ⁻¹' s = s := rfl",
+    "theorem preimageTight : (f⁻¹' s) ∩ (g ⁻¹' u) = s := rfl",
   ]) {
     assertRegistryComposableStatement({
       name: "chain-ok-prime-literals",
@@ -378,6 +380,32 @@ async function runUnitTests(): Promise<void> {
       statement: `-- SPDX-License-Identifier: Apache-2.0\n${okSnippet}\ndef statementProp : Prop := True`,
     });
   }
+  const strippedPreimage = stripLeanComments(
+    "theorem t : f ⁻¹' s = s -- trailing comment with 'unclosed\n:= rfl"
+  );
+  assert.ok(
+    strippedPreimage.includes("f ⁻¹'") &&
+      strippedPreimage.includes(":= rfl") &&
+      !strippedPreimage.includes("trailing comment"),
+    `expected stripLeanComments to handle Unicode superscript prime \`⁻¹'\` cleanly, got: ${strippedPreimage}`
+  );
+  assert.throws(
+    () =>
+      assertRegistryComposableStatement({
+        name: "chain-bad-preimage-sorry",
+        kind: "open",
+        program: "millennium-chains",
+        statement:
+          "-- SPDX-License-Identifier: Apache-2.0\ntheorem bad : f ⁻¹' s = s := by sorry\ndef statementProp : Prop := True",
+      }),
+    /COMPOSABILITY GATE FAILED/,
+    "Unicode superscript prime `⁻¹'` must never mask subsequent forbidden tokens like `sorry`"
+  );
+  assert.throws(
+    () => stripLeanComments("def badChar : Char := 'x"),
+    /unclosed or malformed Lean character literal/,
+    "standalone unclosed character literal must still fail closed"
+  );
   for (const badImport of [
     "SwarmProofs",
     "SwarmProofs.Registry",

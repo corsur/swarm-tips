@@ -53,6 +53,7 @@ env:
   AENEAS_RELEASE_TAG: "nightly-2026.12.05-7d2dc39"
   CHARON_RUST_TOOLCHAIN: "nightly-2026-11-25"
   CARGO_TERM_COLOR: always
+  LEAN_OPTS: "-M 4096"
 
 jobs:
   extract-check:

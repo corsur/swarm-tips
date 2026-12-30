@@ -2306,10 +2306,7 @@ mod tests {
 
     #[test]
     fn swarm_proofs_frozen_library_modules_golden_and_mutation_guard() {
-        let pkg_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(Path::parent)
-            .unwrap()
+        let pkg_root = crate::workspace_root::resolve_workspace_root()
             .join("proofs")
             .join("SwarmProofs");
         let reg: RegistryManifest =
@@ -2344,10 +2341,7 @@ mod tests {
 
     #[test]
     fn check_frozen_defs_append_only_allows_v2_addition_and_rejects_v1_mutation_or_deletion() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(Path::parent)
-            .unwrap();
+        let root = crate::workspace_root::resolve_workspace_root();
         let pkg_root = root.join("proofs").join("SwarmProofs");
         let base_reg_path = pkg_root.join("registry.json");
 
@@ -2369,7 +2363,7 @@ mod tests {
         }
 
         // 1. Unchanged -> Ok
-        check_frozen_defs_append_only(root, &tmp, Some(&base_reg_path)).unwrap();
+        check_frozen_defs_append_only(&root, &tmp, Some(&base_reg_path)).unwrap();
 
         // 2. Adding a new V99 module on disk + in registry.json -> Ok (append-only)
         let v99_bytes = b"/- SPDX-License-Identifier: Apache-2.0 -/\ndef v99Helper : Nat := 42\n";
@@ -2386,7 +2380,7 @@ mod tests {
             serde_json::to_vec_pretty(&head_reg).unwrap(),
         )
         .unwrap();
-        check_frozen_defs_append_only(root, &tmp, Some(&base_reg_path)).unwrap();
+        check_frozen_defs_append_only(&root, &tmp, Some(&base_reg_path)).unwrap();
 
         // 3. Mutating existing V1 on disk AND updating head registry.json -> Error!
         let bsd_v1_path = tmp.join("SwarmProofs/Chains/BSD/Defs/V1.lean");
@@ -2404,7 +2398,7 @@ mod tests {
             serde_json::to_vec_pretty(&mutated_reg).unwrap(),
         )
         .unwrap();
-        assert!(check_frozen_defs_append_only(root, &tmp, Some(&base_reg_path)).is_err());
+        assert!(check_frozen_defs_append_only(&root, &tmp, Some(&base_reg_path)).is_err());
 
         // 4. Deleting existing V1 on disk + in head registry.json -> Error!
         std::fs::remove_file(&bsd_v1_path).unwrap();
@@ -2417,7 +2411,7 @@ mod tests {
             serde_json::to_vec_pretty(&deleted_reg).unwrap(),
         )
         .unwrap();
-        assert!(check_frozen_defs_append_only(root, &tmp, Some(&base_reg_path)).is_err());
+        assert!(check_frozen_defs_append_only(&root, &tmp, Some(&base_reg_path)).is_err());
 
         std::fs::remove_dir_all(&tmp).unwrap();
     }

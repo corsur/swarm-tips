@@ -118,6 +118,7 @@
     { "exact": "crates/xtask/src/mirror_proof_registry.rs", "suites": ["lean_catalog"] },
     { "exact": "crates/xtask/src/promote_pipeline.rs", "suites": ["lean_catalog"] },
     { "exact": "crates/xtask/src/proof_audit.rs", "suites": ["lean_catalog"] },
+    { "exact": "crates/xtask/src/workspace_root.rs", "suites": ["aeneas_verity", "lean_catalog"] },
 
     { "prefix": "services/eigentrust/", "crate": "eigentrust" },
     { "prefix": "services/mcp-server/", "crate": "mcp-server" },
@@ -224,6 +225,7 @@
 
     { "exact": "policies/bounty-scope.json", "ignore": true },
     { "exact": "policies/ci-path-map.json", "ignore": true },
+    { "exact": "policies/ci-secrets-manifest.json", "ignore": true },
     {
       "exact": "policies/lean-attester-policy-v1.json",
       "suites": ["lean_catalog", "sdk_client", "shillbot_program"]
