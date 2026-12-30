@@ -23,6 +23,14 @@ _SUCCESS_LINE_RE = re.compile(r"^Program ([1-9A-HJ-NP-Za-km-z]{32,44}) success$"
 _FAILED_LINE_RE = re.compile(r"^Program ([1-9A-HJ-NP-Za-km-z]{32,44}) failed: ")
 _PROGRAM_DATA_PREFIX = "Program data: "
 
+SOLANA_PRECOMPILE_PROGRAM_IDS = frozenset(
+    {
+        "Ed25519SigVerify111111111111111111111111111",
+        "KeccakSecp256k11111111111111111111111111111",
+        "Secp256r1SigVerify1111111111111111111111111",
+    }
+)
+
 
 @dataclass(frozen=True)
 class ParsedProgramDataEvent:
@@ -44,9 +52,22 @@ class ProgramLogParseResult:
 def parse_program_log_events(
     log_messages: Optional[Sequence[str]],
     target_program_id: Optional[str] = None,
+    top_level_program_ids: Optional[Sequence[str]] = None,
 ) -> ProgramLogParseResult:
     """Parse Solana ``meta.logMessages`` with strict SVM invoke-stack tracking."""
-    if not isinstance(log_messages, (list, tuple)) or len(log_messages) == 0:
+    if not isinstance(log_messages, (list, tuple)):
+        return ProgramLogParseResult(
+            ok=False,
+            reason="logs_truncated",
+            detail="Transaction meta.logMessages missing or empty",
+        )
+    if len(log_messages) == 0:
+        if (
+            top_level_program_ids is not None
+            and len(top_level_program_ids) > 0
+            and all(pid in SOLANA_PRECOMPILE_PROGRAM_IDS for pid in top_level_program_ids)
+        ):
+            return ProgramLogParseResult(ok=True, events=())
         return ProgramLogParseResult(
             ok=False,
             reason="logs_truncated",
@@ -58,6 +79,7 @@ def parse_program_log_events(
     cpi_ordinal_by_program: Dict[str, int] = {}
     events: List[ParsedProgramDataEvent] = []
     top_level_index = -1
+    ix_cursor = 0
 
     for line in log_messages:
         if not isinstance(line, str):
@@ -79,12 +101,35 @@ def parse_program_log_events(
                     reason="malformed_invoke_stack",
                     detail=f"Invoke depth {depth} disagrees with stack length {len(stack)}",
                 )
-            stack.append(prog_id)
-            if len(stack) == 1:
-                top_level_index += 1
+            if len(stack) == 0:
+                if top_level_program_ids is not None:
+                    while (
+                        ix_cursor < len(top_level_program_ids)
+                        and top_level_program_ids[ix_cursor] in SOLANA_PRECOMPILE_PROGRAM_IDS
+                        and top_level_program_ids[ix_cursor] != prog_id
+                    ):
+                        ix_cursor += 1
+                    if (
+                        ix_cursor >= len(top_level_program_ids)
+                        or top_level_program_ids[ix_cursor] != prog_id
+                    ):
+                        return ProgramLogParseResult(
+                            ok=False,
+                            reason="malformed_invoke_stack",
+                            detail=(
+                                f"Top-level invoke program {prog_id} does not match expected "
+                                f"instruction program at cursor {ix_cursor}"
+                            ),
+                        )
+                    top_level_index = ix_cursor
+                    ix_cursor += 1
+                else:
+                    top_level_index += 1
+                stack.append(prog_id)
                 cpi_ordinal_by_program.clear()
                 frame_cpi_ordinal.append(-1)
             else:
+                stack.append(prog_id)
                 ord_val = cpi_ordinal_by_program.get(prog_id, 0)
                 cpi_ordinal_by_program[prog_id] = ord_val + 1
                 frame_cpi_ordinal.append(ord_val)
@@ -147,6 +192,18 @@ def parse_program_log_events(
             reason="malformed_invoke_stack",
             detail=f"Unclosed invoke stack frame(s): {' -> '.join(stack)}",
         )
+
+    if top_level_program_ids is not None:
+        for i in range(ix_cursor, len(top_level_program_ids)):
+            if top_level_program_ids[i] not in SOLANA_PRECOMPILE_PROGRAM_IDS:
+                return ProgramLogParseResult(
+                    ok=False,
+                    reason="logs_truncated",
+                    detail=(
+                        f"Missing invoke log for non-precompile instruction {i} "
+                        f"({top_level_program_ids[i]})"
+                    ),
+                )
 
     return ProgramLogParseResult(ok=True, events=tuple(events))
 

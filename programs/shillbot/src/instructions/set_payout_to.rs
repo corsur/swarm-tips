@@ -23,7 +23,8 @@ pub fn set_payout_to(ctx: Context<SetPayoutTo>, payout_to: Pubkey) -> Result<()>
     let task_key = task.key();
 
     // Pure caller + state + one-shot lock + pubkey gate via `shillbot-core`.
-    let pubkey_valid = validate_payout_target_pubkey(&payout_to, &task_key, &task.client).is_ok();
+    let pubkey_valid =
+        validate_payout_target_pubkey(&payout_to, &task_key, &task.client, &task.agent).is_ok();
     let _precheck = shillbot_core::plan_set_payout_to(
         task.to_core_state(),
         ctx.accounts.agent.key() == task.agent,
@@ -116,66 +117,22 @@ pub(crate) fn classify_payout_route_kind_without_account(payout_to: &Pubkey) -> 
 /// Rejects zero, program IDs, native loaders, builtin programs, and sysvar pubkeys
 /// (including every non-executable account whose write lock Agave demotes).
 pub(crate) fn is_forbidden_payout_pubkey(pk: &Pubkey) -> bool {
-    use anchor_lang::solana_program::{bpf_loader_upgradeable, sysvar};
-    const ED25519_ID: Pubkey =
-        Pubkey::from_str_const("Ed25519SigVerify111111111111111111111111111");
-    const SECP256K1_ID: Pubkey =
-        Pubkey::from_str_const("KeccakSecp256k11111111111111111111111111111");
-    const BPF_LOADER_ID: Pubkey =
-        Pubkey::from_str_const("BPFLoader2111111111111111111111111111111111");
-    const BPF_LOADER_DEPRECATED_ID: Pubkey =
-        Pubkey::from_str_const("BPFLoader1111111111111111111111111111111111");
-    const LOADER_V4_ID: Pubkey =
-        Pubkey::from_str_const("LoaderV411111111111111111111111111111111111");
-    const COMPUTE_BUDGET_ID: Pubkey =
-        Pubkey::from_str_const("ComputeBudget111111111111111111111111111111");
-    const CONFIG_ID: Pubkey = Pubkey::from_str_const("Config1111111111111111111111111111111111111");
-    const STAKE_ID: Pubkey = Pubkey::from_str_const("Stake11111111111111111111111111111111111111");
-    const VOTE_ID: Pubkey = Pubkey::from_str_const("Vote111111111111111111111111111111111111111");
-    const ADDRESS_LOOKUP_TABLE_ID: Pubkey =
-        Pubkey::from_str_const("AddressLookupTab1e1111111111111111111111111");
-    const LAST_RESTART_SLOT_SYSVAR_ID: Pubkey =
-        Pubkey::from_str_const("SysvarLastRestartS1ot1111111111111111111111");
-    const EPOCH_REWARDS_SYSVAR_ID: Pubkey =
-        Pubkey::from_str_const("SysvarEpochRewards1111111111111111111111111");
-
     *pk == Pubkey::default()
         || *pk == crate::ID
         || *pk == crate::constants::EXTENSION_CREDIT_PROGRAM_ID
-        || *pk == anchor_lang::system_program::ID
-        || *pk == sysvar::clock::ID
-        || *pk == sysvar::rent::ID
-        || *pk == sysvar::slot_hashes::ID
-        || *pk == sysvar::instructions::ID
-        || *pk == sysvar::epoch_schedule::ID
-        || *pk == sysvar::stake_history::ID
-        || *pk == sysvar::recent_blockhashes::ID
-        || *pk == sysvar::fees::ID
-        || *pk == sysvar::rewards::ID
-        || *pk == sysvar::slot_history::ID
-        || *pk == LAST_RESTART_SLOT_SYSVAR_ID
-        || *pk == EPOCH_REWARDS_SYSVAR_ID
-        || *pk == ED25519_ID
-        || *pk == SECP256K1_ID
-        || *pk == BPF_LOADER_ID
-        || *pk == BPF_LOADER_DEPRECATED_ID
-        || *pk == LOADER_V4_ID
-        || *pk == COMPUTE_BUDGET_ID
-        || *pk == CONFIG_ID
-        || *pk == STAKE_ID
-        || *pk == VOTE_ID
-        || *pk == ADDRESS_LOOKUP_TABLE_ID
-        || *pk == bpf_loader_upgradeable::ID
+        || shared::is_agave_reserved_account_bytes(&pk.to_bytes())
 }
 
 pub(crate) fn validate_payout_target_pubkey(
     payout_to: &Pubkey,
     task_key: &Pubkey,
     client_key: &Pubkey,
+    agent_key: &Pubkey,
 ) -> Result<()> {
     require!(
         *payout_to != *task_key
             && *payout_to != *client_key
+            && *payout_to != *agent_key
             && !is_forbidden_payout_pubkey(payout_to),
         ShillbotError::InvalidPayoutTarget
     );
@@ -201,30 +158,121 @@ pub struct SetPayoutTo<'info> {
 mod tests {
     use super::*;
     use anchor_lang::solana_program::sysvar;
+    use std::str::FromStr;
 
     #[test]
-    fn payout_target_rejects_sysvars_programs_task_and_client() {
+    fn payout_target_rejects_sysvars_programs_task_client_and_agent() {
         let task_key = Pubkey::new_unique();
         let client_key = Pubkey::new_unique();
+        let agent_key = Pubkey::new_unique();
         let valid_wallet = Pubkey::new_unique();
 
-        assert!(validate_payout_target_pubkey(&valid_wallet, &task_key, &client_key).is_ok());
-        assert!(validate_payout_target_pubkey(&Pubkey::default(), &task_key, &client_key).is_err());
-        assert!(validate_payout_target_pubkey(&task_key, &task_key, &client_key).is_err());
-        assert!(validate_payout_target_pubkey(&client_key, &task_key, &client_key).is_err());
-        assert!(validate_payout_target_pubkey(&crate::ID, &task_key, &client_key).is_err());
+        assert!(
+            validate_payout_target_pubkey(&valid_wallet, &task_key, &client_key, &agent_key)
+                .is_ok()
+        );
+        assert!(validate_payout_target_pubkey(
+            &Pubkey::default(),
+            &task_key,
+            &client_key,
+            &agent_key
+        )
+        .is_err());
+        assert!(
+            validate_payout_target_pubkey(&task_key, &task_key, &client_key, &agent_key).is_err()
+        );
+        assert!(
+            validate_payout_target_pubkey(&client_key, &task_key, &client_key, &agent_key).is_err()
+        );
+        // Self-routing `set_payout_to(task.agent)` MUST be rejected with InvalidPayoutTarget.
+        let agent_err =
+            validate_payout_target_pubkey(&agent_key, &task_key, &client_key, &agent_key)
+                .expect_err("set_payout_to(task.agent) must be rejected");
+        assert_eq!(agent_err, error!(ShillbotError::InvalidPayoutTarget));
+        assert!(
+            validate_payout_target_pubkey(&crate::ID, &task_key, &client_key, &agent_key).is_err()
+        );
         assert!(validate_payout_target_pubkey(
             &anchor_lang::system_program::ID,
             &task_key,
-            &client_key
+            &client_key,
+            &agent_key
         )
         .is_err());
-        assert!(validate_payout_target_pubkey(&sysvar::clock::ID, &task_key, &client_key).is_err());
-        assert!(
-            validate_payout_target_pubkey(&sysvar::instructions::ID, &task_key, &client_key)
-                .is_err()
-        );
-        assert!(validate_payout_target_pubkey(&sysvar::rent::ID, &task_key, &client_key).is_err());
+        assert!(validate_payout_target_pubkey(
+            &sysvar::clock::ID,
+            &task_key,
+            &client_key,
+            &agent_key
+        )
+        .is_err());
+        assert!(validate_payout_target_pubkey(
+            &sysvar::instructions::ID,
+            &task_key,
+            &client_key,
+            &agent_key
+        )
+        .is_err());
+        assert!(validate_payout_target_pubkey(
+            &sysvar::rent::ID,
+            &task_key,
+            &client_key,
+            &agent_key
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn forbidden_payout_pubkey_rejects_all_31_agave_reserved_account_keys() {
+        let task_key = Pubkey::new_unique();
+        let client_key = Pubkey::new_unique();
+        let agent_key = Pubkey::new_unique();
+
+        for &b58 in &shared::AGAVE_RESERVED_ACCOUNT_KEY_B58 {
+            let pk = Pubkey::from_str(b58).expect("valid Agave reserved Base58 pubkey");
+            assert!(
+                is_forbidden_payout_pubkey(&pk),
+                "shillbot must reject Agave reserved key {b58}"
+            );
+            assert!(
+                validate_payout_target_pubkey(&pk, &task_key, &client_key, &agent_key).is_err(),
+                "validate_payout_target_pubkey must reject Agave reserved key {b58}"
+            );
+        }
+
+        // Verify existing on-chain tasks pointing at newly-covered reserved keys
+        // (e.g. Sysvar1111... and NativeLoader1111...) fail destination validation
+        // so Path 2 fallback to task.agent triggers cleanly.
+        let sys_owner = anchor_lang::system_program::ID;
+        for b58 in [
+            "Sysvar1111111111111111111111111111111111111",
+            "NativeLoader1111111111111111111111111111111",
+            "Feature111111111111111111111111111111111111",
+            "Secp256r1SigVerify1111111111111111111111111",
+            "StakeConfig11111111111111111111111111111111",
+            "ZkTokenProof1111111111111111111111111111111",
+            "ZkE1Gama1Proof11111111111111111111111111111",
+        ] {
+            let pk = Pubkey::from_str(b58).expect("valid reserved key");
+            let mut lamports = 1_000_000u64;
+            let mut data = vec![];
+            let ai = AccountInfo::new(
+                &pk,
+                false,
+                false,
+                &mut lamports,
+                &mut data,
+                &sys_owner,
+                false,
+                0,
+            );
+            assert!(
+                !crate::instructions::finalize_task::is_valid_payout_destination_info(
+                    &ai, &agent_key
+                ),
+                "is_valid_payout_destination_info must return false for {b58}"
+            );
+        }
     }
 
     #[test]

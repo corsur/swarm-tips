@@ -297,6 +297,7 @@ export interface InitLatentUploadInput {
   room_id?: string;
   to_wallet?: string;
   target_wallets?: string[];
+  target_seats?: string[];
   codec_id: string;
   translator_sha256?: string;
   source_family?: string;
@@ -350,6 +351,7 @@ export interface SendRoomTextInput {
 export interface SendRoomLatentInput {
   transport: LatentTransport;
   target_wallets?: string[];
+  target_seats?: string[];
   packet_id?: string;
   codec_id: string;
   translator_sha256?: string;

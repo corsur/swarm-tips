@@ -400,17 +400,18 @@ impl From<StoredLatentCapabilitiesDoc> for LatentCapabilitiesDoc {
     }
 }
 
-fn is_capability_active(doc: &LatentCapabilitiesDoc, now: DateTime<Utc>) -> bool {
-    if !doc.enabled {
-        return false;
-    }
+fn is_capability_expired(doc: &LatentCapabilitiesDoc, now: DateTime<Utc>) -> bool {
     if let Some(exp) = doc.expires_at {
-        return exp > now;
+        return exp <= now;
     }
     let cutoff = now
         .checked_sub_signed(Duration::days(LATENT_CAPABILITIES_TTL_DAYS))
         .unwrap_or(now);
-    doc.updated_at > cutoff
+    doc.updated_at <= cutoff
+}
+
+fn is_capability_active(doc: &LatentCapabilitiesDoc, now: DateTime<Utc>) -> bool {
+    doc.enabled && !is_capability_expired(doc, now)
 }
 
 /// Returns `true` for synthetic live-E2E test codec IDs (`platos-key/e2e-*` or
@@ -467,6 +468,8 @@ pub struct InitLatentUploadRequest {
     pub to_wallet: Option<String>,
     #[serde(default)]
     pub target_wallets: Option<Vec<String>>,
+    #[serde(default)]
+    pub target_seats: Option<Vec<String>>,
     pub codec_id: String,
     #[serde(default)]
     pub translator_sha256: Option<String>,
@@ -500,6 +503,8 @@ pub struct SendLatentMessageRequest {
     pub to_wallet: Option<String>,
     #[serde(default)]
     pub target_wallets: Option<Vec<String>>,
+    #[serde(default)]
+    pub target_seats: Option<Vec<String>>,
     pub transport: LatentTransport,
     /// Required for `gcs_ephemeral` (returned by `init_upload`); optional for `peer_direct`.
     #[serde(default)]
@@ -831,7 +836,8 @@ impl CommsService {
         &self,
         wallet_caip10: &str,
     ) -> Result<Option<LatentCapabilitiesDoc>, CommsError> {
-        self.load_capabilities(wallet_caip10).await
+        let doc = self.load_capabilities(wallet_caip10).await?;
+        Ok(doc.filter(|d| !is_capability_expired(d, Utc::now())))
     }
 
     pub async fn discover_latent_peers(
@@ -1243,6 +1249,7 @@ impl CommsService {
                     &mut store,
                     &room.policy,
                     &room.members,
+                    now,
                 );
                 room.updated_at = FirestoreTimestamp(now);
                 store.rooms.insert(room.room_id.clone(), room.clone());
@@ -1451,9 +1458,13 @@ impl CommsService {
                         room.members = members;
                         room.member_wallets = member_wallets.clone();
                         room.joined_wallets = member_wallets;
-                        room.shared_codecs =
-                            compute_room_shared_codecs_in_tx(&tx_db, &room.policy, &room.members)
-                                .await?;
+                        room.shared_codecs = compute_room_shared_codecs_in_tx(
+                            &tx_db,
+                            &room.policy,
+                            &room.members,
+                            now,
+                        )
+                        .await?;
                         room.updated_at = FirestoreTimestamp(now);
                         tx_db
                             .fluent()
@@ -1500,6 +1511,7 @@ impl CommsService {
                     &mut store,
                     &room.policy,
                     &room.members,
+                    now,
                 );
                 room.updated_at = FirestoreTimestamp(now);
                 store.rooms.insert(room.room_id.clone(), room);
@@ -1547,9 +1559,13 @@ impl CommsService {
                         room.members.retain(|m| m.wallet != target);
                         room.member_wallets.retain(|w| w != &target);
                         room.joined_wallets.retain(|w| w != &target);
-                        room.shared_codecs =
-                            compute_room_shared_codecs_in_tx(&tx_db, &room.policy, &room.members)
-                                .await?;
+                        room.shared_codecs = compute_room_shared_codecs_in_tx(
+                            &tx_db,
+                            &room.policy,
+                            &room.members,
+                            now,
+                        )
+                        .await?;
                         room.updated_at = FirestoreTimestamp(now);
                         tx_db
                             .fluent()
@@ -1693,8 +1709,11 @@ impl CommsService {
             return Ok(true);
         }
         if check_latent_caps {
+            let now = Utc::now();
             if let Some(caps) = self.load_capabilities(member_caip10).await? {
-                if caps.allowed_peers.iter().any(|w| w == owner_caip10) {
+                if is_capability_active(&caps, now)
+                    && caps.allowed_peers.iter().any(|w| w == owner_caip10)
+                {
                     return Ok(true);
                 }
             }
@@ -1840,6 +1859,7 @@ impl CommsService {
                         &mut store,
                         &room.policy,
                         &room.members,
+                        now,
                     );
                 }
                 let seat_alias = room
@@ -1976,6 +1996,7 @@ impl CommsService {
                                 &tx_db,
                                 &room.policy,
                                 &room.members,
+                                now,
                             )
                             .await?;
                         }
@@ -2079,6 +2100,7 @@ impl CommsService {
                     &mut store,
                     &room.policy,
                     &room.members,
+                    now,
                 );
                 room.updated_at = FirestoreTimestamp(now);
                 store.rooms.insert(room.room_id.clone(), room.clone());
@@ -2188,9 +2210,13 @@ impl CommsService {
                             room.member_wallets.sort();
                         }
                         // Early-returns empty Vec with zero Firestore reads on non-latent rooms (P0 #8).
-                        room.shared_codecs =
-                            compute_room_shared_codecs_in_tx(&tx_db, &room.policy, &room.members)
-                                .await?;
+                        room.shared_codecs = compute_room_shared_codecs_in_tx(
+                            &tx_db,
+                            &room.policy,
+                            &room.members,
+                            now,
+                        )
+                        .await?;
                         room.updated_at = FirestoreTimestamp(now);
                         tx_db
                             .fluent()
@@ -2508,6 +2534,7 @@ impl CommsService {
                 req.room_id.as_deref(),
                 req.to_wallet.as_deref(),
                 req.target_wallets.as_deref(),
+                req.target_seats.as_deref(),
                 &req.codec_id,
                 req.translator_sha256.as_deref(),
                 &req.shape,
@@ -2626,6 +2653,7 @@ impl CommsService {
                 req.room_id.as_deref(),
                 req.to_wallet.as_deref(),
                 req.target_wallets.as_deref(),
+                req.target_seats.as_deref(),
                 &req.codec_id,
                 req.translator_sha256.as_deref(),
                 &req.shape,
@@ -2817,7 +2845,7 @@ impl CommsService {
         };
         envelope.validate_with_options(auth.allow_private_lan)?;
 
-        let is_whisper = req.target_wallets.is_some();
+        let is_whisper = req.target_wallets.is_some() || req.target_seats.is_some();
         let (seq, msg_expires_at, anonymize, from_seat, target_seats) = self
             .prepare_room_write_meta(
                 &auth.room_id,
@@ -3419,6 +3447,7 @@ impl CommsService {
         room_id_arg: Option<&str>,
         to_wallet_arg: Option<&str>,
         target_wallets_arg: Option<&[String]>,
+        target_seats_arg: Option<&[String]>,
         codec_id: &str,
         translator_sha256: Option<&str>,
         shape: &[u32],
@@ -3449,7 +3478,7 @@ impl CommsService {
             }
         };
         let room_kind = validate_room_id(&room_id)?;
-        let is_whisper = target_wallets_arg.is_some();
+        let is_whisper = target_wallets_arg.is_some() || target_seats_arg.is_some();
         let (
             room_opt,
             raw_recipients,
@@ -3509,7 +3538,8 @@ impl CommsService {
                     .filter(|w| !w.is_empty())
                     .collect::<BTreeSet<_>>()
                     .len();
-                let rec = resolve_room_targets(&room, from_caip10, target_wallets_arg, None)?;
+                let rec =
+                    resolve_room_targets(&room, from_caip10, target_wallets_arg, target_seats_arg)?;
                 let effective_rpm =
                     room.policy
                         .max_messages_per_min
@@ -3559,21 +3589,41 @@ impl CommsService {
         // Fail-closed consent + codec check on EVERY recipient.
         // Private RFC1918 peer_direct LAN IPs are permitted ONLY when EVERY
         // recipient uses explicit `AllowlistOnly` consent (same-operator cluster).
+        let anonymize = room_opt
+            .as_ref()
+            .is_some_and(|r| r.policy.anonymize_wallets);
+        let now = Utc::now();
         let mut allow_private_lan = true;
         for recipient in &recipients {
+            let recipient_label = if anonymize {
+                match room_opt
+                    .as_ref()
+                    .and_then(|r| r.members.iter().find(|m| m.wallet == *recipient))
+                    .and_then(|m| m.seat_alias.as_deref())
+                    .filter(|a| !a.is_empty())
+                {
+                    Some(alias) => format!("seat `{alias}`"),
+                    None => "a room member".to_string(),
+                }
+            } else {
+                format!("recipient `{recipient}`")
+            };
             let caps = self.load_capabilities(recipient).await?.ok_or_else(|| {
                 CommsError::Forbidden(format!(
-                    "recipient `{recipient}` has not opted into latent communication"
+                    "{recipient_label} has not opted into latent communication"
                 ))
             })?;
-            if !caps.enabled {
-                return Err(CommsError::Forbidden(format!(
-                    "recipient `{recipient}` has disabled latent communication"
-                )));
+            if !is_capability_active(&caps, now) {
+                let reason = if !caps.enabled {
+                    format!("{recipient_label} has disabled latent communication")
+                } else {
+                    format!("{recipient_label} latent communication capabilities have expired")
+                };
+                return Err(CommsError::Forbidden(reason));
             }
             if !caps.transports.contains(&transport) {
                 return Err(CommsError::Forbidden(format!(
-                    "recipient `{recipient}` does not accept transport `{transport:?}`"
+                    "{recipient_label} does not accept transport `{transport:?}`"
                 )));
             }
             if byte_len > caps.max_packet_bytes {
@@ -3584,24 +3634,24 @@ impl CommsService {
             }
             let Some(codec) = caps.codecs.iter().find(|c| c.codec_id == codec_id) else {
                 return Err(CommsError::Forbidden(format!(
-                    "recipient `{recipient}` does not support codec_id `{codec_id}`"
+                    "{recipient_label} does not support codec_id `{codec_id}`"
                 )));
             };
             if let Some(ref pinned_sha) = codec.translator_sha256 {
                 if translator_sha256 != Some(pinned_sha.as_str()) {
                     return Err(CommsError::Forbidden(format!(
-                        "recipient `{recipient}` pins translator_sha256={pinned_sha} for codec `{codec_id}`"
+                        "{recipient_label} pins translator_sha256={pinned_sha} for codec `{codec_id}`"
                     )));
                 }
             }
             if !codec.dtypes.iter().any(|d| d == dtype) {
                 return Err(CommsError::BadRequest(format!(
-                    "recipient `{recipient}` does not accept dtype `{dtype}` for codec `{codec_id}`"
+                    "{recipient_label} does not accept dtype `{dtype}` for codec `{codec_id}`"
                 )));
             }
             if !codec.kv_shape.is_empty() && shape != codec.kv_shape.as_slice() {
                 return Err(CommsError::BadRequest(format!(
-                    "shape {shape:?} does not match recipient `{recipient}` expected kv_shape {:?} for codec `{codec_id}`",
+                    "shape {shape:?} does not match {recipient_label} expected kv_shape {:?} for codec `{codec_id}`",
                     codec.kv_shape
                 )));
             }
@@ -3642,8 +3692,13 @@ impl CommsService {
                 },
             };
             if !allowed {
+                let sender_label = if anonymize {
+                    "sender".to_string()
+                } else {
+                    format!("sender `{from_caip10}`")
+                };
                 return Err(CommsError::Forbidden(format!(
-                    "sender `{from_caip10}` is not authorized under recipient `{recipient}` accept_policy ({:?})",
+                    "{sender_label} is not authorized under {recipient_label} accept_policy ({:?})",
                     caps.accept_policy
                 )));
             }
@@ -4275,13 +4330,14 @@ impl CommsService {
         if !policy.allows_modality(CommsModality::LatentPacket) {
             return Ok(Vec::new());
         }
+        let now = Utc::now();
         let mut docs = Vec::with_capacity(members.len());
         for m in members {
             if is_valid_guest_principal(&m.wallet) {
                 return Ok(Vec::new());
             }
             match self.load_capabilities(&m.wallet).await? {
-                Some(doc) if doc.enabled => docs.push(doc),
+                Some(doc) if is_capability_active(&doc, now) => docs.push(doc),
                 _ => return Ok(Vec::new()),
             }
         }
@@ -5001,6 +5057,7 @@ async fn compute_room_shared_codecs_in_tx(
     tx_db: &FirestoreDb,
     policy: &RoomPolicy,
     members: &[RoomMember],
+    now: DateTime<Utc>,
 ) -> Result<Vec<String>, backoff::Error<firestore::errors::FirestoreError>> {
     // Early-return with ZERO Firestore reads on non-latent rooms (P0 #8).
     if !policy.allows_modality(CommsModality::LatentPacket) {
@@ -5020,7 +5077,7 @@ async fn compute_room_shared_codecs_in_tx(
             .await
             .map_err(backoff::Error::Permanent)?;
         match doc.map(LatentCapabilitiesDoc::from) {
-            Some(c) if c.enabled => docs.push(c),
+            Some(c) if is_capability_active(&c, now) => docs.push(c),
             _ => return Ok(Vec::new()),
         }
     }
@@ -5032,6 +5089,7 @@ fn compute_room_shared_codecs_in_test_store(
     store: &mut TestCommsStore,
     policy: &RoomPolicy,
     members: &[RoomMember],
+    now: DateTime<Utc>,
 ) -> Vec<String> {
     if !policy.allows_modality(CommsModality::LatentPacket) {
         return Vec::new();
@@ -5043,7 +5101,7 @@ fn compute_room_shared_codecs_in_test_store(
         }
         store.capability_reads = store.capability_reads.saturating_add(1);
         match store.capabilities.get(&m.wallet).cloned() {
-            Some(c) if c.enabled => docs.push(c),
+            Some(c) if is_capability_active(&c, now) => docs.push(c),
             _ => return Vec::new(),
         }
     }
@@ -5169,6 +5227,22 @@ pub fn project_room_for_caller(room: &CommsRoomDoc, caller_caip10: &str) -> Comm
             m.team_id = None;
         }
     }
+    let role_rank = |r: MemberRole| -> u8 {
+        match r {
+            MemberRole::Coordinator => 0,
+            MemberRole::Worker => 1,
+            MemberRole::Player => 2,
+            MemberRole::Observer => 3,
+        }
+    };
+    copy.members.sort_by(|a, b| {
+        a.seat_alias
+            .cmp(&b.seat_alias)
+            .then_with(|| a.wallet.cmp(&b.wallet))
+            .then_with(|| role_rank(a.role).cmp(&role_rank(b.role)))
+            .then_with(|| a.muted.cmp(&b.muted))
+            .then_with(|| a.team_id.cmp(&b.team_id))
+    });
     copy
 }
 
@@ -5211,6 +5285,16 @@ fn resolve_room_targets(
     target_wallets: Option<&[String]>,
     target_seats: Option<&[String]>,
 ) -> Result<Vec<String>, CommsError> {
+    if room.policy.anonymize_wallets && target_wallets.is_some() {
+        return Err(CommsError::BadRequest(
+            "target_wallets is forbidden in anonymized rooms; use target_seats".into(),
+        ));
+    }
+    if target_wallets.is_some() && target_seats.is_some() {
+        return Err(CommsError::BadRequest(
+            "specify at most one of target_wallets or target_seats".into(),
+        ));
+    }
     if let Some(seats) = target_seats {
         if seats.is_empty() {
             return Err(CommsError::BadRequest(
@@ -5316,6 +5400,7 @@ mod tests {
                     room_id: None,
                     to_wallet: Some(coord.clone()),
                     target_wallets: None,
+                    target_seats: None,
                     transport: LatentTransport::PeerDirect,
                     packet_id: None,
                     codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
@@ -5367,6 +5452,7 @@ mod tests {
                     room_id: None,
                     to_wallet: Some(coord.clone()),
                     target_wallets: None,
+                    target_seats: None,
                     transport: LatentTransport::PeerDirect,
                     packet_id: None,
                     codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
@@ -5412,6 +5498,7 @@ mod tests {
                     room_id: None,
                     to_wallet: Some(coord.clone()),
                     target_wallets: None,
+                    target_seats: None,
                     transport: LatentTransport::PeerDirect,
                     packet_id: None,
                     codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
@@ -5517,6 +5604,7 @@ mod tests {
                     room_id: Some(room.room_id.clone()),
                     to_wallet: None,
                     target_wallets: Some(vec![coord.clone()]),
+                    target_seats: None,
                     codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
                     translator_sha256: Some("a".repeat(64)),
                     source_family: Some("smollm2".into()),
@@ -5568,6 +5656,7 @@ mod tests {
                     room_id: Some(room.room_id.clone()),
                     to_wallet: None,
                     target_wallets: Some(vec![coord.clone()]),
+                    target_seats: None,
                     transport: LatentTransport::GcsEphemeral,
                     packet_id: Some(init.packet_id.clone()),
                     codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
@@ -5737,6 +5826,7 @@ mod tests {
                         room_id: Some(room.room_id.clone()),
                         to_wallet: None,
                         target_wallets: Some(vec![coord.clone()]),
+                        target_seats: None,
                         transport: LatentTransport::PeerDirect,
                         packet_id: None,
                         codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
@@ -5769,6 +5859,7 @@ mod tests {
                     room_id: Some(room.room_id.clone()),
                     to_wallet: None,
                     target_wallets: Some(vec![coord.clone()]),
+                    target_seats: None,
                     transport: LatentTransport::PeerDirect,
                     packet_id: None,
                     codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
@@ -5831,6 +5922,7 @@ mod tests {
                     room_id: Some(room.room_id.clone()),
                     to_wallet: None,
                     target_wallets: Some(vec![coord.clone()]),
+                    target_seats: None,
                     codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
                     translator_sha256: None,
                     source_family: Some("smollm2".into()),
@@ -5861,6 +5953,7 @@ mod tests {
                     room_id: Some(room.room_id.clone()),
                     to_wallet: None,
                     target_wallets: Some(vec![coord.clone()]),
+                    target_seats: None,
                     transport: LatentTransport::GcsEphemeral,
                     packet_id: Some(init.packet_id.clone()),
                     codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
@@ -5900,6 +5993,7 @@ mod tests {
                     room_id: Some(room.room_id.clone()),
                     to_wallet: None,
                     target_wallets: Some(vec![coord.clone()]),
+                    target_seats: None,
                     codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
                     translator_sha256: None,
                     source_family: Some("smollm2".into()),
@@ -5929,6 +6023,7 @@ mod tests {
                     room_id: Some(room.room_id.clone()),
                     to_wallet: None,
                     target_wallets: Some(vec![coord.clone()]),
+                    target_seats: None,
                     transport: LatentTransport::GcsEphemeral,
                     packet_id: Some(init2.packet_id.clone()),
                     codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
@@ -6330,6 +6425,7 @@ mod tests {
                     room_id: Some(room.room_id.clone()),
                     to_wallet: None,
                     target_wallets: None,
+                    target_seats: None,
                     codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
                     translator_sha256: Some("a".repeat(64)),
                     source_family: Some("phi3".into()),
@@ -6361,6 +6457,7 @@ mod tests {
                     room_id: Some(room.room_id.clone()),
                     to_wallet: None,
                     target_wallets: None,
+                    target_seats: None,
                     transport: LatentTransport::GcsEphemeral,
                     packet_id: Some(init_meta.packet_id.clone()),
                     codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
@@ -6389,6 +6486,7 @@ mod tests {
                     room_id: Some(room.room_id.clone()),
                     to_wallet: None,
                     target_wallets: None,
+                    target_seats: None,
                     transport: LatentTransport::GcsEphemeral,
                     packet_id: Some(init_meta.packet_id.clone()),
                     codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
@@ -6420,6 +6518,7 @@ mod tests {
                     room_id: Some(room.room_id.clone()),
                     to_wallet: None,
                     target_wallets: None,
+                    target_seats: None,
                     codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
                     translator_sha256: Some("a".repeat(64)),
                     source_family: Some("phi3".into()),
@@ -6449,6 +6548,7 @@ mod tests {
                     room_id: Some(room.room_id.clone()),
                     to_wallet: None,
                     target_wallets: None,
+                    target_seats: None,
                     transport: LatentTransport::GcsEphemeral,
                     packet_id: Some(init_clean.packet_id),
                     codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
@@ -6530,6 +6630,7 @@ mod tests {
                     room_id: None,
                     to_wallet: Some(coord.clone()),
                     target_wallets: None,
+                    target_seats: None,
                     codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
                     translator_sha256: Some("a".repeat(64)),
                     source_family: Some("smollm2".into()),
@@ -6556,6 +6657,7 @@ mod tests {
                     room_id: None,
                     to_wallet: Some(coord.clone()),
                     target_wallets: None,
+                    target_seats: None,
                     codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
                     translator_sha256: Some("a".repeat(64)),
                     source_family: Some("smollm2".into()),
@@ -6582,6 +6684,7 @@ mod tests {
                     room_id: None,
                     to_wallet: Some(coord.clone()),
                     target_wallets: None,
+                    target_seats: None,
                     transport: LatentTransport::PeerDirect,
                     packet_id: None,
                     codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
@@ -6680,6 +6783,7 @@ mod tests {
                     room_id: Some(room.room_id.clone()),
                     to_wallet: Some(victim.clone()),
                     target_wallets: None,
+                    target_seats: None,
                     transport: LatentTransport::PeerDirect,
                     packet_id: None,
                     codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
@@ -6778,6 +6882,7 @@ mod tests {
                     room_id: Some(room.room_id.clone()),
                     to_wallet: None,
                     target_wallets: Some(vec![coord.clone()]),
+                    target_seats: None,
                     transport: LatentTransport::PeerDirect,
                     packet_id: None,
                     codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
@@ -6825,6 +6930,7 @@ mod tests {
                     room_id: Some(room.room_id.clone()),
                     to_wallet: None,
                     target_wallets: Some(vec![coord.clone()]),
+                    target_seats: None,
                     codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
                     translator_sha256: Some("a".repeat(64)),
                     source_family: Some("smollm2".into()),
@@ -6854,6 +6960,7 @@ mod tests {
                 room_id: Some(room.room_id.clone()),
                 to_wallet: None,
                 target_wallets: Some(vec![coord.clone()]),
+                target_seats: None,
                 transport: LatentTransport::GcsEphemeral,
                 packet_id: Some(init.packet_id.clone()),
                 codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
@@ -7258,6 +7365,7 @@ mod tests {
                 room_id,
                 to_wallet,
                 target_wallets: None,
+                target_seats: None,
                 codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
                 translator_sha256: Some("a".repeat(64)),
                 source_family: Some("qwen2.5".into()),
@@ -7727,6 +7835,7 @@ mod tests {
                     room_id: Some(duo_room.room_id.clone()),
                     to_wallet: None,
                     target_wallets: None,
+                    target_seats: None,
                     codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
                     translator_sha256: Some("a".repeat(64)),
                     source_family: Some("qwen2.5".into()),
@@ -7748,6 +7857,7 @@ mod tests {
                     room_id: Some(duo_room.room_id),
                     to_wallet: None,
                     target_wallets: None,
+                    target_seats: None,
                     codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
                     translator_sha256: Some("a".repeat(64)),
                     source_family: Some("qwen2.5".into()),
@@ -7833,6 +7943,7 @@ mod tests {
             room_id: Some(fake_coop.room_id.clone()),
             to_wallet: None,
             target_wallets: None,
+            target_seats: None,
             codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
             translator_sha256: Some("a".repeat(64)),
             source_family: fam.map(str::to_string),
@@ -7938,6 +8049,7 @@ mod tests {
             room_id: Some(fake_coop.room_id.clone()),
             to_wallet: None,
             target_wallets: None,
+            target_seats: None,
             transport: LatentTransport::GcsEphemeral,
             packet_id: Some(receipt.packet_id.clone()),
             codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
@@ -8554,6 +8666,7 @@ mod tests {
                 room_id,
                 to_wallet,
                 target_wallets: None,
+                target_seats: None,
                 transport: LatentTransport::PeerDirect,
                 packet_id: None,
                 codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
@@ -8951,6 +9064,7 @@ mod tests {
                 room_id: Some(room.room_id.clone()),
                 to_wallet: None,
                 target_wallets: Some(vec![bob.clone()]),
+                target_seats: None,
                 transport: LatentTransport::PeerDirect,
                 packet_id: None,
                 codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
@@ -9016,5 +9130,660 @@ mod tests {
             !svc.hub.connected_room_members(&room.room_id).contains(&bob),
             "removed member must be pruned from hub"
         );
+    }
+
+    #[tokio::test]
+    async fn disclosure_7_anonymized_room_blocks_target_wallets_oracle_supports_target_seats_and_redacts_latent_errors(
+    ) {
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let svc = CommsService::new_for_test(inbox, hub, Arc::new(DisabledLatentBlobStorage));
+
+        let alice = sol_caip(201);
+        let bob = sol_caip(202);
+        let carol = sol_caip(203);
+        let outsider = sol_caip(204);
+
+        // Create an anonymized game room with seats: alice (seat_a), bob (seat_b), carol (seat_c, muted).
+        let now = Utc::now();
+        let mut policy = RoomPolicy::default_game_policy(6);
+        policy.anonymize_wallets = true;
+        policy.allowed_modalities = vec![CommsModality::Text, CommsModality::LatentPacket];
+        policy.allow_peer_direct_transport = true;
+        let room = CommsRoomDoc {
+            room_id: "game:anon-sec-7".into(),
+            kind: RoomKind::Game,
+            owner_wallet: alice.clone(),
+            members: vec![
+                RoomMember {
+                    wallet: alice.clone(),
+                    seat_alias: Some("seat_a".into()),
+                    role: MemberRole::Worker,
+                    team_id: Some(0),
+                    muted: false,
+                },
+                RoomMember {
+                    wallet: bob.clone(),
+                    seat_alias: Some("seat_b".into()),
+                    role: MemberRole::Worker,
+                    team_id: Some(1),
+                    muted: false,
+                },
+                RoomMember {
+                    wallet: carol.clone(),
+                    seat_alias: Some("seat_c".into()),
+                    role: MemberRole::Observer,
+                    team_id: Some(2),
+                    muted: true,
+                },
+            ],
+            member_wallets: vec![alice.clone(), bob.clone(), carol.clone()],
+            joined_wallets: Vec::new(),
+            policy,
+            shared_codecs: Vec::new(),
+            closed: false,
+            experiment_id: None,
+            next_seq: 0,
+            message_count: 0,
+            created_at: FirestoreTimestamp(now),
+            updated_at: FirestoreTimestamp(now),
+            expires_at: Some(FirestoreTimestamp(now + Duration::hours(24))),
+        };
+        svc.insert_room_if_absent(&room)
+            .await
+            .expect("create anonymized game room");
+
+        // (a) Muted member Carol probing `target_wallets` on anonymized room gets 400 BadRequest
+        //     identically for BOTH real member Bob and non-member Outsider (closes silent oracle!).
+        for probe in [&bob, &outsider] {
+            let err = svc
+                .send_room_text(
+                    &carol,
+                    SendRoomTextRequest {
+                        room_id: room.room_id.clone(),
+                        text: "probe".into(),
+                        target_wallets: Some(vec![probe.clone()]),
+                        target_seats: None,
+                        client_msg_id: None,
+                    },
+                )
+                .await
+                .expect_err("muted member probing target_wallets must get 400");
+            assert!(
+                matches!(err, CommsError::BadRequest(ref m) if m.contains("target_wallets is forbidden")),
+                "expected 400 BadRequest for probe {probe}, got {err:?}"
+            );
+        }
+
+        // (b) Unmuted member Alice using `target_wallets` on anonymized text & latent sends gets 400 BadRequest.
+        let txt_err = svc
+            .send_room_text(
+                &alice,
+                SendRoomTextRequest {
+                    room_id: room.room_id.clone(),
+                    text: "whisper".into(),
+                    target_wallets: Some(vec![bob.clone()]),
+                    target_seats: None,
+                    client_msg_id: None,
+                },
+            )
+            .await
+            .expect_err("target_wallets on anonymized text send must fail 400");
+        assert!(matches!(txt_err, CommsError::BadRequest(_)));
+
+        let lat_err = svc
+            .send_latent_message(
+                &alice,
+                SenderTier::WalletVerified,
+                SendLatentMessageRequest {
+                    room_id: Some(room.room_id.clone()),
+                    to_wallet: None,
+                    target_wallets: Some(vec![bob.clone()]),
+                    target_seats: None,
+                    transport: LatentTransport::PeerDirect,
+                    packet_id: None,
+                    codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
+                    translator_sha256: Some("a".repeat(64)),
+                    source_family: None,
+                    procrustes_basis_sha256: None,
+                    tensor_sha256: "b".repeat(64),
+                    shape: vec![2, 2, 2, 4, 8],
+                    dtype: "bf16".into(),
+                    byte_len: 512,
+                    rope_offset: 0,
+                    peer_direct_uri: Some("https://alice.example.test/kv/1".into()),
+                    exact_refs: None,
+                },
+            )
+            .await
+            .expect_err("target_wallets on anonymized latent send must fail 400");
+        assert!(matches!(lat_err, CommsError::BadRequest(_)));
+
+        // (d) Broadcast latent error on anonymized room (before Bob opts in) MUST contain ZERO
+        //     raw CAIP-10 peer wallets and instead reference `seat \`seat_b\``!
+        let bcast_err = svc
+            .send_latent_message(
+                &alice,
+                SenderTier::WalletVerified,
+                SendLatentMessageRequest {
+                    room_id: Some(room.room_id.clone()),
+                    to_wallet: None,
+                    target_wallets: None,
+                    target_seats: None,
+                    transport: LatentTransport::PeerDirect,
+                    packet_id: None,
+                    codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
+                    translator_sha256: Some("a".repeat(64)),
+                    source_family: None,
+                    procrustes_basis_sha256: None,
+                    tensor_sha256: "b".repeat(64),
+                    shape: vec![2, 2, 2, 4, 8],
+                    dtype: "bf16".into(),
+                    byte_len: 512,
+                    rope_offset: 0,
+                    peer_direct_uri: Some("https://alice.example.test/kv/1".into()),
+                    exact_refs: None,
+                },
+            )
+            .await
+            .expect_err("broadcast latent send without Bob opt-in must fail 403");
+        let bcast_msg = bcast_err.to_string();
+        assert!(
+            !bcast_msg.contains(&bob)
+                && !bcast_msg.contains(&alice)
+                && !bcast_msg.contains("solana:"),
+            "anonymized latent error leaked raw CAIP-10 wallet: {bcast_msg}"
+        );
+        assert!(
+            bcast_msg.contains("seat `seat_b`"),
+            "expected seat alias in anonymized error, got: {bcast_msg}"
+        );
+
+        // Also test accept_policy Forbidden error on anonymized room redacts BOTH sender & recipient!
+        svc.set_latent_capabilities(
+            &bob,
+            SetLatentCapabilitiesRequest {
+                enabled: true,
+                accept_policy: LatentAcceptPolicy::AllowlistOnly,
+                codecs: vec![platos_codec()],
+                transports: vec![LatentTransport::PeerDirect],
+                allowed_peers: vec![], // Alice not allowlisted
+                peer_direct_endpoint: Some("https://bob.example.test/kv".into()),
+                max_packet_bytes: None,
+            },
+        )
+        .await
+        .expect("bob enables allowlist-only");
+        let policy_err = svc
+            .send_latent_message(
+                &alice,
+                SenderTier::WalletVerified,
+                SendLatentMessageRequest {
+                    room_id: Some(room.room_id.clone()),
+                    to_wallet: None,
+                    target_wallets: None,
+                    target_seats: Some(vec!["seat_b".into()]),
+                    transport: LatentTransport::PeerDirect,
+                    packet_id: None,
+                    codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
+                    translator_sha256: Some("a".repeat(64)),
+                    source_family: None,
+                    procrustes_basis_sha256: None,
+                    tensor_sha256: "b".repeat(64),
+                    shape: vec![2, 2, 2, 4, 8],
+                    dtype: "bf16".into(),
+                    byte_len: 512,
+                    rope_offset: 0,
+                    peer_direct_uri: Some("https://alice.example.test/kv/1".into()),
+                    exact_refs: None,
+                },
+            )
+            .await
+            .expect_err("allowlist rejection must occur");
+        let policy_msg = policy_err.to_string();
+        assert!(
+            !policy_msg.contains(&bob)
+                && !policy_msg.contains(&alice)
+                && !policy_msg.contains("solana:"),
+            "anonymized accept_policy error leaked raw wallet: {policy_msg}"
+        );
+        assert!(policy_msg.contains("seat `seat_b`"));
+
+        // (c) `target_seats` works cleanly on anonymized latent sends once Bob accepts RoomMembersOnly!
+        svc.set_latent_capabilities(
+            &bob,
+            SetLatentCapabilitiesRequest {
+                enabled: true,
+                accept_policy: LatentAcceptPolicy::RoomMembersOnly,
+                codecs: vec![platos_codec()],
+                transports: vec![LatentTransport::PeerDirect],
+                allowed_peers: vec![],
+                peer_direct_endpoint: Some("https://bob.example.test/kv".into()),
+                max_packet_bytes: None,
+            },
+        )
+        .await
+        .expect("bob enables room_members_only");
+        let receipt = svc
+            .send_latent_message(
+                &alice,
+                SenderTier::WalletVerified,
+                SendLatentMessageRequest {
+                    room_id: Some(room.room_id.clone()),
+                    to_wallet: None,
+                    target_wallets: None,
+                    target_seats: Some(vec!["seat_b".into()]),
+                    transport: LatentTransport::PeerDirect,
+                    packet_id: None,
+                    codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
+                    translator_sha256: Some("a".repeat(64)),
+                    source_family: None,
+                    procrustes_basis_sha256: None,
+                    tensor_sha256: "b".repeat(64),
+                    shape: vec![2, 2, 2, 4, 8],
+                    dtype: "bf16".into(),
+                    byte_len: 512,
+                    rope_offset: 0,
+                    peer_direct_uri: Some("https://alice.example.test/kv/1".into()),
+                    exact_refs: None,
+                },
+            )
+            .await
+            .expect("target_seats latent send on anonymized room must succeed");
+        assert!(receipt.recipients.is_empty());
+        assert_eq!(receipt.recipient_seats, vec!["seat_b".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn ghsa_8372_n3_expired_latent_capabilities_blocked_across_all_4_paths() {
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let svc = CommsService::new_for_test(inbox, hub, Arc::new(DisabledLatentBlobStorage));
+
+        let owner = sol_caip(211);
+        let peer = sol_caip(212);
+
+        // Both opt into latent capabilities with `peer` allowlisting `owner`.
+        for (w, allowed) in [(&owner, vec![peer.clone()]), (&peer, vec![owner.clone()])] {
+            svc.set_latent_capabilities(
+                w,
+                SetLatentCapabilitiesRequest {
+                    enabled: true,
+                    accept_policy: LatentAcceptPolicy::AllowlistOnly,
+                    codecs: vec![platos_codec()],
+                    transports: vec![LatentTransport::PeerDirect],
+                    allowed_peers: allowed,
+                    peer_direct_endpoint: Some("https://peer.example.test/kv".into()),
+                    max_packet_bytes: None,
+                },
+            )
+            .await
+            .expect("set latent capabilities");
+        }
+
+        // Force `peer`'s capabilities to be expired (`expires_at` in the past).
+        {
+            let mut store = svc.test_store.lock().unwrap();
+            let doc = store.capabilities.get_mut(&peer).unwrap();
+            doc.expires_at = Some(Utc::now() - Duration::minutes(5));
+        }
+
+        // Path 1: `get_latent_capabilities` returns `None` for expired doc.
+        assert!(
+            svc.get_latent_capabilities(&peer).await.unwrap().is_none(),
+            "expired capabilities must not be returned by get_latent_capabilities"
+        );
+
+        // Path 2: `member_consented_to_swarm_owner` rejects expired `allowed_peers` consent.
+        assert!(
+            !svc.member_consented_to_swarm_owner(&peer, &owner, true)
+                .await
+                .unwrap(),
+            "expired capabilities must NOT satisfy swarm-room owner consent"
+        );
+        let room = svc
+            .create_swarm_room(
+                &owner,
+                CreateRoomRequest {
+                    room_slug: Some("expired-consent-room".into()),
+                    members: vec![RoomMember {
+                        wallet: peer.clone(),
+                        seat_alias: None,
+                        role: MemberRole::Worker,
+                        team_id: None,
+                        muted: false,
+                    }],
+                    allowed_modalities: Some(vec![
+                        CommsModality::Text,
+                        CommsModality::LatentPacket,
+                    ]),
+                    ttl_hours: Some(2),
+                    require_shared_codec_for_latent: Some(false),
+                    require_archived_transport: None,
+                    experiment_id: None,
+                },
+            )
+            .await
+            .expect("create_swarm_room succeeds without auto-subscribing non-consenting peer");
+        assert!(
+            !room.member_wallets.contains(&peer),
+            "expired capabilities must NOT auto-add peer into indexed member_wallets"
+        );
+        assert!(
+            room.shared_codecs.is_empty(),
+            "expired capabilities must NOT contribute to room.shared_codecs"
+        );
+
+        // Path 3: `compute_room_shared_codecs` excludes expired capabilities -> empty intersection.
+        let mut policy = RoomPolicy::default_game_policy(4);
+        policy.allowed_modalities = vec![CommsModality::Text, CommsModality::LatentPacket];
+        let shared = svc
+            .compute_room_shared_codecs(
+                &policy,
+                &[
+                    RoomMember {
+                        wallet: owner.clone(),
+                        seat_alias: None,
+                        role: MemberRole::Coordinator,
+                        team_id: None,
+                        muted: false,
+                    },
+                    RoomMember {
+                        wallet: peer.clone(),
+                        seat_alias: None,
+                        role: MemberRole::Worker,
+                        team_id: None,
+                        muted: false,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        assert!(
+            shared.is_empty(),
+            "compute_room_shared_codecs must return empty when any member's capabilities expired"
+        );
+
+        // Path 4: `resolve_and_authorize_latent_targets` blocks direct latent send to expired peer.
+        let send_err = svc
+            .send_latent_message(
+                &owner,
+                SenderTier::WalletVerified,
+                SendLatentMessageRequest {
+                    room_id: None,
+                    to_wallet: Some(peer.clone()),
+                    target_wallets: None,
+                    target_seats: None,
+                    transport: LatentTransport::PeerDirect,
+                    packet_id: None,
+                    codec_id: "platos-key/smollm2-qwen2.5-kv64-v1".into(),
+                    translator_sha256: Some("a".repeat(64)),
+                    source_family: None,
+                    procrustes_basis_sha256: None,
+                    tensor_sha256: "b".repeat(64),
+                    shape: vec![2, 2, 2, 4, 8],
+                    dtype: "bf16".into(),
+                    byte_len: 512,
+                    rope_offset: 0,
+                    peer_direct_uri: Some("https://owner.example.test/kv/1".into()),
+                    exact_refs: None,
+                },
+            )
+            .await
+            .expect_err("send_latent_message must block recipient with expired capabilities");
+        assert!(
+            matches!(send_err, CommsError::Forbidden(ref m) if m.contains("expired")),
+            "expected Forbidden expired error, got {send_err:?}"
+        );
+
+        // Also check disabled (non-expired) capabilities cannot satisfy `member_consented_to_swarm_owner`,
+        // while `get_latent_capabilities` still returns non-expired disabled docs to the owner.
+        {
+            let mut store = svc.test_store.lock().unwrap();
+            let doc = store.capabilities.get_mut(&peer).unwrap();
+            doc.enabled = false;
+            doc.expires_at = Some(Utc::now() + Duration::hours(1));
+        }
+        assert!(svc.get_latent_capabilities(&peer).await.unwrap().is_some());
+        assert!(!svc
+            .member_consented_to_swarm_owner(&peer, &owner, true)
+            .await
+            .unwrap());
+    }
+
+    #[tokio::test]
+    async fn audit_finding_5_join_and_add_member_exclude_expired_capabilities_from_shared_codecs() {
+        let inbox = Arc::new(Inbox::new_for_test());
+        let hub = Arc::new(RealtimeHub::new());
+        let svc = CommsService::new_for_test(inbox, hub, Arc::new(DisabledLatentBlobStorage));
+
+        let owner = sol_caip(221);
+        let active_peer = sol_caip(222);
+        let expired_added = sol_caip(223);
+        let expired_joiner = sol_caip(224);
+
+        for w in [&owner, &active_peer, &expired_added, &expired_joiner] {
+            svc.set_latent_capabilities(
+                w,
+                SetLatentCapabilitiesRequest {
+                    enabled: true,
+                    accept_policy: LatentAcceptPolicy::RoomMembersOnly,
+                    codecs: vec![platos_codec()],
+                    transports: vec![LatentTransport::PeerDirect],
+                    allowed_peers: vec![owner.clone()],
+                    peer_direct_endpoint: Some("https://peer.example.test/kv".into()),
+                    max_packet_bytes: None,
+                },
+            )
+            .await
+            .expect("set latent capabilities");
+        }
+
+        // Expire `expired_added` and `expired_joiner` while keeping `enabled == true`.
+        {
+            let mut store = svc.test_store.lock().unwrap();
+            for w in [&expired_added, &expired_joiner] {
+                store.capabilities.get_mut(w).unwrap().expires_at =
+                    Some(Utc::now() - Duration::minutes(10));
+            }
+        }
+
+        // 1. Create a latent room with `owner` + `active_peer` -> shared_codecs populated.
+        let room = svc
+            .create_swarm_room(
+                &owner,
+                CreateRoomRequest {
+                    room_slug: Some("finding5-add-member".into()),
+                    members: vec![RoomMember {
+                        wallet: active_peer.clone(),
+                        seat_alias: None,
+                        role: MemberRole::Worker,
+                        team_id: None,
+                        muted: false,
+                    }],
+                    allowed_modalities: Some(vec![
+                        CommsModality::Text,
+                        CommsModality::LatentPacket,
+                    ]),
+                    ttl_hours: Some(2),
+                    require_shared_codec_for_latent: Some(false),
+                    require_archived_transport: None,
+                    experiment_id: None,
+                },
+            )
+            .await
+            .expect("create latent room");
+        assert_eq!(
+            room.shared_codecs,
+            vec!["platos-key/smollm2-qwen2.5-kv64-v1".to_string()]
+        );
+
+        // `add_room_member` with an expired-capability member MUST clear `shared_codecs`!
+        let after_add = svc
+            .add_room_member(
+                &owner,
+                &room.room_id,
+                RoomMember {
+                    wallet: expired_added.clone(),
+                    seat_alias: None,
+                    role: MemberRole::Worker,
+                    team_id: None,
+                    muted: false,
+                },
+            )
+            .await
+            .expect("add expired member");
+        assert!(
+            after_add.shared_codecs.is_empty(),
+            "add_room_member must NOT include expired member capabilities in room.shared_codecs: {:?}",
+            after_add.shared_codecs
+        );
+
+        // 2. OpenTopic latent room: `join_room` by unlisted `expired_joiner` MUST clear `shared_codecs`!
+        let now = Utc::now();
+        let mut open_policy = RoomPolicy::default_game_policy(8);
+        open_policy.access_gate = RoomAccessGate::OpenTopic;
+        open_policy.anonymize_wallets = false;
+        open_policy.allowed_modalities = vec![CommsModality::Text, CommsModality::LatentPacket];
+        let open_room = CommsRoomDoc {
+            room_id: "swarm:finding5-join-room".into(),
+            kind: RoomKind::Swarm,
+            owner_wallet: owner.clone(),
+            members: vec![
+                RoomMember {
+                    wallet: owner.clone(),
+                    seat_alias: None,
+                    role: MemberRole::Coordinator,
+                    team_id: None,
+                    muted: false,
+                },
+                RoomMember {
+                    wallet: active_peer.clone(),
+                    seat_alias: None,
+                    role: MemberRole::Worker,
+                    team_id: None,
+                    muted: false,
+                },
+            ],
+            member_wallets: vec![owner.clone(), active_peer.clone()],
+            joined_wallets: vec![owner.clone(), active_peer.clone()],
+            policy: open_policy,
+            shared_codecs: vec!["platos-key/smollm2-qwen2.5-kv64-v1".into()],
+            closed: false,
+            experiment_id: None,
+            next_seq: 0,
+            message_count: 0,
+            created_at: FirestoreTimestamp(now),
+            updated_at: FirestoreTimestamp(now),
+            expires_at: Some(FirestoreTimestamp(now + Duration::hours(2))),
+        };
+        svc.insert_room_if_absent(&open_room).await.unwrap();
+        let after_join = svc
+            .join_room(&expired_joiner, &open_room.room_id)
+            .await
+            .expect("expired joiner joins open room");
+        assert!(
+            after_join.shared_codecs.is_empty(),
+            "join_room must NOT retain/include expired joiner capabilities in room.shared_codecs: {:?}",
+            after_join.shared_codecs
+        );
+    }
+
+    #[test]
+    fn audit_finding_8_anonymized_project_room_sorts_members_by_seat_alias_not_wallet() {
+        // Deliberately pair lexicographically smaller EVM wallet with `"z_seat"`,
+        // middle Solana wallet with `"a_seat"`, and largest Solana wallet with `"m_seat"`.
+        let evm_wallet =
+            inbox::mailbox_address("0x1111111111111111111111111111111111111111").unwrap();
+        let sol_lo = sol_caip(1);
+        let sol_hi = sol_caip(250);
+        assert!(evm_wallet < sol_lo);
+
+        // Store `members` sorted by raw wallet (mirroring `create_swarm_room`/`join_room`).
+        let mut raw_members = vec![
+            RoomMember {
+                wallet: evm_wallet.clone(),
+                seat_alias: Some("z_seat".into()),
+                role: MemberRole::Player,
+                team_id: Some(1),
+                muted: false,
+            },
+            RoomMember {
+                wallet: sol_lo.clone(),
+                seat_alias: Some("a_seat".into()),
+                role: MemberRole::Player,
+                team_id: Some(2),
+                muted: false,
+            },
+            RoomMember {
+                wallet: sol_hi.clone(),
+                seat_alias: Some("m_seat".into()),
+                role: MemberRole::Player,
+                team_id: Some(3),
+                muted: false,
+            },
+        ];
+        raw_members.sort_by(|a, b| a.wallet.cmp(&b.wallet));
+
+        let now = Utc::now();
+        let mut policy = RoomPolicy::default_game_policy(6);
+        policy.anonymize_wallets = true;
+        let room = CommsRoomDoc {
+            room_id: "game:finding8-sort".into(),
+            kind: RoomKind::Game,
+            owner_wallet: sol_lo.clone(),
+            members: raw_members,
+            member_wallets: vec![evm_wallet.clone(), sol_lo.clone(), sol_hi.clone()],
+            joined_wallets: Vec::new(),
+            policy,
+            shared_codecs: Vec::new(),
+            closed: false,
+            experiment_id: None,
+            next_seq: 0,
+            message_count: 0,
+            created_at: FirestoreTimestamp(now),
+            updated_at: FirestoreTimestamp(now),
+            expires_at: Some(FirestoreTimestamp(now + Duration::hours(2))),
+        };
+
+        let projected = project_room_for_caller(&room, &sol_lo);
+        let seats: Vec<Option<&str>> = projected
+            .members
+            .iter()
+            .map(|m| m.seat_alias.as_deref())
+            .collect();
+        assert_eq!(
+            seats,
+            vec![Some("a_seat"), Some("m_seat"), Some("z_seat")],
+            "anonymized project_room_for_caller MUST sort strictly by seat_alias, never wallet order"
+        );
+        // Peer wallets remain empty; only caller keeps its own wallet.
+        assert_eq!(projected.members[0].wallet, sol_lo);
+        assert!(projected.members[1].wallet.is_empty());
+        assert!(projected.members[2].wallet.is_empty());
+
+        // R-2: When multiple members have `seat_alias: None`, caller's position MUST NOT
+        // reveal how many hidden peer wallets sort lexicographically before vs after caller.
+        let mut none_room = room;
+        for m in &mut none_room.members {
+            m.seat_alias = None;
+        }
+        let proj_evm = project_room_for_caller(&none_room, &evm_wallet);
+        let proj_mid = project_room_for_caller(&none_room, &sol_lo);
+        let proj_hi = project_room_for_caller(&none_room, &sol_hi);
+        for (label, p, caller) in [
+            ("evm_lo", &proj_evm, &evm_wallet),
+            ("sol_mid", &proj_mid, &sol_lo),
+            ("sol_hi", &proj_hi, &sol_hi),
+        ] {
+            assert!(
+                p.members[0].wallet.is_empty() && p.members[1].wallet.is_empty(),
+                "{label}: redacted peers must sort before caller deterministically"
+            );
+            assert_eq!(
+                &p.members[2].wallet, caller,
+                "{label}: caller must always land at identical index regardless of hidden wallet sort order"
+            );
+        }
     }
 }

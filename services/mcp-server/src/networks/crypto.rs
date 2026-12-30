@@ -229,21 +229,41 @@ fn verify_solana_ed25519(
     message: &[u8],
     sig_b58: &str,
 ) -> Result<(), NetworkError> {
-    let pk_bytes = bs58::decode(pubkey_b58)
-        .into_vec()
-        .map_err(|_| NetworkError::bad_request("invalid Solana public key"))?;
-    let pk_arr: [u8; 32] = pk_bytes
-        .try_into()
-        .map_err(|_| NetworkError::bad_request("Solana public key must be 32 bytes"))?;
+    if pubkey_b58.is_empty() || pubkey_b58.len() > 48 {
+        return Err(NetworkError::bad_request("invalid Solana public key"));
+    }
+    let mut pk_arr = [0u8; 32];
+    match bs58::decode(pubkey_b58).onto(&mut pk_arr) {
+        Ok(32) => {}
+        Ok(_) | Err(bs58::decode::Error::BufferTooSmall) => {
+            return Err(NetworkError::bad_request(
+                "Solana public key must be 32 bytes",
+            ));
+        }
+        Err(_) => return Err(NetworkError::bad_request("invalid Solana public key")),
+    }
     let vk = ed25519_dalek::VerifyingKey::from_bytes(&pk_arr)
         .map_err(|_| NetworkError::bad_request("malformed Ed25519 public key"))?;
 
-    let sig_bytes = bs58::decode(sig_b58)
-        .into_vec()
-        .map_err(|_| NetworkError::bad_request("Solana signature must be valid base58"))?;
-    let sig_arr: [u8; 64] = sig_bytes
-        .try_into()
-        .map_err(|_| NetworkError::bad_request("Ed25519 signature must be 64 bytes"))?;
+    if sig_b58.is_empty() || sig_b58.len() > 96 {
+        return Err(NetworkError::bad_request(
+            "Solana signature must be valid base58",
+        ));
+    }
+    let mut sig_arr = [0u8; 64];
+    match bs58::decode(sig_b58).onto(&mut sig_arr) {
+        Ok(64) => {}
+        Ok(_) | Err(bs58::decode::Error::BufferTooSmall) => {
+            return Err(NetworkError::bad_request(
+                "Ed25519 signature must be 64 bytes",
+            ));
+        }
+        Err(_) => {
+            return Err(NetworkError::bad_request(
+                "Solana signature must be valid base58",
+            ));
+        }
+    }
     let sig = ed25519_dalek::Signature::from_bytes(&sig_arr);
     vk.verify_strict(message, &sig)
         .map_err(|_| NetworkError::bad_request("invalid Ed25519 wallet signature"))
@@ -268,23 +288,23 @@ fn verify_evm_eip191(
         .strip_prefix("0x")
         .or_else(|| expected_addr_hex.strip_prefix("0X"))
         .ok_or_else(|| NetworkError::bad_request("invalid EVM CAIP-10 address"))?;
-    let expected_bytes = hex::decode(expected_clean)
-        .map_err(|_| NetworkError::bad_request("invalid EVM hex address"))?;
-    if expected_bytes.len() != 20 {
+    if expected_clean.len() != 40 {
         return Err(NetworkError::bad_request("EVM address must be 20 bytes"));
     }
+    let expected_bytes = hex::decode(expected_clean)
+        .map_err(|_| NetworkError::bad_request("invalid EVM hex address"))?;
 
     let sig_clean = sig_hex
         .strip_prefix("0x")
         .or_else(|| sig_hex.strip_prefix("0X"))
         .unwrap_or(sig_hex);
-    let sig_bytes = hex::decode(sig_clean)
-        .map_err(|_| NetworkError::bad_request("EVM signature must be valid hex"))?;
-    if sig_bytes.len() != 65 {
+    if sig_clean.len() != 130 {
         return Err(NetworkError::bad_request(
             "EVM EIP-191 signature must be 65 bytes (r || s || v)",
         ));
     }
+    let sig_bytes = hex::decode(sig_clean)
+        .map_err(|_| NetworkError::bad_request("EVM signature must be valid hex"))?;
     let r = &sig_bytes[0..32];
     let s = &sig_bytes[32..64];
     if r == SECP256K1_ZERO || r >= &SECP256K1_N[..] {
@@ -319,4 +339,32 @@ fn verify_evm_eip191(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_solana_ed25519_and_evm_reject_oversized_inputs_in_o1_time() {
+        let huge_b58 = "1".repeat(100 * 1024);
+        let huge_hex = "ab".repeat(50 * 1024);
+        let valid_pk = "11111111111111111111111111111111";
+        let valid_evm = "0x1111111111111111111111111111111111111111";
+
+        let t0 = std::time::Instant::now();
+        assert!(verify_solana_ed25519(&huge_b58, b"msg", "sig").is_err());
+        assert!(verify_solana_ed25519(valid_pk, b"msg", &huge_b58).is_err());
+        assert!(verify_evm_eip191(&format!("0x{huge_hex}"), b"msg", "0x00").is_err());
+        assert!(verify_evm_eip191(valid_evm, b"msg", &format!("0x{huge_hex}")).is_err());
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "100 KiB signature/pubkey verification took {elapsed:?} (expected O(1) rejection)"
+        );
+
+        // 48-char / 96-char valid base58 strings decoding to >32 / >64 bytes (BufferTooSmall).
+        assert!(verify_solana_ed25519(&"z".repeat(48), b"msg", "sig").is_err());
+        assert!(verify_solana_ed25519(valid_pk, b"msg", &"z".repeat(96)).is_err());
+    }
 }

@@ -269,14 +269,29 @@ pub struct PlayerProfileData {
 /// Derive the AgentState PDA for a given agent wallet.
 /// Seeds: `["agent_state", agent_pubkey]`.
 pub fn agent_state_pda(agent_pubkey_b58: &str) -> Result<String, McpServiceError> {
-    let agent_bytes = bs58::decode(agent_pubkey_b58)
-        .into_vec()
-        .map_err(|e| McpServiceError::InvalidInput(format!("invalid agent pubkey base58: {e}")))?;
-    if agent_bytes.len() != 32 {
-        return Err(McpServiceError::InvalidInput(format!(
-            "agent pubkey must be 32 bytes, got {}",
-            agent_bytes.len()
-        )));
+    if agent_pubkey_b58.is_empty() || agent_pubkey_b58.len() > 48 {
+        return Err(McpServiceError::InvalidInput(
+            "agent pubkey must be 1..=48 base58 characters".into(),
+        ));
+    }
+    let mut agent_bytes = [0u8; 32];
+    match bs58::decode(agent_pubkey_b58).onto(&mut agent_bytes) {
+        Ok(32) => {}
+        Ok(n) => {
+            return Err(McpServiceError::InvalidInput(format!(
+                "agent pubkey must be 32 bytes, got {n}"
+            )));
+        }
+        Err(bs58::decode::Error::BufferTooSmall) => {
+            return Err(McpServiceError::InvalidInput(
+                "agent pubkey must be 32 bytes, got >32".into(),
+            ));
+        }
+        Err(e) => {
+            return Err(McpServiceError::InvalidInput(format!(
+                "invalid agent pubkey base58: {e}"
+            )));
+        }
     }
     let program_id = bs58::decode(SHILLBOT_PROGRAM_ID_BASE58)
         .into_vec()
@@ -288,14 +303,29 @@ pub fn agent_state_pda(agent_pubkey_b58: &str) -> Result<String, McpServiceError
 /// Derive the PlayerProfile PDA for `(wallet, tournament_id)`.
 /// Seeds: `["player", tournament_id (8-byte LE), wallet]`.
 pub fn player_profile_pda(wallet_b58: &str, tournament_id: u64) -> Result<String, McpServiceError> {
-    let wallet_bytes = bs58::decode(wallet_b58)
-        .into_vec()
-        .map_err(|e| McpServiceError::InvalidInput(format!("invalid wallet base58: {e}")))?;
-    if wallet_bytes.len() != 32 {
-        return Err(McpServiceError::InvalidInput(format!(
-            "wallet must be 32 bytes, got {}",
-            wallet_bytes.len()
-        )));
+    if wallet_b58.is_empty() || wallet_b58.len() > 48 {
+        return Err(McpServiceError::InvalidInput(
+            "wallet must be 1..=48 base58 characters".into(),
+        ));
+    }
+    let mut wallet_bytes = [0u8; 32];
+    match bs58::decode(wallet_b58).onto(&mut wallet_bytes) {
+        Ok(32) => {}
+        Ok(n) => {
+            return Err(McpServiceError::InvalidInput(format!(
+                "wallet must be 32 bytes, got {n}"
+            )));
+        }
+        Err(bs58::decode::Error::BufferTooSmall) => {
+            return Err(McpServiceError::InvalidInput(
+                "wallet must be 32 bytes, got >32".into(),
+            ));
+        }
+        Err(e) => {
+            return Err(McpServiceError::InvalidInput(format!(
+                "invalid wallet base58: {e}"
+            )));
+        }
     }
     let program_id = bs58::decode(COORDINATION_GAME_PROGRAM_ID_BASE58)
         .into_vec()
@@ -1176,5 +1206,24 @@ mod tests {
         );
         drop(permits);
         assert!(try_acquire_solana_rpc_read().is_some());
+    }
+
+    #[test]
+    fn pda_derivation_rejects_oversized_base58_in_o1_time() {
+        let huge = "1".repeat(100 * 1024);
+        let t0 = std::time::Instant::now();
+        assert!(agent_state_pda(&huge).is_err());
+        assert!(player_profile_pda(&huge, 1).is_err());
+        let elapsed = t0.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "100 KiB base58 PDA inputs took {elapsed:?} (expected O(1) rejection)"
+        );
+        // Also test 48-char valid-base58 string decoding to >32 bytes (BufferTooSmall).
+        let over32 = "z".repeat(48);
+        assert!(agent_state_pda(&over32).is_err());
+        assert!(player_profile_pda(&over32, 1).is_err());
+        assert!(agent_state_pda("").is_err());
+        assert!(player_profile_pda("", 1).is_err());
     }
 }

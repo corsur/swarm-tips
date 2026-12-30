@@ -1,5 +1,4 @@
 use anchor_lang::prelude::*;
-use anchor_lang::solana_program::{bpf_loader_upgradeable, sysvar};
 
 use crate::errors::ExtensionCreditError;
 
@@ -43,55 +42,10 @@ pub fn transfer_lamports(from: &AccountInfo, to: &AccountInfo, amount: u64) -> R
 /// Rejects zero, program IDs, native loaders, builtin programs, and sysvars
 /// (covering every non-executable account whose write lock Agave demotes).
 pub fn is_forbidden_pubkey(pk: &Pubkey) -> bool {
-    const ED25519_ID: Pubkey =
-        Pubkey::from_str_const("Ed25519SigVerify111111111111111111111111111");
-    const SECP256K1_ID: Pubkey =
-        Pubkey::from_str_const("KeccakSecp256k11111111111111111111111111111");
-    const BPF_LOADER_ID: Pubkey =
-        Pubkey::from_str_const("BPFLoader2111111111111111111111111111111111");
-    const BPF_LOADER_DEPRECATED_ID: Pubkey =
-        Pubkey::from_str_const("BPFLoader1111111111111111111111111111111111");
-    const LOADER_V4_ID: Pubkey =
-        Pubkey::from_str_const("LoaderV411111111111111111111111111111111111");
-    const COMPUTE_BUDGET_ID: Pubkey =
-        Pubkey::from_str_const("ComputeBudget111111111111111111111111111111");
-    const CONFIG_ID: Pubkey = Pubkey::from_str_const("Config1111111111111111111111111111111111111");
-    const STAKE_ID: Pubkey = Pubkey::from_str_const("Stake11111111111111111111111111111111111111");
-    const VOTE_ID: Pubkey = Pubkey::from_str_const("Vote111111111111111111111111111111111111111");
-    const ADDRESS_LOOKUP_TABLE_ID: Pubkey =
-        Pubkey::from_str_const("AddressLookupTab1e1111111111111111111111111");
-    const LAST_RESTART_SLOT_SYSVAR_ID: Pubkey =
-        Pubkey::from_str_const("SysvarLastRestartS1ot1111111111111111111111");
-    const EPOCH_REWARDS_SYSVAR_ID: Pubkey =
-        Pubkey::from_str_const("SysvarEpochRewards1111111111111111111111111");
-
     *pk == Pubkey::default()
         || *pk == crate::ID
         || *pk == extension_registry::ID
-        || *pk == anchor_lang::system_program::ID
-        || *pk == sysvar::clock::ID
-        || *pk == sysvar::rent::ID
-        || *pk == sysvar::slot_hashes::ID
-        || *pk == sysvar::instructions::ID
-        || *pk == sysvar::epoch_schedule::ID
-        || *pk == sysvar::stake_history::ID
-        || *pk == sysvar::recent_blockhashes::ID
-        || *pk == sysvar::fees::ID
-        || *pk == sysvar::rewards::ID
-        || *pk == sysvar::slot_history::ID
-        || *pk == LAST_RESTART_SLOT_SYSVAR_ID
-        || *pk == EPOCH_REWARDS_SYSVAR_ID
-        || *pk == ED25519_ID
-        || *pk == SECP256K1_ID
-        || *pk == BPF_LOADER_ID
-        || *pk == BPF_LOADER_DEPRECATED_ID
-        || *pk == LOADER_V4_ID
-        || *pk == COMPUTE_BUDGET_ID
-        || *pk == CONFIG_ID
-        || *pk == STAKE_ID
-        || *pk == VOTE_ID
-        || *pk == ADDRESS_LOOKUP_TABLE_ID
-        || *pk == bpf_loader_upgradeable::ID
+        || shared::is_agave_reserved_account_bytes(&pk.to_bytes())
 }
 
 /// Returns `true` iff `dest` can never accept direct lamport credits (executable
@@ -161,6 +115,53 @@ pub fn resolve_optional_registry_treasury(
 mod tests {
     use super::*;
     use extension_registry::state::GlobalState;
+    use std::str::FromStr;
+
+    #[test]
+    fn forbidden_pubkey_and_permanently_uncreditable_reject_all_31_agave_reserved_keys() {
+        for &b58 in &shared::AGAVE_RESERVED_ACCOUNT_KEY_B58 {
+            let pk = Pubkey::from_str(b58).expect("valid Agave reserved Base58 pubkey");
+            assert!(
+                is_forbidden_pubkey(&pk),
+                "extension-credit must reject Agave reserved key {b58}"
+            );
+        }
+        assert!(is_forbidden_pubkey(&Pubkey::default()));
+        assert!(is_forbidden_pubkey(&crate::ID));
+        assert!(is_forbidden_pubkey(&extension_registry::ID));
+        assert!(!is_forbidden_pubkey(&Pubkey::new_unique()));
+
+        // All 7 newly added Agave reserved keys MUST be classified as permanently uncreditable
+        // even when represented as non-executable accounts.
+        let sys_owner = anchor_lang::system_program::ID;
+        for b58 in [
+            "Sysvar1111111111111111111111111111111111111",
+            "NativeLoader1111111111111111111111111111111",
+            "Feature111111111111111111111111111111111111",
+            "Secp256r1SigVerify1111111111111111111111111",
+            "StakeConfig11111111111111111111111111111111",
+            "ZkTokenProof1111111111111111111111111111111",
+            "ZkE1Gama1Proof11111111111111111111111111111",
+        ] {
+            let pk = Pubkey::from_str(b58).expect("valid newly added reserved key");
+            let mut lamports = 1_000_000u64;
+            let mut data = vec![];
+            let ai = AccountInfo::new(
+                &pk,
+                false,
+                false,
+                &mut lamports,
+                &mut data,
+                &sys_owner,
+                false,
+                0,
+            );
+            assert!(
+                is_permanently_uncreditable(&ai),
+                "is_permanently_uncreditable must return true for {b58}"
+            );
+        }
+    }
 
     #[test]
     fn f_p0_04_resolve_optional_registry_treasury_validates_pda_owner_and_treasury_key() {

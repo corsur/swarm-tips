@@ -15,6 +15,21 @@ const SUCCESS_LINE_RE = /^Program ([1-9A-HJ-NP-Za-km-z]{32,44}) success$/;
 const FAILED_LINE_RE = /^Program ([1-9A-HJ-NP-Za-km-z]{32,44}) failed: /;
 const PROGRAM_DATA_PREFIX = "Program data: ";
 
+/**
+ * Solana native signature-verification precompile program IDs.
+ *
+ * The Solana runtime executes these precompiles in-band during transaction
+ * verification WITHOUT emitting `Program <id> invoke [1]` / `success` log
+ * lines into `meta.logMessages`. When aligning log frames against
+ * `tx.parsed.instructions`, only these program IDs may be skipped without an
+ * invoke log frame.
+ */
+export const SOLANA_PRECOMPILE_PROGRAM_IDS: ReadonlySet<string> = new Set([
+  "Ed25519SigVerify111111111111111111111111111",
+  "KeccakSecp256k11111111111111111111111111111",
+  "Secp256r1SigVerify1111111111111111111111111",
+]);
+
 export interface ParsedProgramDataEvent {
   readonly programId: string;
   readonly depth: number;
@@ -35,17 +50,37 @@ export type ProgramLogParseResult =
 /**
  * Parse Solana `meta.logMessages` with strict SVM invoke-stack tracking.
  *
- * - Fails closed with `logs_truncated` if `logMessages` is missing/empty OR
- *   contains `"Log truncated"`.
+ * - Fails closed with `logs_truncated` if `logMessages` is missing/empty
+ *   (unless `topLevelProgramIds` is non-empty and consists solely of Solana
+ *   precompiles) OR contains `"Log truncated"`.
  * - Tracks `Program <id> invoke [N]` / `success` / `failed:` frames so a
  *   malicious program in the same transaction (or CPI callee) cannot spoof
  *   `Program data:` events for `targetProgramId`.
+ * - When `topLevelProgramIds` (`tx.parsed.instructions.map(ix => ix.program_id)`)
+ *   is provided, aligns each depth-1 invoke frame to its exact message
+ *   instruction index (skipping unlogged native precompiles only) and fails
+ *   closed if any non-precompile instruction is unlogged or mismatched.
  */
 export function parseProgramLogEvents(
   logMessages: readonly string[] | null | undefined,
   targetProgramId?: string,
+  topLevelProgramIds?: readonly string[],
 ): ProgramLogParseResult {
-  if (!Array.isArray(logMessages) || logMessages.length === 0) {
+  if (!Array.isArray(logMessages)) {
+    return {
+      ok: false,
+      reason: "logs_truncated",
+      detail: "Transaction meta.logMessages missing or empty",
+    };
+  }
+  if (logMessages.length === 0) {
+    if (
+      topLevelProgramIds !== undefined &&
+      topLevelProgramIds.length > 0 &&
+      topLevelProgramIds.every((pid) => SOLANA_PRECOMPILE_PROGRAM_IDS.has(pid))
+    ) {
+      return { ok: true, events: [] };
+    }
     return {
       ok: false,
       reason: "logs_truncated",
@@ -58,6 +93,7 @@ export function parseProgramLogEvents(
   const cpiOrdinalByProgram = new Map<string, number>();
   const events: ParsedProgramDataEvent[] = [];
   let topLevelIndex = -1;
+  let ixCursor = 0;
 
   for (const line of logMessages) {
     if (typeof line !== "string") continue;
@@ -80,12 +116,32 @@ export function parseProgramLogEvents(
           detail: `Invoke depth ${depth} disagrees with stack length ${stack.length}`,
         };
       }
-      stack.push(programId);
-      if (stack.length === 1) {
-        topLevelIndex += 1;
+      if (stack.length === 0) {
+        if (topLevelProgramIds !== undefined) {
+          while (
+            ixCursor < topLevelProgramIds.length &&
+            SOLANA_PRECOMPILE_PROGRAM_IDS.has(topLevelProgramIds[ixCursor]!) &&
+            topLevelProgramIds[ixCursor] !== programId
+          ) {
+            ixCursor += 1;
+          }
+          if (ixCursor >= topLevelProgramIds.length || topLevelProgramIds[ixCursor] !== programId) {
+            return {
+              ok: false,
+              reason: "malformed_invoke_stack",
+              detail: `Top-level invoke program ${programId} does not match expected instruction program at cursor ${ixCursor}`,
+            };
+          }
+          topLevelIndex = ixCursor;
+          ixCursor += 1;
+        } else {
+          topLevelIndex += 1;
+        }
+        stack.push(programId);
         cpiOrdinalByProgram.clear();
         frameCpiOrdinal.push(-1);
       } else {
+        stack.push(programId);
         const ord = cpiOrdinalByProgram.get(programId) ?? 0;
         cpiOrdinalByProgram.set(programId, ord + 1);
         frameCpiOrdinal.push(ord);
@@ -153,6 +209,18 @@ export function parseProgramLogEvents(
       reason: "malformed_invoke_stack",
       detail: `Unclosed invoke stack frame(s): ${stack.join(" -> ")}`,
     };
+  }
+
+  if (topLevelProgramIds !== undefined) {
+    for (let i = ixCursor; i < topLevelProgramIds.length; i++) {
+      if (!SOLANA_PRECOMPILE_PROGRAM_IDS.has(topLevelProgramIds[i]!)) {
+        return {
+          ok: false,
+          reason: "logs_truncated",
+          detail: `Missing invoke log for non-precompile instruction ${i} (${topLevelProgramIds[i]})`,
+        };
+      }
+    }
   }
 
   return { ok: true, events };

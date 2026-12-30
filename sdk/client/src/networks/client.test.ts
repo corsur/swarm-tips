@@ -18,6 +18,7 @@ import { SwarmAgent } from "../agent.js";
 import { loadLocalX25519Keys, runNetCommand } from "../cli/networks.js";
 import type { SwarmSigner } from "../signer/types.js";
 import {
+  MAX_E2EE_EPOCH,
   SwarmNetworksClient,
   bytesToHex,
   encryptPayloadV1,
@@ -1962,6 +1963,496 @@ describe("SwarmNetworksClient", () => {
       ).toBe(0);
       expect(kvLegacyOut?.entries[0]?.decrypted_value).toEqual({ legacy: true });
       expect(String(kvLegacyOut?.entries[1]?.decrypt_error)).toMatch(/unrequested KV key/i);
+    } finally {
+      rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("DISC-6: blocks >u32::MAX epochs in SwarmNetworksClient, decryptEntryWithMetadata, decryptKvEntryWithMetadata, and CLI pinning/flags/rotate-epoch", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "pnet-disc6-test-"));
+    try {
+      const admin = makeEvmTestSigner(93);
+      const adminSignMsg = (msg: string): Promise<string> =>
+        admin.signer.chain === "evm"
+          ? admin.signer.signMessage(msg)
+          : Promise.reject(new Error("expected evm signer"));
+      const netId = "pnet_disc6_client_cli_u32_guard";
+      const U32_OVERFLOW = MAX_E2EE_EPOCH + 1; // 4294967296
+      const TRUNCATED_EPOCH_1 = 1 + 2 ** 32; // 4294967297
+
+      let fetchCalls = 0;
+      let serverKeyEpoch: unknown = MAX_E2EE_EPOCH;
+      let serverMinWriteEpoch: unknown = 1;
+      let mockEntries: NetworkEntryView[] = [];
+      let mockKvEntries: NetworkKvEntry[] = [];
+      const mockFetch: typeof fetch = async (input, init) => {
+        fetchCalls += 1;
+        const url = new URL(
+          typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url,
+        );
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (url.pathname === `/v1/networks/${netId}` && method === "GET") {
+          return new Response(
+            JSON.stringify({
+              network: {
+                net_id: netId,
+                name: "DISC6 Net",
+                owner_wallet: admin.caip10,
+                privacy_mode: "e2ee_v1",
+                min_tier: "session_verified",
+                key_epoch: serverKeyEpoch,
+                min_write_epoch: serverMinWriteEpoch,
+                rotation_required: false,
+                max_members: 16,
+                max_channels: 10,
+                max_kv_entries: 100,
+                member_count: 1,
+                channel_count: 1,
+                kv_count: mockKvEntries.length,
+                created_at: new Date().toISOString(),
+                updated_at: new Date().toISOString(),
+                my_role: "owner",
+              },
+              channels: [{ slug: "general", description: "", min_write_role: "member", entry_count: mockEntries.length }],
+              members: [
+                {
+                  wallet: admin.caip10,
+                  role: "owner",
+                  capabilities: [],
+                  notify_webhook: false,
+                  joined_at: new Date().toISOString(),
+                  last_active_at: new Date().toISOString(),
+                  untrusted_data: true,
+                },
+              ],
+              untrusted_data: true,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.pathname === `/v1/networks/${netId}/channels/general/entries` && method === "GET") {
+          return new Response(
+            JSON.stringify({
+              net_id: netId,
+              channel: "general",
+              entries: mockEntries,
+              count: mockEntries.length,
+              fast_path: false,
+              untrusted_data: true,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        if (url.pathname === `/v1/networks/${netId}/kv/batch-get` && method === "POST") {
+          return new Response(
+            JSON.stringify({
+              net_id: netId,
+              entries: mockKvEntries,
+              missing: [],
+              untrusted_data: true,
+            }),
+            { status: 200, headers: { "content-type": "application/json" } },
+          );
+        }
+        return new Response(JSON.stringify({ error: "unexpected_call", path: url.pathname }), {
+          status: 500,
+          headers: { "content-type": "application/json" },
+        });
+      };
+
+      const client = new SwarmNetworksClient({ baseUrl: "https://mcp.swarm.tips", fetch: mockFetch });
+      const epochKey = generateEpochKey();
+
+      // 1. Client methods reject 0 and MAX_E2EE_EPOCH + 1 BEFORE any HTTP request
+      for (const badEpoch of [0, U32_OVERFLOW, TRUNCATED_EPOCH_1]) {
+        await expect(client.getEpoch(netId, badEpoch)).rejects.toThrow(RangeError);
+        await expect(
+          client.publishEpoch(netId, {
+            epoch: badEpoch,
+            wrapped_keys: {},
+            manifest_sig: "sig",
+          }),
+        ).rejects.toThrow(RangeError);
+        await expect(
+          client.rotateAndPublishEpoch({
+            netId,
+            adminCaip10: admin.caip10,
+            nextEpoch: badEpoch,
+            memberWallets: [admin.caip10],
+            signMessage: adminSignMsg,
+          }),
+        ).rejects.toThrow(RangeError);
+      }
+      expect(fetchCalls).toBe(0);
+
+      // 2. Exact exploit replay (1 + 2**32 = 4294967297 against minEpoch: 2) fails closed in
+      //    BOTH decryptEntryWithMetadata and decryptKvEntryWithMetadata with raw Uint8Array key!
+      const entryEnv1 = await encryptPayloadV1({
+        epochKey32: epochKey,
+        netId,
+        scope: "channel:general",
+        epoch: 1,
+        senderCaip10: admin.caip10,
+        itemKind: "entry",
+        itemId: "reply:",
+        plaintextUtf8: "epoch 1 entry",
+        signMessage: adminSignMsg,
+        aadVersion: 2,
+      });
+      const replayedEntry: NetworkEntryView = {
+        entry_id: "ent_replay",
+        net_id: netId,
+        channel: "general",
+        author_wallet: admin.caip10,
+        kind: "ciphertext",
+        body: "untrusted-plaintext-body",
+        ciphertext_v1: { ...entryEnv1, epoch: TRUNCATED_EPOCH_1 },
+        tags: [],
+        created_at: new Date().toISOString(),
+        expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+        untrusted_data: true,
+      };
+      await expect(
+        client.decryptEntryWithMetadata({
+          entry: replayedEntry,
+          expectedNetId: netId,
+          expectedChannel: "general",
+          epochKey32: epochKey,
+          minEpoch: 2,
+        }),
+      ).rejects.toThrow(RangeError);
+
+      const kvEnv1 = await encryptPayloadV1({
+        epochKey32: epochKey,
+        netId,
+        scope: "kv:secret/k",
+        epoch: 1,
+        senderCaip10: admin.caip10,
+        itemKind: "kv",
+        itemId: "secret/k@v1",
+        plaintextUtf8: JSON.stringify({ secret: "epoch-1" }),
+        signMessage: adminSignMsg,
+        aadVersion: 2,
+      });
+      const replayedKv: NetworkKvEntry = {
+        key: "secret/k",
+        value: { untrusted: true },
+        ciphertext_v1: { ...kvEnv1, epoch: TRUNCATED_EPOCH_1 },
+        version: 1,
+        byte_len: 64,
+        updated_by: admin.caip10,
+        updated_at: new Date().toISOString(),
+        expires_at: new Date(Date.now() + 86_400_000).toISOString(),
+        tags: [],
+        untrusted_data: true,
+      };
+      await expect(
+        client.decryptKvEntryWithMetadata({
+          netId,
+          expectedKey: "secret/k",
+          entry: replayedKv,
+          epochKey32: epochKey,
+          minEpoch: 2,
+        }),
+      ).rejects.toThrow(RangeError);
+
+      // 3. CLI sanitizePinnedNetworks resets > MAX_E2EE_EPOCH minEpoch to 0 (NEVER clamps to MAX_E2EE_EPOCH!)
+      const keysFile = join(tmpDir, "disc6-keys.json");
+      const kp = generateX25519Keypair();
+      writeFileSync(
+        keysFile,
+        JSON.stringify({
+          privateKeyHex: kp.privateKeyHex,
+          publicKeyHex: kp.publicKeyHex,
+          keyVersion: 1,
+          createdAt: new Date().toISOString(),
+          pinnedNetworks: {
+            pnet_overflow: {
+              privacyMode: "e2ee_v1",
+              minEpoch: U32_OVERFLOW,
+              updatedAt: new Date().toISOString(),
+            },
+            pnet_replay: {
+              privacyMode: "e2ee_v1",
+              minEpoch: TRUNCATED_EPOCH_1,
+              updatedAt: new Date().toISOString(),
+            },
+            pnet_max_valid: {
+              privacyMode: "e2ee_v1",
+              minEpoch: MAX_E2EE_EPOCH,
+              updatedAt: new Date().toISOString(),
+            },
+            pnet_normal: {
+              privacyMode: "e2ee_v1",
+              minEpoch: 5,
+              updatedAt: new Date().toISOString(),
+            },
+          },
+        }),
+        { mode: 0o600 },
+      );
+      const loaded = loadLocalX25519Keys(new Map([["--keys-file", keysFile]]), {});
+      expect(loaded.pinnedNetworks.pnet_overflow?.minEpoch).toBe(0);
+      expect(loaded.pinnedNetworks.pnet_replay?.minEpoch).toBe(0);
+      expect(loaded.pinnedNetworks.pnet_max_valid?.minEpoch).toBe(MAX_E2EE_EPOCH);
+      expect(loaded.pinnedNetworks.pnet_normal?.minEpoch).toBe(5);
+
+      const agent = new SwarmAgent({
+        signer: admin.signer,
+        token: "jwt-disc6",
+        mcpUrl: "https://mcp.swarm.tips",
+        fetch: mockFetch,
+      });
+
+      // 4. CLI --min-epoch / --epoch > u32::MAX rejected on post, read, kv get, kv set, and rotate-epoch
+      await expect(
+        runNetCommand({
+          agent,
+          signer: admin.signer,
+          sub: "read",
+          rest: [netId, "general"],
+          flags: new Map([
+            ["--keys-file", keysFile],
+            ["--min-epoch", String(U32_OVERFLOW)],
+          ]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: () => {},
+          stderr: { write: () => true },
+        }),
+      ).rejects.toThrow(/--min-epoch/i);
+
+      await expect(
+        runNetCommand({
+          agent,
+          signer: admin.signer,
+          sub: "post",
+          rest: [netId, "general", "hello"],
+          flags: new Map([
+            ["--keys-file", keysFile],
+            ["--epoch", String(U32_OVERFLOW)],
+          ]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: () => {},
+          stderr: { write: () => true },
+        }),
+      ).rejects.toThrow(/4294967295/);
+
+      await expect(
+        runNetCommand({
+          agent,
+          signer: admin.signer,
+          sub: "kv",
+          rest: [netId, "set", "k", '{"a":1}'],
+          flags: new Map([
+            ["--keys-file", keysFile],
+            ["--epoch", String(U32_OVERFLOW)],
+          ]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: () => {},
+          stderr: { write: () => true },
+        }),
+      ).rejects.toThrow(/4294967295/);
+
+      await expect(
+        runNetCommand({
+          agent,
+          signer: admin.signer,
+          sub: "rotate-epoch",
+          rest: [netId],
+          flags: new Map([
+            ["--keys-file", keysFile],
+            ["--members", admin.caip10],
+            ["--epoch", String(U32_OVERFLOW)],
+          ]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: () => {},
+          stderr: { write: () => true },
+        }),
+      ).rejects.toThrow(/--epoch/i);
+
+      // 5. rotate-epoch overflow guard when server reports key_epoch == MAX_E2EE_EPOCH (key_epoch + 1 > MAX_E2EE_EPOCH)
+      serverKeyEpoch = MAX_E2EE_EPOCH;
+      await expect(
+        runNetCommand({
+          agent,
+          signer: admin.signer,
+          sub: "rotate-epoch",
+          rest: [netId],
+          flags: new Map([
+            ["--keys-file", keysFile],
+            ["--members", admin.caip10],
+          ]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: () => {},
+          stderr: { write: () => true },
+        }),
+      ).rejects.toThrow(/MAX_E2EE_EPOCH/);
+
+      // 6. CLI read & kv get reject forged entry/KV with ciphertext_v1.epoch = 1 + 2**32 cleanly per-entry
+      //    (strip untrusted body/value and never poison pinnedNetworks[netId].minEpoch!)
+      serverKeyEpoch = 2;
+      mockEntries = [replayedEntry];
+      mockKvEntries = [replayedKv];
+      let readOut: { entries: Array<Record<string, unknown>> } | undefined;
+      expect(
+        await runNetCommand({
+          agent,
+          signer: admin.signer,
+          sub: "read",
+          rest: [netId, "general"],
+          flags: new Map([
+            ["--keys-file", keysFile],
+            ["--allowed-admins", admin.caip10],
+          ]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: (d) => {
+            readOut = d as { entries: Array<Record<string, unknown>> };
+          },
+          stderr: { write: () => true },
+        }),
+      ).toBe(0);
+      expect(readOut?.entries[0]?.verified_e2ee).toBe(false);
+      expect(String(readOut?.entries[0]?.decrypt_error)).toMatch(/4294967295/);
+      expect("body" in (readOut?.entries[0] ?? {})).toBe(false);
+
+      let kvOut: { entries: Array<Record<string, unknown>> } | undefined;
+      expect(
+        await runNetCommand({
+          agent,
+          signer: admin.signer,
+          sub: "kv",
+          rest: [netId, "get", "secret/k"],
+          flags: new Map([
+            ["--keys-file", keysFile],
+            ["--allowed-admins", admin.caip10],
+          ]),
+          env: {},
+          jsonMode: true,
+          readStdin: async () => "",
+          writeOutput: (d) => {
+            kvOut = d as { entries: Array<Record<string, unknown>> };
+          },
+          stderr: { write: () => true },
+        }),
+      ).toBe(0);
+      expect(kvOut?.entries[0]?.verified_e2ee).toBe(false);
+      expect(String(kvOut?.entries[0]?.decrypt_error)).toMatch(/4294967295/);
+      expect("value" in (kvOut?.entries[0] ?? {})).toBe(false);
+      expect(
+        loadLocalX25519Keys(new Map([["--keys-file", keysFile]]), {}).pinnedNetworks[netId]?.minEpoch,
+      ).toBe(0);
+
+      // 7. Audit Finding #4: hostile server min_write_epoch ("x", NaN/null-via-non-number, -1, 4294967296)
+      //    MUST fail closed and NEVER poison Math.max(...) to NaN to bypass pinned.minEpoch or --min-epoch
+      //    in post, kv set, read, or kv get!
+      const pinnedHighKeysFile = join(tmpDir, "disc6-pinned-high.json");
+      writeFileSync(
+        pinnedHighKeysFile,
+        JSON.stringify({
+          privateKeyHex: kp.privateKeyHex,
+          publicKeyHex: kp.publicKeyHex,
+          keyVersion: 1,
+          createdAt: new Date().toISOString(),
+          pinnedNetworks: {
+            [netId]: {
+              privacyMode: "e2ee_v1",
+              minEpoch: 5,
+              allowedAdmins: [admin.caip10],
+              updatedAt: new Date().toISOString(),
+            },
+          },
+        }),
+        { mode: 0o600 },
+      );
+
+      // Server tries to downgrade write epoch to 1 by sending malformed min_write_epoch to poison Math.max -> NaN!
+      serverKeyEpoch = 1;
+      for (const badServerMinWrite of ["x", "5", -1, 1.5, U32_OVERFLOW, TRUNCATED_EPOCH_1, true, {}]) {
+        serverMinWriteEpoch = badServerMinWrite;
+        for (const [sub, rest] of [
+          ["post", [netId, "general", "should-fail"]],
+          ["kv", [netId, "set", "secret/k", '{"x":1}']],
+          ["read", [netId, "general"]],
+          ["kv", [netId, "get", "secret/k"]],
+        ] as const) {
+          await expect(
+            runNetCommand({
+              agent,
+              signer: admin.signer,
+              sub,
+              rest,
+              flags: new Map([
+                ["--keys-file", pinnedHighKeysFile],
+                ["--min-epoch", "5"],
+              ]),
+              env: {},
+              jsonMode: true,
+              readStdin: async () => "",
+              writeOutput: () => {},
+              stderr: { write: () => true },
+            }),
+            `${sub} ${rest.join(" ")} must reject bad min_write_epoch=${JSON.stringify(badServerMinWrite)}`,
+          ).rejects.toThrow(/invalid min_write_epoch/i);
+        }
+      }
+
+      // Also verify direct NaN min_write_epoch (bypassing JSON stringification via in-memory object) fails closed!
+      const nanAgent = new SwarmAgent({
+        signer: admin.signer,
+        token: "jwt-disc6-nan",
+        mcpUrl: "https://mcp.swarm.tips",
+        fetch: mockFetch,
+      });
+      const origGet = nanAgent.networks.get.bind(nanAgent.networks);
+      nanAgent.networks.get = async (id: string) => {
+        const d = await origGet(id);
+        return {
+          ...d,
+          network: {
+            ...d.network,
+            key_epoch: 1,
+            min_write_epoch: Number.NaN,
+          },
+        };
+      };
+      for (const [sub, rest] of [
+        ["post", [netId, "general", "should-fail-nan"]],
+        ["kv", [netId, "set", "secret/k", '{"x":1}']],
+        ["read", [netId, "general"]],
+        ["kv", [netId, "get", "secret/k"]],
+      ] as const) {
+        await expect(
+          runNetCommand({
+            agent: nanAgent,
+            signer: admin.signer,
+            sub,
+            rest,
+            flags: new Map([
+              ["--keys-file", pinnedHighKeysFile],
+              ["--min-epoch", "5"],
+            ]),
+            env: {},
+            jsonMode: true,
+            readStdin: async () => "",
+            writeOutput: () => {},
+            stderr: { write: () => true },
+          }),
+          `${sub} ${rest.join(" ")} must reject NaN min_write_epoch`,
+        ).rejects.toThrow(/invalid min_write_epoch/i);
+      }
+      serverMinWriteEpoch = 1;
     } finally {
       rmSync(tmpDir, { recursive: true, force: true });
     }

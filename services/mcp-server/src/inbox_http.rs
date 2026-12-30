@@ -1041,10 +1041,12 @@ async fn handle_session(state: &InboxHttpState, raw: &str) -> axum::response::Re
     let caip10 = match inbox::mailbox_address(&wallet_in) {
         Ok(c) => c,
         Err(e) => {
+            let preview: String = wallet_in.chars().take(128).collect();
             tracing::warn!(
                 event = "inbox_session_rejected",
                 reason = "invalid_wallet",
-                wallet = %wallet_in,
+                wallet = %preview,
+                wallet_len = wallet_in.len(),
                 error = %e,
                 "inbox session request rejected"
             );

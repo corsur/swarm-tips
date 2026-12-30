@@ -15,6 +15,7 @@ import {
   SHILLBOT_EVENT_DISCRIMINATORS,
   SHILLBOT_INSTRUCTION_DISCRIMINATORS,
   SOLANA_CAIP2_BY_NETWORK,
+  SOLANA_PRECOMPILE_PROGRAM_IDS,
   anchorDiscriminator,
   anchorInstructionDiscriminator,
   asV1,
@@ -1644,6 +1645,151 @@ describe("VOW v2 SVM invoke-stack event parser", () => {
     if (spoofed.ok) {
       expect(spoofed.events).toHaveLength(0);
     }
+  });
+
+  it("[DISC-4] aligns topLevelIndex across unlogged precompiles (start/middle/end), logged precompiles, precompile-only txs, CPI innerInstructions, and fails closed on non-precompile mismatches", () => {
+    const ED25519 = "Ed25519SigVerify111111111111111111111111111";
+    const KECCAK = "KeccakSecp256k11111111111111111111111111111";
+    const SECP256R1 = "Secp256r1SigVerify1111111111111111111111111";
+    const WRAPPER = makePubkey(0x77);
+    const MEMO = "MemoSq4gqABAXKb96qnH8TysNcWxMyWCqXgDLGmfcHr";
+
+    expect(SOLANA_PRECOMPILE_PROGRAM_IDS.has(ED25519)).toBe(true);
+    expect(SOLANA_PRECOMPILE_PROGRAM_IDS.has(KECCAK)).toBe(true);
+    expect(SOLANA_PRECOMPILE_PROGRAM_IDS.has(SECP256R1)).toBe(true);
+    expect(SOLANA_PRECOMPILE_PROGRAM_IDS.has(MEMO)).toBe(false);
+
+    const evLogA = encodeTaskVerifiedEventLog({
+      task_id: 1n,
+      composite_score: 1_000_000n,
+      payment_amount: 9_500_000n,
+      fee_amount: 500_000n,
+      verification_hash: V2_CERT_DIGEST,
+    });
+    const evLogB = encodeTaskVerifiedEventLog({
+      task_id: 2n,
+      composite_score: 1_000_000n,
+      payment_amount: 9_500_000n,
+      fee_amount: 500_000n,
+      verification_hash: V2_CERT_DIGEST,
+    });
+
+    // 1. Precompiles at start (0), middle (2), and end (4) skipped cleanly -> events align to indices 1 and 3!
+    const aligned = parseProgramLogEvents(
+      [
+        `Program ${SHILLBOT_PROGRAM_ID} invoke [1]`,
+        evLogA,
+        `Program ${SHILLBOT_PROGRAM_ID} success`,
+        `Program ${SHILLBOT_PROGRAM_ID} invoke [1]`,
+        evLogB,
+        `Program ${SHILLBOT_PROGRAM_ID} success`,
+      ],
+      SHILLBOT_PROGRAM_ID,
+      [ED25519, SHILLBOT_PROGRAM_ID, KECCAK, SHILLBOT_PROGRAM_ID, SECP256R1],
+    );
+    expect(aligned.ok).toBe(true);
+    if (aligned.ok) {
+      expect(aligned.events).toHaveLength(2);
+      expect(aligned.events[0].topLevelIndex).toBe(1);
+      expect(aligned.events[0].depth).toBe(1);
+      expect(aligned.events[1].topLevelIndex).toBe(3);
+      expect(aligned.events[1].depth).toBe(1);
+    }
+
+    // 2. Precompile-only tx with empty logMessages [] -> ok: true, events: [];
+    //    null logMessages or non-precompile with [] or empty topLevelProgramIds -> logs_truncated!
+    expect(parseProgramLogEvents([], SHILLBOT_PROGRAM_ID, [ED25519, KECCAK])).toEqual({
+      ok: true,
+      events: [],
+    });
+    expect(parseProgramLogEvents(null, SHILLBOT_PROGRAM_ID, [ED25519])).toMatchObject({
+      ok: false,
+      reason: "logs_truncated",
+    });
+    expect(parseProgramLogEvents([], SHILLBOT_PROGRAM_ID, [])).toMatchObject({
+      ok: false,
+      reason: "logs_truncated",
+    });
+    expect(parseProgramLogEvents([], SHILLBOT_PROGRAM_ID, [ED25519, SHILLBOT_PROGRAM_ID])).toMatchObject({
+      ok: false,
+      reason: "logs_truncated",
+    });
+
+    // 3. Logged precompile (when runtime DOES emit invoke/success for a precompile) consumes cursor cleanly!
+    const loggedPrecompile = parseProgramLogEvents(
+      [
+        `Program ${ED25519} invoke [1]`,
+        `Program ${ED25519} success`,
+        `Program ${SHILLBOT_PROGRAM_ID} invoke [1]`,
+        evLogA,
+        `Program ${SHILLBOT_PROGRAM_ID} success`,
+      ],
+      SHILLBOT_PROGRAM_ID,
+      [ED25519, SHILLBOT_PROGRAM_ID],
+    );
+    expect(loggedPrecompile.ok).toBe(true);
+    if (loggedPrecompile.ok) {
+      expect(loggedPrecompile.events).toHaveLength(1);
+      expect(loggedPrecompile.events[0].topLevelIndex).toBe(1);
+    }
+
+    // 4. CPI innerInstructions alignment: [Ed25519, Wrapper -> CPI(Shillbot)] gives depth=2, topLevelIndex=1, cpiOrdinal=0!
+    const cpiAligned = parseProgramLogEvents(
+      [
+        `Program ${WRAPPER} invoke [1]`,
+        `Program ${SHILLBOT_PROGRAM_ID} invoke [2]`,
+        evLogA,
+        `Program ${SHILLBOT_PROGRAM_ID} success`,
+        `Program ${WRAPPER} success`,
+      ],
+      SHILLBOT_PROGRAM_ID,
+      [ED25519, WRAPPER],
+    );
+    expect(cpiAligned.ok).toBe(true);
+    if (cpiAligned.ok) {
+      expect(cpiAligned.events).toHaveLength(1);
+      expect(cpiAligned.events[0].depth).toBe(2);
+      expect(cpiAligned.events[0].topLevelIndex).toBe(1);
+      expect(cpiAligned.events[0].cpiOrdinal).toBe(0);
+    }
+
+    // 5. Mismatched program ID / missing leading or trailing non-precompile invoke fails closed!
+    expect(
+      parseProgramLogEvents(
+        [
+          `Program ${SHILLBOT_PROGRAM_ID} invoke [1]`,
+          evLogA,
+          `Program ${SHILLBOT_PROGRAM_ID} success`,
+        ],
+        SHILLBOT_PROGRAM_ID,
+        [MEMO, SHILLBOT_PROGRAM_ID],
+      ),
+    ).toMatchObject({ ok: false, reason: "malformed_invoke_stack" });
+
+    expect(
+      parseProgramLogEvents(
+        [
+          `Program ${SHILLBOT_PROGRAM_ID} invoke [1]`,
+          evLogA,
+          `Program ${SHILLBOT_PROGRAM_ID} success`,
+        ],
+        SHILLBOT_PROGRAM_ID,
+        [SHILLBOT_PROGRAM_ID, MEMO],
+      ),
+    ).toMatchObject({ ok: false, reason: "logs_truncated" });
+
+    expect(
+      parseProgramLogEvents(
+        [
+          `Program ${SHILLBOT_PROGRAM_ID} invoke [1]`,
+          `Program ${SHILLBOT_PROGRAM_ID} success`,
+          `Program ${MEMO} invoke [1]`,
+          `Program ${MEMO} success`,
+        ],
+        SHILLBOT_PROGRAM_ID,
+        [SHILLBOT_PROGRAM_ID],
+      ),
+    ).toMatchObject({ ok: false, reason: "malformed_invoke_stack" });
   });
 });
 

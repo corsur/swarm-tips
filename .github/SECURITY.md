@@ -25,23 +25,23 @@ Canonical machine-readable allowlist: [`policies/bounty-scope.json`](../policies
 
 | Component ID | Paths | Networks | Approved | Audit Baseline |
 |---|---|---|---|---|
-| `shillbot-solana` | `programs/shillbot`, `crates/shillbot-core`, `crates/shillbot-chain`, `crates/protocol-math`, `crates/lean-check`, `crates/proof-registry` (excluding `crates/lean-check/src/spec_wall.rs`) | `solana:mainnet` | corsur (2026-12-29) | `45e6ae51` |
-| `coordination-game-solana` | `programs/coordination-game`, `crates/xchain-core`, `crates/game-chain` | `solana:mainnet` | corsur (2026-12-28) | `1a43ab5a` |
+| `shillbot-solana` | `programs/shillbot`, `crates/shillbot-core`, `crates/shillbot-chain`, `crates/protocol-math`, `crates/lean-check`, `crates/proof-registry` (excluding `crates/lean-check/src/spec_wall.rs`) | `solana:mainnet` | corsur (2026-12-30) | `6064a063` |
+| `coordination-game-solana` | `programs/coordination-game`, `crates/xchain-core`, `crates/game-chain` | `solana:mainnet` | corsur (2026-12-30) | `6064a063` |
 | `coordination-game-evm` | `evm/src/CoordinationGameV4.sol`, `evm/src/CrossChainGame.sol`, `evm/src/SeasonPot.sol`, `evm/src/CertLib.sol`, `evm/src/VerifyLib.sol`, `evm/src/base` | `eip155:8453`, `eip155:1` | corsur (2026-12-28) | `1a43ab5a` |
-| `mcp-server-and-reputation` | `services/mcp-server`, `services/eigentrust`, `crates/api-transport`, `crates/chain-core`, `crates/chain-registry`, `crates/evm-chain`, `crates/game-api-client`, `crates/reputation-indexer`, `crates/safe-http-fetch`, `crates/shared` (excluding `services/mcp-server/src/code_mode.rs`, `services/mcp-server/src/code_mode_gateway.rs`, `services/mcp-server/src/code_mode_idempotency.rs`, `services/mcp-server/src/code_mode_matrix_tests.rs`, `services/mcp-server/src/comms.rs`, `services/mcp-server/src/comms_http.rs`, `services/mcp-server/src/comms_playground.rs`, `services/mcp-server/src/dag`, `services/mcp-server/src/networks`) | `solana:mainnet`, `eip155:8453`, `eip155:1` | corsur (2026-12-29) | `45e6ae51` |
-| `sdk-client` | `sdk/client` (excluding `sdk/client/src/cli/dag.ts`, `sdk/client/src/cli/networks.ts`, `sdk/client/src/codemode`, `sdk/client/src/dag`, `sdk/client/src/networks`, `sdk/client/src/vow`, `sdk/client/src/x402`) | `solana:mainnet`, `eip155:8453`, `eip155:1` | corsur (2026-12-29) | `45e6ae51` |
+| `mcp-server-and-reputation` | `services/mcp-server`, `services/eigentrust`, `crates/api-transport`, `crates/chain-core`, `crates/chain-registry`, `crates/evm-chain`, `crates/game-api-client`, `crates/reputation-indexer`, `crates/safe-http-fetch`, `crates/shared` (excluding `services/mcp-server/src/code_mode.rs`, `services/mcp-server/src/code_mode_gateway.rs`, `services/mcp-server/src/code_mode_idempotency.rs`, `services/mcp-server/src/code_mode_matrix_tests.rs`, `services/mcp-server/src/comms.rs`, `services/mcp-server/src/comms_http.rs`, `services/mcp-server/src/comms_playground.rs`, `services/mcp-server/src/dag`, `services/mcp-server/src/networks`) | `solana:mainnet`, `eip155:8453`, `eip155:1` | corsur (2026-12-30) | `6064a063` |
+| `sdk-client` | `sdk/client` (excluding `sdk/client/src/cli/dag.ts`, `sdk/client/src/cli/networks.ts`, `sdk/client/src/codemode`, `sdk/client/src/dag`, `sdk/client/src/networks`, `sdk/client/src/vow`, `sdk/client/src/x402`) | `solana:mainnet`, `eip155:8453`, `eip155:1` | corsur (2026-12-30) | `6064a063` |
 | `sdk-client-x402` | `sdk/client/src/x402` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-26) | `c1eb1d82` |
 | `sdk-client-codemode` | `sdk/client/src/codemode` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-29) | `45e6ae51` |
-| `mcp-private-networks` | `services/mcp-server/src/networks` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-28) | `87069e54` |
-| `sdk-client-networks` | `sdk/client/src/networks`, `sdk/client/src/cli/networks.ts` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-28) | `cabb90f5` |
-| `sdk-client-vow` | `sdk/client/src/vow` | `solana:mainnet` | corsur (2026-12-28) | `cabb90f5` |
+| `mcp-private-networks` | `services/mcp-server/src/networks` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-30) | `6064a063` |
+| `sdk-client-networks` | `sdk/client/src/networks`, `sdk/client/src/cli/networks.ts` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-30) | `6064a063` |
+| `sdk-client-vow` | `sdk/client/src/vow` | `solana:mainnet` | corsur (2026-12-30) | `6064a063` |
 | `mcp-code-mode-gateway` | `services/mcp-server/src/code_mode.rs`, `services/mcp-server/src/code_mode_gateway.rs`, `services/mcp-server/src/code_mode_idempotency.rs`, `services/mcp-server/src/code_mode_matrix_tests.rs` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-29) | `45e6ae51` |
-| `mcp-comms-http` | `services/mcp-server/src/comms.rs`, `services/mcp-server/src/comms_http.rs`, `services/mcp-server/src/comms_playground.rs` | `solana:mainnet` | corsur (2026-12-28) | `87069e54` |
-| `lean-check-spec-wall` | `crates/lean-check/src/spec_wall.rs` | `solana:mainnet` | corsur (2026-12-26) | `c1eb1d82` |
+| `mcp-comms-http` | `services/mcp-server/src/comms.rs`, `services/mcp-server/src/comms_http.rs`, `services/mcp-server/src/comms_playground.rs` | `solana:mainnet` | corsur (2026-12-30) | `6064a063` |
+| `lean-check-spec-wall` | `crates/lean-check/src/spec_wall.rs` | `solana:mainnet` | corsur (2026-12-30) | `6064a063` |
 | `shillbot-escrow-evm` | `evm/src/ShillbotEscrow.sol` | `eip155:84532` | corsur (2026-12-27) | `4078eabb` |
-| `extension-programs-solana` | `programs/extension-registry`, `programs/extension-credit`, `crates/extension-credit-core` | `solana:mainnet`, `solana:devnet` | corsur (2026-12-26) | `c1eb1d82` |
+| `extension-programs-solana` | `programs/extension-registry`, `programs/extension-credit`, `crates/extension-credit-core` | `solana:mainnet`, `solana:devnet` | corsur (2026-12-30) | `6064a063` |
 | `swarm-comms-neuralese` | `crates/swarm-comms` | — | corsur (2026-12-29) | `45e6ae51` |
-| `vow-verifier-py` | `sdk/vow-verifier-py` | `solana:mainnet` | corsur (2026-12-28) | `cabb90f5` |
+| `vow-verifier-py` | `sdk/vow-verifier-py` | `solana:mainnet` | corsur (2026-12-30) | `6064a063` |
 | `aeneas-cert` | `crates/aeneas-cert` | — | corsur (2026-12-26) | `85014b9c` |
 | `mcp-code-sandbox` | `crates/mcp-code-sandbox` | `solana:mainnet` | corsur (2026-12-26) | `c1eb1d82` |
 | `mcp-external-egress` | `crates/mcp-external-egress` | `solana:mainnet`, `eip155:8453` | corsur (2026-12-29) | `45e6ae51` |

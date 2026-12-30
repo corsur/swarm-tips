@@ -509,6 +509,7 @@ export {
 } from "./codemode/index.js";
 
 export {
+  MAX_E2EE_EPOCH,
   SwarmNetworksClient,
   canonicalCiphertextAad,
   ciphertextSenderSigMessage,
@@ -518,6 +519,7 @@ export {
   generateEpochKey,
   generateX25519Keypair,
   hashInviteToken,
+  isValidE2eeEpoch,
   isVerifiedEpochKey,
   keyBindingMessage,
   sanitizeUntrustedText,

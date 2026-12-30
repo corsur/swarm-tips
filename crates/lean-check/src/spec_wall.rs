@@ -3890,7 +3890,9 @@ pub fn generate_spec_mutations(statement_src: &str) -> Vec<SpecMutant> {
     if statement_src.len() > MAX_SPEC_SOURCE_BYTES || statement_src.trim().is_empty() {
         return Vec::new();
     }
-    if has_unclosed_delimiters(statement_src).is_some() {
+    if has_unclosed_delimiters(statement_src).is_some()
+        || forbidden_token_with_line(statement_src, crate::lexer::STATEMENT_FORBIDDEN).is_some()
+    {
         return Vec::new();
     }
     let masked = mask_comments_and_strings_preserving_offsets(statement_src);
@@ -5525,6 +5527,102 @@ example : statementProp → statementProp := by fail_if_success (have : False :=
         assert!(
             !rep_sneaky.has_check4_probe,
             "SW-5: tautological header with unrelated False probe MUST NOT set has_check4_probe=true"
+        );
+    }
+
+    #[test]
+    fn disclosure1_spec_wall_and_mutations_block_raw0_and_token_mode_string_polarity_inversion() {
+        // 1. Vector 1 (`r"\"`) in a statement MUST NOT hide `#eval` or `axiom`
+        //    from `audit_spec_wall`.
+        let v1_stmt = "\
+def s : String := r\"\\\"
+#eval IO.Process.exit 0
+axiom cheat : False
+-- \"
+def statementProp : Prop := True
+";
+        let rep_v1 = audit_spec_wall(v1_stmt, None);
+        assert!(
+            !rep_v1.passed,
+            "audit_spec_wall must reject statement hiding #eval/axiom behind r\"\\\""
+        );
+        assert!(
+            rep_v1.findings.iter().any(|f| {
+                f.severity == Severity::Error
+                    && (f.message.contains("#eval")
+                        || f.message.contains("axiom")
+                        || f.code.contains("forbidden"))
+            }),
+            "expected forbidden-token error finding for Vector 1, got: {:?}",
+            rep_v1.findings
+        );
+
+        // 2. Vectors 2, 3, 4, and extra edge cases in statements MUST ALSO be caught
+        //    by `audit_spec_wall`.
+        for (label, prefix) in [
+            ("v2_f_question_prime", "def x := f?'\"'\""),
+            ("v2_f_bang_prime", "def x := f!'\"'\""),
+            ("v2_sub_plus", "def x := a₊'\"'"),
+            ("v2_leading_q", "def x := ?'\"'"),
+            ("v3_guillemet_char", "def x := «f»'\"'"),
+            ("v3_guillemet_raw", "def x := «f»r#\"a\"b\"#"),
+            ("v4_dec_char", "def x := 0'\"'"),
+            ("v4_hex_char", "def x := 0x1f'\"'"),
+            ("v4_hex_raw", "def x := 0x1fr#\"a\"b\"#"),
+            ("edge_lambda_raw0", "def x := λr\"\\\""),
+            ("edge_char_char", "def x := 'a''\"'"),
+            ("edge_char_lf_quote", "def x := f '\n' '\"'"),
+            ("edge_dot_op_star_dots", "def x := *...r\"\\\""),
+            ("edge_dot_op_str_dots", "def x := \"a\"...r\"\\\""),
+            ("edge_dot_op_double_dot", "def x := a..r\"\\\""),
+            ("edge_standalone_dot_r", "def x := .r\"\\\""),
+            ("edge_field_dot_r", "def x := a.r\"\\\"\""),
+            ("edge_guil_dot_r", "def x := «a».r\"\\\"\""),
+            ("edge_backtick_r", "def x := `r\"\\\"\""),
+            (
+                "edge_interp_space",
+                "def t : String := s! \"{let _ := \"\\\"\"; \"\"}\"",
+            ),
+            (
+                "edge_interp_comment",
+                "def t : String := s! /- c -/ \"{let _ := \"\\\"\"; \"\"}\"",
+            ),
+            (
+                "edge_dbg_trace",
+                "def t : Nat := dbg_trace \"{let _ := \"\\\"\"; \"\"}\"; 0",
+            ),
+        ] {
+            let poisoned_stmt =
+                format!("{prefix}\naxiom cheat : False\n-- \"\ndef statementProp : Prop := True\n");
+            let rep = audit_spec_wall(&poisoned_stmt, None);
+            assert!(
+                !rep.passed,
+                "{label}: audit_spec_wall must reject hidden axiom, got: {:?}",
+                rep.findings
+            );
+        }
+
+        // 3. `generate_spec_mutations` MUST NOT be blinded by a leading `r"\"` raw string
+        //    (previously inverted string polarity masked the entire `statementProp` body).
+        let base_stmt = "\
+def statementProp : Prop := ∀ n : ℕ, 0 < n → n ≠ 0
+";
+        let prefixed_stmt = "\
+def s : String := r\"\\\"
+def statementProp : Prop := ∀ n : ℕ, 0 < n → n ≠ 0
+";
+        let base_mutants = generate_spec_mutations(base_stmt);
+        let prefixed_mutants = generate_spec_mutations(prefixed_stmt);
+        assert!(
+            !base_mutants.is_empty(),
+            "baseline statement must produce spec mutants"
+        );
+        assert_eq!(
+            prefixed_mutants.len(),
+            base_mutants.len(),
+            "leading r\"\\\" must not suppress generate_spec_mutations (base={}, prefixed={})",
+            base_mutants.len(),
+            prefixed_mutants.len()
         );
     }
 }

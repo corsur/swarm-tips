@@ -805,6 +805,7 @@ impl SwarmTipsMcp {
                             room_id: args.room_id,
                             to_wallet: args.to_wallet,
                             target_wallets: args.target_wallets,
+                            target_seats: args.target_seats,
                             codec_id: args.codec_id,
                             translator_sha256: args.translator_sha256,
                             source_family: args.source_family,
@@ -830,6 +831,7 @@ impl SwarmTipsMcp {
                             room_id: args.room_id,
                             to_wallet: args.to_wallet,
                             target_wallets: args.target_wallets,
+                            target_seats: args.target_seats,
                             transport: args
                                 .transport
                                 .unwrap_or(swarm_comms::LatentTransport::GcsEphemeral),

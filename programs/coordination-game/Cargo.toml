@@ -19,7 +19,7 @@ cpi = ["no-entrypoint"]
 no-entrypoint = []
 no-idl = []
 no-log-ix-name = []
-idl-build = ["anchor-lang/idl-build"]
+idl-build = ["anchor-lang/idl-build", "shared/idl-build"]
 anchor-debug = []
 custom-heap = []
 custom-panic = []
@@ -35,6 +35,7 @@ solana-secp256k1-recover = "2"
 # the EVM CertLib. Default features only (no host keccak pulled into BPF).
 chain-core = { path = "../../crates/chain-core" }
 protocol-math = { path = "../../crates/protocol-math" }
+shared = { path = "../../crates/shared" }
 xchain-core = { path = "../../crates/xchain-core" }
 
 [lints.rust]
