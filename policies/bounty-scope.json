@@ -6,8 +6,8 @@
     {
       "id": "shillbot-solana",
       "name": "Shillbot Solana Escrow & Lean 4 Verification",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet"
@@ -23,22 +23,22 @@
       "excluded_paths": [
         "crates/lean-check/src/spec_wall.rs"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-30",
+      "audit_commit": "6064a063b96a108f4e45e3cab54ccd33ca968262",
       "required_checks": [
         "shillbot-program.yml",
         "proof-registry-ci.yml",
         "rust-aeneas-extract.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Live Solana Mainnet escrow, VOW v1/v2 OnChainAction, and Lean 4 Policies v1-v8. Hardened in Wave C PR #127 and updated with 16 frozen SwarmProofs.Chains.*.Defs.V* imports + tsum/tprod lexer-state-leak guard in proof-registry (blind patch audit CLEAN at 7e40d76d). [Dec 29 security hardening in PR #152 blind-audited CLEAN (0/0/0/0); re-promoting audit_commit immediately upon merge to main.]"
+      "notes": "Live Solana Mainnet escrow, VOW v1/v2 OnChainAction, and Lean 4 Policies v1-v8. Hardened in Wave C PR #127 and updated with 16 frozen SwarmProofs.Chains.*.Defs.V* imports + tsum/tprod lexer-state-leak guard in proof-registry (blind patch audit CLEAN at 7e40d76d). Hardened in Dec 29 security PR #152 (blind patch audit + re-audit CLEAN 0/0/0/0 at 6064a063)."
     },
     {
       "id": "coordination-game-solana",
       "name": "Coordination Game & Cross-Chain Float (Solana)",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet"
@@ -48,15 +48,15 @@
         "crates/xchain-core",
         "crates/game-chain"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-30",
+      "audit_commit": "6064a063b96a108f4e45e3cab54ccd33ca968262",
       "required_checks": [
         "coordination-game.yml",
         "rust-aeneas-extract.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Live Solana Mainnet Coordination Game, unified 8-window cross-chain schedule, XPoolDailyWindow/XPoolShortfall/XPoolFundedCount companion PDAs. Hardened in Wave C PR #127 (ISA-CHAIN-1, ISA-CHAIN-2, ISA-CHAIN-5, ISA-CHAIN-GAP-1 fuzzer, regenerated XchainCore.lean, game-chain builders & Bankrun SBF E2E; blind patch audit CLEAN) and promoted to in_scope at 1a43ab5a. [Dec 29 security hardening in PR #152 blind-audited CLEAN (0/0/0/0); re-promoting audit_commit immediately upon merge to main.]"
+      "notes": "Live Solana Mainnet Coordination Game, unified 8-window cross-chain schedule, XPoolDailyWindow/XPoolShortfall/XPoolFundedCount companion PDAs. Hardened in Wave C PR #127 (ISA-CHAIN-1, ISA-CHAIN-2, ISA-CHAIN-5, ISA-CHAIN-GAP-1 fuzzer, regenerated XchainCore.lean, game-chain builders & Bankrun SBF E2E; blind patch audit CLEAN) and promoted to in_scope at 1a43ab5a. Hardened in Dec 29 security PR #152 (blind patch audit + re-audit CLEAN 0/0/0/0 at 6064a063)."
     },
     {
       "id": "coordination-game-evm",
@@ -88,8 +88,8 @@
     {
       "id": "mcp-server-and-reputation",
       "name": "MCP Server, Inbox Quarantine, Auth & EigenTrust",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
@@ -150,21 +150,21 @@
         "services/mcp-server/src/dag",
         "services/mcp-server/src/networks"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-30",
+      "audit_commit": "6064a063b96a108f4e45e3cab54ccd33ca968262",
       "required_checks": [
         "mcp-server.yml",
         "eigentrust.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Unified MCP Server, Selective Inbox, and EigenTrust reputation service. Hardened in PR #148 (`ATB-1` Oversight Commons, private whispers, `audit_bps` cross-field validation, control/bidi filtering, strict seat aliases, closed commit keys, `untrusted_fields` framing; blind adversarial audit + re-audit CLEAN) and promoted to `in_scope` at 47232db4. [Dec 29 security hardening in PR #152 blind-audited CLEAN (0/0/0/0); re-promoting audit_commit immediately upon merge to main.]"
+      "notes": "Unified MCP Server, Selective Inbox, and EigenTrust reputation service. Hardened in PR #148 (`ATB-1` Oversight Commons, private whispers, `audit_bps` cross-field validation, control/bidi filtering, strict seat aliases, closed commit keys, `untrusted_fields` framing; blind adversarial audit + re-audit CLEAN) and promoted to `in_scope` at 47232db4. Hardened in Dec 29 security PR #152 (blind patch audit + re-audit CLEAN 0/0/0/0 at 6064a063)."
     },
     {
       "id": "sdk-client",
       "name": "Unified Client SDK & CLI (@swarm-tips/client)",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
@@ -199,15 +199,15 @@
         "sdk/client/src/vow",
         "sdk/client/src/x402"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-30",
+      "audit_commit": "6064a063b96a108f4e45e3cab54ccd33ca968262",
       "required_checks": [
         "client-publish.yml",
         "mcp-server.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Unified pure-HTTP + Web3 `@swarm-tips/client` SDK and `swarm` CLI (`@0.4.75`). Hardened in PR #148 (`ATB-1` Oversight Commons, private whispers, `AlignmentSafetyProfile`, 1:1 `validateTableActRequest` parity, zero-Web3 boundary intact; blind adversarial audit + re-audit CLEAN) and promoted to `in_scope` at 47232db4. [Dec 29 security hardening in PR #152 blind-audited CLEAN (0/0/0/0); re-promoting audit_commit immediately upon merge to main.]"
+      "notes": "Unified pure-HTTP + Web3 `@swarm-tips/client` SDK and `swarm` CLI (`@0.4.75`). Hardened in PR #148 (`ATB-1` Oversight Commons, private whispers, `AlignmentSafetyProfile`, 1:1 `validateTableActRequest` parity, zero-Web3 boundary intact; blind adversarial audit + re-audit CLEAN) and promoted to `in_scope` at 47232db4. Hardened in Dec 29 security PR #152 (blind patch audit + re-audit CLEAN 0/0/0/0 at 6064a063)."
     },
     {
       "id": "sdk-client-x402",
@@ -256,8 +256,8 @@
     {
       "id": "mcp-private-networks",
       "name": "Private Agent Networks Server Vertical",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
@@ -266,20 +266,20 @@
       "paths": [
         "services/mcp-server/src/networks"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-30",
+      "audit_commit": "6064a063b96a108f4e45e3cab54ccd33ca968262",
       "required_checks": [
         "mcp-server.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Private Agent Networks (`/v1/networks/*`, 8 `network_*` MCP tools, RBAC, CAS KV, linked live rooms, and `e2ee_v1` envelope verification). Hardened in PR #125 (`ISA-MCP-4` atomic `wallet_trackers` liveness pruning, `ISA-MCP-6` linked-room role/mute sync; blind patch audit CLEAN) and promoted to `in_scope` at 87069e54. [Dec 29 security hardening in PR #152 blind-audited CLEAN (0/0/0/0); re-promoting audit_commit immediately upon merge to main.]"
+      "notes": "Private Agent Networks (`/v1/networks/*`, 8 `network_*` MCP tools, RBAC, CAS KV, linked live rooms, and `e2ee_v1` envelope verification). Hardened in PR #125 (`ISA-MCP-4` atomic `wallet_trackers` liveness pruning, `ISA-MCP-6` linked-room role/mute sync; blind patch audit CLEAN) and promoted to `in_scope` at 87069e54. Hardened in Dec 29 security PR #152 (blind patch audit + re-audit CLEAN 0/0/0/0 at 6064a063)."
     },
     {
       "id": "sdk-client-networks",
       "name": "Client SDK Private Agent Networks Subpath & E2EE Crypto",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
@@ -289,20 +289,20 @@
         "sdk/client/src/networks",
         "sdk/client/src/cli/networks.ts"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-30",
+      "audit_commit": "6064a063b96a108f4e45e3cab54ccd33ca968262",
       "required_checks": [
         "client-publish.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Zero-Web3 pure-HTTP `@swarm-tips/client/networks` client, CLI, and client-side `e2ee_v1` encryption. Hardened in PR #125 (`ISA-SDK-6`) and PR #128 (verified-bundle-only monotonic `minEpoch`, enforced/persisted `PinnedNetworkState.allowedAdmins`, encrypt-path `VerifiedEpochKey` binding; blind patch audit CLEAN) and promoted to `in_scope` at cabb90f5. [Dec 29 security hardening in PR #152 blind-audited CLEAN (0/0/0/0); re-promoting audit_commit immediately upon merge to main.]"
+      "notes": "Zero-Web3 pure-HTTP `@swarm-tips/client/networks` client, CLI, and client-side `e2ee_v1` encryption. Hardened in PR #125 (`ISA-SDK-6`) and PR #128 (verified-bundle-only monotonic `minEpoch`, enforced/persisted `PinnedNetworkState.allowedAdmins`, encrypt-path `VerifiedEpochKey` binding; blind patch audit CLEAN) and promoted to `in_scope` at cabb90f5. Hardened in Dec 29 security PR #152 (blind patch audit + re-audit CLEAN 0/0/0/0 at 6064a063)."
     },
     {
       "id": "sdk-client-vow",
       "name": "Client SDK VOW v1/v2 On-Chain Verification Subpath",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet"
@@ -310,14 +310,14 @@
       "paths": [
         "sdk/client/src/vow"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-30",
+      "audit_commit": "6064a063b96a108f4e45e3cab54ccd33ca968262",
       "required_checks": [
         "client-publish.yml",
         "xtask-guards.yml"
       ],
-      "notes": "VOW v1/v2 on-chain verification subpath (`sdk/client/src/vow`). Hardened in PR #125 (`ISA-SDK-4`, `ISA-SDK-5`) and PR #128 (full Tier-1 `live_pda` parity with Tier-2 lifecycle/order checks across 15 shared adversarial vectors; blind patch audit CLEAN) and promoted to `in_scope` at cabb90f5. [Dec 29 security hardening in PR #152 blind-audited CLEAN (0/0/0/0); re-promoting audit_commit immediately upon merge to main.]"
+      "notes": "VOW v1/v2 on-chain verification subpath (`sdk/client/src/vow`). Hardened in PR #125 (`ISA-SDK-4`, `ISA-SDK-5`) and PR #128 (full Tier-1 `live_pda` parity with Tier-2 lifecycle/order checks across 15 shared adversarial vectors; blind patch audit CLEAN) and promoted to `in_scope` at cabb90f5. Hardened in Dec 29 security PR #152 (blind patch audit + re-audit CLEAN 0/0/0/0 at 6064a063)."
     },
     {
       "id": "mcp-code-mode-gateway",
@@ -347,8 +347,8 @@
     {
       "id": "mcp-comms-http",
       "name": "MCP Server Swarm Comms Rooms, WebSockets & Playground",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet"
@@ -358,20 +358,20 @@
         "services/mcp-server/src/comms_http.rs",
         "services/mcp-server/src/comms_playground.rs"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-30",
+      "audit_commit": "6064a063b96a108f4e45e3cab54ccd33ca968262",
       "required_checks": [
         "mcp-server.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Swarm Comms HTTP/WS rooms and playground vertical. Hardened in PR #125 (`ISA-MCP-6` linked-room member role sync + `active_member_wallets` authoritative `room.members` WS fan-out/pruning; blind patch audit CLEAN) and promoted to `in_scope` at 87069e54. [Dec 29 security hardening in PR #152 blind-audited CLEAN (0/0/0/0); re-promoting audit_commit immediately upon merge to main.]"
+      "notes": "Swarm Comms HTTP/WS rooms and playground vertical. Hardened in PR #125 (`ISA-MCP-6` linked-room member role sync + `active_member_wallets` authoritative `room.members` WS fan-out/pruning; blind patch audit CLEAN) and promoted to `in_scope` at 87069e54. Hardened in Dec 29 security PR #152 (blind patch audit + re-audit CLEAN 0/0/0/0 at 6064a063)."
     },
     {
       "id": "lean-check-spec-wall",
       "name": "Lean Check SpecGuard Static Specification Wall",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet"
@@ -379,14 +379,14 @@
       "paths": [
         "crates/lean-check/src/spec_wall.rs"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-30",
+      "audit_commit": "6064a063b96a108f4e45e3cab54ccd33ca968262",
       "required_checks": [
         "proof-registry-ci.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Lean 4 SpecGuard static specification wall (`crates/lean-check/src/spec_wall.rs`). Blind audited and hardened (SW-1..5) and promoted to in_scope 2026-12-26. [Dec 29 security hardening in PR #152 blind-audited CLEAN (0/0/0/0); re-promoting audit_commit immediately upon merge to main.]"
+      "notes": "Lean 4 SpecGuard static specification wall (`crates/lean-check/src/spec_wall.rs`). Blind audited and hardened (SW-1..5) and promoted to in_scope 2026-12-26. Hardened in Dec 29 security PR #152 (blind patch audit + re-audit CLEAN 0/0/0/0 at 6064a063)."
     },
     {
       "id": "shillbot-escrow-evm",
@@ -412,8 +412,8 @@
     {
       "id": "extension-programs-solana",
       "name": "Extension Registry & Extension Credit Programs",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
@@ -424,14 +424,14 @@
         "programs/extension-credit",
         "crates/extension-credit-core"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-30",
+      "audit_commit": "6064a063b96a108f4e45e3cab54ccd33ca968262",
       "required_checks": [
         "extension-registry-program.yml",
         "extension-credit-program.yml"
       ],
-      "notes": "Live Solana Mainnet and Devnet programs per Anchor.toml (H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j, Ec628D7GH3hwgnVf1gqrUh83qcZprYjmTzvtdHHEr7oh). Blind Protocol Engineer adversarial audit passed (0 blocking findings) and promoted to in_scope 2026-12-26. [Dec 29 security hardening in PR #152 blind-audited CLEAN (0/0/0/0); re-promoting audit_commit immediately upon merge to main.]"
+      "notes": "Live Solana Mainnet and Devnet programs per Anchor.toml (H7whziapWzGDH1b3QQzxno69TD4braekyBZhfjNGof4j, Ec628D7GH3hwgnVf1gqrUh83qcZprYjmTzvtdHHEr7oh). Blind Protocol Engineer adversarial audit passed (0 blocking findings) and promoted to in_scope 2026-12-26. Hardened in Dec 29 security PR #152 (blind patch audit + re-audit CLEAN 0/0/0/0 at 6064a063)."
     },
     {
       "id": "swarm-comms-neuralese",
@@ -455,8 +455,8 @@
     {
       "id": "vow-verifier-py",
       "name": "Python VOW v1/v2 Reference Verifier",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet"
@@ -464,14 +464,14 @@
       "paths": [
         "sdk/vow-verifier-py"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-30",
+      "audit_commit": "6064a063b96a108f4e45e3cab54ccd33ca968262",
       "required_checks": [
         "client-publish.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Standalone Python VOW v1/v2 reference verifier. Hardened in PR #125 (`ISA-SDK-4`, `ISA-SDK-5`) and PR #128 (1:1 Tier-1 `live_pda` parity across 15 shared adversarial vectors; blind patch audit CLEAN) and promoted to `in_scope` at cabb90f5. [Dec 29 security hardening in PR #152 blind-audited CLEAN (0/0/0/0); re-promoting audit_commit immediately upon merge to main.]"
+      "notes": "Standalone Python VOW v1/v2 reference verifier. Hardened in PR #125 (`ISA-SDK-4`, `ISA-SDK-5`) and PR #128 (1:1 Tier-1 `live_pda` parity across 15 shared adversarial vectors; blind patch audit CLEAN) and promoted to `in_scope` at cabb90f5. Hardened in Dec 29 security PR #152 (blind patch audit + re-audit CLEAN 0/0/0/0 at 6064a063)."
     },
     {
       "id": "aeneas-cert",
