@@ -1156,11 +1156,7 @@ mod tests {
     };
 
     fn repo_root() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .and_then(Path::parent)
-            .unwrap()
-            .to_path_buf()
+        crate::workspace_root::resolve_workspace_root()
     }
 
     fn make_staged_batch(tmp: &Path, network: &str) -> (PathBuf, PathBuf) {

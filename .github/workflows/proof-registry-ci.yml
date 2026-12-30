@@ -17,7 +17,8 @@ on:
       - "crates/proof-registry/**"
       - "crates/protocol-math/**"
       - "crates/xtask/**"
-      - "policies/**"
+      - "policies/lean-attester-policy-*.json"
+      - "policies/proof-*.json"
       - "scripts/*proof*"
       - ".github/workflows/proof-registry-*.yml"
   push:
@@ -32,7 +33,8 @@ on:
       - "crates/proof-registry/**"
       - "crates/protocol-math/**"
       - "crates/xtask/**"
-      - "policies/**"
+      - "policies/lean-attester-policy-*.json"
+      - "policies/proof-*.json"
       - "scripts/*proof*"
       - ".github/workflows/proof-registry-*.yml"
 
@@ -42,6 +44,9 @@ permissions:
 concurrency:
   group: proof-registry-ci-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  LEAN_OPTS: "-M 4096"
 
 jobs:
   verify:

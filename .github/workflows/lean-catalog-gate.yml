@@ -41,7 +41,34 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  LEAN_OPTS: "-M 4096"
+
 jobs:
+  changes:
+    name: Detect Catalog & Proof Changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      catalog_or_proofs: ${{ steps.filter.outputs.catalog_or_proofs }}
+    steps:
+      - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4
+        id: filter
+        if: github.event_name == 'pull_request'
+        with:
+          filters: |
+            catalog_or_proofs:
+              - 'tests/fixtures/lean/catalog/**'
+              - 'proofs/SwarmProofs/**'
+              - 'scripts/e2e/seed-lean-catalog.ts'
+              - 'scripts/e2e/test-lean-catalog-gate.ts'
+              - 'scripts/e2e/redteam-lean-statement.ts'
+              - 'scripts/e2e/lean-policy-attestation.ts'
+              - '.github/workflows/lean-catalog-gate.yml'
+
   unit-gate:
     name: Offline Catalog & Policy-4 Gate Unit Tests
     runs-on: ubuntu-latest
@@ -78,7 +105,10 @@ jobs:
 
   mathlib-search-gate:
     name: Full-Mathlib Tactic Search & Bridge Positive-Control Gate
-    needs: unit-gate
+    needs: [changes, unit-gate]
+    if: >-
+      github.event_name != 'pull_request' ||
+      needs.changes.outputs.catalog_or_proofs == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 90
     permissions:

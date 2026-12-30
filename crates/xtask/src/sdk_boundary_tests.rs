@@ -2,16 +2,13 @@
 //! One Unified JS/TS SDK & CLI (`@swarm-tips/client`), One MCP Server (`services/mcp-server`),
 //! and strict directory/auth boundaries across `sdk/` and `examples/`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 const ALLOWED_SDK_ENTRIES: &[&str] = &["client", "vow-verifier-py"];
 
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("xtask crate must live at <repo>/crates/xtask")
-        .to_path_buf()
+    crate::workspace_root::resolve_workspace_root()
 }
 
 #[test]
@@ -1402,5 +1399,464 @@ fn github_workflows_enforce_permissions_timeouts_and_mainnet_bounty_gates() {
     assert!(
         xtask_wf.contains("fetch-depth: 0") && xtask_wf.contains("cargo-audit"),
         "xtask-guards.yml must checkout with fetch-depth: 0 and run cargo-audit"
+    );
+}
+
+fn strip_yaml_comment_from_line(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else if in_double {
+            if b == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_double = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'#' => {
+                    if i == 0 || bytes[i - 1].is_ascii_whitespace() {
+                        return &line[..i];
+                    }
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    line
+}
+
+fn collapse_gha_expressions(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut rest = line;
+    while let Some(start) = rest.find("${{") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 3..];
+        if let Some(end) = after_open.find("}}") {
+            out.push_str("${GHA_EXPR}");
+            rest = &after_open[end + 2..];
+        } else {
+            out.push_str("${GHA_EXPR}");
+            rest = "";
+            break;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn extract_workflow_local_script_refs(yaml: &str) -> Vec<(usize, String)> {
+    let mut refs = Vec::new();
+    for (idx, raw_line) in yaml.lines().enumerate() {
+        let line_no = idx + 1;
+        let code = strip_yaml_comment_from_line(raw_line);
+        if code.trim().is_empty() {
+            continue;
+        }
+        let normalized = collapse_gha_expressions(code);
+        for raw_tok in normalized.split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\''
+                        | ';'
+                        | '|'
+                        | '&'
+                        | '('
+                        | ')'
+                        | '<'
+                        | '>'
+                        | '`'
+                        | ','
+                        | '['
+                        | ']'
+                        | '='
+                )
+        }) {
+            let mut tok = raw_tok.trim_matches(':');
+            if tok.is_empty()
+                || tok.contains("://")
+                || tok.contains('$')
+                || tok.contains('{')
+                || tok.contains('}')
+                || tok.contains('*')
+                || tok.contains('?')
+                || tok.starts_with('/')
+                || tok.starts_with('~')
+            {
+                continue;
+            }
+            while let Some(stripped) = tok.strip_prefix("../").or_else(|| tok.strip_prefix("./")) {
+                tok = stripped;
+            }
+            let is_script_path = tok.starts_with("scripts/") || tok.contains("/scripts/");
+            let has_script_ext = tok.ends_with(".sh")
+                || tok.ends_with(".ts")
+                || tok.ends_with(".mjs")
+                || tok.ends_with(".js");
+            if is_script_path && has_script_ext {
+                refs.push((line_no, tok.to_string()));
+            }
+        }
+    }
+    refs
+}
+
+fn check_workflow_local_script_references(
+    root: &Path,
+    workflows: &[(String, String)],
+) -> Vec<String> {
+    let mut missing = Vec::new();
+    for (wf_name, yaml) in workflows {
+        for (line_no, rel_script) in extract_workflow_local_script_refs(yaml) {
+            if !root.join(&rel_script).is_file() {
+                missing.push(format!(
+                    ".github/workflows/{wf_name}:{line_no}: referenced local script `{rel_script}` does not exist on disk"
+                ));
+            }
+        }
+    }
+    missing
+}
+
+fn load_all_workflow_files(root: &Path) -> Vec<(String, String)> {
+    let wf_dir = root.join(".github/workflows");
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(&wf_dir)
+        .expect("read .github/workflows")
+        .filter_map(Result::ok)
+        .map(|e| e.path())
+        .filter(|p| matches!(p.extension().and_then(|s| s.to_str()), Some("yml" | "yaml")))
+        .collect();
+    paths.sort();
+    assert!(!paths.is_empty(), "expected workflow files");
+    paths
+        .into_iter()
+        .map(|p| {
+            let name = p.file_name().unwrap().to_string_lossy().into_owned();
+            let src =
+                std::fs::read_to_string(&p).unwrap_or_else(|e| panic!("read {}: {e}", p.display()));
+            (name, src)
+        })
+        .collect()
+}
+
+fn extract_workflow_secret_names(yaml: &str) -> BTreeMap<String, Vec<usize>> {
+    let mut found: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+    for (idx, raw_line) in yaml.lines().enumerate() {
+        let line_no = idx + 1;
+        let code = strip_yaml_comment_from_line(raw_line);
+        let bytes = code.as_bytes();
+        let needle = "secrets.";
+        let mut offset = 0usize;
+        while let Some(pos) = code[offset..].find(needle) {
+            let start = offset + pos;
+            let prev_is_ident =
+                start > 0 && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
+            let ident_start = start + needle.len();
+            if !prev_is_ident && ident_start < bytes.len() {
+                let mut ident_end = ident_start;
+                while ident_end < bytes.len()
+                    && (bytes[ident_end].is_ascii_alphanumeric() || bytes[ident_end] == b'_')
+                {
+                    ident_end += 1;
+                }
+                if ident_end > ident_start {
+                    let name = &code[ident_start..ident_end];
+                    if name != "GITHUB_TOKEN" {
+                        found.entry(name.to_string()).or_default().push(line_no);
+                    }
+                }
+            }
+            offset = ident_start;
+        }
+    }
+    found
+}
+
+fn validate_workflow_secrets_against_manifest(
+    workflows: &[(String, String)],
+    manifest_secrets: &BTreeSet<String>,
+) -> Vec<String> {
+    let mut referenced: BTreeMap<String, Vec<(String, usize)>> = BTreeMap::new();
+    for (wf_name, yaml) in workflows {
+        for (secret, lines) in extract_workflow_secret_names(yaml) {
+            let entry = referenced.entry(secret).or_default();
+            for line_no in lines {
+                entry.push((wf_name.clone(), line_no));
+            }
+        }
+    }
+
+    let mut violations = Vec::new();
+    for (secret, locs) in &referenced {
+        if !manifest_secrets.contains(secret) {
+            let loc_str = locs
+                .iter()
+                .map(|(f, l)| format!(".github/workflows/{f}:{l}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            violations.push(format!(
+                "undeclared workflow secret `{secret}` referenced at {loc_str} — register it in policies/ci-secrets-manifest.json"
+            ));
+        }
+    }
+    for secret in manifest_secrets {
+        if !referenced.contains_key(secret) {
+            violations.push(format!(
+                "stale secret `{secret}` registered in policies/ci-secrets-manifest.json is not referenced by any .github/workflows/*.yml"
+            ));
+        }
+    }
+    violations
+}
+
+fn validate_sign_mainnet_lean_policy_job2(yaml: &str) -> Vec<String> {
+    let mut violations = Vec::new();
+    let Some(verify_pos) = yaml.find("\n  verify-lean-guardrails:") else {
+        violations.push("missing `verify-lean-guardrails` job".to_string());
+        return violations;
+    };
+    let Some(sign_pos) = yaml.find("\n  sign-policy-attestation:") else {
+        violations.push("missing `sign-policy-attestation` job".to_string());
+        return violations;
+    };
+    if verify_pos >= sign_pos {
+        violations.push("`verify-lean-guardrails` must precede `sign-policy-attestation`".into());
+    }
+    let sign_job: String = yaml[sign_pos..]
+        .lines()
+        .map(strip_yaml_comment_from_line)
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    if !sign_job.contains("needs: verify-lean-guardrails") {
+        violations.push("Job 2 must declare `needs: verify-lean-guardrails`".to_string());
+    }
+    if !sign_job.contains("scripts/e2e/sign-mainnet-policy.ts") {
+        violations.push("Job 2 must invoke `scripts/e2e/sign-mainnet-policy.ts`".to_string());
+    }
+    if !sign_job.contains("--nonvacuous-verified-by-isolated-job") {
+        violations.push(
+            "Job 2 (`sign-policy-attestation`) must pass `--nonvacuous-verified-by-isolated-job` (F-P0-10 zero-Lean signing VM invariant)".to_string(),
+        );
+    }
+    for forbidden in [
+        "elan-init.sh",
+        "lean-action",
+        "lake ",
+        "lean --version",
+        "SWARM_AENEAS_LAKE_ROOT",
+        "SWARM_VERITY_LAKE_ROOT",
+        "redteam-lean-statement.ts",
+    ] {
+        if sign_job.contains(forbidden) {
+            violations.push(format!(
+                "Job 2 (`sign-policy-attestation`) must NOT install or execute Lean (`{forbidden}` found)"
+            ));
+        }
+    }
+    violations
+}
+
+#[test]
+fn workflow_referenced_local_scripts_exist_on_disk() {
+    let root = repo_root();
+    let workflows = load_all_workflow_files(&root);
+
+    let missing = check_workflow_local_script_references(&root, &workflows);
+    assert!(
+        missing.is_empty(),
+        "GitHub Actions workflows reference missing local script file(s):\n{}",
+        missing.join("\n")
+    );
+
+    // Negative & edge-case tests on the helper itself.
+    let synthetic = vec![(
+        "synthetic.yml".to_string(),
+        "\
+jobs:
+  test:
+    steps:
+      # bash scripts/commented-out-missing.sh
+      - run: bash scripts/e2e/discovery-aggregation-missing.sh # inline scripts/ignored.sh
+      - run: node scripts/missing-helper.mjs
+      - run: bash scripts/${{ inputs.script_name }}.sh
+      - run: bash scripts/$DYNAMIC_SCRIPT.sh
+      - run: echo 'scripts/finalize-season*.ts'
+      - run: bash ../scripts/check-mainnet-allowlist.sh
+      - run: node sdk/client/scripts/check-readme-snippets.mjs
+"
+        .to_string(),
+    )];
+    let errs = check_workflow_local_script_references(&root, &synthetic);
+    assert_eq!(
+        errs.len(),
+        2,
+        "expected exactly 2 missing synthetic scripts, got: {errs:#?}"
+    );
+    assert!(errs
+        .iter()
+        .any(|e| e.contains("scripts/e2e/discovery-aggregation-missing.sh")));
+    assert!(errs
+        .iter()
+        .any(|e| e.contains("scripts/missing-helper.mjs")));
+}
+
+#[test]
+fn workflow_secrets_are_registered_in_ci_secrets_manifest() {
+    let root = repo_root();
+    let manifest_path = root.join("policies/ci-secrets-manifest.json");
+    let raw =
+        std::fs::read_to_string(&manifest_path).expect("read policies/ci-secrets-manifest.json");
+    let doc: serde_json::Value =
+        serde_json::from_str(&raw).expect("parse policies/ci-secrets-manifest.json");
+    assert_eq!(
+        doc["version"].as_u64(),
+        Some(1),
+        "policies/ci-secrets-manifest.json must declare version: 1"
+    );
+    let secrets_obj = doc["secrets"]
+        .as_object()
+        .expect("policies/ci-secrets-manifest.json missing `secrets` object");
+    assert!(
+        !secrets_obj.is_empty(),
+        "policies/ci-secrets-manifest.json `secrets` object must not be empty"
+    );
+
+    // Ensure raw JSON keys under `"secrets"` stay sorted alphabetically.
+    let raw_secret_keys: Vec<String> = raw
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.strip_prefix("    \"")?;
+            let (key, rest) = trimmed.split_once("\": {")?;
+            if rest.trim().is_empty() {
+                Some(key.to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut sorted_keys = raw_secret_keys.clone();
+    sorted_keys.sort();
+    assert_eq!(
+        raw_secret_keys, sorted_keys,
+        "policies/ci-secrets-manifest.json secret names must be sorted alphabetically"
+    );
+    assert_eq!(
+        raw_secret_keys.len(),
+        secrets_obj.len(),
+        "expected every secret in policies/ci-secrets-manifest.json to be formatted as a 4-space indented object entry"
+    );
+
+    let mut manifest_secrets = BTreeSet::new();
+    for (name, meta) in secrets_obj {
+        assert_ne!(
+            name, "GITHUB_TOKEN",
+            "built-in GITHUB_TOKEN should not be listed in policies/ci-secrets-manifest.json"
+        );
+        assert!(
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_'),
+            "invalid secret identifier `{name}` in policies/ci-secrets-manifest.json"
+        );
+        assert!(
+            meta["scope"].as_str().is_some_and(|s| !s.trim().is_empty()),
+            "secret `{name}` in policies/ci-secrets-manifest.json must have non-empty `scope`"
+        );
+        assert!(
+            meta["description"]
+                .as_str()
+                .is_some_and(|s| !s.trim().is_empty()),
+            "secret `{name}` in policies/ci-secrets-manifest.json must have non-empty `description`"
+        );
+        manifest_secrets.insert(name.clone());
+    }
+
+    let workflows = load_all_workflow_files(&root);
+    let violations = validate_workflow_secrets_against_manifest(&workflows, &manifest_secrets);
+    assert!(
+        violations.is_empty(),
+        "CI secret manifest mismatch between .github/workflows/*.yml and policies/ci-secrets-manifest.json:\n{}",
+        violations.join("\n")
+    );
+
+    // Negative test 1: undeclared secret fails closed; GITHUB_TOKEN and comments are ignored.
+    let synthetic_wfs = vec![(
+        "synthetic.yml".to_string(),
+        "\
+jobs:
+  deploy:
+    steps:
+      # token: ${{ secrets.COMMENTED_OUT_SECRET }}
+      - env:
+          TOK: ${{ secrets.GITHUB_TOKEN }}
+          ROGUE: ${{ secrets.UNDECLARED_ROGUE_SECRET }}
+"
+        .to_string(),
+    )];
+    let empty_manifest = BTreeSet::new();
+    let undeclared_errs =
+        validate_workflow_secrets_against_manifest(&synthetic_wfs, &empty_manifest);
+    assert_eq!(
+        undeclared_errs.len(),
+        1,
+        "expected exactly 1 undeclared secret error, got: {undeclared_errs:#?}"
+    );
+    assert!(undeclared_errs[0].contains("UNDECLARED_ROGUE_SECRET"));
+
+    // Negative test 2: stale secret registered in manifest but unused by any workflow fails.
+    let mut stale_manifest = manifest_secrets.clone();
+    stale_manifest.insert("OBSOLETE_UNUSED_SECRET".to_string());
+    let stale_errs = validate_workflow_secrets_against_manifest(&workflows, &stale_manifest);
+    assert_eq!(
+        stale_errs.len(),
+        1,
+        "expected exactly 1 stale secret error, got: {stale_errs:#?}"
+    );
+    assert!(stale_errs[0].contains("OBSOLETE_UNUSED_SECRET"));
+}
+
+#[test]
+fn sign_mainnet_lean_policy_job2_is_zero_lean_and_passes_isolated_flag() {
+    let root = repo_root();
+    let wf = std::fs::read_to_string(root.join(".github/workflows/sign-mainnet-lean-policy.yml"))
+        .expect("read sign-mainnet-lean-policy.yml");
+    let violations = validate_sign_mainnet_lean_policy_job2(&wf);
+    assert!(
+        violations.is_empty(),
+        "F-P0-10 Job 2 invariant failed on sign-mainnet-lean-policy.yml:\n{}",
+        violations.join("\n")
+    );
+
+    // Negative test 1: stripping `--nonvacuous-verified-by-isolated-job` from Job 2 fails.
+    let missing_flag = wf.replace("--nonvacuous-verified-by-isolated-job", "");
+    let errs_flag = validate_sign_mainnet_lean_policy_job2(&missing_flag);
+    assert!(
+        errs_flag
+            .iter()
+            .any(|e| e.contains("--nonvacuous-verified-by-isolated-job")),
+        "expected missing isolated flag to fail guard, got: {errs_flag:#?}"
+    );
+
+    // Negative test 2: installing Lean/elan inside Job 2 fails.
+    let with_lean_in_job2 = format!("{wf}\n      - run: sh /tmp/elan-init.sh -y\n");
+    let errs_lean = validate_sign_mainnet_lean_policy_job2(&with_lean_in_job2);
+    assert!(
+        errs_lean.iter().any(|e| e.contains("elan-init.sh")),
+        "expected Lean installation in Job 2 to fail guard, got: {errs_lean:#?}"
     );
 }

@@ -751,11 +751,7 @@ fn validate_spec_against_workflow_yaml(
 }
 
 fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .expect("crates/xtask is two levels below workspace root")
-        .to_path_buf()
+    crate::workspace_root::resolve_workspace_root()
 }
 
 fn strip_yaml_comments(yaml: &str) -> String {
