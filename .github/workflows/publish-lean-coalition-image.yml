@@ -72,7 +72,8 @@ jobs:
 
           RUN apt-get update \
               && apt-get install -y --no-install-recommends ca-certificates libssl3 git zstd \
-              && rm -rf /var/lib/apt/lists/*
+              && rm -rf /var/lib/apt/lists/* \
+              && printf 'export ELAN_HOME=/root/.elan\nexport PATH="/root/.elan/bin:$PATH"\n' > /etc/profile.d/elan.sh
 
           COPY elan /root/.elan
           COPY SwarmProofs /workspace/SwarmProofs
@@ -101,7 +102,7 @@ jobs:
             -t "${IMAGE_NAME}:sha-${SHORT_SHA}" \
             "${STAGE}"
 
-          docker run --rm "${IMAGE_NAME}:${IMAGE_TAG}" bash -lc '
+          docker run --rm "${IMAGE_NAME}:${IMAGE_TAG}" bash -c '
             set -euo pipefail
             lean --version
             printf "import SwarmProofs\n#check @Nat.add_comm\n" | lake env lean --stdin
