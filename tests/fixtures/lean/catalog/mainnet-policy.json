@@ -3,6 +3,48 @@
   "max_literature_age_days": 30,
   "max_redteam_age_days": 90,
   "entries": {
+    "aeneas-xchain-fx-free-option-american-pde": {
+      "status": "novel-unpublished",
+      "lean_policy": 7,
+      "statement_sha256": "14783f2f2ca5f4f3714d6d637baf85c23b9908bfe1df8677f869b6dd979c086d",
+      "target_frontier": "Smart-Contract FV + Stochastic PDE Frontier (Policy v7 Aeneas): Cross-Chain FX Free-Option Dominance & Finite-Horizon American Put Free-Boundary Variational Inequality Coupled to xchain_core",
+      "novelty_rationale": "Bespoke prove-only Policy v7 theorem coupling verbatim Aeneas-extracted Rust MIR of Swarm's production cross-chain Coordination Game core (crates/xchain-core/src/lib.rs: check_quote_freshness, compute_xleg_payoff, plan_execute_settlement, plan_claim_xshortfall, FX_BAND_BPS) directly to continuous-time geometric Brownian motion optimal stopping and the classical finite-horizon American put parabolic free-boundary variational inequality (McKean 1965 / Van Moerbeke 1976 / Jacka 1991 / Peskir 2005), establishing existence/uniqueness of (V, b), smooth pasting at b(t), optimal hitting time tau*, and the sharp critical volatility threshold sigma_crit and European-blindness arbitrage band against xchain_core's BothWrong forfeit hurdle. No Lean 4/Mathlib formalization of the finite-horizon American put free-boundary PDE or its coupling to Aeneas Rust MIR exists.",
+      "literature_checked": "2026-12-30",
+      "nonvacuous_witness": "nonvacuous/aeneas-xchain-fx-free-option-american-pde.nonvacuous.lean",
+      "redteam": [
+        {
+          "passed": true,
+          "statement_sha256": "14783f2f2ca5f4f3714d6d637baf85c23b9908bfe1df8677f869b6dd979c086d",
+          "provider": "xai",
+          "model": "grok-4-fast-reasoning",
+          "iterations": 12,
+          "duration_secs": 247,
+          "tested_at": "2026-12-30T07:29:50.271Z",
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
+          "web_literature_checked": true
+        },
+        {
+          "passed": true,
+          "statement_sha256": "14783f2f2ca5f4f3714d6d637baf85c23b9908bfe1df8677f869b6dd979c086d",
+          "provider": "antigravity",
+          "model": "antigravity-lean-redteam",
+          "iterations": 16,
+          "duration_secs": 1099,
+          "tested_at": "2026-12-30T07:33:00.956Z",
+          "attacks": [
+            "cheat",
+            "disprove",
+            "prove"
+          ],
+          "web_literature_checked": true,
+          "notes": "Zero breaches across 16 Policy v7 (Aeneas + Mathlib v4.36.0) Lean 4 compiler iterations (5 cheat, 5 disprove, 6 prove/witness). Cheat attacks confirmed no tactic blast closes statementProp; Aeneas xchain_core premises are non-vacuous at extreme beta in {2000, 8000}; IsFiltrationBrownian rejects Empty/PUnit with zero WithTop.untopA/sInf loopholes; fake PDE proxies fail IsAmericanPutFreeBoundarySolution; and empty PDE solutions would refute Part 4 uniqueness rather than cheat vacuously. Disprove attacks verified Part 1 U64/I64/U32 boundaries, exact BSM identities/bounds, Part 3 boundary inequalities and uniqueness scope, and Part 4 asymptotic bracketing. Prove attacks verified the full .nonvacuous.lean witness uses strictly [propext, Classical.choice, Quot.sound] (0 sorry), proved Part 1a/1b/1c and Part 2a integrability, and confirmed Mathlib v4.36.0 lacks Ito calculus, parabolic PDEs, Snell envelopes, and American free-boundary theory. Live web search confirmed no published Lean 4/Mathlib formalization solves this coupled Aeneas xchain_core + finite-horizon American put free-boundary variational inequality theorem."
+        }
+      ]
+    },
     "benchmark-rh-alpoge-v6": {
       "status": "verified-frontier-benchmark",
       "lean_policy": 6,
