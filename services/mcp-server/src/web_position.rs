@@ -968,10 +968,11 @@ mod tests {
 
     #[test]
     fn six_node_sybil_ring_cannot_clone_top_web_position() {
-        // Phase 0 Exploit 2 end-to-end check in `web_position`:
+        // Phase 0 Exploit 2 + Disclosure #5 end-to-end check in `web_position`:
         // `root -> honest` and `root -> a`, where `a` creates a 6-Sybil cycle.
-        // `honest` retains `1.0`, every Sybil decays strictly by `(1 - alpha)`
-        // per hop below `a`, and the entire ring's total web_position <= 1.0.
+        // `honest` and `a` preserve full verified inflow (~1.0, zero slashing),
+        // every Sybil decays strictly below `a`, non-entry Sybil sum < decay * 1.0,
+        // and a 1-Sybil loop `a <-> s1` keeps `s1 < 0.50`.
         let mut exts = vec![ext(ROOT, "honest"), ext(ROOT, "a")];
         let ring = ["a", "s1", "s2", "s3", "s4", "s5", "s6"];
         for i in 0..ring.len() {
@@ -983,6 +984,11 @@ mod tests {
         }
         let pos = compute_web_positions(&exts, ROOT);
         assert!((pos["honest"] - 1.0).abs() < 1e-9);
+        assert!(
+            (pos["a"] - 1.0).abs() < 1e-9,
+            "entry node must preserve full verified inflow (~1.0), got {}",
+            pos["a"]
+        );
         for pair in ring.windows(2) {
             assert!(
                 pos[pair[0]] > pos[pair[1]],
@@ -993,10 +999,34 @@ mod tests {
                 pos[pair[1]]
             );
         }
-        let ring_sum: f64 = ring.iter().map(|w| pos[*w]).sum();
+        let sybil_sum: f64 = ring[1..].iter().map(|w| pos[*w]).sum();
         assert!(
-            ring_sum <= 1.0 + 1e-9,
-            "7-node Sybil ring total web_position ({ring_sum}) exceeded 1.0"
+            sybil_sum < 0.9,
+            "non-entry 6-Sybil ring sum ({sybil_sum}) exceeded decay * external_inflow (0.9)"
+        );
+        assert!(pos["s1"] < 0.25);
+
+        // 1-Sybil loop `a <-> s1` keeps `a == 1.0` and `s1 < 0.50`.
+        let loop_exts = vec![
+            ext(ROOT, "honest"),
+            ext(ROOT, "a"),
+            ExtensionEdge {
+                extender: "a".into(),
+                recipient: "s1".into(),
+                bond_lamports: 100_000_000_000,
+            },
+            ExtensionEdge {
+                extender: "s1".into(),
+                recipient: "a".into(),
+                bond_lamports: 100_000_000_000,
+            },
+        ];
+        let loop_pos = compute_web_positions(&loop_exts, ROOT);
+        assert!((loop_pos["a"] - 1.0).abs() < 1e-9);
+        assert!(
+            loop_pos["s1"] < 0.50,
+            "1-Sybil loop s1 must stay < 0.50, got {}",
+            loop_pos["s1"]
         );
     }
 
@@ -1066,6 +1096,11 @@ mod tests {
         let delegates: HashSet<String> = ["org_sponsor".to_string()].into_iter().collect();
         let pos = compute_web_positions_with_delegates(&exts, ROOT, &delegates);
         assert!((pos["honest"] - 1.0).abs() < 1e-9);
+        assert!(
+            (pos["entry"] - 1.0).abs() < 1e-9,
+            "entry behind delegate must preserve full verified inflow (~1.0), got {}",
+            pos["entry"]
+        );
         for pair in ring.windows(2) {
             assert!(
                 pos[pair[0]] > pos[pair[1]],
@@ -1076,10 +1111,79 @@ mod tests {
                 pos[pair[1]]
             );
         }
-        let ring_sum: f64 = ring.iter().map(|w| pos[*w]).sum();
+        let sybil_sum: f64 = ring[1..].iter().map(|w| pos[*w]).sum();
         assert!(
-            ring_sum <= 1.0 + 1e-9,
-            "Sybil ring behind delegate exceeded 1.0: {ring_sum}"
+            sybil_sum < 0.9,
+            "non-entry Sybil ring behind delegate exceeded decay * 1.0: {sybil_sum}"
+        );
+    }
+
+    #[test]
+    fn permissionless_cycle_attack_preserves_victim_web_position_and_blocks_mutual_vouch_inflation()
+    {
+        // Disclosure #5: Permissionless cycle k=0 (A -> V), k=1 (A -> S1 -> V),
+        // k=20 (A -> S1..S20 -> V) must leave V's web_position == 1.0 (>= 0.50).
+        for k in [0usize, 1, 20] {
+            let mut exts = vec![ext(ROOT, "honest"), ext(ROOT, "victim"), ext("victim", "a")];
+            let mut prev = "a".to_string();
+            for i in 1..=k {
+                let next = format!("s{i}");
+                exts.push(ExtensionEdge {
+                    extender: prev,
+                    recipient: next.clone(),
+                    bond_lamports: 100_000_000_000,
+                });
+                prev = next;
+            }
+            exts.push(ExtensionEdge {
+                extender: prev,
+                recipient: "victim".into(),
+                bond_lamports: 100_000_000_000,
+            });
+            let pos = compute_web_positions(&exts, ROOT);
+            assert!(
+                (pos["victim"] - 1.0).abs() < 1e-9 && pos["victim"] >= 0.50,
+                "k={k}: victim web_position was slashed to {}",
+                pos["victim"]
+            );
+        }
+
+        // Two 0.55-weight mutually-vouching Sybils A1 <-> A2 remain capped at 0.55
+        // (edge weight is `1.0 + bond_sol`, so 19 SOL -> 20.0 and 10 SOL -> 11.0 = 0.55x).
+        let exts = vec![
+            ExtensionEdge {
+                extender: ROOT.into(),
+                recipient: "honest".into(),
+                bond_lamports: 19_000_000_000,
+            },
+            ExtensionEdge {
+                extender: ROOT.into(),
+                recipient: "a1".into(),
+                bond_lamports: 10_000_000_000,
+            },
+            ExtensionEdge {
+                extender: ROOT.into(),
+                recipient: "a2".into(),
+                bond_lamports: 10_000_000_000,
+            },
+            ExtensionEdge {
+                extender: "a1".into(),
+                recipient: "a2".into(),
+                bond_lamports: 100_000_000_000,
+            },
+            ExtensionEdge {
+                extender: "a2".into(),
+                recipient: "a1".into(),
+                bond_lamports: 100_000_000_000,
+            },
+        ];
+        let pos = compute_web_positions(&exts, ROOT);
+        assert!((pos["honest"] - 1.0).abs() < 1e-9);
+        assert!(
+            pos["a1"] <= 0.55 + 1e-6 && pos["a2"] <= 0.55 + 1e-6,
+            "mutual-vouch Sybils inflated above 0.55: a1={}, a2={}",
+            pos["a1"],
+            pos["a2"]
         );
     }
 

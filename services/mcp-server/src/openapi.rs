@@ -457,6 +457,8 @@ pub struct CommsInitLatentUploadRequest {
     pub to_wallet: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_wallets: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_seats: Option<Vec<String>>,
     pub codec_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub translator_sha256: Option<String>,
@@ -544,6 +546,8 @@ pub struct CommsSendRoomMessageRequest {
     pub text: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub target_wallets: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_seats: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transport: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

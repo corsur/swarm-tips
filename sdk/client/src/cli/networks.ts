@@ -4,10 +4,12 @@ import { x25519 } from "@noble/curves/ed25519.js";
 import type { SwarmAgent } from "../agent.js";
 import type { SwarmSigner } from "../signer/types.js";
 import {
+  MAX_E2EE_EPOCH,
   bytesToHex,
   canonicalNetworkCaip10,
   generateX25519Keypair,
   hexToBytes,
+  isValidE2eeEpoch,
   isValidX25519PublicKeyHex,
   unwrapEpochKey,
   verifyEpochBundle,
@@ -101,10 +103,31 @@ const STRICT_HEX_64_RE = /^[0-9a-f]{64}$/;
 
 function parseMinEpochFlag(flags: Map<string, string | boolean>): number | undefined {
   const v = intFlag(flags, "--min-epoch");
-  if (v !== undefined && v < 1) {
-    throw new CliUsageError(`Invalid --min-epoch "${v}": must be >= 1.`);
+  if (v !== undefined && !isValidE2eeEpoch(v)) {
+    throw new CliUsageError(
+      `Invalid --min-epoch "${v}": must be an integer in [1, ${MAX_E2EE_EPOCH}].`,
+    );
   }
   return v;
+}
+
+function parseServerMinWriteEpoch(raw: unknown): number {
+  if (raw === undefined || raw === null || raw === 0) {
+    return 0;
+  }
+  if (isValidE2eeEpoch(raw)) {
+    return raw;
+  }
+  throw new CliUsageError(
+    `Server returned invalid min_write_epoch (${String(raw)}): expected 0 or an integer in [1, ${MAX_E2EE_EPOCH}].`,
+  );
+}
+
+function parsePinnedMinEpoch(pinned: PinnedNetworkState | undefined): number {
+  if (!pinned || pinned.minEpoch === 0) {
+    return 0;
+  }
+  return isValidE2eeEpoch(pinned.minEpoch) ? pinned.minEpoch : 0;
 }
 
 function defaultKeysFilePath(env: Record<string, string | undefined>): string {
@@ -159,7 +182,10 @@ function sanitizePinnedNetworks(raw: unknown): Record<string, PinnedNetworkState
     const rec = val as Record<string, unknown>;
     if (rec.privacyMode !== "e2ee_v1" && rec.privacyMode !== "server_acl") continue;
     const minEpoch =
-      typeof rec.minEpoch === "number" && Number.isSafeInteger(rec.minEpoch) && rec.minEpoch >= 0
+      typeof rec.minEpoch === "number" &&
+      Number.isSafeInteger(rec.minEpoch) &&
+      rec.minEpoch >= 0 &&
+      rec.minEpoch <= MAX_E2EE_EPOCH
         ? rec.minEpoch
         : 0;
     const allowedAdmins = Array.isArray(rec.allowedAdmins)
@@ -227,11 +253,9 @@ function persistPinnedNetworkState(
     prev?.privacyMode === "e2ee_v1" || update.privacyMode === "e2ee_v1"
       ? "e2ee_v1"
       : (update.privacyMode ?? prev?.privacyMode ?? "server_acl");
-  // Monotonic high-water minEpoch: never decrease locally pinned minimum epoch.
-  const candidateMinEpoch =
-    typeof update.minEpoch === "number" && Number.isSafeInteger(update.minEpoch) && update.minEpoch > 0
-      ? update.minEpoch
-      : 0;
+  // Monotonic high-water minEpoch: never decrease locally pinned minimum epoch,
+  // and ignore out-of-range (> MAX_E2EE_EPOCH or < 1) updates so pins can never be poisoned.
+  const candidateMinEpoch = isValidE2eeEpoch(update.minEpoch) ? update.minEpoch : 0;
   const nextMinEpoch = Math.max(prev?.minEpoch ?? 0, candidateMinEpoch);
   const nextAllowedAdmins =
     update.allowedAdmins && update.allowedAdmins.length > 0
@@ -425,6 +449,11 @@ async function unwrapEpochKeyWithLocalKeys(params: {
   keys: LoadedLocalX25519Keys;
   cache?: Map<number, Promise<VerifiedEpochKey>>;
 }): Promise<VerifiedEpochKey> {
+  if (!isValidE2eeEpoch(params.epoch)) {
+    throw new RangeError(
+      `Invalid e2ee_v1 epoch ${String(params.epoch)}: must be an integer in [1, ${MAX_E2EE_EPOCH}]`,
+    );
+  }
   const existing = params.cache?.get(params.epoch);
   if (existing) return existing;
   const inflight = (async () => {
@@ -822,20 +851,23 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
           `Network ${netId} requires epoch rotation before writing (rotation_required=true, min_write_epoch=${netDetail.network.min_write_epoch}). Run \`swarm net rotate-epoch ${netId}\` first.`,
         );
       }
+      const effectivePinned =
+        pinned ?? (Object.hasOwn(keys.pinnedNetworks, netId) ? keys.pinnedNetworks[netId] : undefined);
+      const serverMinWriteEpoch = parseServerMinWriteEpoch(netDetail.network.min_write_epoch);
+      const pinnedMinEpoch = parsePinnedMinEpoch(effectivePinned);
       const epoch = intFlag(flags, "--epoch") ?? netDetail.network.key_epoch;
-      const minAllowedEpoch = Math.max(
-        minEpoch ?? 0,
-        netDetail.network.min_write_epoch ?? 0,
-        pinned?.minEpoch ?? 0,
-      );
-      if (!Number.isSafeInteger(epoch) || epoch < 1 || epoch < minAllowedEpoch) {
+      const minAllowedEpoch = Math.max(minEpoch ?? 0, serverMinWriteEpoch, pinnedMinEpoch);
+      if (!isValidE2eeEpoch(epoch)) {
         throw new CliUsageError(
-          `Network ${netId} cannot accept e2ee_v1 write at epoch=${String(epoch)} (required epoch >= ${Math.max(1, minAllowedEpoch)}, key_epoch=${netDetail.network.key_epoch}). Run \`swarm net rotate-epoch ${netId}\` first.`,
+          `Network ${netId} cannot accept e2ee_v1 write at epoch=${String(epoch)}: epoch must be an integer in [1, ${MAX_E2EE_EPOCH}] (required epoch >= ${Math.max(1, minAllowedEpoch)}, key_epoch=${String(netDetail.network.key_epoch)}).`,
+        );
+      }
+      if (epoch < minAllowedEpoch) {
+        throw new CliUsageError(
+          `Network ${netId} cannot accept e2ee_v1 write at epoch=${String(epoch)} (required epoch >= ${Math.max(1, minAllowedEpoch)}, key_epoch=${String(netDetail.network.key_epoch)}). Run \`swarm net rotate-epoch ${netId}\` first.`,
         );
       }
       const myCaip10 = canonicalNetworkCaip10(signer.address);
-      const effectivePinned =
-        pinned ?? (Object.hasOwn(keys.pinnedNetworks, netId) ? keys.pinnedNetworks[netId] : undefined);
       const { allowedAdmins, explicit: explicitAllowedAdmins } = resolveAllowedAdminsForE2ee(
         flags,
         netDetail,
@@ -973,9 +1005,11 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
       ctx.stderr,
       effectivePinned,
     );
+    const serverMinWriteEpoch = parseServerMinWriteEpoch(netDetail.network.min_write_epoch);
+    const pinnedMinEpoch = parsePinnedMinEpoch(effectivePinned);
     const effectiveMinEpochCandidate = allowHistoricalEpoch
       ? (minEpoch ?? 0)
-      : Math.max(minEpoch ?? 0, netDetail.network.min_write_epoch ?? 0, effectivePinned?.minEpoch ?? 0);
+      : Math.max(minEpoch ?? 0, serverMinWriteEpoch, pinnedMinEpoch);
     const effectiveMinEpoch = effectiveMinEpochCandidate >= 1 ? effectiveMinEpochCandidate : undefined;
     if (netDetail.network.privacy_mode === "e2ee_v1") {
       // Pin privacyMode locally without advancing minEpoch from unverified server fields.
@@ -992,6 +1026,11 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
           if (epoch === undefined) {
             throw new Error(
               "Plaintext entry rejected on e2ee_v1 network: ciphertext_v1 is missing (fail-closed against plaintext downgrade)",
+            );
+          }
+          if (!isValidE2eeEpoch(epoch)) {
+            throw new RangeError(
+              `Invalid e2ee_v1 ciphertext epoch ${String(epoch)}: must be an integer in [1, ${MAX_E2EE_EPOCH}]`,
             );
           }
           if (effectiveMinEpoch !== undefined && epoch < effectiveMinEpoch) {
@@ -1130,9 +1169,11 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
         ctx.stderr,
         effectivePinned,
       );
+      const serverMinWriteEpoch = parseServerMinWriteEpoch(netDetail.network.min_write_epoch);
+      const pinnedMinEpoch = parsePinnedMinEpoch(effectivePinned);
       const effectiveMinEpochCandidate = allowHistoricalEpoch
         ? (minEpoch ?? 0)
-        : Math.max(minEpoch ?? 0, netDetail.network.min_write_epoch ?? 0, effectivePinned?.minEpoch ?? 0);
+        : Math.max(minEpoch ?? 0, serverMinWriteEpoch, pinnedMinEpoch);
       const effectiveMinEpoch = effectiveMinEpochCandidate >= 1 ? effectiveMinEpochCandidate : undefined;
       if (netDetail.network.privacy_mode === "e2ee_v1") {
         // Pin privacyMode locally without advancing minEpoch from unverified server fields.
@@ -1155,6 +1196,11 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
             if (epoch === undefined) {
               throw new Error(
                 "Plaintext KV entry rejected on e2ee_v1 network: ciphertext_v1 is missing (fail-closed against plaintext downgrade)",
+              );
+            }
+            if (!isValidE2eeEpoch(epoch)) {
+              throw new RangeError(
+                `Invalid e2ee_v1 KV ciphertext epoch ${String(epoch)}: must be an integer in [1, ${MAX_E2EE_EPOCH}]`,
               );
             }
             if (effectiveMinEpoch !== undefined && epoch < effectiveMinEpoch) {
@@ -1245,23 +1291,26 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
             `Network ${netId} requires epoch rotation before writing KV entries (rotation_required=true, min_write_epoch=${netDetail.network.min_write_epoch}). Run \`swarm net rotate-epoch ${netId}\` first.`,
           );
         }
-        const epoch = intFlag(flags, "--epoch") ?? netDetail.network.key_epoch;
-        const minAllowedEpoch = Math.max(
-          minEpoch ?? 0,
-          netDetail.network.min_write_epoch ?? 0,
-          pinned?.minEpoch ?? 0,
-        );
-        if (!Number.isSafeInteger(epoch) || epoch < 1 || epoch < minAllowedEpoch) {
-          throw new CliUsageError(
-            `Network ${netId} cannot accept e2ee_v1 KV write at epoch=${String(epoch)} (required epoch >= ${Math.max(1, minAllowedEpoch)}, key_epoch=${netDetail.network.key_epoch}). Run \`swarm net rotate-epoch ${netId}\` first.`,
-          );
-        }
-        const myCaip10 = canonicalNetworkCaip10(signer.address);
         const effectivePinned =
           pinned ??
           (Object.hasOwn(localKeys.pinnedNetworks, netId)
             ? localKeys.pinnedNetworks[netId]
             : undefined);
+        const serverMinWriteEpoch = parseServerMinWriteEpoch(netDetail.network.min_write_epoch);
+        const pinnedMinEpoch = parsePinnedMinEpoch(effectivePinned);
+        const epoch = intFlag(flags, "--epoch") ?? netDetail.network.key_epoch;
+        const minAllowedEpoch = Math.max(minEpoch ?? 0, serverMinWriteEpoch, pinnedMinEpoch);
+        if (!isValidE2eeEpoch(epoch)) {
+          throw new CliUsageError(
+            `Network ${netId} cannot accept e2ee_v1 KV write at epoch=${String(epoch)}: epoch must be an integer in [1, ${MAX_E2EE_EPOCH}] (required epoch >= ${Math.max(1, minAllowedEpoch)}, key_epoch=${String(netDetail.network.key_epoch)}).`,
+          );
+        }
+        if (epoch < minAllowedEpoch) {
+          throw new CliUsageError(
+            `Network ${netId} cannot accept e2ee_v1 KV write at epoch=${String(epoch)} (required epoch >= ${Math.max(1, minAllowedEpoch)}, key_epoch=${String(netDetail.network.key_epoch)}). Run \`swarm net rotate-epoch ${netId}\` first.`,
+          );
+        }
+        const myCaip10 = canonicalNetworkCaip10(signer.address);
         const { allowedAdmins, explicit: explicitAllowedAdmins } = resolveAllowedAdminsForE2ee(
           flags,
           netDetail,
@@ -1477,6 +1526,32 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
       throw new CliUsageError("swarm net rotate-epoch requires a configured owner/admin signer.");
     }
     let nextEpoch = intFlag(flags, "--epoch");
+    if (nextEpoch !== undefined && !isValidE2eeEpoch(nextEpoch)) {
+      throw new CliUsageError(
+        `Invalid --epoch "${nextEpoch}": must be an integer in [1, ${MAX_E2EE_EPOCH}].`,
+      );
+    }
+    const computeNextEpoch = (detail: NetworkDetailResponse): number => {
+      const currentKeyEpoch = detail.network.key_epoch;
+      if (
+        typeof currentKeyEpoch !== "number" ||
+        !Number.isSafeInteger(currentKeyEpoch) ||
+        currentKeyEpoch < 0 ||
+        currentKeyEpoch >= MAX_E2EE_EPOCH
+      ) {
+        throw new CliUsageError(
+          `Cannot rotate epoch for ${netId}: current key_epoch (${String(currentKeyEpoch)}) + 1 exceeds MAX_E2EE_EPOCH (${MAX_E2EE_EPOCH}).`,
+        );
+      }
+      const serverMinWriteEpoch = parseServerMinWriteEpoch(detail.network.min_write_epoch);
+      const computed = Math.max(currentKeyEpoch + 1, serverMinWriteEpoch);
+      if (!isValidE2eeEpoch(computed)) {
+        throw new CliUsageError(
+          `Cannot rotate epoch for ${netId}: next epoch (${String(computed)}) exceeds MAX_E2EE_EPOCH (${MAX_E2EE_EPOCH}).`,
+        );
+      }
+      return computed;
+    };
     const rawMembers = strFlag(flags, "--members");
     let memberWallets: string[];
     if (rawMembers !== undefined) {
@@ -1501,7 +1576,7 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
       );
       if (nextEpoch === undefined) {
         const detail = await agent.networks.get(netId);
-        nextEpoch = Math.max(detail.network.key_epoch + 1, detail.network.min_write_epoch);
+        nextEpoch = computeNextEpoch(detail);
       }
     } else {
       ctx.stderr.write(
@@ -1509,7 +1584,7 @@ export async function runNetCommand(ctx: NetCliContext): Promise<number> {
       );
       const detail = await agent.networks.get(netId);
       if (nextEpoch === undefined) {
-        nextEpoch = Math.max(detail.network.key_epoch + 1, detail.network.min_write_epoch);
+        nextEpoch = computeNextEpoch(detail);
       }
       memberWallets = detail.members.map((m) => m.wallet);
     }

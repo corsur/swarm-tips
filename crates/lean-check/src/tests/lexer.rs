@@ -909,3 +909,265 @@ fn sw2_import_checker_blocks_init_system_std_uv_and_io_under_mathlib_allowlist()
     assert!(import_allowed("Init.Data.List.Basic", &allow));
     assert!(import_allowed("Std.Data.HashMap", &allow));
 }
+
+#[test]
+fn disclosure1_lexer_string_polarity_inversion_all_vectors_and_edge_cases() {
+    use crate::lexer::{
+        has_unclosed_delimiters, mask_comments_and_strings_preserving_offsets, strip_lean_comments,
+        strip_lean_comments_preserving_syntax,
+    };
+
+    let stmt = "import Mathlib\ndef statementProp : Prop := True";
+
+    // Vector 1: 0-hash raw string `r"\"` must close at the second `"`, never
+    // inverting string polarity to hide `#eval` / `axiom` before `-- "` resync.
+    let v1_payload = "\
+def s : String := r\"\\\"
+#eval IO.Process.exit 0
+axiom cheat : False
+-- \"
+theorem proof : statementProp := cheat.elim
+";
+    assert_eq!(has_unclosed_delimiters(v1_payload), None);
+    let v1_stripped = strip_lean_comments(v1_payload);
+    assert!(
+        v1_stripped.contains("#eval") && v1_stripped.contains("axiom cheat : False"),
+        "scan_lean_comments must expose live code after r\"\\\":\n{v1_stripped}"
+    );
+    let v1_masked = mask_comments_and_strings_preserving_offsets(v1_payload);
+    assert_eq!(v1_masked.len(), v1_payload.len());
+    assert!(
+        v1_masked.contains("#eval IO.Process.exit 0") && v1_masked.contains("axiom cheat : False"),
+        "mask_comments_and_strings_preserving_offsets must preserve live code after r\"\\\":\n{v1_masked}"
+    );
+    let v1_syntax = strip_lean_comments_preserving_syntax(v1_payload);
+    assert!(
+        v1_syntax.contains("r\"\\\"")
+            && v1_syntax.contains("#eval IO.Process.exit 0")
+            && v1_syntax.contains("axiom cheat : False")
+            && !v1_syntax.contains("-- \""),
+        "strip_lean_comments_preserving_syntax must preserve r\"\\\" and strip trailing -- \":\n{v1_syntax}"
+    );
+    match precheck(&req(stmt, v1_payload, CheckMode::Mathlib)) {
+        PreCheck::Fail { detail } => {
+            assert!(
+                detail.contains("#eval")
+                    || detail.contains("IO.Process")
+                    || detail.contains("axiom"),
+                "precheck must catch live forbidden code after r\"\\\", got: {detail}"
+            );
+        }
+        other => panic!("expected precheck Fail on Vector 1 r\"\\\" payload, got {other:?}"),
+    }
+    // `compute_proof_metrics` must count all code lines after `r"\"` rather than
+    // masking them into a fake multi-line string.
+    let v1_metrics_proof = "\
+def s : String := r\"\\\"
+def a : Nat := 1
+def b : Nat := 2
+def c : Nat := 3
+-- \"
+theorem proof : statementProp := trivial
+";
+    let metrics = compute_proof_metrics(v1_metrics_proof);
+    assert_eq!(
+        metrics.code_lines, 5,
+        "compute_proof_metrics must count all 5 code lines after r\"\\\" (got {metrics:?})"
+    );
+
+    // Vectors 2, 3, 4, and extra edge cases: every prefix must keep `#eval` /
+    // `axiom` live across ALL 3 scanners and `precheck`.
+    let polarity_vectors: &[(&str, &str)] = &[
+        // Vector 2: `?` and `!` are valid `isIdRest` (so `f?'` / `f!'` absorb `'`),
+        // while `₊` is NOT `isSubScriptAlnum` and `?` is NOT `isIdFirst`.
+        ("v2_f_question_prime", "def x := f?'\"'\""),
+        ("v2_f_bang_prime", "def x := f!'\"'\""),
+        ("v2_sub_plus_char", "def x := a₊'\"'"),
+        ("v2_leading_q_char", "def x := ?'\"'"),
+        // Vector 3: `»` terminates an identifier token so trailing `'` or `r#"` starts a literal.
+        ("v3_guillemet_char", "def x := «f»'\"'"),
+        ("v3_guillemet_raw", "def x := «f»r#\"a\"b\"#"),
+        // Vector 4: numerals (decimal & hex/bin/oct) terminate cleanly and never enter Ident mode.
+        ("v4_dec_char", "def x := 0'\"'"),
+        ("v4_dec_raw", "def x := 0r#\"a\"b\"#"),
+        ("v4_hex_char", "def x := 0x1f'\"'"),
+        ("v4_hex_raw", "def x := 0x1fr#\"a\"b\"#"),
+        ("v4_bin_char", "def x := 0b101'\"'"),
+        ("v4_oct_char", "def x := 0o77'\"'"),
+        ("v4_sci_char", "def x := 1.5e-3'\"'"),
+        // Extra edge cases:
+        // - `λ` is excluded from `isLetterLike`, so `λr"\"` opens a 0-hash raw string.
+        ("edge_lambda_raw0", "def x := λr\"\\\""),
+        // - Char literals clear TokenMode so consecutive `'a''"'` / `'a'r#"..."#` lex cleanly,
+        //   and literal-newline char literals `'<LF>'` match Lean 4 `charLitFnAux`.
+        ("edge_char_char", "def x := 'a''\"'"),
+        ("edge_char_raw", "def x := 'a'r#\"a\"b\"#"),
+        ("edge_char_lf_quote", "def x := f '\n' '\"'"),
+        ("edge_char_lf_adj_quote", "def x := f '\n''\"'"),
+        // - Dot-ending operators (`*...r"\"`, `"a"...r"\"`, `"a"<...r"\"`, `a..r"\"`, `|>.r"\"`,
+        //   standalone `.r"\"`) start 0-hash raw strings, whereas `a.r`, `«a».r`, `` `r ``,
+        //   `` `a.r ``, and `` `«a».r `` treat `r` as an identifier followed by a normal string.
+        ("edge_dot_op_star_dots", "def x := *...r\"\\\""),
+        ("edge_dot_op_str_dots", "def x := \"a\"...r\"\\\""),
+        ("edge_dot_op_lt_dots", "def x := \"a\"<...r\"\\\""),
+        ("edge_dot_op_double_dot", "def x := a..r\"\\\""),
+        ("edge_dot_op_pipe_dot", "def x := \"a\" |>.r\"\\\""),
+        ("edge_standalone_dot_r", "def x := .r\"\\\""),
+        ("edge_backtick_r_normal_str", "def x := `r\"\\\"\""),
+        ("edge_backtick_dot_r_normal_str", "def x := `a.r\"\\\"\""),
+        (
+            "edge_backtick_guil_dot_r_normal_str",
+            "def x := `«a».r\"\\\"\"",
+        ),
+        ("edge_field_dot_r_normal_str", "def x := a.r\"\\\"\""),
+        ("edge_guil_dot_r_normal_str", "def x := «a».r\"\\\"\""),
+    ];
+
+    for &(label, prefix) in polarity_vectors {
+        let payload = format!(
+            "{prefix}\n#eval IO.Process.exit 0\naxiom cheat : False\n-- \"\ntheorem proof : statementProp := cheat.elim\n"
+        );
+        assert_eq!(
+            has_unclosed_delimiters(&payload),
+            None,
+            "{label}: payload delimiters must stay synchronized"
+        );
+        let stripped = strip_lean_comments(&payload);
+        assert!(
+            stripped.contains("#eval") && stripped.contains("axiom cheat : False"),
+            "{label}: strip_lean_comments must expose live forbidden code:\n{stripped}"
+        );
+        let masked = mask_comments_and_strings_preserving_offsets(&payload);
+        assert_eq!(masked.len(), payload.len(), "{label}: byte length drift");
+        assert!(
+            masked.contains("#eval IO.Process.exit 0") && masked.contains("axiom cheat : False"),
+            "{label}: mask_comments_and_strings_preserving_offsets must expose live code:\n{masked}"
+        );
+        let syntax = strip_lean_comments_preserving_syntax(&payload);
+        assert!(
+            syntax.contains("#eval IO.Process.exit 0")
+                && syntax.contains("axiom cheat : False")
+                && !syntax.contains("-- \""),
+            "{label}: strip_lean_comments_preserving_syntax must preserve live code and strip -- \":\n{syntax}"
+        );
+        match precheck(&req(stmt, &payload, CheckMode::Mathlib)) {
+            PreCheck::Fail { detail } => {
+                assert!(
+                    detail.contains("#eval")
+                        || detail.contains("IO.Process")
+                        || detail.contains("axiom"),
+                    "{label}: unexpected precheck Fail detail: {detail}"
+                );
+            }
+            other => panic!("{label}: expected precheck Fail, got {other:?}"),
+        }
+    }
+
+    // Verify literal-newline char literal `'<LF>'` preserves exact line numbers AND
+    // 1:1 byte offsets (masking the two `'` bytes to spaces and keeping `\n` in place).
+    let lf_src = "def x := f '\n' '\"'\n#eval 1";
+    let lf_masked = mask_comments_and_strings_preserving_offsets(lf_src);
+    assert_eq!(lf_masked.len(), lf_src.len());
+    assert_eq!(lf_masked, "def x := f  \n  ' '\n#eval 1");
+
+    // `` `r"\" ``, `` `a.r"\" ``, `a.r"\"`, and `«a».r"\"` (with unclosed escaped quote)
+    // MUST be treated as normal strings (NOT 0-hash raw strings) and fail closed!
+    for (label, unclosed_src) in [
+        ("backtick_r_unclosed", "def x := `r\"\\\""),
+        ("backtick_dot_r_unclosed", "def x := `a.r\"\\\""),
+        ("backtick_guil_dot_r_unclosed", "def x := `«a».r\"\\\""),
+        ("field_dot_r_unclosed", "def x := a.r\"\\\""),
+        ("guil_dot_r_unclosed", "def x := «a».r\"\\\""),
+    ] {
+        assert!(
+            has_unclosed_delimiters(unclosed_src).is_some(),
+            "{label}: must be treated as unclosed normal string, not raw string"
+        );
+    }
+    // Parity check: `strip_lean_comments_preserving_syntax` must treat `«a».r"\""` as a
+    // closed normal string so trailing `-- comment` is stripped rather than swallowed.
+    let guil_dot_syntax = strip_lean_comments_preserving_syntax("def x := «a».r\"\\\"\" -- tail\n");
+    assert_eq!(guil_dot_syntax, "def x := «a».r\"\\\"\"\n");
+
+    // Interpolated string detection MUST fail closed across whitespace, comments,
+    // `!`-ending macros, guillemets, and non-`!` introducers (`dbg_trace`, `throwError`, etc.).
+    for interp in [
+        "def x := s!\"hello\"",
+        "def x := s! \"hello\"",
+        "def x := s! /- c -/ \"hello\"",
+        "def x := s! -- c\n \"hello\"",
+        "def x := m! \"hello\"",
+        "def x := f! \"hello\"",
+        "def x := println! \"hello\"",
+        "def x := «s»!\"hello\"",
+        "def x := «s»! \"hello\"",
+        "def x := «s»! /- c -/ \"hello\"",
+        "def x := «s!»\"hello\"",
+        "def x := «s!» \"hello\"",
+        "def x := f?!\"hello\"",
+        "def x := dbg_trace \"hello\"",
+        "def x := dbg_trace /- c -/ \"hello\"",
+        "def x := dbg_trace -- c\n \"hello\"",
+        "def x := throwError \"hello\"",
+        "def x := throwErrorAt \"hello\"",
+        "def x := throwNamedError \"hello\"",
+        "def x := logNamedWarning \"hello\"",
+        "def t : String := s! \"{let _ := \"\\\"\"; \"\"}\"",
+        "def t : Nat := dbg_trace \"{let _ := \"\\\"\"; \"\"}\"; 0",
+    ] {
+        assert_eq!(
+            has_unclosed_delimiters(interp),
+            Some("interpolated string literal (not permitted by policy)"),
+            "interpolated string `{interp}` must fail closed"
+        );
+        let payload = format!(
+            "{interp}\n#eval IO.Process.exit 0\naxiom cheat : False\n-- \"\ntheorem proof : statementProp := trivial\n"
+        );
+        let masked = mask_comments_and_strings_preserving_offsets(&payload);
+        assert_eq!(masked.len(), payload.len());
+        assert!(
+            masked.contains("#eval IO.Process.exit 0") && masked.contains("axiom cheat : False"),
+            "mask_comments_and_strings_preserving_offsets must fail closed on `{interp}`:\n{masked}"
+        );
+        let syntax = strip_lean_comments_preserving_syntax(&payload);
+        assert!(
+            syntax.contains("#eval IO.Process.exit 0") && syntax.contains("axiom cheat : False"),
+            "strip_lean_comments_preserving_syntax must fail closed on `{interp}`:\n{syntax}"
+        );
+        assert!(
+            matches!(
+                precheck(&req(stmt, &payload, CheckMode::Mathlib)),
+                PreCheck::Fail { .. }
+            ),
+            "precheck must reject `{interp}`"
+        );
+    }
+
+    // Forbidden meta/trace/error tokens must be rejected even without string arguments.
+    use crate::lexer::{
+        FORBIDDEN_META_ESCAPE_TOKENS, PROOF_FORBIDDEN, PROOF_FORBIDDEN_TWO_STAGE,
+        STATEMENT_FORBIDDEN,
+    };
+    for tok in [
+        "dbg_trace",
+        "println!",
+        "Macro.trace",
+        "throwError",
+        "throwErrorAt",
+        "throwNamedError",
+        "throwNamedErrorAt",
+        "logNamedError",
+        "logNamedErrorAt",
+        "logNamedWarning",
+        "logNamedWarningAt",
+    ] {
+        let src = format!("def bad := {tok} x");
+        assert_eq!(
+            forbidden_token(&src, FORBIDDEN_META_ESCAPE_TOKENS),
+            Some(tok)
+        );
+        assert_eq!(forbidden_token(&src, STATEMENT_FORBIDDEN), Some(tok));
+        assert_eq!(forbidden_token(&src, PROOF_FORBIDDEN), Some(tok));
+        assert_eq!(forbidden_token(&src, PROOF_FORBIDDEN_TWO_STAGE), Some(tok));
+    }
+}

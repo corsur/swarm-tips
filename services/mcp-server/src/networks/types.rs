@@ -471,6 +471,16 @@ pub struct PrivateNetworkDoc {
     pub member_count: u64,
     #[serde(default)]
     pub membership_rev: u64,
+    /// Removed wallets mapped to the `membership_rev` at removal (N-1).
+    /// Blocks removed members from rejoining via active shared or pre-removal invites
+    /// and invalidates stale invites minted by previously removed admins.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub removed_wallets: BTreeMap<String, u64>,
+    /// High-water `membership_rev` of any entry evicted from `removed_wallets`
+    /// when exceeding `MAX_REMOVED_WALLETS` (N-1 eviction floor). Any invite with
+    /// `created_membership_rev < removed_wallets_evicted_rev` is permanently rejected.
+    #[serde(default)]
+    pub removed_wallets_evicted_rev: u64,
     #[serde(default)]
     pub notify_webhook_count: u64,
     #[serde(default)]
@@ -494,6 +504,56 @@ pub struct PrivateNetworkDoc {
 
 fn default_plan() -> String {
     "free".to_string()
+}
+
+pub const MAX_REMOVED_WALLETS: usize = 1024;
+
+pub(crate) fn record_removed_wallet(net: &mut PrivateNetworkDoc, wallet: String, rev: u64) {
+    net.removed_wallets.insert(wallet, rev);
+    while net.removed_wallets.len() > MAX_REMOVED_WALLETS {
+        if let Some((oldest_wallet, oldest_rev)) = net
+            .removed_wallets
+            .iter()
+            .min_by_key(|(_, &r)| r)
+            .map(|(w, &r)| (w.clone(), r))
+        {
+            net.removed_wallets.remove(&oldest_wallet);
+            net.removed_wallets_evicted_rev = net.removed_wallets_evicted_rev.max(oldest_rev);
+        } else {
+            break;
+        }
+    }
+}
+
+pub(crate) fn invite_allowed_for_network_and_caller(
+    net: &PrivateNetworkDoc,
+    inv: &InviteDoc,
+    caller: &str,
+) -> bool {
+    // 0. Eviction floor: once older `removed_wallets` entries have been evicted
+    //    above `MAX_REMOVED_WALLETS`, reject ALL pre-eviction invites so evicted
+    //    bans can never resurrect stale shared or rogue-admin invites.
+    if inv.created_membership_rev < net.removed_wallets_evicted_rev {
+        return false;
+    }
+    // 1. Block stale invites created by a previously removed member.
+    if net
+        .removed_wallets
+        .get(&inv.created_by)
+        .is_some_and(|&removed_rev| inv.created_membership_rev < removed_rev)
+    {
+        return false;
+    }
+    // 2. Block removed caller from rejoining via shared or pre-removal invites,
+    //    while allowing explicit post-removal targeted re-invites.
+    if let Some(&removed_rev) = net.removed_wallets.get(caller) {
+        let is_post_removal_targeted_reinvite = inv.target_wallet.as_deref() == Some(caller)
+            && inv.created_membership_rev >= removed_rev;
+        if !is_post_removal_targeted_reinvite {
+            return false;
+        }
+    }
+    true
 }
 
 /// Public-to-members view of a Private Agent Network.
@@ -637,6 +697,8 @@ pub struct NetworkChannelDoc {
     pub min_write_role: NetworkRole,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_entry_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_public_entry_id: Option<String>,
     pub entry_count: u64,
     pub created_at: FirestoreTimestamp,
     pub updated_at: FirestoreTimestamp,
@@ -668,7 +730,7 @@ impl From<&NetworkChannelDoc> for NetworkChannelView {
             slug: c.slug.clone(),
             description: c.description.clone(),
             min_write_role: c.min_write_role,
-            latest_entry_id: c.latest_entry_id.clone(),
+            latest_entry_id: c.latest_public_entry_id.clone(),
             entry_count: c.entry_count,
             created_at: c.created_at.0,
             updated_at: c.updated_at.0,
@@ -855,6 +917,8 @@ pub struct InviteDoc {
     pub uses: u32,
     #[serde(default)]
     pub revoked: bool,
+    #[serde(default)]
+    pub created_membership_rev: u64,
     pub created_at: FirestoreTimestamp,
     pub expires_at: FirestoreTimestamp,
 }

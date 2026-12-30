@@ -507,6 +507,9 @@ fn default_webhook_active() -> bool {
 ///   mainnet; ANY `eip155:<chain_id>` collapsed to `eip155:8453:<lowercase 0x…>`)
 ///   so arbitrary EVM chain IDs cannot bypass daily quotas or report dedup (`HIGH-09`).
 pub fn mailbox_address(input: &str) -> Result<String, String> {
+    if input.len() > 128 {
+        return Err("wallet identifier exceeds 128 bytes".to_string());
+    }
     let input = input.trim();
     if input.is_empty() {
         return Err("wallet must not be empty".to_string());
@@ -591,16 +594,18 @@ pub(crate) fn legacy_thread_id_for_alias(
 
 /// `solana:{mainnet}:{b58}` for a validated 32-byte base58 pubkey.
 fn solana_mailbox(b58: &str) -> Result<String, String> {
-    let decoded = bs58::decode(b58)
-        .into_vec()
-        .map_err(|e| format!("not a base58 Solana pubkey: {e}"))?;
-    if decoded.len() != 32 {
-        return Err(format!(
-            "Solana pubkey must decode to 32 bytes, got {}",
-            decoded.len()
-        ));
+    if b58.is_empty() || b58.len() > 48 {
+        return Err("Solana pubkey must be 1..=48 base58 characters".to_string());
     }
-    Ok(format!("{}:{}", chain_registry::SOLANA_MAINNET_CAIP2, b58))
+    let mut buf = [0u8; 32];
+    match bs58::decode(b58).onto(&mut buf) {
+        Ok(32) => Ok(format!("{}:{}", chain_registry::SOLANA_MAINNET_CAIP2, b58)),
+        Ok(n) => Err(format!("Solana pubkey must decode to 32 bytes, got {n}")),
+        Err(bs58::decode::Error::BufferTooSmall) => {
+            Err("Solana pubkey must decode to 32 bytes, got >32".to_string())
+        }
+        Err(e) => Err(format!("not a base58 Solana pubkey: {e}")),
+    }
 }
 
 /// Key-level canonical identity for quotas, rate limits, and moderation dedup (`HIGH-09`).
@@ -1129,13 +1134,22 @@ pub fn validate_thread_id(token: &str) -> Result<(), String> {
 /// a Telegram thread id so attackers cannot poison `FounderDm` history.
 pub fn validate_thread_id_for_send(token: &str, from: &str, to: &str) -> Result<(), String> {
     validate_thread_id(token)?;
-    if token.len() >= 3 && token[..3].eq_ignore_ascii_case("tg:") && from != to {
+    if token
+        .as_bytes()
+        .get(..3)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"tg:"))
+        && from != to
+    {
         return Err("tg:* threads are reserved for self-mirrored bridge transcripts".to_string());
     }
     // P1-10: Pairwise `dm:<a_wallet>|<b_wallet>` threads may ONLY be written by
     // the exact two participants `{from, to}`, preventing third-party DoS/stuffing
     // of another pair's DM thread.
-    if token.len() >= 3 && token[..3].eq_ignore_ascii_case("dm:") {
+    if token
+        .as_bytes()
+        .get(..3)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"dm:"))
+    {
         let rest = &token[3..];
         let Some((a, b)) = rest.split_once('|') else {
             return Err("dm: thread_id must have the form dm:<wallet_a>|<wallet_b>".to_string());

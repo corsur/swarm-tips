@@ -1564,26 +1564,28 @@ impl NetworkStore {
                     "cannot mint an invite with role equal to or higher than caller's role".into(),
                 ));
             }
-            let max_active = limits::tier_quotas(net.owner_tier).max_active_invites_per_network;
-            let live_count = m
-                .invites
-                .values()
-                .filter(|i| {
-                    i.net_id == net_id && !i.revoked && i.expires_at.0 > now && i.uses < i.max_uses
-                })
-                .count();
-            if live_count >= max_active {
+            if let Some((observed_updated_at, reconciled_live)) = reconcile_hint {
+                if net.updated_at.0 == observed_updated_at {
+                    net.active_invite_count = reconciled_live;
+                }
+            }
+            let max_active =
+                limits::tier_quotas(net.owner_tier).max_active_invites_per_network as u64;
+            if net.active_invite_count >= max_active {
                 return Err(NetworkError::QuotaExceeded {
                     code: "max_active_invites_reached",
                     message: format!("network reached max active invites ({max_active})"),
                     retry_after_secs: None,
                 });
             }
-            net.active_invite_count = (live_count as u64).saturating_add(1);
+            net.active_invite_count = net.active_invite_count.saturating_add(1);
             net.updated_at = FirestoreTimestamp(now);
+            let mut inv_to_store = inv.clone();
+            inv_to_store.created_membership_rev = net.membership_rev;
             m.networks.insert(net_id.to_string(), net);
-            m.invites.insert(inv.token_hash.clone(), inv.clone());
-            return Ok(inv.clone());
+            m.invites
+                .insert(inv_to_store.token_hash.clone(), inv_to_store.clone());
+            return Ok(inv_to_store);
         };
 
         let nid = net_id.to_string();
@@ -1657,6 +1659,8 @@ impl NetworkStore {
                         }
                         net.active_invite_count = net.active_invite_count.saturating_add(1);
                         net.updated_at = FirestoreTimestamp(now);
+                        let mut inv_owned = inv_owned;
+                        inv_owned.created_membership_rev = net.membership_rev;
                         tx_db
                             .fluent()
                             .update()
@@ -1964,6 +1968,9 @@ impl NetworkStore {
             if net.closed || is_expired(net.expires_at.as_ref(), now) {
                 return Err(NetworkError::NotFound);
             }
+            if !invite_allowed_for_network_and_caller(&net, &inv, caller_caip10) {
+                return Err(NetworkError::NotFound);
+            }
             let req_tier = MinAdmissionTier::strictest(net.min_tier, inv.min_tier);
             if !req_tier.satisfied_by(caller_tier) {
                 return Err(NetworkError::ForbiddenRole(format!(
@@ -2148,6 +2155,9 @@ impl NetworkStore {
                             return Ok(Err(TxReject::NotFound));
                         };
                         if net.closed || is_expired(net.expires_at.as_ref(), now) {
+                            return Ok(Err(TxReject::NotFound));
+                        }
+                        if !invite_allowed_for_network_and_caller(&net, &inv, &caller) {
                             return Ok(Err(TxReject::NotFound));
                         }
                         let req_tier = MinAdmissionTier::strictest(net.min_tier, inv.min_tier);
@@ -2427,6 +2437,8 @@ impl NetworkStore {
             }
             net.member_count = net.member_count.saturating_sub(1);
             net.membership_rev = net.membership_rev.saturating_add(1);
+            let rev = net.membership_rev;
+            record_removed_wallet(&mut net, target_caip10.to_string(), rev);
             if target.notify_webhook {
                 net.notify_webhook_count = net.notify_webhook_count.saturating_sub(1);
             }
@@ -2524,6 +2536,8 @@ impl NetworkStore {
                             .map_err(backoff::Error::Permanent)?;
                         net.member_count = net.member_count.saturating_sub(1);
                         net.membership_rev = net.membership_rev.saturating_add(1);
+                        let rev = net.membership_rev;
+                        record_removed_wallet(&mut net, target_w.clone(), rev);
                         if target.notify_webhook {
                             net.notify_webhook_count = net.notify_webhook_count.saturating_sub(1);
                         }
@@ -2880,6 +2894,13 @@ impl NetworkStore {
                 _ => entry.entry_id.clone(),
             };
             ch.latest_entry_id = Some(next_head);
+            if entry.target_wallets.is_none() {
+                let next_pub_head = match ch.latest_public_entry_id.as_deref() {
+                    Some(cur) if cur >= entry.entry_id.as_str() => cur.to_string(),
+                    _ => entry.entry_id.clone(),
+                };
+                ch.latest_public_entry_id = Some(next_pub_head);
+            }
             ch.entry_count = ch.entry_count.saturating_add(1);
             ch.updated_at = FirestoreTimestamp(now);
             m.entries.insert(
@@ -2979,6 +3000,15 @@ impl NetworkStore {
                             _ => entry_owned.entry_id.clone(),
                         };
                         ch.latest_entry_id = Some(next_head);
+                        if entry_owned.target_wallets.is_none() {
+                            let next_pub_head = match ch.latest_public_entry_id.as_deref() {
+                                Some(cur) if cur >= entry_owned.entry_id.as_str() => {
+                                    cur.to_string()
+                                }
+                                _ => entry_owned.entry_id.clone(),
+                            };
+                            ch.latest_public_entry_id = Some(next_pub_head);
+                        }
                         ch.entry_count = ch.entry_count.saturating_add(1);
                         ch.updated_at = FirestoreTimestamp(now);
                         let chan_parent = tx_db
@@ -3069,6 +3099,41 @@ impl NetworkStore {
                 .context("list latest pnet_entries")
                 .map_err(Into::into)
         }
+    }
+
+    pub async fn list_entries_before(
+        &self,
+        net_id: &str,
+        channel: &str,
+        before: &str,
+        limit: u32,
+    ) -> Result<Vec<NetworkEntryDoc>, NetworkError> {
+        let Some(ref db) = self.db else {
+            let m = self.mem.lock().unwrap_or_else(|p| p.into_inner());
+            let mut out: Vec<_> = m
+                .entries
+                .iter()
+                .filter(|((nid, ch, _), _)| nid == net_id && ch == channel)
+                .map(|(_, v)| v.clone())
+                .filter(|e| e.entry_id.as_str() < before)
+                .collect();
+            out.sort_by(|a, b| b.entry_id.cmp(&a.entry_id));
+            out.truncate(limit as usize);
+            return Ok(out);
+        };
+        let chan_parent = Self::chan_parent(db, net_id, channel)?;
+        db.fluent()
+            .select()
+            .from(PNET_ENTRIES_SUBCOLLECTION)
+            .parent(&chan_parent)
+            .filter(|q| q.field("entry_id").less_than(before))
+            .order_by([("entry_id", FirestoreQueryDirection::Descending)])
+            .limit(limit)
+            .obj()
+            .query()
+            .await
+            .context("list pnet_entries before cursor")
+            .map_err(Into::into)
     }
 
     // -----------------------------------------------------------------------

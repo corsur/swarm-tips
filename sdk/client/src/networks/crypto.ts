@@ -30,6 +30,26 @@ export const INVITE_HASH_DOMAIN = "swarm:pnet:invite:v1:";
 export const E2EE_ALG_AES_GCM_HKDF = "aes-256-gcm-hkdf-sha256" as const;
 export const CANONICAL_SOLANA_CAIP2 = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp" as const;
 export const CANONICAL_EVM_CAIP2 = "eip155:8453" as const;
+/**
+ * Maximum valid `e2ee_v1` key epoch (`u32::MAX`, `0xffff_ffff`), matching the
+ * 4-byte big-endian `uint32` epoch field in `canonicalCiphertextAad` and Rust
+ * `u32` epoch wire types. Values outside `[1, MAX_E2EE_EPOCH]` MUST be rejected
+ * fail-closed to prevent silent `DataView.prototype.setUint32` modulo-2^32 truncation.
+ */
+export const MAX_E2EE_EPOCH = 0xffff_ffff;
+
+/**
+ * Type guard validating that `value` is a canonical `e2ee_v1` epoch integer in
+ * `[1, MAX_E2EE_EPOCH]` (`1..=4_294_967_295`).
+ */
+export function isValidE2eeEpoch(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value >= 1 &&
+    value <= MAX_E2EE_EPOCH
+  );
+}
 
 const SECP256K1_N =
   0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
@@ -160,7 +180,7 @@ export function isVerifiedEpochKey(value: unknown): value is VerifiedEpochKey {
     value !== null &&
     (value as { kind?: unknown }).kind === "verified_epoch_key" &&
     typeof (value as { netId?: unknown }).netId === "string" &&
-    typeof (value as { epoch?: unknown }).epoch === "number" &&
+    isValidE2eeEpoch((value as { epoch?: unknown }).epoch) &&
     (value as { key32?: unknown }).key32 instanceof Uint8Array &&
     typeof (value as { adminWallet?: unknown }).adminWallet === "string" &&
     (value as { members?: unknown }).members instanceof Set
@@ -576,6 +596,11 @@ export function epochManifestMessage(
   adminCaip10: string,
   wrappedKeys: Record<string, WrappedEpochKey>,
 ): string {
+  if (!isValidE2eeEpoch(epoch)) {
+    throw new RangeError(
+      `Invalid e2ee_v1 epoch ${String(epoch)}: must be an integer in [1, ${MAX_E2EE_EPOCH}]`,
+    );
+  }
   const digest = wrappedKeysManifestSha256(wrappedKeys);
   return [
     "swarm:pnet:epoch:v1",
@@ -595,6 +620,11 @@ export function canonicalCiphertextAad(
   itemId: string,
   aadVersion: 1 | 2 = 1,
 ): Uint8Array {
+  if (!isValidE2eeEpoch(epoch)) {
+    throw new RangeError(
+      `Invalid e2ee_v1 epoch ${String(epoch)}: must be an integer in [1, ${MAX_E2EE_EPOCH}]`,
+    );
+  }
   const domain =
     aadVersion === 1
       ? "swarm:pnet:msg:v1"
@@ -781,7 +811,7 @@ export function verifyEpochBundle(bundle: EpochBundleDoc): boolean {
   ) {
     return false;
   }
-  if (!Number.isSafeInteger(bundle.epoch) || bundle.epoch < 1) {
+  if (!isValidE2eeEpoch(bundle.epoch)) {
     return false;
   }
   if (!isValidCaip10(bundle.admin_wallet)) {
@@ -879,8 +909,10 @@ export async function wrapEpochKeyForMember(params: {
   if (params.epochKey32.length !== 32) {
     throw new Error("epochKey32 must be 32 bytes");
   }
-  if (!Number.isSafeInteger(params.epoch) || params.epoch < 1) {
-    throw new Error("epoch must be a positive safe integer (>= 1)");
+  if (!isValidE2eeEpoch(params.epoch)) {
+    throw new RangeError(
+      `Invalid e2ee_v1 epoch ${String(params.epoch)}: must be an integer in [1, ${MAX_E2EE_EPOCH}]`,
+    );
   }
   if (!isValidX25519PublicKeyHex(params.memberEncPkHex)) {
     throw new Error(
@@ -918,8 +950,10 @@ export async function unwrapEpochKey(params: {
   epoch: number;
   myCaip10: string;
 }): Promise<Uint8Array> {
-  if (!Number.isSafeInteger(params.epoch) || params.epoch < 1) {
-    throw new Error("epoch must be a positive safe integer (>= 1)");
+  if (!isValidE2eeEpoch(params.epoch)) {
+    throw new RangeError(
+      `Invalid e2ee_v1 epoch ${String(params.epoch)}: must be an integer in [1, ${MAX_E2EE_EPOCH}]`,
+    );
   }
   const { ephPk, iv, ct } = validateWrappedEpochKey(params.wrapped);
   const mySk = hexToBytes(params.myX25519PrivateKeyHex);
@@ -963,8 +997,10 @@ export async function encryptPayloadV1(params: {
   if (params.epochKey32.length !== 32) {
     throw new Error("epochKey32 must be 32 bytes");
   }
-  if (!Number.isSafeInteger(params.epoch) || params.epoch < 1) {
-    throw new Error("epoch must be a positive safe integer (>= 1)");
+  if (!isValidE2eeEpoch(params.epoch)) {
+    throw new RangeError(
+      `Invalid e2ee_v1 epoch ${String(params.epoch)}: must be an integer in [1, ${MAX_E2EE_EPOCH}]`,
+    );
   }
   const aadVersion = params.aadVersion ?? 1;
   if (aadVersion !== 1 && aadVersion !== 2) {
@@ -1046,8 +1082,10 @@ export async function decryptPayloadV1(params: {
       );
     }
   }
-  if (!Number.isSafeInteger(params.envelope.epoch) || params.envelope.epoch < 1) {
-    throw new Error(`Invalid e2ee_v1 epoch: ${String(params.envelope.epoch)}`);
+  if (!isValidE2eeEpoch(params.envelope.epoch)) {
+    throw new RangeError(
+      `Invalid e2ee_v1 epoch: ${String(params.envelope.epoch)} (must be an integer in [1, ${MAX_E2EE_EPOCH}])`,
+    );
   }
   if (verifiedKey) {
     if (verifiedKey.netId !== params.netId) {
@@ -1078,8 +1116,10 @@ export async function decryptPayloadV1(params: {
     }
   }
   if (params.expectedEpoch !== undefined) {
-    if (!Number.isSafeInteger(params.expectedEpoch) || params.expectedEpoch < 1) {
-      throw new Error(`Invalid expectedEpoch: ${String(params.expectedEpoch)}`);
+    if (!isValidE2eeEpoch(params.expectedEpoch)) {
+      throw new RangeError(
+        `Invalid expectedEpoch: ${String(params.expectedEpoch)} (must be an integer in [1, ${MAX_E2EE_EPOCH}])`,
+      );
     }
     if (params.envelope.epoch !== params.expectedEpoch) {
       throw new Error(
@@ -1088,8 +1128,10 @@ export async function decryptPayloadV1(params: {
     }
   }
   if (params.minEpoch !== undefined) {
-    if (!Number.isSafeInteger(params.minEpoch) || params.minEpoch < 1) {
-      throw new Error(`Invalid minEpoch: ${String(params.minEpoch)}`);
+    if (!isValidE2eeEpoch(params.minEpoch)) {
+      throw new RangeError(
+        `Invalid minEpoch: ${String(params.minEpoch)} (must be an integer in [1, ${MAX_E2EE_EPOCH}])`,
+      );
     }
     if (params.envelope.epoch < params.minEpoch) {
       throw new Error(

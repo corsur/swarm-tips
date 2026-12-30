@@ -947,6 +947,8 @@ fn firestore_doc_serde_roundtrip_all_pnet_documents() {
         max_kv_entries: 32,
         member_count: 2,
         membership_rev: 1,
+        removed_wallets: BTreeMap::from([(evm_caip.clone(), 1)]),
+        removed_wallets_evicted_rev: 0,
         channel_count: 1,
         kv_count: 1,
         notify_webhook_count: 0,
@@ -995,6 +997,7 @@ fn firestore_doc_serde_roundtrip_all_pnet_documents() {
         description: "default".into(),
         min_write_role: NetworkRole::Member,
         latest_entry_id: Some("0000000000001_0000000000000001".into()),
+        latest_public_entry_id: Some("0000000000001_0000000000000001".into()),
         entry_count: 1,
         created_at: ts.clone(),
         updated_at: ts.clone(),
@@ -1069,6 +1072,7 @@ fn firestore_doc_serde_roundtrip_all_pnet_documents() {
         max_uses: 1,
         uses: 0,
         revoked: false,
+        created_membership_rev: 0,
         created_at: ts.clone(),
         expires_at: ts.clone(),
     };
@@ -4292,4 +4296,962 @@ async fn isa_mcp_6_demoting_member_to_readonly_mutes_them_in_active_linked_live_
         )
         .await
         .expect("re-promoted Member Bob can publish in linked live room again");
+}
+
+#[tokio::test]
+async fn ghsa_8372_n1_removed_member_blocked_from_shared_rejoin_and_stale_creator_invite_while_targeted_reinvite_works(
+) {
+    let (nets, inbox, _comms, _hub, _sink, _archive) = make_test_env();
+    let (_sk_a, pub_a, caip_a) = test_sol_keypair(101);
+    let (_sk_b, pub_b, caip_b) = test_sol_keypair(102);
+    let (_sk_c, pub_c, caip_c) = test_sol_keypair(103);
+    let (_sk_d, pub_d, _caip_d) = test_sol_keypair(104);
+    inbox
+        .record_wallet_verification(&caip_a, "memo_tx", "sig_a")
+        .await
+        .unwrap();
+
+    // Owner A creates network + a shared multi-use invite (max_uses = 5).
+    let created = nets
+        .create_network(
+            &pub_a,
+            CreateNetworkRequest {
+                name: "N-1 Revocation Net".into(),
+                description: None,
+                privacy_mode: Some(PrivacyMode::ServerAcl),
+                channels: vec![],
+                min_tier: None,
+                min_eigentrust: None,
+                owner_alias: Some("owner-a".into()),
+                owner_capabilities: vec![],
+                create_invite: Some(CreateInviteSpec {
+                    role: Some(NetworkRole::Member),
+                    target_wallet: None,
+                    max_uses: Some(5),
+                    ttl_hours: Some(24),
+                    min_tier: None,
+                    min_eigentrust: None,
+                }),
+                initial_invites: vec![],
+                ttl_hours: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let net_id = created.network.net_id.clone();
+    let shared_token = created.invite.unwrap().invite_token;
+
+    // B joins via the shared invite, gets promoted to Admin, and mints a shared backdoor invite.
+    nets.join_with_invite(
+        &pub_b,
+        JoinNetworkRequest {
+            invite_token: shared_token.clone(),
+            alias: Some("member-b".into()),
+            capabilities: vec![],
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    nets.update_member(
+        &pub_a,
+        &net_id,
+        &pub_b,
+        UpdateMemberRequest {
+            role: Some(NetworkRole::Admin),
+            alias: None,
+            capabilities: None,
+            notify_webhook: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    let b_backdoor = nets
+        .create_invite(
+            &pub_b,
+            &net_id,
+            CreateInviteSpec {
+                role: Some(NetworkRole::Member),
+                target_wallet: None,
+                max_uses: Some(5),
+                ttl_hours: Some(24),
+                min_tier: None,
+                min_eigentrust: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let b_backdoor_doc = nets
+        .store_for_test()
+        .get_invite(&b_backdoor.invite.token_hash)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Owner A kicks B -> B is recorded in `removed_wallets` at the bumped `membership_rev`.
+    nets.remove_member(&pub_a, &net_id, &pub_b).await.unwrap();
+
+    // 1. Kicked B CANNOT rejoin via the still-active shared invite created by Owner A!
+    assert!(matches!(
+        nets.join_with_invite(
+            &pub_b,
+            JoinNetworkRequest {
+                invite_token: shared_token.clone(),
+                alias: None,
+                capabilities: vec![],
+            },
+            None,
+        )
+        .await,
+        Err(NetworkError::NotFound)
+    ));
+
+    // Even a brand-new post-removal SHARED (untargeted) invite must NOT let kicked B back in!
+    let new_shared = nets
+        .create_invite(
+            &pub_a,
+            &net_id,
+            CreateInviteSpec {
+                role: Some(NetworkRole::Member),
+                target_wallet: None,
+                max_uses: Some(5),
+                ttl_hours: Some(24),
+                min_tier: None,
+                min_eigentrust: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        nets.join_with_invite(
+            &pub_b,
+            JoinNetworkRequest {
+                invite_token: new_shared.invite_token.clone(),
+                alias: None,
+                capabilities: vec![],
+            },
+            None,
+        )
+        .await,
+        Err(NetworkError::NotFound)
+    ));
+
+    // 2. Even if B's pre-removal backdoor invite survived cleanup (e.g. >200 invite cap or transient
+    //    listing error), `created_membership_rev < removed_rev` MUST block D from redeeming it!
+    nets.store_for_test()
+        .insert_invite(&b_backdoor_doc)
+        .await
+        .unwrap();
+    assert!(matches!(
+        nets.join_with_invite(
+            &pub_d,
+            JoinNetworkRequest {
+                invite_token: b_backdoor.invite_token,
+                alias: None,
+                capabilities: vec![],
+            },
+            None,
+        )
+        .await,
+        Err(NetworkError::NotFound)
+    ));
+
+    // 3. Unrelated fresh member C CAN still join via the shared invite.
+    nets.join_with_invite(
+        &pub_c,
+        JoinNetworkRequest {
+            invite_token: shared_token.clone(),
+            alias: Some("member-c".into()),
+            capabilities: vec![],
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    // Self-leaving C is ALSO recorded in `removed_wallets` so C cannot race a kick by self-leaving
+    // and rejoining via the shared invite!
+    nets.remove_member(&pub_c, &net_id, &pub_c).await.unwrap();
+    assert!(matches!(
+        nets.join_with_invite(
+            &pub_c,
+            JoinNetworkRequest {
+                invite_token: shared_token,
+                alias: None,
+                capabilities: vec![],
+            },
+            None,
+        )
+        .await,
+        Err(NetworkError::NotFound)
+    ));
+
+    // 4. Explicit post-removal owner-targeted re-invite for B SUCCEEDS, while keeping
+    //    `removed_wallets[B]` intact so any surviving pre-removal invites by B remain dead (Finding #7).
+    let reinvite_b = nets
+        .create_invite(
+            &pub_a,
+            &net_id,
+            CreateInviteSpec {
+                role: Some(NetworkRole::Member),
+                target_wallet: Some(pub_b.clone()),
+                max_uses: Some(1),
+                ttl_hours: Some(24),
+                min_tier: None,
+                min_eigentrust: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let rejoined = nets
+        .join_with_invite(
+            &pub_b,
+            JoinNetworkRequest {
+                invite_token: reinvite_b.invite_token,
+                alias: Some("b-rejoined".into()),
+                capabilities: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(rejoined.joined);
+    let net_after = nets
+        .store_for_test()
+        .get_network(&net_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(net_after.removed_wallets.contains_key(&caip_b));
+    assert!(net_after.removed_wallets.contains_key(&caip_c));
+}
+
+#[test]
+fn audit_finding_6_removed_wallets_eviction_advances_floor_and_blocks_pre_eviction_invites() {
+    let now = chrono::Utc::now();
+    let ts = firestore::FirestoreTimestamp(now);
+    let (_, _, owner_caip) = test_sol_keypair(120);
+    let (_, _, caller_caip) = test_sol_keypair(121);
+    let mut net = PrivateNetworkDoc {
+        net_id: "pnet_eviction_floor_test".into(),
+        name: "Eviction Floor".into(),
+        description: String::new(),
+        owner_wallet: owner_caip.clone(),
+        owner_tier: crate::inbox::SenderTier::WalletVerified,
+        privacy_mode: PrivacyMode::ServerAcl,
+        min_tier: MinAdmissionTier::SessionVerified,
+        min_eigentrust: None,
+        key_epoch: 1,
+        min_write_epoch: 1,
+        rotation_required: false,
+        max_members: 128,
+        max_channels: 16,
+        max_kv_entries: 128,
+        member_count: 1,
+        membership_rev: 0,
+        removed_wallets: BTreeMap::new(),
+        removed_wallets_evicted_rev: 0,
+        notify_webhook_count: 0,
+        active_invite_count: 0,
+        channel_count: 1,
+        kv_count: 0,
+        linked_live_room_id: None,
+        closed: false,
+        plan: "free".into(),
+        plan_expires_at: None,
+        created_at: ts.clone(),
+        updated_at: ts.clone(),
+        expires_at: Some(firestore::FirestoreTimestamp(
+            now + chrono::Duration::days(7),
+        )),
+    };
+
+    // Record MAX_REMOVED_WALLETS + 5 removals (rev = 1..=1029).
+    let total = (MAX_REMOVED_WALLETS as u64) + 5;
+    for rev in 1..=total {
+        net.membership_rev = rev;
+        record_removed_wallet(
+            &mut net,
+            format!("solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:removed_{rev:04}"),
+            rev,
+        );
+    }
+    assert_eq!(net.removed_wallets.len(), MAX_REMOVED_WALLETS);
+    assert_eq!(
+        net.removed_wallets_evicted_rev, 5,
+        "evicting revs 1..=5 must raise removed_wallets_evicted_rev to 5"
+    );
+    assert!(!net
+        .removed_wallets
+        .contains_key("solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:removed_0001"));
+
+    let mk_inv = |creator: &str, rev: u64| InviteDoc {
+        token_hash: format!("{rev:064x}"),
+        net_id: net.net_id.clone(),
+        network_name: net.name.clone(),
+        created_by: creator.to_string(),
+        role: NetworkRole::Member,
+        target_wallet: None,
+        min_tier: MinAdmissionTier::SessionVerified,
+        min_eigentrust: None,
+        max_uses: 10,
+        uses: 0,
+        revoked: false,
+        created_membership_rev: rev,
+        created_at: ts.clone(),
+        expires_at: firestore::FirestoreTimestamp(now + chrono::Duration::hours(24)),
+    };
+
+    // Pre-eviction shared invite (rev = 0 < 5) and evicted rogue-admin invite (rev = 4 < 5) MUST be blocked!
+    let evicted_creator = "solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:removed_0005";
+    assert!(
+        !invite_allowed_for_network_and_caller(&net, &mk_inv(&owner_caip, 0), &caller_caip),
+        "pre-eviction rev=0 shared invite must be rejected once evicted_rev=5"
+    );
+    assert!(
+        !invite_allowed_for_network_and_caller(&net, &mk_inv(evicted_creator, 4), &caller_caip),
+        "pre-eviction rev=4 invite by evicted admin must be rejected once evicted_rev=5"
+    );
+    // Fresh invite created at rev >= evicted_rev by active owner remains valid for fresh caller.
+    assert!(invite_allowed_for_network_and_caller(
+        &net,
+        &mk_inv(&owner_caip, 5),
+        &caller_caip
+    ));
+}
+
+#[tokio::test]
+async fn audit_finding_7_reinviting_kicked_admin_as_readonly_never_resurrects_pre_removal_admin_invite(
+) {
+    let (nets, inbox, _comms, _hub, _sink, _archive) = make_test_env();
+    let (_sk_owner, pub_owner, caip_owner) = test_sol_keypair(122);
+    let (_sk_alice, pub_alice, caip_alice) = test_sol_keypair(123);
+    let (_sk_dave, pub_dave, _caip_dave) = test_sol_keypair(124);
+    inbox
+        .record_wallet_verification(&caip_owner, "memo_tx", "sig_owner")
+        .await
+        .unwrap();
+
+    // Owner creates network and invites Alice.
+    let created = nets
+        .create_network(
+            &pub_owner,
+            CreateNetworkRequest {
+                name: "Finding-7 Net".into(),
+                description: None,
+                privacy_mode: Some(PrivacyMode::ServerAcl),
+                channels: vec![],
+                min_tier: None,
+                min_eigentrust: None,
+                owner_alias: Some("owner".into()),
+                owner_capabilities: vec![],
+                create_invite: Some(CreateInviteSpec {
+                    role: Some(NetworkRole::Member),
+                    target_wallet: Some(pub_alice.clone()),
+                    max_uses: Some(1),
+                    ttl_hours: Some(24),
+                    min_tier: None,
+                    min_eigentrust: None,
+                }),
+                initial_invites: vec![],
+                ttl_hours: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let net_id = created.network.net_id;
+    let alice_init_inv = created.invite.unwrap().invite_token;
+
+    nets.join_with_invite(
+        &pub_alice,
+        JoinNetworkRequest {
+            invite_token: alice_init_inv,
+            alias: Some("alice".into()),
+            capabilities: vec![],
+        },
+        None,
+    )
+    .await
+    .unwrap();
+    nets.update_member(
+        &pub_owner,
+        &net_id,
+        &pub_alice,
+        UpdateMemberRequest {
+            role: Some(NetworkRole::Admin),
+            alias: None,
+            capabilities: None,
+            notify_webhook: None,
+        },
+        None,
+    )
+    .await
+    .unwrap();
+
+    // 1. Admin Alice mints a rev=0 invite (`created_membership_rev == 0`).
+    let rogue_inv = nets
+        .create_invite(
+            &pub_alice,
+            &net_id,
+            CreateInviteSpec {
+                role: Some(NetworkRole::Member),
+                target_wallet: None,
+                max_uses: Some(5),
+                ttl_hours: Some(24),
+                min_tier: None,
+                min_eigentrust: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let rogue_doc = nets
+        .store_for_test()
+        .get_invite(&rogue_inv.invite.token_hash)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rogue_doc.created_membership_rev, 0);
+
+    // 2. Owner kicks Alice (`membership_rev` -> 1, `removed_wallets[Alice] = 1`).
+    //    Re-insert `rogue_doc` to simulate >200-doc cleanup skip.
+    nets.remove_member(&pub_owner, &net_id, &pub_alice)
+        .await
+        .unwrap();
+    nets.store_for_test()
+        .insert_invite(&rogue_doc)
+        .await
+        .unwrap();
+
+    // 3. Owner explicitly re-invites Alice as ReadOnly at rev=1, and Alice redeems.
+    let reinvite_ro = nets
+        .create_invite(
+            &pub_owner,
+            &net_id,
+            CreateInviteSpec {
+                role: Some(NetworkRole::ReadOnly),
+                target_wallet: Some(pub_alice.clone()),
+                max_uses: Some(1),
+                ttl_hours: Some(24),
+                min_tier: None,
+                min_eigentrust: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let rejoined = nets
+        .join_with_invite(
+            &pub_alice,
+            JoinNetworkRequest {
+                invite_token: reinvite_ro.invite_token,
+                alias: Some("alice-ro".into()),
+                capabilities: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(rejoined.joined);
+    assert_eq!(rejoined.network.my_role, NetworkRole::ReadOnly);
+
+    // 4. Alice's surviving rev=0 invite MUST STILL BE REJECTED (`NotFound`) for accomplice Dave!
+    assert!(matches!(
+        nets.join_with_invite(
+            &pub_dave,
+            JoinNetworkRequest {
+                invite_token: rogue_inv.invite_token,
+                alias: Some("dave".into()),
+                capabilities: vec![],
+            },
+            None,
+        )
+        .await,
+        Err(NetworkError::NotFound)
+    ));
+    let net_now = nets
+        .store_for_test()
+        .get_network(&net_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(net_now.removed_wallets.get(&caip_alice).copied(), Some(1));
+}
+
+#[tokio::test]
+async fn ghsa_8372_n4_truncated_invite_scan_does_not_overwrite_active_invite_count_downward() {
+    let (nets, _inbox, _comms, _hub, _sink, _archive) = make_test_env();
+    let (_sk_a, pub_a, caip_a) = test_sol_keypair(105);
+    let (_sk_target, pub_target, caip_target) = test_sol_keypair(106);
+
+    // SessionVerified owner cap: max_active_invites_per_network = 5.
+    let created = nets
+        .create_network(
+            &pub_a,
+            CreateNetworkRequest {
+                name: "N-4 Invite Quota Net".into(),
+                description: None,
+                privacy_mode: Some(PrivacyMode::ServerAcl),
+                channels: vec![],
+                min_tier: None,
+                min_eigentrust: None,
+                owner_alias: None,
+                owner_capabilities: vec![],
+                create_invite: None,
+                initial_invites: vec![],
+                ttl_hours: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let net_id = created.network.net_id;
+    let max_active = limits::tier_quotas(crate::inbox::SenderTier::SessionVerified)
+        .max_active_invites_per_network;
+
+    // Seed 5 real active invites (filling the cap) PLUS 110 expired/newer-timestamp dead invites
+    // so the 100-doc scan returns ONLY dead invites (active_count == 0, truncated == true!).
+    let now = chrono::Utc::now();
+    for i in 0..max_active {
+        let inv = InviteDoc {
+            token_hash: format!("{i:064x}"),
+            net_id: net_id.clone(),
+            network_name: "N-4 Invite Quota Net".into(),
+            created_by: caip_a.clone(),
+            role: NetworkRole::Member,
+            target_wallet: None,
+            min_tier: MinAdmissionTier::SessionVerified,
+            min_eigentrust: None,
+            max_uses: 1,
+            uses: 0,
+            revoked: false,
+            created_membership_rev: 0,
+            created_at: firestore::FirestoreTimestamp(now - chrono::Duration::hours(2)),
+            expires_at: firestore::FirestoreTimestamp(now + chrono::Duration::hours(24)),
+        };
+        nets.store_for_test().insert_invite(&inv).await.unwrap();
+    }
+    for i in 0..110usize {
+        let inv = InviteDoc {
+            token_hash: format!("dead{:060x}", i),
+            net_id: net_id.clone(),
+            network_name: "N-4 Invite Quota Net".into(),
+            created_by: caip_a.clone(),
+            role: NetworkRole::Member,
+            target_wallet: None,
+            min_tier: MinAdmissionTier::SessionVerified,
+            min_eigentrust: None,
+            max_uses: 1,
+            uses: 0,
+            revoked: false,
+            created_membership_rev: 0,
+            created_at: firestore::FirestoreTimestamp(now - chrono::Duration::seconds(1)),
+            expires_at: firestore::FirestoreTimestamp(now - chrono::Duration::minutes(1)),
+        };
+        nets.store_for_test().insert_invite(&inv).await.unwrap();
+    }
+    let mut net_doc = nets
+        .store_for_test()
+        .get_network(&net_id)
+        .await
+        .unwrap()
+        .unwrap();
+    net_doc.active_invite_count = max_active as u64;
+    nets.store_for_test().save_network(&net_doc).await.unwrap();
+
+    // Truncated scan MUST NOT pass `reconcile_hint = Some(..., 0)` downward -> fail closed!
+    let err = nets
+        .create_invite(
+            &pub_a,
+            &net_id,
+            CreateInviteSpec {
+                role: Some(NetworkRole::Member),
+                target_wallet: None,
+                max_uses: Some(1),
+                ttl_hours: Some(24),
+                min_tier: None,
+                min_eigentrust: None,
+            },
+            None,
+        )
+        .await
+        .expect_err("truncated invite scan must not overwrite active_invite_count downward");
+    assert_eq!(err.code(), "max_active_invites_reached");
+
+    // Verify `active_invite_count` stayed at `max_active` AND dead invites were pruned.
+    let net_after = nets
+        .store_for_test()
+        .get_network(&net_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(net_after.active_invite_count, max_active as u64);
+    let remaining_invs = nets
+        .store_for_test()
+        .list_invites_for_network(&net_id, 200)
+        .await
+        .unwrap();
+    assert!(
+        remaining_invs.len() < 115,
+        "truncated scan should opportunistically prune expired invites encountered"
+    );
+
+    // Also verify target-wallet inbound cap fails closed when 200+ dead invites saturate 2 scans.
+    net_doc.active_invite_count = 0;
+    nets.store_for_test().save_network(&net_doc).await.unwrap();
+    for inv in remaining_invs {
+        let _ = nets.store_for_test().delete_invite(&inv.token_hash).await;
+    }
+    for i in 0..205usize {
+        let inv = InviteDoc {
+            token_hash: format!("targ{:060x}", i),
+            net_id: format!("pnet_other_{i:024x}"),
+            network_name: "Other".into(),
+            created_by: caip_a.clone(),
+            role: NetworkRole::Member,
+            target_wallet: Some(caip_target.clone()),
+            min_tier: MinAdmissionTier::SessionVerified,
+            min_eigentrust: None,
+            max_uses: 1,
+            uses: 0,
+            revoked: false,
+            created_membership_rev: 0,
+            created_at: firestore::FirestoreTimestamp(now - chrono::Duration::seconds(1)),
+            expires_at: firestore::FirestoreTimestamp(now - chrono::Duration::minutes(1)),
+        };
+        nets.store_for_test().insert_invite(&inv).await.unwrap();
+    }
+    let targ_err = nets
+        .create_invite(
+            &pub_a,
+            &net_id,
+            CreateInviteSpec {
+                role: Some(NetworkRole::Member),
+                target_wallet: Some(pub_target.clone()),
+                max_uses: Some(1),
+                ttl_hours: Some(24),
+                min_tier: None,
+                min_eigentrust: None,
+            },
+            None,
+        )
+        .await
+        .expect_err("saturated target wallet scan must fail closed");
+    assert_eq!(targ_err.code(), "target_pending_invites_full");
+}
+
+#[tokio::test]
+async fn ghsa_8372_n5_bystander_never_sees_whisper_entry_id_in_cursor_or_latest_entry_id() {
+    let (nets, inbox, _comms, _hub, _sink, _archive) = make_test_env();
+    let (_sk_a, pub_a, caip_a) = test_sol_keypair(107);
+    let (_sk_b, pub_b, caip_b) = test_sol_keypair(108);
+    let (_sk_c, pub_c, _caip_c) = test_sol_keypair(109);
+    inbox
+        .record_wallet_verification(&caip_a, "memo_tx", "sig_a")
+        .await
+        .unwrap();
+
+    let created = nets
+        .create_network(
+            &pub_a,
+            CreateNetworkRequest {
+                name: "N-5 Whisper Isolation".into(),
+                description: None,
+                privacy_mode: Some(PrivacyMode::ServerAcl),
+                channels: vec![],
+                min_tier: None,
+                min_eigentrust: None,
+                owner_alias: None,
+                owner_capabilities: vec![],
+                create_invite: Some(CreateInviteSpec {
+                    role: Some(NetworkRole::Member),
+                    target_wallet: None,
+                    max_uses: Some(5),
+                    ttl_hours: Some(24),
+                    min_tier: None,
+                    min_eigentrust: None,
+                }),
+                initial_invites: vec![],
+                ttl_hours: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let net_id = created.network.net_id;
+    let inv_token = created.invite.unwrap().invite_token;
+    for p in [&pub_b, &pub_c] {
+        nets.join_with_invite(
+            p,
+            JoinNetworkRequest {
+                invite_token: inv_token.clone(),
+                alias: None,
+                capabilities: vec![],
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    }
+
+    // 1. A publishes a public entry `p1`, then sends a private whisper `w1` ONLY to B.
+    let p1 = nets
+        .publish_entry(
+            &pub_a,
+            &net_id,
+            "general",
+            PublishEntryRequest {
+                kind: Some(EntryKind::Note),
+                body: Some("public hello".into()),
+                ciphertext_v1: None,
+                tags: vec![],
+                reply_to: None,
+                target_wallets: None,
+                ttl_secs: None,
+                delivery_key: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    let w1 = nets
+        .publish_entry(
+            &pub_a,
+            &net_id,
+            "general",
+            PublishEntryRequest {
+                kind: Some(EntryKind::Note),
+                body: Some("secret whisper A -> B".into()),
+                ciphertext_v1: None,
+                tags: vec![],
+                reply_to: None,
+                target_wallets: Some(vec![caip_b.clone()]),
+                ttl_secs: None,
+                delivery_key: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(w1.entry_id > p1.entry_id);
+
+    // 2. Network detail channel view must expose `p1`, NEVER whisper `w1`.
+    let detail_c = nets.get_network_detail(&pub_c, &net_id).await.unwrap();
+    let gen_ch = detail_c
+        .channels
+        .iter()
+        .find(|c| c.slug == "general")
+        .unwrap();
+    assert_eq!(
+        gen_ch.latest_entry_id.as_deref(),
+        Some(p1.entry_id.as_str())
+    );
+
+    // 3. Bystander C reading from start (`after = None`) sees ONLY `p1`, and neither
+    //    `next_cursor` nor `latest_entry_id` leaks `w1.entry_id`!
+    let c_initial = nets
+        .read_entries(&pub_c, &net_id, "general", None, Some(20), None, None)
+        .await
+        .unwrap();
+    assert_eq!(c_initial.entries.len(), 1);
+    assert_eq!(c_initial.entries[0].entry_id, p1.entry_id);
+    assert_eq!(
+        c_initial.next_cursor.as_deref(),
+        Some(p1.entry_id.as_str()),
+        "bystander next_cursor leaked whisper entry_id"
+    );
+    assert_eq!(
+        c_initial.latest_entry_id.as_deref(),
+        Some(p1.entry_id.as_str()),
+        "bystander latest_entry_id leaked whisper entry_id"
+    );
+
+    // 4. Bystander C polling `after = Some(p1.entry_id)` gets 0 entries, echoes `p1.entry_id`
+    //    as `next_cursor`, and STILL sees `p1.entry_id` (NEVER `w1.entry_id`) in `latest_entry_id`!
+    let c_poll = nets
+        .read_entries(
+            &pub_c,
+            &net_id,
+            "general",
+            Some(&p1.entry_id),
+            Some(20),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(c_poll.count, 0);
+    assert_eq!(
+        c_poll.next_cursor.as_deref(),
+        Some(p1.entry_id.as_str()),
+        "bystander poll next_cursor must echo `after`, not whisper entry_id"
+    );
+    assert_eq!(
+        c_poll.latest_entry_id.as_deref(),
+        Some(p1.entry_id.as_str()),
+        "bystander poll latest_entry_id must not leak whisper entry_id"
+    );
+
+    // 5. Recipient B polling `after = Some(p1.entry_id)` DOES receive whisper `w1`!
+    let b_poll = nets
+        .read_entries(
+            &pub_b,
+            &net_id,
+            "general",
+            Some(&p1.entry_id),
+            Some(20),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(b_poll.count, 1);
+    assert_eq!(b_poll.entries[0].entry_id, w1.entry_id);
+    assert_eq!(b_poll.next_cursor.as_deref(), Some(w1.entry_id.as_str()));
+    assert_eq!(
+        b_poll.latest_entry_id.as_deref(),
+        Some(w1.entry_id.as_str())
+    );
+
+    // 6. Send 3 more whispers A -> B followed by a public message `p2`, then verify C polling
+    //    with tiny `limit = Some(2)` scans past invisible whispers across pages and finds `p2`!
+    for idx in 0..3 {
+        tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        nets.publish_entry(
+            &pub_a,
+            &net_id,
+            "general",
+            PublishEntryRequest {
+                kind: Some(EntryKind::Note),
+                body: Some(format!("whisper #{idx}")),
+                ciphertext_v1: None,
+                tags: vec![],
+                reply_to: None,
+                target_wallets: Some(vec![caip_b.clone()]),
+                ttl_secs: None,
+                delivery_key: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+    let p2 = nets
+        .publish_entry(
+            &pub_a,
+            &net_id,
+            "general",
+            PublishEntryRequest {
+                kind: Some(EntryKind::Note),
+                body: Some("public after whispers".into()),
+                ciphertext_v1: None,
+                tags: vec![],
+                reply_to: None,
+                target_wallets: None,
+                ttl_secs: None,
+                delivery_key: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let c_scan = nets
+        .read_entries(
+            &pub_c,
+            &net_id,
+            "general",
+            Some(&p1.entry_id),
+            Some(2),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(c_scan.count, 1);
+    assert_eq!(c_scan.entries[0].entry_id, p2.entry_id);
+    assert_eq!(c_scan.next_cursor.as_deref(), Some(p2.entry_id.as_str()));
+    assert_eq!(
+        c_scan.latest_entry_id.as_deref(),
+        Some(p2.entry_id.as_str())
+    );
+}
+
+#[tokio::test]
+async fn ghsa_4qwf_oversized_wallet_sig_and_manifest_sig_rejected_before_crypto() {
+    let (nets, _inbox, _comms, _hub, _sink, _archive) = make_test_env();
+    let (_sk_a, pub_a, caip_a) = test_sol_keypair(110);
+    let now = chrono::Utc::now();
+    let huge_sig = "1".repeat(100 * 1024);
+
+    let t0 = std::time::Instant::now();
+    let err = nets
+        .put_key_binding(
+            &pub_a,
+            PutKeyBindingRequest {
+                enc_pk_hex: "11".repeat(32),
+                key_version: 1,
+                issued_at: now.to_rfc3339(),
+                expires_at_iso: (now + chrono::Duration::days(30)).to_rfc3339(),
+                wallet_sig: huge_sig.clone(),
+            },
+            None,
+        )
+        .await
+        .expect_err("oversized wallet_sig must be rejected");
+    assert!(matches!(err, NetworkError::BadRequest(_)));
+
+    let created = nets
+        .create_network(
+            &pub_a,
+            CreateNetworkRequest {
+                name: "Sig Cap Net".into(),
+                description: None,
+                privacy_mode: Some(PrivacyMode::E2eeV1),
+                channels: vec![],
+                min_tier: None,
+                min_eigentrust: None,
+                owner_alias: None,
+                owner_capabilities: vec![],
+                create_invite: None,
+                initial_invites: vec![],
+                ttl_hours: None,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let mut wraps = BTreeMap::new();
+    wraps.insert(
+        caip_a,
+        WrappedEpochKey {
+            ephemeral_pk_hex: "11".repeat(32),
+            iv_b64: base64::engine::general_purpose::STANDARD.encode([1u8; 12]),
+            ct_b64: base64::engine::general_purpose::STANDARD.encode([2u8; 48]),
+        },
+    );
+    let err2 = nets
+        .publish_epoch(
+            &pub_a,
+            &created.network.net_id,
+            PublishEpochRequest {
+                epoch: 1,
+                wrapped_keys: wraps,
+                manifest_sig: huge_sig,
+            },
+            None,
+        )
+        .await
+        .expect_err("oversized manifest_sig must be rejected");
+    assert!(matches!(err2, NetworkError::BadRequest(_)));
+    assert!(
+        t0.elapsed() < std::time::Duration::from_millis(200),
+        "oversized wallet_sig/manifest_sig must reject immediately"
+    );
 }

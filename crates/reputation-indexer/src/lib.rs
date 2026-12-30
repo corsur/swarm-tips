@@ -733,6 +733,20 @@ pub fn cap_at_entry_points(
             }
         }
 
+        let base: Vec<f64> = comp
+            .iter()
+            .enumerate()
+            .map(|(li, &v)| {
+                let raw = scores.get(non_anchors[v].as_str()).copied().unwrap_or(0.0);
+                let raw = if raw.is_finite() && raw > 0.0 {
+                    raw
+                } else {
+                    0.0
+                };
+                raw.min(node_ext[li])
+            })
+            .collect();
+
         let mut eff: Vec<f64> = comp
             .iter()
             .enumerate()
@@ -756,7 +770,7 @@ pub fn cap_at_entry_points(
         }
 
         for (li, &v) in comp.iter().enumerate() {
-            caps[v] = eff[li];
+            caps[v] = eff[li].max(base[li]);
         }
     }
 
@@ -1475,14 +1489,15 @@ mod tests {
 
     #[test]
     fn scc_sybil_ring_cannot_clone_top_standing_or_mint_mass() {
-        // Phase 0 Exploit 2 regression: `anchor` pays `honest` and `entry` equally
-        // (weight 1.0). `entry` spins up a 6-node Sybil ring including a vanity
+        // Phase 0 Exploit 2 + Disclosure #5 regression: `anchor` pays `z_honest` and `entry`
+        // equally (weight 1.0). `entry` spins up a 6-node Sybil ring including a vanity
         // pubkey `"1111111111111111_sybil_1"`. Under uniform SCC capping, all 7
-        // nodes cloned `honest`'s full score and the vanity Sybil took rank 1.
-        // With hop-decayed + mass-conserving SCC capping:
-        //   1. `honest` strictly beats `entry` and every Sybil.
+        // nodes cloned `z_honest`'s full score and the vanity Sybil took rank 1.
+        // With hop-decayed + entry-preserving mass-conserving SCC capping:
+        //   1. `entry` preserves its full verified direct external inflow (~1.0, zero slashing).
         //   2. `entry > sybil_1 > sybil_2 > ... > sybil_6` (strict hop decay).
-        //   3. Total mass of `{entry, sybil_1..6}` <= `honest` (zero mass minted).
+        //   3. Total mass of non-entry Sybils `sybil_1..6` < `(1 - alpha) * external_inflow`.
+        //   4. On a 1-Sybil loop `E <-> S1`, `S1 < 0.50` of `E`.
         let cfg = EigenTrustConfig::default();
         let docs = vec![
             edge("h1", "anchor", "z_honest", 1.0),
@@ -1505,6 +1520,7 @@ mod tests {
                 .unwrap_or_else(|| panic!("{w} missing"))
         };
         let honest = get("z_honest");
+        let entry = get("entry");
         let ring = [
             "entry",
             "1111111111111111_sybil_1",
@@ -1517,13 +1533,18 @@ mod tests {
 
         assert!((honest.rank_normalized - 1.0).abs() < 1e-9);
         assert!(
-            honest.eigentrust_score > get("entry").eigentrust_score * 4.0,
-            "honest ({}) must strictly beat diluted ring entry ({})",
-            honest.eigentrust_score,
-            get("entry").eigentrust_score
+            (entry.rank_normalized - 1.0).abs() < 1e-9,
+            "entry must preserve full verified inflow without slashing, got {}",
+            entry.rank_normalized
+        );
+        assert!(
+            (entry.eigentrust_score - honest.eigentrust_score).abs() < 1e-9,
+            "entry ({}) must equal honest ({}) verified external inflow",
+            entry.eigentrust_score,
+            honest.eigentrust_score
         );
 
-        // Strict hop decay along the ring.
+        // Strict hop decay along the ring (entry > sybil_1 > ... > sybil_6).
         for pair in ring.windows(2) {
             let prev = get(pair[0]);
             let next = get(pair[1]);
@@ -1535,6 +1556,11 @@ mod tests {
                 pair[1],
                 next.eigentrust_score
             );
+        }
+        // Exact (1 - alpha) hop decay between consecutive non-entry Sybils.
+        for pair in ring[1..].windows(2) {
+            let prev = get(pair[0]);
+            let next = get(pair[1]);
             assert!(
                 (next.eigentrust_score / prev.eigentrust_score - (1.0 - cfg.alpha)).abs() < 1e-9,
                 "exact (1 - alpha) hop decay expected between {} and {}",
@@ -1543,18 +1569,136 @@ mod tests {
             );
         }
 
-        // Strict mass conservation: entire 7-node ring cannot exceed honest's share.
-        let ring_sum: f64 = ring.iter().map(|w| get(w).eigentrust_score).sum();
+        // Bounded non-entry Sybil mass: sum(sybil_1..6) < (1 - alpha) * external_inflow.
+        let sybil_sum: f64 = ring[1..].iter().map(|w| get(w).eigentrust_score).sum();
         assert!(
-            ring_sum <= honest.eigentrust_score + 1e-12,
-            "ring total mass ({ring_sum}) exceeded single entry external inflow ({})",
-            honest.eigentrust_score
+            sybil_sum < (1.0 - cfg.alpha) * honest.eigentrust_score,
+            "non-entry Sybil total mass ({sybil_sum}) exceeded decay * external_inflow ({})",
+            (1.0 - cfg.alpha) * honest.eigentrust_score
         );
 
         // Vanity Sybil cannot beat honest in rank or rank_normalized.
         let vanity = get("1111111111111111_sybil_1");
         assert!(honest.rank < vanity.rank);
         assert!(vanity.rank_normalized < 0.25);
+
+        // 1-Sybil loop `E <-> S1`: E retains ~1.0, S1 strictly < 0.50.
+        let loop_docs = vec![
+            edge("lh1", "anchor", "honest", 1.0),
+            edge("la1", "anchor", "entry", 1.0),
+            edge("ls1", "entry", "s1", 1.0),
+            edge("ls2", "s1", "entry", 1.0),
+        ];
+        let loop_build = build_reputation(&loop_docs, &pre(&["anchor"]), &cfg, chrono::Utc::now())
+            .expect("loop build");
+        let lget = |w: &str| {
+            loop_build
+                .agents
+                .iter()
+                .find(|a| a.wallet == w)
+                .unwrap_or_else(|| panic!("{w} missing"))
+        };
+        assert!((lget("entry").rank_normalized - 1.0).abs() < 1e-9);
+        assert!(
+            lget("s1").rank_normalized < 0.50,
+            "1-Sybil loop S1 must stay < 0.50, got {}",
+            lget("s1").rank_normalized
+        );
+    }
+
+    #[test]
+    fn permissionless_cycle_attack_cannot_slash_victim_and_mutual_vouch_sybils_cannot_inflate() {
+        // Disclosure #5 regression:
+        // 1. Permissionless cycle attack for k=0 (A -> V), k=1 (A -> S1 -> V), and
+        //    k=20 (A -> S1..S20 -> V) after V vouched for A must leave V's normalized
+        //    standing at 1.0 (>= 0.50, zero slashing).
+        let cfg = EigenTrustConfig::default();
+        for k in [0usize, 1, 20] {
+            let mut docs = vec![
+                edge("h1", "anchor", "honest", 1.0),
+                edge("v1", "anchor", "victim", 1.0),
+                edge("va", "victim", "attacker", 1.0),
+            ];
+            let mut prev = "attacker".to_string();
+            for i in 1..=k {
+                let next = format!("sybil_{i:02}");
+                docs.push(edge(&format!("cs_{i}"), &prev, &next, 1.0));
+                prev = next;
+            }
+            docs.push(edge("close", &prev, "victim", 1.0));
+
+            let build = build_reputation(&docs, &pre(&["anchor"]), &cfg, chrono::Utc::now())
+                .expect("cycle build");
+            let get = |w: &str| {
+                build
+                    .agents
+                    .iter()
+                    .find(|a| a.wallet == w)
+                    .unwrap_or_else(|| panic!("{w} missing for k={k}"))
+            };
+            let victim = get("victim");
+            let honest = get("honest");
+            assert!(
+                (victim.rank_normalized - 1.0).abs() < 1e-9,
+                "k={k}: permissionless cycle slashed victim rank_normalized to {}",
+                victim.rank_normalized
+            );
+            assert!(
+                (victim.eigentrust_score - honest.eigentrust_score).abs() < 1e-9,
+                "k={k}: victim score ({}) != honest score ({})",
+                victim.eigentrust_score,
+                honest.eigentrust_score
+            );
+            let non_entry_sum: f64 = std::iter::once("attacker".to_string())
+                .chain((1..=k).map(|i| format!("sybil_{i:02}")))
+                .map(|w| get(&w).eigentrust_score)
+                .sum();
+            assert!(
+                non_entry_sum < (1.0 - cfg.alpha) * honest.eigentrust_score,
+                "k={k}: non-entry cycle mass ({non_entry_sum}) exceeded decay * inflow"
+            );
+        }
+
+        // 2. Two 0.55-weight mutually-vouching Sybils A1 <-> A2 remain capped at 0.55 (zero inflation).
+        let docs = vec![
+            edge("h1", "anchor", "honest", 1.0),
+            edge("a1", "anchor", "sybil_a1", 0.55),
+            edge("a2", "anchor", "sybil_a2", 0.55),
+            edge("m1", "sybil_a1", "sybil_a2", 1.0),
+            edge("m2", "sybil_a2", "sybil_a1", 1.0),
+        ];
+        let build =
+            build_reputation(&docs, &pre(&["anchor"]), &cfg, chrono::Utc::now()).expect("build");
+        let get = |w: &str| {
+            build
+                .agents
+                .iter()
+                .find(|a| a.wallet == w)
+                .unwrap_or_else(|| panic!("{w} missing"))
+        };
+        assert!(
+            (get("honest").rank_normalized - 1.0).abs() < 1e-5,
+            "honest expected ~1.0, got {}",
+            get("honest").rank_normalized
+        );
+        assert!(
+            get("sybil_a1").rank_normalized <= 0.55 + 1e-9,
+            "sybil_a1 inflated above 0.55: {}",
+            get("sybil_a1").rank_normalized
+        );
+        assert!(
+            get("sybil_a2").rank_normalized <= 0.55 + 1e-9,
+            "sybil_a2 inflated above 0.55: {}",
+            get("sybil_a2").rank_normalized
+        );
+        assert!(
+            (get("sybil_a1").rank_normalized - 0.55).abs() < 1e-6,
+            "sybil_a1 expected ~0.55, got {}",
+            get("sybil_a1").rank_normalized
+        );
+        assert!(
+            (get("sybil_a1").eigentrust_score - get("sybil_a2").eigentrust_score).abs() < 1e-12
+        );
     }
 
     #[test]

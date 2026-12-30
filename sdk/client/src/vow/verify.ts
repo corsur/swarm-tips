@@ -1597,7 +1597,11 @@ function validateVerifyTransaction(
   }
 
   // Parse SVM invoke-stack-scoped logs and require depth-1 TaskVerified from matchedIxIndex.
-  const logRes = parseProgramLogEvents(tx.meta?.logMessages, a.program_id);
+  const logRes = parseProgramLogEvents(
+    tx.meta?.logMessages,
+    a.program_id,
+    tx.parsed.instructions.map((ix) => ix.program_id),
+  );
   if (!logRes.ok) {
     return { ok: false, reason: "logs_truncated" };
   }
@@ -1720,7 +1724,11 @@ function validateFinalizeTransaction(
     return { ok: false, reason: "tx_order_invalid" };
   }
 
-  const logRes = parseProgramLogEvents(tx.meta?.logMessages, a.program_id);
+  const logRes = parseProgramLogEvents(
+    tx.meta?.logMessages,
+    a.program_id,
+    tx.parsed.instructions.map((ix) => ix.program_id),
+  );
   if (!logRes.ok) {
     return { ok: false, reason: "logs_truncated" };
   }
@@ -2287,7 +2295,11 @@ function validateCreateTransaction(
     return { ok: false, reason: "field_mismatch:verification_kind" };
   }
 
-  const logRes = parseProgramLogEvents(tx.meta?.logMessages, a.program_id);
+  const logRes = parseProgramLogEvents(
+    tx.meta?.logMessages,
+    a.program_id,
+    tx.parsed.instructions.map((ix) => ix.program_id),
+  );
   if (!logRes.ok) {
     return { ok: false, reason: "logs_truncated" };
   }
@@ -2333,7 +2345,11 @@ function validateSubmitTransaction(
     return { ok: false, reason: "tx_order_invalid" };
   }
 
-  const logRes = parseProgramLogEvents(tx.meta?.logMessages, a.program_id);
+  const logRes = parseProgramLogEvents(
+    tx.meta?.logMessages,
+    a.program_id,
+    tx.parsed.instructions.map((ix) => ix.program_id),
+  );
   if (!logRes.ok) {
     return { ok: false, reason: "logs_truncated" };
   }
@@ -2383,7 +2399,11 @@ function handlePreVerifySubmitOrReopen(
   },
   rangeOpts?: { minTopLevel?: number; maxTopLevelExclusive?: number },
 ): { ok: true } | { ok: false; reason: FailureReason } {
-  const logRes = parseProgramLogEvents(midTx.meta?.logMessages, a.program_id);
+  const logRes = parseProgramLogEvents(
+    midTx.meta?.logMessages,
+    a.program_id,
+    midTx.parsed.instructions.map((ix) => ix.program_id),
+  );
   if (!logRes.ok) {
     return { ok: false, reason: "logs_truncated" };
   }
@@ -2575,7 +2595,11 @@ function scanTxRangeForLifecycleBreak(
     return "pda_lifecycle_discontinuous";
   }
 
-  const midLogs = parseProgramLogEvents(tx.meta?.logMessages, a.program_id);
+  const midLogs = parseProgramLogEvents(
+    tx.meta?.logMessages,
+    a.program_id,
+    tx.parsed.instructions.map((ix) => ix.program_id),
+  );
   if (!midLogs.ok) {
     return "logs_truncated";
   }

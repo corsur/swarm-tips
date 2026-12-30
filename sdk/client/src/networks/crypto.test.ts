@@ -5,6 +5,7 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import bs58 from "bs58";
 import { describe, expect, it } from "vitest";
 import {
+  MAX_E2EE_EPOCH,
   bytesToBase64,
   bytesToHex,
   canonicalCiphertextAad,
@@ -16,7 +17,9 @@ import {
   generateEpochKey,
   generateX25519Keypair,
   hashInviteToken,
+  isValidE2eeEpoch,
   isValidX25519PublicKeyHex,
+  isVerifiedEpochKey,
   keyBindingMessage,
   sanitizeUntrustedJsonValue,
   sanitizeUntrustedText,
@@ -702,5 +705,206 @@ describe("private-networks e2ee_v1 crypto & cross-language vectors", () => {
         }),
       ).rejects.toThrow(/ephemeral_pk_hex/i);
     }
+  });
+
+  it("DISC-6: enforces uint32 epoch range [1, MAX_E2EE_EPOCH] and blocks 1 + 2^32 truncation replay", async () => {
+    const admin = makeSolanaIdentity(91);
+    const bob = makeSolanaIdentity(92);
+    const bobX = generateX25519Keypair();
+    const netId = "pnet_disc6_epoch_uint32_bounds";
+    const epochKey = generateEpochKey();
+    const U32_OVERFLOW = MAX_E2EE_EPOCH + 1; // 0x1_0000_0000 = 4294967296
+    const TRUNCATED_EPOCH_1 = 1 + 2 ** 32; // 4294967297 -> truncates to 1 under setUint32!
+
+    expect(MAX_E2EE_EPOCH).toBe(0xffff_ffff);
+    expect(isValidE2eeEpoch(1)).toBe(true);
+    expect(isValidE2eeEpoch(MAX_E2EE_EPOCH)).toBe(true);
+    for (const bad of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, U32_OVERFLOW, TRUNCATED_EPOCH_1, "1", null, undefined]) {
+      expect(isValidE2eeEpoch(bad), `expected invalid epoch: ${String(bad)}`).toBe(false);
+    }
+
+    // isVerifiedEpochKey rejects out-of-range epochs
+    const baseVerifiedKey = {
+      kind: "verified_epoch_key" as const,
+      netId,
+      epoch: MAX_E2EE_EPOCH,
+      key32: epochKey,
+      adminWallet: admin.caip10,
+      members: new Set([admin.caip10, bob.caip10]),
+    };
+    expect(isVerifiedEpochKey(baseVerifiedKey)).toBe(true);
+    expect(isVerifiedEpochKey({ ...baseVerifiedKey, epoch: 0 })).toBe(false);
+    expect(isVerifiedEpochKey({ ...baseVerifiedKey, epoch: U32_OVERFLOW })).toBe(false);
+    expect(isVerifiedEpochKey({ ...baseVerifiedKey, epoch: TRUNCATED_EPOCH_1 })).toBe(false);
+
+    // canonicalCiphertextAad accepts MAX_E2EE_EPOCH (encodes 0xffffffff) and rejects 0 / U32_OVERFLOW / TRUNCATED_EPOCH_1 with RangeError
+    const maxAad = canonicalCiphertextAad(netId, "channel:general", MAX_E2EE_EPOCH, bob.caip10, "entry", "reply:", 2);
+    expect(maxAad.byteLength).toBeGreaterThan(40);
+    for (const badEpoch of [0, -1, 1.5, Number.NaN, U32_OVERFLOW, TRUNCATED_EPOCH_1]) {
+      expect(() =>
+        canonicalCiphertextAad(netId, "channel:general", badEpoch, bob.caip10, "entry", "reply:", 2),
+      ).toThrow(RangeError);
+    }
+
+    // wrapEpochKeyForMember, unwrapEpochKey, epochManifestMessage, verifyEpochBundle at boundary MAX_E2EE_EPOCH vs invalid
+    const wrappedMax = await wrapEpochKeyForMember({
+      epochKey32: epochKey,
+      memberEncPkHex: bobX.publicKeyHex,
+      netId,
+      epoch: MAX_E2EE_EPOCH,
+      memberCaip10: bob.caip10,
+    });
+    const wrappedKeysMax = { [bob.caip10]: wrappedMax };
+    const manifestMax = epochManifestMessage(netId, MAX_E2EE_EPOCH, admin.caip10, wrappedKeysMax);
+    const bundleMax: EpochBundleDoc = {
+      net_id: netId,
+      epoch: MAX_E2EE_EPOCH,
+      admin_wallet: admin.caip10,
+      wrapped_keys: wrappedKeysMax,
+      manifest_sig: admin.sign(manifestMax),
+      created_at: "2026-12-29T00:00:00Z",
+    };
+    expect(verifyEpochBundle(bundleMax)).toBe(true);
+    expect(verifyEpochBundle({ ...bundleMax, epoch: 0 })).toBe(false);
+    expect(verifyEpochBundle({ ...bundleMax, epoch: U32_OVERFLOW })).toBe(false);
+    expect(verifyEpochBundle({ ...bundleMax, epoch: TRUNCATED_EPOCH_1 })).toBe(false);
+    const unwrappedMax = await unwrapEpochKey({
+      wrapped: wrappedMax,
+      myX25519PrivateKeyHex: bobX.privateKeyHex,
+      netId,
+      epoch: MAX_E2EE_EPOCH,
+      myCaip10: bob.caip10,
+    });
+    expect(Buffer.from(unwrappedMax).equals(Buffer.from(epochKey))).toBe(true);
+
+    for (const badEpoch of [0, U32_OVERFLOW, TRUNCATED_EPOCH_1]) {
+      expect(() => epochManifestMessage(netId, badEpoch, admin.caip10, wrappedKeysMax)).toThrow(RangeError);
+      await expect(
+        wrapEpochKeyForMember({
+          epochKey32: epochKey,
+          memberEncPkHex: bobX.publicKeyHex,
+          netId,
+          epoch: badEpoch,
+          memberCaip10: bob.caip10,
+        }),
+      ).rejects.toThrow(RangeError);
+      await expect(
+        unwrapEpochKey({
+          wrapped: wrappedMax,
+          myX25519PrivateKeyHex: bobX.privateKeyHex,
+          netId,
+          epoch: badEpoch,
+          myCaip10: bob.caip10,
+        }),
+      ).rejects.toThrow(RangeError);
+      await expect(
+        encryptPayloadV1({
+          epochKey32: epochKey,
+          netId,
+          scope: "channel:general",
+          epoch: badEpoch,
+          senderCaip10: bob.caip10,
+          itemKind: "entry",
+          itemId: "reply:",
+          plaintextUtf8: "should fail",
+          signMessage: bob.sign,
+          aadVersion: 2,
+        }),
+      ).rejects.toThrow(RangeError);
+    }
+
+    // Boundary encrypt + decrypt at MAX_E2EE_EPOCH succeeds
+    const envMax = await encryptPayloadV1({
+      epochKey32: epochKey,
+      netId,
+      scope: "channel:general",
+      epoch: MAX_E2EE_EPOCH,
+      senderCaip10: bob.caip10,
+      itemKind: "entry",
+      itemId: "reply:",
+      plaintextUtf8: "max epoch payload",
+      signMessage: bob.sign,
+      aadVersion: 2,
+    });
+    expect(
+      await decryptPayloadV1({
+        epochKey32: epochKey,
+        netId,
+        scope: "channel:general",
+        senderCaip10: bob.caip10,
+        itemKind: "entry",
+        itemId: "reply:",
+        envelope: envMax,
+        expectedEpoch: MAX_E2EE_EPOCH,
+        minEpoch: MAX_E2EE_EPOCH,
+      }),
+    ).toBe("max epoch payload");
+
+    // Exact exploit replay: encrypt validly at epoch 1, mutate envelope.epoch to 1 + 2**32 (4294967297)
+    // and attempt to bypass minEpoch: 2 with a raw Uint8Array epochKey32!
+    const envEpoch1 = await encryptPayloadV1({
+      epochKey32: epochKey,
+      netId,
+      scope: "channel:general",
+      epoch: 1,
+      senderCaip10: bob.caip10,
+      itemKind: "entry",
+      itemId: "reply:",
+      plaintextUtf8: "revoked epoch 1 message",
+      signMessage: bob.sign,
+      aadVersion: 2,
+    });
+    const replayedEnv = { ...envEpoch1, epoch: TRUNCATED_EPOCH_1 };
+
+    await expect(
+      decryptPayloadV1({
+        epochKey32: epochKey,
+        netId,
+        scope: "channel:general",
+        senderCaip10: bob.caip10,
+        itemKind: "entry",
+        itemId: "reply:",
+        envelope: replayedEnv,
+        minEpoch: 2,
+      }),
+    ).rejects.toThrow(RangeError);
+
+    await expect(
+      decryptPayloadV1({
+        epochKey32: epochKey,
+        netId,
+        scope: "channel:general",
+        senderCaip10: bob.caip10,
+        itemKind: "entry",
+        itemId: "reply:",
+        envelope: replayedEnv,
+      }),
+    ).rejects.toThrow(RangeError);
+
+    // Out-of-range expectedEpoch / minEpoch also fail closed with RangeError
+    await expect(
+      decryptPayloadV1({
+        epochKey32: epochKey,
+        netId,
+        scope: "channel:general",
+        senderCaip10: bob.caip10,
+        itemKind: "entry",
+        itemId: "reply:",
+        envelope: envEpoch1,
+        expectedEpoch: U32_OVERFLOW,
+      }),
+    ).rejects.toThrow(RangeError);
+    await expect(
+      decryptPayloadV1({
+        epochKey32: epochKey,
+        netId,
+        scope: "channel:general",
+        senderCaip10: bob.caip10,
+        itemKind: "entry",
+        itemId: "reply:",
+        envelope: envEpoch1,
+        minEpoch: U32_OVERFLOW,
+      }),
+    ).rejects.toThrow(RangeError);
   });
 });

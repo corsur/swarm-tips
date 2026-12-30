@@ -15,6 +15,7 @@ import {
 } from "@solana/web3.js";
 import { describe, expect, it, vi } from "vitest";
 import {
+  MAX_E2EE_EPOCH,
   PINNED_ONBOARDING_BACKER,
   SwarmAgent,
   SwarmClientError,
@@ -737,7 +738,13 @@ describe("Wave B1 — Implicit-State Audit Remediations (ISA-SDK-1 through ISA-S
           expected_failure_reason?: string;
         }>;
       };
-      expect(doc.vow_v2_adversarial_vectors.length).toBeGreaterThanOrEqual(15);
+      expect(doc.vow_v2_adversarial_vectors.length).toBeGreaterThanOrEqual(20);
+      const vectorIds = new Set(doc.vow_v2_adversarial_vectors.map((v) => v.id));
+      expect(vectorIds.has("disc4_a_leading_precompiles_on_valid_finalize")).toBe(true);
+      expect(vectorIds.has("disc4_b1_precompile_bundled_submit_work_cross_task_misbinding")).toBe(true);
+      expect(vectorIds.has("disc4_b2_precompile_bundled_finalize_task_cross_task_misbinding")).toBe(true);
+      expect(vectorIds.has("disc4_c_precompile_history_poison_dos_no_false_rejection")).toBe(true);
+      expect(vectorIds.has("disc4_d_missing_invoke_log_non_precompile_rejected")).toBe(true);
 
       for (const vec of doc.vow_v2_adversarial_vectors) {
         const settlement = (vec.attestation.settlement ?? {}) as Record<string, unknown>;
@@ -1117,8 +1124,8 @@ describe("Wave B1 — Implicit-State Audit Remediations (ISA-SDK-1 through ISA-S
         const keyBindings = new Map<string, KeyBindingDoc>();
         const epochs = new Map<number, EpochBundleDoc>();
 
-        let serverKeyEpoch = Number.MAX_SAFE_INTEGER;
-        let serverMinWriteEpoch = Number.MAX_SAFE_INTEGER;
+        let serverKeyEpoch = MAX_E2EE_EPOCH;
+        let serverMinWriteEpoch = MAX_E2EE_EPOCH;
         let serverOwner = alice.caip10;
         let serverMembers: Array<{ wallet: string; role: string; capabilities: string[]; joined_at: string }> = [
           { wallet: alice.caip10, role: "owner", capabilities: [], joined_at: new Date().toISOString() },
@@ -1362,6 +1369,40 @@ describe("Wave B1 — Implicit-State Audit Remediations (ISA-SDK-1 through ISA-S
           writeOutput: () => {},
           stderr: { write: () => true },
         });
+        expect(loadLocalX25519Keys(new Map([["--keys-file", keysFile]]), {}).pinnedNetworks[netId]?.minEpoch).toBe(0);
+
+        // 1b. Malicious server returning out-of-range (> u32::MAX) min_write_epoch fails closed on read & kv get
+        //     without poisoning pinnedNetworks[netId].minEpoch!
+        serverKeyEpoch = Number.MAX_SAFE_INTEGER;
+        serverMinWriteEpoch = Number.MAX_SAFE_INTEGER;
+        await expect(
+          runNetCommand({
+            agent,
+            signer: alice.signer,
+            sub: "read",
+            rest: [netId, "general"],
+            flags: new Map([["--keys-file", keysFile]]),
+            env: {},
+            jsonMode: true,
+            readStdin: async () => "",
+            writeOutput: () => {},
+            stderr: { write: () => true },
+          }),
+        ).rejects.toThrow(/invalid min_write_epoch/i);
+        await expect(
+          runNetCommand({
+            agent,
+            signer: alice.signer,
+            sub: "kv",
+            rest: [netId, "get", "missing_key"],
+            flags: new Map([["--keys-file", keysFile]]),
+            env: {},
+            jsonMode: true,
+            readStdin: async () => "",
+            writeOutput: () => {},
+            stderr: { write: () => true },
+          }),
+        ).rejects.toThrow(/invalid min_write_epoch/i);
         expect(loadLocalX25519Keys(new Map([["--keys-file", keysFile]]), {}).pinnedNetworks[netId]?.minEpoch).toBe(0);
 
         // 2. Publish genuine Alice-signed epoch 1; post WITH --allowed-admins alice.caip10

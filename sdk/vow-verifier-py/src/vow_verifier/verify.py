@@ -1491,7 +1491,11 @@ def _handle_pre_verify_submit_or_reopen(
     min_top_level: int = 0,
     max_top_level_exclusive: Optional[int] = None,
 ) -> Dict[str, Any]:
-    log_res = parse_program_log_events(mid_tx.log_messages, a["program_id"])
+    log_res = parse_program_log_events(
+        mid_tx.log_messages,
+        a["program_id"],
+        [ix.program_id for ix in mid_tx.parsed.instructions],
+    )
     if not log_res.ok:
         return {"ok": False, "reason": "logs_truncated"}
 
@@ -1593,7 +1597,11 @@ def _validate_verify_transaction(
     if decoded_ix.verification_hash != a["verification_hash"]:
         return {"ok": False, "reason": "field_mismatch:verification_hash"}
 
-    log_res = parse_program_log_events(tx.log_messages, a["program_id"])
+    log_res = parse_program_log_events(
+        tx.log_messages,
+        a["program_id"],
+        [ix.program_id for ix in tx.parsed.instructions],
+    )
     if not log_res.ok:
         return {"ok": False, "reason": "logs_truncated"}
 
@@ -1724,7 +1732,11 @@ def _validate_create_transaction(
     if decoded_ix.verification_kind is not None and decoded_ix.verification_kind != a["verification_kind"]:
         return {"ok": False, "reason": "field_mismatch:verification_kind"}
 
-    log_res = parse_program_log_events(tx.log_messages, a["program_id"])
+    log_res = parse_program_log_events(
+        tx.log_messages,
+        a["program_id"],
+        [ix.program_id for ix in tx.parsed.instructions],
+    )
     if not log_res.ok:
         return {"ok": False, "reason": "logs_truncated"}
     depth1 = [
@@ -1763,7 +1775,11 @@ def _validate_submit_transaction(
     if tx.slot > max_slot or (min_slot is not None and tx.slot < min_slot):
         return {"ok": False, "reason": "tx_order_invalid"}
 
-    log_res = parse_program_log_events(tx.log_messages, a["program_id"])
+    log_res = parse_program_log_events(
+        tx.log_messages,
+        a["program_id"],
+        [ix.program_id for ix in tx.parsed.instructions],
+    )
     if not log_res.ok:
         return {"ok": False, "reason": "logs_truncated"}
     expected_task_id = int(a["task_id"])
@@ -1807,7 +1823,11 @@ def _validate_finalize_transaction(
     if not (verify_slot < tx.slot):
         return {"ok": False, "reason": "tx_order_invalid"}
 
-    log_res = parse_program_log_events(tx.log_messages, a["program_id"])
+    log_res = parse_program_log_events(
+        tx.log_messages,
+        a["program_id"],
+        [ix.program_id for ix in tx.parsed.instructions],
+    )
     if not log_res.ok:
         return {"ok": False, "reason": "logs_truncated"}
     expected_task_id = int(a["task_id"])
@@ -2096,7 +2116,11 @@ def _scan_tx_range_for_lifecycle_break(
     if breaking_top_level_indexes:
         return "pda_lifecycle_discontinuous"
 
-    mid_logs = parse_program_log_events(tx.log_messages, a["program_id"])
+    mid_logs = parse_program_log_events(
+        tx.log_messages,
+        a["program_id"],
+        [ix.program_id for ix in tx.parsed.instructions],
+    )
     if not mid_logs.ok:
         return "logs_truncated"
 

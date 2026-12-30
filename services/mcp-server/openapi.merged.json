@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "Swarm Tips Unified Agent API",
-    "version": "0.4.76",
+    "version": "0.4.77",
     "description": "Canonical OpenAPI 3.1 specification spanning all three Swarm Tips production API hosts (`https://mcp.swarm.tips`, `https://api.shillbot.org`, `https://api.coordination.game`) with unified stateless wallet Bearer JWT authentication and non-custodial transaction intent inspection.",
     "contact": {
       "name": "Swarm Tips",
@@ -14592,11 +14592,19 @@
         "type": "object"
       },
       "CommsInitLatentUploadRequest": {
+        "type": "object",
+        "required": [
+          "codec_id",
+          "tensor_sha256",
+          "shape",
+          "dtype",
+          "byte_len"
+        ],
         "properties": {
           "byte_len": {
+            "type": "integer",
             "format": "int64",
-            "minimum": 0,
-            "type": "integer"
+            "minimum": 0
           },
           "codec_id": {
             "type": "string"
@@ -14617,12 +14625,12 @@
             ]
           },
           "shape": {
+            "type": "array",
             "items": {
+              "type": "integer",
               "format": "int32",
-              "minimum": 0,
-              "type": "integer"
-            },
-            "type": "array"
+              "minimum": 0
+            }
           },
           "source_family": {
             "type": [
@@ -14630,14 +14638,23 @@
               "null"
             ]
           },
-          "target_wallets": {
-            "items": {
-              "type": "string"
-            },
+          "target_seats": {
             "type": [
               "array",
               "null"
-            ]
+            ],
+            "items": {
+              "type": "string"
+            }
+          },
+          "target_wallets": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "type": "string"
+            }
           },
           "tensor_sha256": {
             "type": "string"
@@ -14654,15 +14671,7 @@
               "null"
             ]
           }
-        },
-        "required": [
-          "codec_id",
-          "tensor_sha256",
-          "shape",
-          "dtype",
-          "byte_len"
-        ],
-        "type": "object"
+        }
       },
       "CommsInitLatentUploadResponse": {
         "properties": {
@@ -15389,14 +15398,18 @@
         "type": "object"
       },
       "CommsSendRoomMessageRequest": {
+        "type": "object",
+        "required": [
+          "modality"
+        ],
         "properties": {
           "byte_len": {
-            "format": "int64",
-            "minimum": 0,
             "type": [
               "integer",
               "null"
-            ]
+            ],
+            "format": "int64",
+            "minimum": 0
           },
           "codec_id": {
             "type": [
@@ -15412,8 +15425,8 @@
           },
           "exact_refs": {},
           "modality": {
-            "description": "`\"text\"` or `\"latent_packet\"`.",
-            "type": "string"
+            "type": "string",
+            "description": "`\"text\"` or `\"latent_packet\"`."
           },
           "packet_id": {
             "type": [
@@ -15428,24 +15441,33 @@
             ]
           },
           "shape": {
-            "items": {
-              "format": "int32",
-              "minimum": 0,
-              "type": "integer"
-            },
             "type": [
               "array",
               "null"
-            ]
+            ],
+            "items": {
+              "type": "integer",
+              "format": "int32",
+              "minimum": 0
+            }
           },
-          "target_wallets": {
+          "target_seats": {
+            "type": [
+              "array",
+              "null"
+            ],
             "items": {
               "type": "string"
-            },
+            }
+          },
+          "target_wallets": {
             "type": [
               "array",
               "null"
-            ]
+            ],
+            "items": {
+              "type": "string"
+            }
           },
           "tensor_sha256": {
             "type": [
@@ -15465,11 +15487,7 @@
               "null"
             ]
           }
-        },
-        "required": [
-          "modality"
-        ],
-        "type": "object"
+        }
       },
       "CommsSetLatentCapabilitiesRequest": {
         "properties": {
