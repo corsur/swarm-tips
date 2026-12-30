@@ -114,6 +114,19 @@ impl RequestBuilder {
         self
     }
 
+    pub fn sensitive_header(mut self, name: impl AsRef<str>, value: impl AsRef<str>) -> Self {
+        match reqwest::header::HeaderValue::from_str(value.as_ref()) {
+            Ok(mut hv) => {
+                hv.set_sensitive(true);
+                self.request = self.request.header(name.as_ref(), hv);
+            }
+            Err(_) => {
+                self.request = self.request.header(name.as_ref(), value.as_ref());
+            }
+        }
+        self
+    }
+
     /// Override the per-request timeout instead of using the client's default deadline.
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.request = self.request.timeout(timeout);

@@ -22,10 +22,17 @@ use gcloud_sdk::GoogleApi;
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
-/// Production GCP project ID. Staging-only headroom knobs MUST NEVER activate
-/// when targeting this project (fail-closed even if `ENVIRONMENT=staging` were
-/// ever misconfigured on production).
+/// Production GCP project ID and project number. Staging-only headroom knobs
+/// MUST NEVER activate when targeting production (fail-closed even if
+/// `ENVIRONMENT=staging` were ever misconfigured on production).
 pub const PROD_GCP_PROJECT_ID: &str = "coordination-game-prod";
+pub const PROD_GCP_PROJECT_NUMBER: &str = "405408074827";
+
+fn is_prod_gcp_project(project: &str) -> bool {
+    let trimmed = project.trim();
+    trimmed.eq_ignore_ascii_case(PROD_GCP_PROJECT_ID)
+        || trimmed.eq_ignore_ascii_case(PROD_GCP_PROJECT_NUMBER)
+}
 
 /// Bounds for `MCP_STAGING_RATE_LIMIT_MULTIPLIER` (non-prod staging only).
 pub const STAGING_RATE_LIMIT_MULTIPLIER_MIN: u32 = 1;
@@ -48,13 +55,14 @@ const MAX_OIDC_CACHE_AUDIENCES: usize = 16;
 
 /// Returns `true` ONLY when `environment` is explicitly `"staging"` AND
 /// `gcp_project_id` is non-empty and strictly different from
-/// [`PROD_GCP_PROJECT_ID`] (`coordination-game-prod`). Fails closed (`false`)
+/// [`PROD_GCP_PROJECT_ID`] (`coordination-game-prod`) and
+/// [`PROD_GCP_PROJECT_NUMBER`] (`405408074827`). Fails closed (`false`)
 /// for missing, empty, production, or unrecognized values.
 pub fn is_non_prod_staging(environment: Option<&str>, gcp_project_id: Option<&str>) -> bool {
     let is_staging = environment.map(str::trim) == Some("staging");
     let is_non_prod_project = gcp_project_id
         .map(str::trim)
-        .is_some_and(|p| !p.is_empty() && !p.eq_ignore_ascii_case(PROD_GCP_PROJECT_ID));
+        .is_some_and(|p| !p.is_empty() && !is_prod_gcp_project(p));
     is_staging && is_non_prod_project
 }
 
@@ -88,8 +96,7 @@ pub fn staging_rate_limit_multiplier_from_env(gcp_project_id: &str) -> u32 {
     if std::env::var("GCP_PROJECT_ID")
         .ok()
         .as_deref()
-        .map(str::trim)
-        .is_some_and(|p| p.eq_ignore_ascii_case(PROD_GCP_PROJECT_ID))
+        .is_some_and(is_prod_gcp_project)
     {
         return STAGING_RATE_LIMIT_MULTIPLIER_MIN;
     }
@@ -132,8 +139,7 @@ pub fn staging_starter_network_daily_cap_from_env(gcp_project_id: &str) -> u32 {
     if std::env::var("GCP_PROJECT_ID")
         .ok()
         .as_deref()
-        .map(str::trim)
-        .is_some_and(|p| p.eq_ignore_ascii_case(PROD_GCP_PROJECT_ID))
+        .is_some_and(is_prod_gcp_project)
     {
         return STAGING_STARTER_NETWORK_DAILY_CAP_MIN;
     }
@@ -283,6 +289,7 @@ impl CloudRunOidcClient {
         );
 
         let mut fetched: Option<String> = None;
+        let mut last_transient_status: Option<u16> = None;
         for attempt in 0..2u8 {
             if attempt > 0 {
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -323,6 +330,7 @@ impl CloudRunOidcClient {
                             }
                         }
                     } else if status.as_u16() == 429 || status.is_server_error() {
+                        last_transient_status = Some(status.as_u16());
                         tracing::debug!(
                             service = "mcp-server",
                             audience = %audience,
@@ -354,7 +362,17 @@ impl CloudRunOidcClient {
             }
         }
 
-        let token = fetched?;
+        let Some(token) = fetched else {
+            if let Some(status) = last_transient_status {
+                tracing::warn!(
+                    service = "mcp-server",
+                    audience = %audience,
+                    status,
+                    "metadata server OIDC token retries exhausted (best-effort skip)"
+                );
+            }
+            return None;
+        };
         let cache_ttl = match parse_jwt_exp_secs(&token) {
             Some(exp_secs) => {
                 let now_secs = std::time::SystemTime::now()
@@ -385,8 +403,8 @@ impl CloudRunOidcClient {
         Some(token)
     }
 
-    /// Best-effort attach Cloud Run IAM OIDC header to a `reqwest::RequestBuilder`
-    /// when `target_url` is `https://*.run.app`.
+    /// Best-effort attach Cloud Run IAM OIDC header (marked sensitive) to a
+    /// `reqwest::RequestBuilder` when `target_url` is `https://*.run.app`.
     pub async fn attach_reqwest(
         &self,
         req: reqwest::RequestBuilder,
@@ -395,14 +413,16 @@ impl CloudRunOidcClient {
     ) -> reqwest::RequestBuilder {
         if let Some(token) = self.token_for_url(target_url).await {
             let (name, value) = oidc_auth_header(has_authorization_header, &token);
-            req.header(name, value)
-        } else {
-            req
+            if let Ok(mut hv) = reqwest::header::HeaderValue::from_str(&value) {
+                hv.set_sensitive(true);
+                return req.header(name, hv);
+            }
         }
+        req
     }
 
-    /// Best-effort attach Cloud Run IAM OIDC header to an `api_transport::RequestBuilder`
-    /// when `target_url` is `https://*.run.app`.
+    /// Best-effort attach Cloud Run IAM OIDC header (marked sensitive) to an
+    /// `api_transport::RequestBuilder` when `target_url` is `https://*.run.app`.
     pub async fn attach_transport(
         &self,
         req: api_transport::RequestBuilder,
@@ -410,11 +430,13 @@ impl CloudRunOidcClient {
         has_authorization_header: bool,
     ) -> api_transport::RequestBuilder {
         if let Some(token) = self.token_for_url(target_url).await {
-            let (name, value) = oidc_auth_header(has_authorization_header, &token);
-            req.header(name, value)
-        } else {
-            req
+            if has_authorization_header {
+                let (name, value) = oidc_auth_header(true, &token);
+                return req.sensitive_header(name, value);
+            }
+            return req.bearer_auth(&token);
         }
+        req
     }
 }
 
@@ -575,6 +597,14 @@ mod tests {
             Some("staging"),
             Some(" coordination-game-prod ")
         ));
+        assert!(!is_non_prod_staging(
+            Some("staging"),
+            Some(PROD_GCP_PROJECT_NUMBER)
+        ));
+        assert!(!is_non_prod_staging(
+            Some("staging"),
+            Some(" 405408074827 ")
+        ));
     }
 
     #[test]
@@ -597,6 +627,14 @@ mod tests {
             1
         );
         assert_eq!(
+            resolve_staging_rate_limit_multiplier(
+                Some("staging"),
+                Some(PROD_GCP_PROJECT_NUMBER),
+                Some("10")
+            ),
+            1
+        );
+        assert_eq!(
             resolve_staging_rate_limit_multiplier(Some("staging"), None, Some("10")),
             1
         );
@@ -612,6 +650,14 @@ mod tests {
             resolve_staging_starter_network_daily_cap(
                 Some("staging"),
                 Some("coordination-game-prod"),
+                Some("50")
+            ),
+            2
+        );
+        assert_eq!(
+            resolve_staging_starter_network_daily_cap(
+                Some("staging"),
+                Some(PROD_GCP_PROJECT_NUMBER),
                 Some("50")
             ),
             2
@@ -848,6 +894,80 @@ mod tests {
                 .token_for_url("https://bad-tok.us-central1.run.app/x")
                 .await,
             None
+        );
+
+        // Attached headers MUST be marked sensitive for both `Authorization` and
+        // `X-Serverless-Authorization` across both `attach_reqwest` and `attach_transport`.
+        let target = "https://telegram-bridge-485835226250.us-central1.run.app/webhook/inbox";
+        let raw_http = reqwest::Client::new();
+        let req_auth = client
+            .attach_reqwest(raw_http.post(target), target, false)
+            .await
+            .build()
+            .expect("build auth req");
+        let auth_hv = req_auth
+            .headers()
+            .get(reqwest::header::AUTHORIZATION)
+            .expect("authorization header");
+        assert!(auth_hv.is_sensitive());
+        assert_eq!(auth_hv.to_str().unwrap(), format!("Bearer {valid_jwt}"));
+
+        let req_serverless = client
+            .attach_reqwest(raw_http.post(target), target, true)
+            .await
+            .build()
+            .expect("build serverless req");
+        let sl_hv = req_serverless
+            .headers()
+            .get(SERVERLESS_AUTH_HEADER)
+            .expect("X-Serverless-Authorization header");
+        assert!(sl_hv.is_sensitive());
+        assert_eq!(sl_hv.to_str().unwrap(), format!("Bearer {valid_jwt}"));
+
+        struct CaptureSensitivity(std::sync::Arc<std::sync::Mutex<Vec<(String, bool)>>>);
+        impl api_transport::RequestTransport for CaptureSensitivity {
+            fn execute(&self, request: reqwest::Request) -> api_transport::TransportFuture {
+                let mut entries = self.0.lock().unwrap();
+                for name in [
+                    reqwest::header::AUTHORIZATION.as_str(),
+                    SERVERLESS_AUTH_HEADER,
+                ] {
+                    if let Some(hv) = request.headers().get(name) {
+                        entries.push((name.to_string(), hv.is_sensitive()));
+                    }
+                }
+                Box::pin(async move {
+                    let resp = http::Response::builder()
+                        .status(200)
+                        .body(Vec::new())
+                        .expect("mock resp");
+                    Ok(reqwest::Response::from(resp))
+                })
+            }
+        }
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let transport_client = api_transport::Client::new(raw_http, Duration::from_secs(5))
+            .with_transport(std::sync::Arc::new(CaptureSensitivity(
+                std::sync::Arc::clone(&observed),
+            )));
+        client
+            .attach_transport(transport_client.get(target), target, false)
+            .await
+            .send()
+            .await
+            .expect("transport auth ok");
+        client
+            .attach_transport(transport_client.get(target), target, true)
+            .await
+            .send()
+            .await
+            .expect("transport serverless ok");
+        assert_eq!(
+            *observed.lock().unwrap(),
+            vec![
+                ("authorization".to_string(), true),
+                (SERVERLESS_AUTH_HEADER.to_string(), true),
+            ]
         );
     }
 }

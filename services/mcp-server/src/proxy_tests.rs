@@ -1849,8 +1849,13 @@ mod video_and_attestation_flow_tests {
                 let auth = request
                     .headers()
                     .get(reqwest::header::AUTHORIZATION)
-                    .and_then(|v| v.to_str().ok())
-                    .map(str::to_string);
+                    .map(|v| {
+                        assert!(
+                            v.is_sensitive(),
+                            "OIDC Authorization header must be sensitive"
+                        );
+                        v.to_str().unwrap().to_string()
+                    });
                 let pay = request
                     .headers()
                     .get("payment-signature")

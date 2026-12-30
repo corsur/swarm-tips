@@ -3186,12 +3186,15 @@ async fn responder_request_attaches_cloud_run_oidc_for_run_app_and_skips_loopbac
             .await
             .build()
             .expect("build request");
-        assert_eq!(
-            req.headers()
-                .get(reqwest::header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok()),
-            Some("Bearer oidc-bridge-token")
+        let auth_hdr = req
+            .headers()
+            .get(reqwest::header::AUTHORIZATION)
+            .expect("Authorization header");
+        assert!(
+            auth_hdr.is_sensitive(),
+            "OIDC Authorization header must be sensitive"
         );
+        assert_eq!(auth_hdr.to_str().ok(), Some("Bearer oidc-bridge-token"));
         assert_eq!(
             req.headers()
                 .get(RESPONDER_SIGNATURE_HEADER)
