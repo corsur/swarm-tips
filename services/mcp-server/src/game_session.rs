@@ -381,8 +381,9 @@ pub struct GameSessionManager {
     realtime: Arc<dyn game_api_client::ws::RealtimeConnector>,
     shutdown: CancellationToken,
     solana_rpc_url: String,
-    solana_rpc_url_mainnet: String,
+    solana_rpc_url_mainnet: Option<String>,
     solana_rpc_url_devnet: String,
+    is_staging: bool,
     /// Server-configured default Solana network (`SOLANA_NETWORK`, e.g.
     /// `"mainnet"` or `"devnet"`). Used by `effective_network_is_mainnet` to
     /// ensure non-mainnet servers never persist Mainnet `WalletVerified` proofs.
@@ -486,19 +487,45 @@ fn xchain_submit_result(action: &str, sig: &str) -> serde_json::Value {
     })
 }
 
-/// Pure function: route a per-call network argument to one of the three
-/// configured RPC URLs. Extracted so `GameSessionManager::pick_rpc_url`
-/// can be tested without standing up a real `FirestoreDb`.
+/// Pure function: route a per-call network argument to one of the configured
+/// RPC URLs (`C-4`). Extracted so `GameSessionManager::pick_rpc_url` can be
+/// tested without standing up a real `FirestoreDb`.
+///
+/// In staging (`is_staging` or `mainnet.is_none()`):
+/// - explicit `Some("mainnet" | "mainnet-beta")` fails closed with `INVALID_NETWORK`.
+/// - omitted `None` defaults to `devnet` so staging never hits public Mainnet.
 fn pick_rpc_url_for_network<'a>(
     network: Option<&str>,
     default: &'a str,
-    mainnet: &'a str,
+    mainnet: Option<&'a str>,
     devnet: &'a str,
-) -> &'a str {
+    is_staging: bool,
+) -> Result<&'a str> {
     match network {
-        Some("devnet") => devnet,
-        Some("mainnet") => mainnet,
-        _ => default,
+        Some("devnet") => Ok(devnet),
+        Some("mainnet") | Some("mainnet-beta") => {
+            if is_staging {
+                anyhow::bail!("INVALID_NETWORK: Mainnet RPC is disabled in staging");
+            }
+            match mainnet {
+                Some(url) if !url.is_empty() => Ok(url),
+                _ => anyhow::bail!("INVALID_NETWORK: Mainnet RPC is disabled in staging"),
+            }
+        }
+        None => {
+            if is_staging || mainnet.is_none() {
+                Ok(devnet)
+            } else {
+                Ok(default)
+            }
+        }
+        _ => {
+            if is_staging || mainnet.is_none() {
+                Ok(devnet)
+            } else {
+                Ok(default)
+            }
+        }
     }
 }
 
@@ -1000,7 +1027,7 @@ impl GameSessionManager {
     pub fn new(
         game_api_url: String,
         solana_rpc_url: String,
-        solana_rpc_url_mainnet: String,
+        solana_rpc_url_mainnet: Option<String>,
         solana_rpc_url_devnet: String,
         db: Arc<FirestoreDb>,
     ) -> Self {
@@ -1009,10 +1036,12 @@ impl GameSessionManager {
             !solana_rpc_url.is_empty(),
             "solana_rpc_url must not be empty"
         );
-        assert!(
-            !solana_rpc_url_mainnet.is_empty(),
-            "solana_rpc_url_mainnet must not be empty"
-        );
+        if let Some(ref mainnet) = solana_rpc_url_mainnet {
+            assert!(
+                !mainnet.is_empty(),
+                "solana_rpc_url_mainnet must not be empty when configured"
+            );
+        }
         assert!(
             !solana_rpc_url_devnet.is_empty(),
             "solana_rpc_url_devnet must not be empty"
@@ -1031,12 +1060,21 @@ impl GameSessionManager {
             solana_rpc_url,
             solana_rpc_url_mainnet,
             solana_rpc_url_devnet,
+            is_staging: false,
             default_network: "mainnet".to_string(),
             internal_jwt_secret: None,
             db: Some(db),
             #[cfg(test)]
             test_persisted_store: None,
         }
+    }
+
+    pub fn with_staging(mut self, is_staging: bool) -> Self {
+        self.is_staging = is_staging;
+        if is_staging && self.default_network == "mainnet" {
+            self.default_network = "devnet".to_string();
+        }
+        self
     }
 
     #[cfg(test)]
@@ -1053,8 +1091,9 @@ impl GameSessionManager {
             realtime: Arc::new(game_api_client::ws::WebSocketConnector),
             shutdown: CancellationToken::new(),
             solana_rpc_url: solana_rpc_url.clone(),
-            solana_rpc_url_mainnet: solana_rpc_url.clone(),
+            solana_rpc_url_mainnet: Some(solana_rpc_url.clone()),
             solana_rpc_url_devnet: solana_rpc_url,
+            is_staging: false,
             default_network: "mainnet".to_string(),
             internal_jwt_secret: None,
             db: None,
@@ -1072,7 +1111,7 @@ impl GameSessionManager {
     }
 
     #[cfg(test)]
-    pub(crate) fn with_network_rpc_urls(mut self, mainnet: String, devnet: String) -> Self {
+    pub(crate) fn with_network_rpc_urls(mut self, mainnet: Option<String>, devnet: String) -> Self {
         self.solana_rpc_url_mainnet = mainnet;
         self.solana_rpc_url_devnet = devnet;
         self
@@ -1191,16 +1230,16 @@ impl GameSessionManager {
         }
     }
 
-    /// Resolve the RPC URL for a per-call network argument. `None` and
-    /// `Some("mainnet")` both map to the configured mainnet URL; `Some("devnet")`
-    /// to devnet. Anything else falls back to the cluster default —
-    /// matches the existing `?network=` semantics on the orchestrator.
-    fn pick_rpc_url(&self, network: Option<&str>) -> &str {
+    /// Resolve the RPC URL for a per-call network argument. In staging
+    /// (`solana_rpc_url_mainnet` is `None`), explicit `"mainnet"` fails closed
+    /// with `INVALID_NETWORK` and omitted `network` defaults to `"devnet"`.
+    fn pick_rpc_url(&self, network: Option<&str>) -> Result<&str> {
         pick_rpc_url_for_network(
             network,
             &self.solana_rpc_url,
-            &self.solana_rpc_url_mainnet,
+            self.solana_rpc_url_mainnet.as_deref(),
             &self.solana_rpc_url_devnet,
+            self.is_staging,
         )
     }
 
@@ -1213,8 +1252,11 @@ impl GameSessionManager {
         &self,
         wallet_pubkey: solana_sdk::pubkey::Pubkey,
         network: Option<&str>,
-    ) -> GameTxBuilder {
-        GameTxBuilder::new(self.pick_rpc_url(network), wallet_pubkey)
+    ) -> Result<GameTxBuilder> {
+        Ok(GameTxBuilder::new(
+            self.pick_rpc_url(network)?,
+            wallet_pubkey,
+        ))
     }
 
     // -- Firestore persistence helpers --
@@ -1629,10 +1671,22 @@ impl GameSessionManager {
         if let Some(game_id) = persisted.game_id {
             let (game_key, _) = game_chain::pda::game_pda(game_id);
             let check_network = effective_persisted_network(&persisted);
-            let check_builder = if let Ok(pubkey) = wallet.parse() {
+            let check_builder_res = if let Ok(pubkey) = wallet.parse() {
                 self.tx_builder_for_network(pubkey, check_network)
             } else {
                 self.tx_builder_for_network(solana_sdk::pubkey::Pubkey::default(), check_network)
+            };
+            let check_builder = match check_builder_res {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::warn!(
+                        wallet = %wallet,
+                        game_id,
+                        error = %e,
+                        "persisted session targets disabled network — skipping restore"
+                    );
+                    return None;
+                }
             };
             // Distinguish "account does not exist" (definitively closed) from an
             // RPC error (transient). Only a confirmed None clears the session — a
@@ -1850,7 +1904,7 @@ impl GameSessionManager {
         client_region: Option<&str>,
     ) -> Result<game_chain::client::UnsignedTx> {
         let pubkey = solana_sdk::pubkey::Pubkey::from_str(wallet).context("invalid wallet")?;
-        let tx_builder = self.tx_builder_for_network(pubkey, network);
+        let tx_builder = self.tx_builder_for_network(pubkey, network)?;
 
         // Check balance before building the stake tx.
         let balance = tx_builder
@@ -2083,16 +2137,17 @@ impl GameSessionManager {
             solana_sdk::pubkey::Pubkey::from_str(wallet),
             game_chain::client::deposit_stake_tournament_pda(signed_bytes),
         ) {
-            let tx_builder = self.tx_builder_for_network(pubkey, network);
-            match tx_builder.read_tournament_id(&tournament_pda).await {
-                Ok(tid) => return Some(tid),
-                Err(e) => {
-                    tracing::warn!(
-                        wallet = %wallet,
-                        tournament_pda = %tournament_pda,
-                        error = %e,
-                        "failed to read tournament_id from deposit_stake Tournament PDA; falling back to session"
-                    );
+            if let Ok(tx_builder) = self.tx_builder_for_network(pubkey, network) {
+                match tx_builder.read_tournament_id(&tournament_pda).await {
+                    Ok(tid) => return Some(tid),
+                    Err(e) => {
+                        tracing::warn!(
+                            wallet = %wallet,
+                            tournament_pda = %tournament_pda,
+                            error = %e,
+                            "failed to read tournament_id from deposit_stake Tournament PDA; falling back to session"
+                        );
+                    }
                 }
             }
         }
@@ -2118,7 +2173,7 @@ impl GameSessionManager {
             );
         }
         let pubkey = solana_sdk::pubkey::Pubkey::from_str(wallet).context("invalid wallet")?;
-        let tx_builder = self.tx_builder_for_network(pubkey, network);
+        let tx_builder = self.tx_builder_for_network(pubkey, network)?;
         tracing::info!(
             wallet = %wallet,
             action = %action,
@@ -2300,7 +2355,7 @@ impl GameSessionManager {
     ) -> Option<u64> {
         let game_pda = extract_game_pda_from_signed_tx(signed_bytes, action)?;
         let pubkey = solana_sdk::pubkey::Pubkey::from_str(wallet).ok()?;
-        let tx_builder = self.tx_builder_for_network(pubkey, network);
+        let tx_builder = self.tx_builder_for_network(pubkey, network).ok()?;
         let resp = tx_builder
             .rpc()
             .get_account_with_commitment(
@@ -2476,7 +2531,7 @@ impl GameSessionManager {
         }
         let pubkey = solana_sdk::pubkey::Pubkey::from_str(wallet)
             .context("after_reveal_guess: invalid wallet")?;
-        let tx_builder = self.tx_builder_for_network(pubkey, network.as_deref());
+        let tx_builder = self.tx_builder_for_network(pubkey, network.as_deref())?;
         // FRESHEST, because this reads back OUR OWN write. We land a reveal and
         // immediately ask whether the game resolved; at `confirmed` our own
         // transaction can still be invisible for a slot or two. The early return
@@ -2615,7 +2670,7 @@ impl GameSessionManager {
     ) -> Result<u64> {
         const GAME_ID_SCAN_WINDOW: u64 = 8;
         let pubkey = solana_sdk::pubkey::Pubkey::from_str(wallet).context("invalid wallet")?;
-        let tx_builder = self.tx_builder_for_network(pubkey, network);
+        let tx_builder = self.tx_builder_for_network(pubkey, network)?;
         let mut probes: Vec<(u64, solana_sdk::pubkey::Pubkey, u64)> = Vec::new();
         for id in predicted..predicted.saturating_add(GAME_ID_SCAN_WINDOW) {
             // read_game_freshest: the create tx just confirmed; a `confirmed`
@@ -2950,7 +3005,7 @@ impl GameSessionManager {
             (s.network.clone(), sid)
         };
         let pubkey = solana_sdk::pubkey::Pubkey::from_str(wallet).context("invalid wallet")?;
-        let tx_builder = self.tx_builder_for_network(pubkey, network.as_deref());
+        let tx_builder = self.tx_builder_for_network(pubkey, network.as_deref())?;
 
         // Gate join_game tx construction on the on-chain Game PDA actually
         // existing in `Pending` state so P2 never receives a doomed-to-revert
@@ -3092,7 +3147,7 @@ impl GameSessionManager {
         // the same cluster the agent will broadcast to.
         let network = session.lock().await.network.clone();
         let pubkey = solana_sdk::pubkey::Pubkey::from_str(wallet).context("invalid wallet")?;
-        let tx_builder = self.tx_builder_for_network(pubkey, network.as_deref());
+        let tx_builder = self.tx_builder_for_network(pubkey, network.as_deref())?;
         let unsigned = tx_builder.build_commit_guess(game_id, commitment).await?;
 
         // Store preimage + pin the commit cluster for the reveal step and
@@ -3144,7 +3199,7 @@ impl GameSessionManager {
             effective_reveal_network(&s)
         };
         let pubkey = solana_sdk::pubkey::Pubkey::from_str(wallet).context("invalid wallet")?;
-        let tx_builder = self.tx_builder_for_network(pubkey, network.as_deref());
+        let tx_builder = self.tx_builder_for_network(pubkey, network.as_deref())?;
 
         // Read the game to get player pubkeys and verify state.
         //
@@ -3320,7 +3375,7 @@ impl GameSessionManager {
         };
 
         let pubkey = solana_sdk::pubkey::Pubkey::from_str(wallet).context("invalid wallet")?;
-        let tx_builder = self.tx_builder_for_network(pubkey, network.as_deref());
+        let tx_builder = self.tx_builder_for_network(pubkey, network.as_deref())?;
         // FRESHEST, like the reveal and broadcast paths. If the Game PDA was
         // already closed by `close_game` after resolution, return `Resolved`
         // cleanly instead of a misleading "game account not found" tool error.
@@ -3410,7 +3465,7 @@ impl GameSessionManager {
             (s.network.clone(), sid)
         };
         let pubkey = solana_sdk::pubkey::Pubkey::from_str(wallet).context("invalid wallet")?;
-        let tx_builder = self.tx_builder_for_network(pubkey, network.as_deref());
+        let tx_builder = self.tx_builder_for_network(pubkey, network.as_deref())?;
 
         // Log balance before create_game for debugging. Distinguish "RPC failed"
         // from "wallet is empty": unwrap_or(0) reported a failed read as a ZERO

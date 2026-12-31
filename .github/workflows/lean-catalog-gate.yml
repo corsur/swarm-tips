@@ -6,11 +6,11 @@ on:
       - "tests/fixtures/lean/catalog/**"
       - "proofs/SwarmProofs/registry.json"
       - "proofs/SwarmProofs/SwarmProofs/Chains/**"
-      - "scripts/e2e/seed-lean-catalog.ts"
+      - "scripts/ops/seed-lean-catalog.ts"
       - "scripts/e2e/test-lean-catalog-gate.ts"
-      - "scripts/e2e/redteam-lean-statement.ts"
-      - "scripts/e2e/lean-policy-attestation.ts"
-      - "scripts/e2e/sign-mainnet-policy.ts"
+      - "scripts/ops/redteam-lean-statement.ts"
+      - "scripts/ops/lean-policy-attestation.ts"
+      - "scripts/ops/sign-mainnet-policy.ts"
       - ".github/workflows/lean-catalog-gate.yml"
       - ".github/workflows/sign-mainnet-lean-policy.yml"
   push:
@@ -19,11 +19,11 @@ on:
       - "tests/fixtures/lean/catalog/**"
       - "proofs/SwarmProofs/registry.json"
       - "proofs/SwarmProofs/SwarmProofs/Chains/**"
-      - "scripts/e2e/seed-lean-catalog.ts"
+      - "scripts/ops/seed-lean-catalog.ts"
       - "scripts/e2e/test-lean-catalog-gate.ts"
-      - "scripts/e2e/redteam-lean-statement.ts"
-      - "scripts/e2e/lean-policy-attestation.ts"
-      - "scripts/e2e/sign-mainnet-policy.ts"
+      - "scripts/ops/redteam-lean-statement.ts"
+      - "scripts/ops/lean-policy-attestation.ts"
+      - "scripts/ops/sign-mainnet-policy.ts"
       - ".github/workflows/lean-catalog-gate.yml"
       - ".github/workflows/sign-mainnet-lean-policy.yml"
   workflow_dispatch:
@@ -63,10 +63,10 @@ jobs:
             catalog_or_proofs:
               - 'tests/fixtures/lean/catalog/**'
               - 'proofs/SwarmProofs/**'
-              - 'scripts/e2e/seed-lean-catalog.ts'
+              - 'scripts/ops/seed-lean-catalog.ts'
               - 'scripts/e2e/test-lean-catalog-gate.ts'
-              - 'scripts/e2e/redteam-lean-statement.ts'
-              - 'scripts/e2e/lean-policy-attestation.ts'
+              - 'scripts/ops/redteam-lean-statement.ts'
+              - 'scripts/ops/lean-policy-attestation.ts'
               - '.github/workflows/lean-catalog-gate.yml'
 
   unit-gate:
@@ -239,9 +239,9 @@ jobs:
             CSV_A="$(printf '%s' "$CSV" | tr ',' '\n' | awk 'NR % 2 == 1' | paste -sd ',' -)"
             CSV_B="$(printf '%s' "$CSV" | tr ',' '\n' | awk 'NR % 2 == 0' | paste -sd ',' -)"
             echo "Parallelizing ${TASK_COUNT} statements across 2 fail-closed shards..."
-            pnpm exec tsx scripts/e2e/seed-lean-catalog.ts --check-only --mathlib-only --tasks="${CSV_A}" &
+            pnpm exec tsx scripts/ops/seed-lean-catalog.ts --check-only --mathlib-only --tasks="${CSV_A}" &
             PID_A=$!
-            pnpm exec tsx scripts/e2e/seed-lean-catalog.ts --check-only --mathlib-only --tasks="${CSV_B}" &
+            pnpm exec tsx scripts/ops/seed-lean-catalog.ts --check-only --mathlib-only --tasks="${CSV_B}" &
             PID_B=$!
             STATUS_A=0
             STATUS_B=0
@@ -252,7 +252,7 @@ jobs:
               exit 1
             fi
           else
-            pnpm exec tsx scripts/e2e/seed-lean-catalog.ts --check-only --mathlib-only --tasks="${CSV}"
+            pnpm exec tsx scripts/ops/seed-lean-catalog.ts --check-only --mathlib-only --tasks="${CSV}"
           fi
 
   live-runner-gate:
@@ -409,4 +409,4 @@ jobs:
           fi
 
           echo "Running --check-only --runner-only gate on statements: ${CSV}"
-          pnpm exec tsx scripts/e2e/seed-lean-catalog.ts --check-only --runner-only --tasks="${CSV}"
+          pnpm exec tsx scripts/ops/seed-lean-catalog.ts --check-only --runner-only --tasks="${CSV}"

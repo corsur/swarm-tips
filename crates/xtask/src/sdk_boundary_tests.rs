@@ -1644,8 +1644,8 @@ fn validate_sign_mainnet_lean_policy_job2(yaml: &str) -> Vec<String> {
     if !sign_job.contains("needs: verify-lean-guardrails") {
         violations.push("Job 2 must declare `needs: verify-lean-guardrails`".to_string());
     }
-    if !sign_job.contains("scripts/e2e/sign-mainnet-policy.ts") {
-        violations.push("Job 2 must invoke `scripts/e2e/sign-mainnet-policy.ts`".to_string());
+    if !sign_job.contains("scripts/ops/sign-mainnet-policy.ts") {
+        violations.push("Job 2 must invoke `scripts/ops/sign-mainnet-policy.ts`".to_string());
     }
     if !sign_job.contains("--nonvacuous-verified-by-isolated-job") {
         violations.push(
@@ -1858,5 +1858,391 @@ fn sign_mainnet_lean_policy_job2_is_zero_lean_and_passes_isolated_flag() {
     assert!(
         errs_lean.iter().any(|e| e.contains("elan-init.sh")),
         "expected Lean installation in Job 2 to fail guard, got: {errs_lean:#?}"
+    );
+}
+
+fn walk_files_recursive(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut items: Vec<_> = entries.filter_map(Result::ok).collect();
+    items.sort_by_key(|e| e.file_name());
+    for entry in items {
+        let path = entry.path();
+        if path.is_dir() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name != "node_modules" && !name.starts_with('.') {
+                walk_files_recursive(&path, out);
+            }
+        } else if path.is_file() {
+            out.push(path);
+        }
+    }
+}
+
+/// Strip `// ...` and `/* ... */` comments from JS/TS source while preserving
+/// string literals (so `https://...` inside quotes is never truncated).
+fn strip_js_ts_comments(src: &str) -> String {
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    while i < len {
+        let b = bytes[i];
+        // String literal (`"`, `'`, `` ` ``): copy verbatim including escapes.
+        if b == b'"' || b == b'\'' || b == b'`' {
+            let quote = b;
+            out.push(b as char);
+            i += 1;
+            while i < len {
+                let c = bytes[i];
+                out.push(c as char);
+                i += 1;
+                if c == b'\\' && i < len {
+                    out.push(bytes[i] as char);
+                    i += 1;
+                } else if c == quote {
+                    break;
+                }
+            }
+            continue;
+        }
+        // Single-line comment `// ...`
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'/' {
+            i += 2;
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment `/* ... */`
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        // Copy UTF-8 char cleanly.
+        let ch = src[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn contains_forbidden_id_json_reference(code_without_comments: &str) -> bool {
+    if code_without_comments.contains("~/.config/solana/id.json")
+        || code_without_comments.contains(".config/solana/id.json")
+        || code_without_comments.contains("loadKeypair(\"id.json\")")
+        || code_without_comments.contains("loadKeypair('id.json')")
+    {
+        return true;
+    }
+    // Catch segmented path joins like `join(homedir(), ".config", "solana", "id.json")`
+    let has_id_json_literal = code_without_comments.contains("\"id.json\"")
+        || code_without_comments.contains("'id.json'");
+    if has_id_json_literal
+        && (code_without_comments.contains(".config")
+            || code_without_comments.contains("solana")
+            || code_without_comments.contains("loadKeypair"))
+    {
+        return true;
+    }
+    false
+}
+
+#[test]
+fn e2e_and_live_scripts_enforce_cluster_and_wallet_isolation_guards() {
+    let root = repo_root();
+    let e2e_dir = root.join("scripts/e2e");
+    let ops_dir = root.join("scripts/ops");
+    let live_dir = root.join("tests/live");
+
+    assert!(
+        e2e_dir.join("_guard.ts").is_file(),
+        "scripts/e2e/_guard.ts must exist as the canonical E2E cluster & wallet isolation guard"
+    );
+
+    // 1. Scan scripts/e2e/** recursively:
+    //    - No Mainnet ops/seeding scripts (`seed-*`, `sign-mainnet-*`, `redteam-*`, `lean-policy-attestation*`, `set-devnet-challenge-window*`)
+    //    - No `~/.config/solana/id.json`, `loadKeypair("id.json")`, or segmented `id.json` path joins (except `_guard.ts` which enforces the blocklist)
+    //    - No ambient `process.env.SOLANA_RPC_URL` or `process.env.RPC_URL` in TS scripts
+    //    - Every mutating TS script must wire `_guard`, `connectDevnet`, `getGenesisHash`, or `getChainId` in non-comment code
+    //    - Every mutating TS script targeting prod off-chain hosts (`api.shillbot.org` / `api.coordination.game` / `mcp.swarm.tips`)
+    //      must call `requireOffchainWritesAllowed(` (except `zero-funds-onboarding-devnet.ts`, verified read-only GET on `/internal/agent-reputation`)
+    let prod_offchain_hosts = [
+        "api.shillbot.org",
+        "api.coordination.game",
+        "mcp.swarm.tips",
+    ];
+    let targets_prod_offchain =
+        |code: &str| -> bool { prod_offchain_hosts.iter().any(|host| code.contains(host)) };
+    let readonly_e2e_ts = ["mcp-reputation-devnet.ts", "test-lean-catalog-gate.ts"];
+    let readonly_offchain_e2e_ts = ["zero-funds-onboarding-devnet.ts"];
+    let mut e2e_files = Vec::new();
+    walk_files_recursive(&e2e_dir, &mut e2e_files);
+    for path in e2e_files {
+        let rel = path
+            .strip_prefix(&e2e_dir)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        for forbidden_prefix in [
+            "seed-",
+            "sign-mainnet-",
+            "redteam-",
+            "lean-policy-attestation",
+            "set-devnet-challenge-window",
+        ] {
+            assert!(
+                !name.starts_with(forbidden_prefix),
+                "Mainnet/ops script `{rel}` must live in scripts/ops/, not scripts/e2e/"
+            );
+        }
+        let src = std::fs::read_to_string(&path).expect("read scripts/e2e file");
+        let code = if name.ends_with(".ts") || name.ends_with(".js") || name.ends_with(".mjs") {
+            strip_js_ts_comments(&src)
+        } else {
+            src.clone()
+        };
+        if rel != "_guard.ts" {
+            assert!(
+                !contains_forbidden_id_json_reference(&code),
+                "scripts/e2e/{rel} must NOT reference id.json (use loadE2eWallet from ./_guard)"
+            );
+        }
+        if name == "run-mcp-reputation-devnet.sh" {
+            assert!(
+                !src.contains("${SOLANA_RPC_URL:-"),
+                "scripts/e2e/run-mcp-reputation-devnet.sh must NOT silently inherit ambient SOLANA_RPC_URL under SOLANA_NETWORK=devnet"
+            );
+        }
+        if name.ends_with(".ts") {
+            assert!(
+                !code.contains("process.env.SOLANA_RPC_URL")
+                    && !code.contains("process.env.RPC_URL"),
+                "scripts/e2e/{rel} must NOT read ambient process.env.SOLANA_RPC_URL or process.env.RPC_URL (use resolveDevnetSolanaRpc from ./_guard)"
+            );
+            if !readonly_e2e_ts.contains(&rel.as_str()) {
+                let has_guard = code.contains("./_guard")
+                    || code.contains("assertClusterAndWalletGuard")
+                    || code.contains("connectDevnet")
+                    || code.contains("getGenesisHash")
+                    || code.contains("getChainId");
+                assert!(
+                    has_guard,
+                    "mutating scripts/e2e/{rel} must enforce _guard / getGenesisHash / getChainId in executable code before sending transactions"
+                );
+                if rel != "_guard.ts" && targets_prod_offchain(&code) {
+                    if readonly_offchain_e2e_ts.contains(&rel.as_str()) {
+                        assert!(
+                            !code.contains("method: \"POST\"")
+                                && !code.contains("method: 'POST'")
+                                && !code.contains("method: \"PUT\"")
+                                && !code.contains("method: 'PUT'")
+                                && !code.contains("method: \"PATCH\"")
+                                && !code.contains("method: 'PATCH'")
+                                && !code.contains("method: \"DELETE\"")
+                                && !code.contains("method: 'DELETE'")
+                                && !code.contains("WalletTokenManager")
+                                && !code.contains("McpHttpClient"),
+                            "scripts/e2e/{rel} is allowlisted as read-only off-chain HTTP; if it writes off-chain, it must call requireOffchainWritesAllowed("
+                        );
+                    } else {
+                        assert!(
+                            code.contains("requireOffchainWritesAllowed("),
+                            "non-mainnet mutating scripts/e2e/{rel} targeting prod API/MCP hosts must call requireOffchainWritesAllowed("
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Scan scripts/ops/seed-*.ts recursively:
+    //    - Must NOT auto-escalate to Mainnet via `SOLANA_NETWORK === "mainnet"`
+    //    - Must enforce `getGenesisHash` / `assertClusterAndWalletGuard` before seeding
+    let mut ops_files = Vec::new();
+    walk_files_recursive(&ops_dir, &mut ops_files);
+    let mut seed_count = 0usize;
+    for path in ops_files {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if !name.starts_with("seed-") || !name.ends_with(".ts") {
+            continue;
+        }
+        seed_count += 1;
+        let src = std::fs::read_to_string(&path).expect("read scripts/ops/seed-*");
+        let code = strip_js_ts_comments(&src);
+        assert!(
+            !code.contains("SOLANA_NETWORK === \"mainnet\"")
+                && !code.contains("SOLANA_NETWORK === 'mainnet'"),
+            "scripts/ops/{name} must NOT auto-escalate to mainnet from env SOLANA_NETWORK; require explicit --mainnet CLI flag"
+        );
+        assert!(
+            code.contains("assertClusterAndWalletGuard") || code.contains("getGenesisHash"),
+            "scripts/ops/{name} must verify live getGenesisHash() cluster parity before seeding"
+        );
+    }
+    assert!(
+        seed_count >= 2,
+        "expected at least 2 seed-*.ts scripts in scripts/ops/, found {seed_count}"
+    );
+
+    // 3. Scan tests/live/**/*.ts recursively:
+    //    - Devnet/testnet scripts must NOT reference `~/.config/solana/id.json`, `loadKeypair("id.json")`, or segmented `id.json` path joins
+    //    - Every mutating live script (all except pure helper `rpc-endpoints.ts`) must wire `_guard`, `connectDevnet`, `getGenesisHash`, or `getChainId` in non-comment code
+    let mut live_files = Vec::new();
+    walk_files_recursive(&live_dir, &mut live_files);
+    for path in live_files {
+        let rel = path
+            .strip_prefix(&live_dir)
+            .unwrap()
+            .to_string_lossy()
+            .replace('\\', "/");
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if !name.ends_with(".ts") || rel == "rpc-endpoints.ts" {
+            continue;
+        }
+        let src = std::fs::read_to_string(&path).expect("read tests/live file");
+        let code = strip_js_ts_comments(&src);
+        let is_mainnet_script = name.contains("mainnet");
+        if !is_mainnet_script {
+            assert!(
+                !contains_forbidden_id_json_reference(&code),
+                "devnet/testnet tests/live/{rel} must NOT reference id.json (use loadE2eWallet from ../../scripts/e2e/_guard)"
+            );
+            assert!(
+                !code.contains("process.env.SOLANA_RPC_URL"),
+                "devnet/testnet tests/live/{rel} must NOT read bare process.env.SOLANA_RPC_URL (use resolveDevnetSolanaRpc from ../../scripts/e2e/_guard)"
+            );
+            if targets_prod_offchain(&code) {
+                assert!(
+                    code.contains("requireOffchainWritesAllowed("),
+                    "devnet/testnet tests/live/{rel} targeting prod API/MCP hosts must call requireOffchainWritesAllowed("
+                );
+            }
+        }
+        let has_guard = code.contains("scripts/e2e/_guard")
+            || code.contains("assertClusterAndWalletGuard")
+            || code.contains("connectDevnet")
+            || code.contains("getGenesisHash")
+            || code.contains("getChainId");
+        assert!(
+            has_guard,
+            "mutating tests/live/{rel} must enforce _guard / getGenesisHash / getChainId in executable code before sending transactions"
+        );
+    }
+}
+
+#[test]
+fn solana_deploy_and_reconcile_workflows_verify_genesis_hash_before_keypair_write() {
+    let root = repo_root();
+    let wf_dir = root.join(".github/workflows");
+
+    const DEVNET_GENESIS: &str = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
+    const MAINNET_GENESIS: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+
+    // Helper: slice a top-level job body from a workflow YAML file (comment-stripped).
+    let extract_job = |yaml: &str, job_name: &str| -> String {
+        let marker = format!("\n  {job_name}:\n");
+        let start = yaml
+            .find(&marker)
+            .unwrap_or_else(|| panic!("missing job `{job_name}`"));
+        let rest = &yaml[start + marker.len()..];
+        let mut out = String::new();
+        for line in rest.lines() {
+            // Next top-level job starts at 2-space indent with non-space, non-comment key.
+            if line.starts_with("  ")
+                && !line.starts_with("   ")
+                && !line.trim_start().starts_with('#')
+                && line.contains(':')
+            {
+                break;
+            }
+            let stripped = strip_yaml_comment_from_line(line);
+            out.push_str(stripped);
+            out.push('\n');
+        }
+        out
+    };
+
+    // Find the LAST occurrence of any JS dependency install command (LOW-1).
+    let last_js_install_pos = |job: &str| -> Option<usize> {
+        [
+            "pnpm install",
+            "pnpm i ",
+            "pnpm i\n",
+            "npm ci",
+            "npm install",
+        ]
+        .into_iter()
+        .filter_map(|needle| job.rfind(needle))
+        .max()
+    };
+
+    for wf_name in [
+        "coordination-game.yml",
+        "shillbot-program.yml",
+        "extension-credit-program.yml",
+        "extension-registry-program.yml",
+    ] {
+        let yaml = std::fs::read_to_string(wf_dir.join(wf_name)).expect("read workflow");
+        for (job_name, expected_genesis) in [
+            ("deploy-devnet", DEVNET_GENESIS),
+            ("deploy-mainnet", MAINNET_GENESIS),
+        ] {
+            let job = extract_job(&yaml, job_name);
+            let genesis_pos = job.find("solana genesis-hash").unwrap_or_else(|| {
+                panic!("{wf_name}:{job_name} must verify `solana genesis-hash` before keyfile write/deploy")
+            });
+            assert!(
+                job.contains(expected_genesis),
+                "{wf_name}:{job_name} must pin exact expected genesis hash {expected_genesis}"
+            );
+            let keypair_pos = job.find("SOLANA_DEPLOY_KEYPAIR").unwrap_or_else(|| {
+                panic!("{wf_name}:{job_name} missing SOLANA_DEPLOY_KEYPAIR step")
+            });
+            assert!(
+                genesis_pos < keypair_pos,
+                "{wf_name}:{job_name} must run `solana genesis-hash` BEFORE writing SOLANA_DEPLOY_KEYPAIR"
+            );
+            if let Some(last_install_pos) = last_js_install_pos(&job) {
+                assert!(
+                    last_install_pos < keypair_pos,
+                    "{wf_name}:{job_name} must run all pnpm/npm install steps BEFORE writing SOLANA_DEPLOY_KEYPAIR"
+                );
+            }
+        }
+    }
+
+    // reconcile-solana-stake.yml: verifies both genesis hashes BEFORE writing keypair AND all pnpm/npm installs BEFORE keypair write.
+    let reconcile_yaml =
+        std::fs::read_to_string(wf_dir.join("reconcile-solana-stake.yml")).expect("read reconcile");
+    let reconcile_job = extract_job(&reconcile_yaml, "reconcile");
+    let genesis_pos = reconcile_job
+        .find("solana genesis-hash")
+        .expect("reconcile-solana-stake.yml must run `solana genesis-hash`");
+    assert!(
+        reconcile_job.contains(DEVNET_GENESIS) && reconcile_job.contains(MAINNET_GENESIS),
+        "reconcile-solana-stake.yml must pin both Devnet and Mainnet genesis hashes"
+    );
+    let keypair_pos = reconcile_job
+        .find("SOLANA_DEPLOY_KEYPAIR")
+        .expect("reconcile-solana-stake.yml missing SOLANA_DEPLOY_KEYPAIR");
+    assert!(
+        genesis_pos < keypair_pos,
+        "reconcile-solana-stake.yml must verify `solana genesis-hash` BEFORE writing SOLANA_DEPLOY_KEYPAIR"
+    );
+    let last_install_pos = last_js_install_pos(&reconcile_job)
+        .expect("reconcile-solana-stake.yml missing pnpm/npm install");
+    assert!(
+        last_install_pos < keypair_pos,
+        "reconcile-solana-stake.yml must run all pnpm/npm install steps BEFORE writing SOLANA_DEPLOY_KEYPAIR"
     );
 }

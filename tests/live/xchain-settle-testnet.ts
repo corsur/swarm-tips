@@ -44,8 +44,12 @@ import {
   type MatchLiveCert,
   type OutcomeCert,
 } from "../helpers/xchain-cert";
+import {
+  assertClusterAndWalletGuard,
+  resolveTestnetEvmRpc,
+} from "../../scripts/e2e/_guard";
 
-const RPC = process.env.RPC_URL ?? "https://sepolia.base.org";
+const RPC = resolveTestnetEvmRpc("https://sepolia.base.org");
 const CONTRACT = (process.env.CONTRACT ??
   "0x7Cc7667f4B71c8eb1D4d3fADE088BFD8d01290AB") as `0x${string}`;
 // Live-network, manual-only. The Anchor.toml test glob (tests/**/*.ts) and a
@@ -216,6 +220,11 @@ const randBytes32 = (): Uint8Array => {
       BigInt(cast(["balance", CONTRACT, "--rpc-url", RPC]).split(" ")[0]);
 
     it("runs a full match lifecycle and settles with conservation", async () => {
+      await assertClusterAndWalletGuard({
+        expectedNetwork: "devnet",
+        evmRpcUrl: RPC,
+        expectedEvmChainId: 84532,
+      });
       // Sanity: operator key matches the on-chain operatorSigner.
       const operator = signerFromHex(OPERATOR_SK);
       expect(toHex(operator.address).toLowerCase()).to.equal(

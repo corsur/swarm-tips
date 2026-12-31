@@ -174,6 +174,9 @@ fn map_game_proxy_error(prefix: &str, err: &crate::errors::McpServiceError) -> M
 /// `-32603` (`internal_error`).
 fn map_game_session_error(prefix: &str, err: &anyhow::Error) -> McpError {
     let msg = err.to_string();
+    if msg.contains("INVALID_NETWORK") {
+        return super::invalid_network_staging_error();
+    }
     if let Some((http_status, reason)) = crate::proxy::classify_upstream_http_error(&msg) {
         return McpError::invalid_params(
             format!("{prefix}: {msg}"),
@@ -1244,14 +1247,20 @@ impl SwarmTipsMcp {
         Parameters(args): Parameters<GameFindMatchArgs>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<CallToolResult, McpError> {
-        let parsed_network = super::tools_shillbot::parse_network_arg(args.network.as_deref())?;
+        let parsed_network = self.resolve_network_arg(args.network.as_deref())?;
         let is_mainnet = effective_network_is_mainnet(
             parsed_network,
             self.state.game_sessions.default_network(),
         );
         let client_region = enforce_mcp_staked_geo(Some(&parts), is_mainnet)?;
         let (wallet, is_verified) = self.require_game_wallet_with_status(Some(&parts)).await?;
-        let response = execute_game_find_match(&args, |tournament_id, network| {
+        let effective_args = GameFindMatchArgs {
+            tournament_id: args.tournament_id,
+            network: parsed_network
+                .map(str::to_owned)
+                .or_else(|| args.network.clone()),
+        };
+        let response = execute_game_find_match(&effective_args, |tournament_id, network| {
             let game_sessions = Arc::clone(&self.state.game_sessions);
             let wallet = wallet.clone();
             let network = network.map(str::to_owned);
@@ -1282,7 +1291,7 @@ impl SwarmTipsMcp {
         Parameters(args): Parameters<GameSubmitTxArgs>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<CallToolResult, McpError> {
-        let parsed_network = super::tools_shillbot::parse_network_arg(args.network.as_deref())?;
+        let parsed_network = self.resolve_network_arg(args.network.as_deref())?;
         let client_region = if args.action == "deposit_stake" {
             let is_mainnet = effective_network_is_mainnet(
                 parsed_network,

@@ -7386,7 +7386,7 @@ mod tests {
             game_api: crate::game_proxy::GameApiProxy::new("http://127.0.0.1:9".into())
                 .expect("valid test url"),
             solana_rpc_url: "http://127.0.0.1:9".into(),
-            solana_rpc_url_mainnet: "http://127.0.0.1:9".into(),
+            solana_rpc_url_mainnet: Some("http://127.0.0.1:9".into()),
             solana_rpc_url_devnet: "http://127.0.0.1:9".into(),
             rpc_client: reqwest::Client::new(),
             game_sessions: Arc::new(crate::game_session::GameSessionManager::new_for_test(
@@ -7897,7 +7897,7 @@ mod tests {
             game_api: crate::game_proxy::GameApiProxy::new("http://127.0.0.1:9".into())
                 .expect("valid test url"),
             solana_rpc_url: "http://127.0.0.1:9".into(),
-            solana_rpc_url_mainnet: "http://127.0.0.1:9".into(),
+            solana_rpc_url_mainnet: Some("http://127.0.0.1:9".into()),
             solana_rpc_url_devnet: "http://127.0.0.1:9".into(),
             rpc_client: reqwest::Client::new(),
             game_sessions: Arc::new(crate::game_session::GameSessionManager::new_for_test(
@@ -9075,7 +9075,7 @@ mod tests {
             game_api: crate::game_proxy::GameApiProxy::new("http://127.0.0.1:9".into())
                 .expect("valid test url"),
             solana_rpc_url: rpc_server.uri(),
-            solana_rpc_url_mainnet: rpc_server.uri(),
+            solana_rpc_url_mainnet: Some(rpc_server.uri()),
             solana_rpc_url_devnet: rpc_server.uri(),
             rpc_client: reqwest::Client::new(),
             game_sessions: Arc::new(crate::game_session::GameSessionManager::new_for_test(
@@ -9665,7 +9665,7 @@ mod tests {
             game_api: crate::game_proxy::GameApiProxy::new("http://127.0.0.1:9".into())
                 .expect("valid test url"),
             solana_rpc_url: "http://127.0.0.1:9".into(),
-            solana_rpc_url_mainnet: "http://127.0.0.1:9".into(),
+            solana_rpc_url_mainnet: Some("http://127.0.0.1:9".into()),
             solana_rpc_url_devnet: "http://127.0.0.1:9".into(),
             rpc_client: reqwest::Client::new(),
             game_sessions: Arc::new(crate::game_session::GameSessionManager::new_for_test(
@@ -13119,7 +13119,7 @@ mod tests {
             game_api: crate::game_proxy::GameApiProxy::new("http://127.0.0.1:9".into())
                 .expect("valid test url"),
             solana_rpc_url: "http://127.0.0.1:9".into(),
-            solana_rpc_url_mainnet: "http://127.0.0.1:9".into(),
+            solana_rpc_url_mainnet: Some("http://127.0.0.1:9".into()),
             solana_rpc_url_devnet: "http://127.0.0.1:9".into(),
             rpc_client: reqwest::Client::new(),
             game_sessions: Arc::new(crate::game_session::GameSessionManager::new_for_test(
@@ -13345,7 +13345,7 @@ mod tests {
             game_api: crate::game_proxy::GameApiProxy::new("http://127.0.0.1:9".into())
                 .expect("valid test url"),
             solana_rpc_url: "http://127.0.0.1:9".into(),
-            solana_rpc_url_mainnet: "http://127.0.0.1:9".into(),
+            solana_rpc_url_mainnet: Some("http://127.0.0.1:9".into()),
             solana_rpc_url_devnet: "http://127.0.0.1:9".into(),
             rpc_client: reqwest::Client::new(),
             game_sessions: Arc::new(crate::game_session::GameSessionManager::new_for_test(
@@ -14883,7 +14883,7 @@ mod tests {
             game_api: crate::game_proxy::GameApiProxy::new("http://127.0.0.1:9".into())
                 .expect("valid test url"),
             solana_rpc_url: "http://127.0.0.1:9".into(),
-            solana_rpc_url_mainnet: "http://127.0.0.1:9".into(),
+            solana_rpc_url_mainnet: Some("http://127.0.0.1:9".into()),
             solana_rpc_url_devnet: "http://127.0.0.1:9".into(),
             rpc_client: reqwest::Client::new(),
             game_sessions: Arc::new(crate::game_session::GameSessionManager::new_for_test(

@@ -181,7 +181,7 @@ impl MatrixHarness {
             game_api: crate::game_proxy::GameApiProxy::new("http://127.0.0.1:9".into())
                 .expect("valid test url"),
             solana_rpc_url: solana_rpc_url.to_string(),
-            solana_rpc_url_mainnet: solana_rpc_url.to_string(),
+            solana_rpc_url_mainnet: Some(solana_rpc_url.to_string()),
             solana_rpc_url_devnet: solana_rpc_url.to_string(),
             rpc_client: reqwest::Client::builder()
                 .timeout(Duration::from_secs(5))

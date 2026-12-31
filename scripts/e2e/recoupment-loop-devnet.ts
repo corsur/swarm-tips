@@ -18,8 +18,8 @@
  *   -> route_and_recoup splits the vault backer-first, agent keeps the surplus
  * Proves the whole mund-creanc-witer capital loop against live devnet programs.
  *
- * Roles: id.json = root (backer); test.json = agent (claims the task, receives
- * the recouped surplus). The agent pays its own claim/submit gas — the gasless/$0
+ * Roles: devnet wallet (E2E_WALLET_A / DEVNET_CLIENT_KEYPAIR_PATH) = root
+ * (backer); test.json = agent (claims the task, receives the recouped surplus). The agent pays its own claim/submit gas — the gasless/$0
  * entry path is covered by sponsored-claim-devnet.ts + zero-funds-onboarding-
  * devnet.ts; this test isolates the capital recoupment loop with real settlement.
  *
@@ -49,12 +49,24 @@ import type { ExtensionCredit } from "../../target/types/extension_credit";
 import type { ExtensionRegistry } from "../../target/types/extension_registry";
 import type { Shillbot } from "../../target/types/shillbot";
 import { waitAccountsClosed } from "./devnet-harness";
+import {
+  assertClusterAndWalletGuard,
+  loadE2eWallet,
+  requireOffchainWritesAllowed,
+  resolveDevnetSolanaRpc,
+} from "./_guard";
 
-const API = "https://api.shillbot.org";
-const DEVNET =
-  process.env.DEVNET_RPC ??
-  process.env.RPC_URL ??
-  "https://api.devnet.solana.com";
+const API = (
+  process.env.E2E_SHILLBOT_API ??
+  process.env.SHILLBOT_API ??
+  "https://api.shillbot.org"
+).replace(/\/+$/, "");
+const GAME_API = (
+  process.env.E2E_GAME_API ??
+  process.env.GAME_API ??
+  "https://api.coordination.game"
+).replace(/\/+$/, "");
+const DEVNET = resolveDevnetSolanaRpc();
 const COORD_GAME = new PublicKey(
   "2qqVk7kUqffnahiJpcQJCsSd8ErbEUgKTgCn1zYsw64P"
 );
@@ -106,20 +118,17 @@ async function getAuthToken(wallet: Keypair): Promise<string> {
   const pubkey = wallet.publicKey.toBase58();
   if (tokenCache.has(pubkey)) return tokenCache.get(pubkey)!;
 
-  const challengeRes = await fetch(
-    "https://api.coordination.game/auth/challenge",
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ wallet: pubkey }),
-    }
-  );
+  const challengeRes = await fetch(`${GAME_API}/auth/challenge`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ wallet: pubkey }),
+  });
   if (!challengeRes.ok) {
     throw new Error(`auth challenge failed: ${await challengeRes.text()}`);
   }
   const { nonce } = (await challengeRes.json()) as { nonce: string };
   const signature = signEd25519Nonce(wallet.secretKey, nonce);
-  const verifyRes = await fetch("https://api.coordination.game/auth/verify", {
+  const verifyRes = await fetch(`${GAME_API}/auth/verify`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ wallet: pubkey, nonce, signature }),
@@ -298,11 +307,18 @@ async function pickAgentGames(
 }
 
 async function main(): Promise<void> {
-  const root = loadKeypair(join(homedir(), ".config/solana/id.json"));
+  requireOffchainWritesAllowed("recoupment-loop-devnet", [API, GAME_API]);
+  const rootWallet = loadE2eWallet("DEVNET_ROOT_KEYPAIR_PATH");
+  const root = rootWallet.keypair;
   const agent = loadKeypair(join(homedir(), ".config/solana/test.json"));
   const agentPubkey = agent.publicKey.toBase58();
-  const bearer = await getAuthToken(agent);
   const connection = new Connection(DEVNET, "confirmed");
+  await assertClusterAndWalletGuard({
+    connection,
+    expectedNetwork: "devnet",
+    keypairPath: rootWallet.path,
+  });
+  const bearer = await getAuthToken(agent);
   const provider = new anchor.AnchorProvider(
     connection,
     new anchor.Wallet(root),

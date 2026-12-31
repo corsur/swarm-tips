@@ -220,10 +220,16 @@ pub async fn initialize_with_dependencies(
 
     let game_db = Arc::new(open_firestore_with_db(&cfg.gcp_project_id, database_id_override).await);
     let database_id = game_db.get_options().database_id.clone();
+    let is_non_prod_staging = config::is_non_prod_staging_from_env(&cfg.gcp_project_id);
     let (rpc_url_mainnet, rpc_url_devnet) = if dependencies.offline_secrets {
-        (cfg.solana_rpc_url.clone(), cfg.solana_rpc_url.clone())
+        let mainnet = if is_non_prod_staging {
+            None
+        } else {
+            Some(cfg.solana_rpc_url.clone())
+        };
+        (mainnet, cfg.solana_rpc_url.clone())
     } else {
-        load_per_network_rpcs(&cfg).await
+        load_per_network_rpcs(&cfg, is_non_prod_staging).await
     };
     // game-api's session secret: lets /internal/* calls (and post-stake queue
     // joins in GameSessionManager) carry a short-lived svc token preserving
@@ -251,14 +257,25 @@ pub async fn initialize_with_dependencies(
         tracing::warn!("jwt-secret unavailable — game-api /internal/* calls go unauthenticated, Bearer /mcp auth disabled, and session JWT auto-refresh disabled");
     }
 
+    let effective_default_rpc_url = if is_non_prod_staging {
+        rpc_url_devnet.clone()
+    } else {
+        cfg.solana_rpc_url.clone()
+    };
+    let effective_default_network = if is_non_prod_staging {
+        "devnet".to_string()
+    } else {
+        cfg.network.clone()
+    };
     let mut game_sessions = GameSessionManager::new(
         cfg.game_api_url.clone(),
-        cfg.solana_rpc_url.clone(),
+        effective_default_rpc_url.clone(),
         rpc_url_mainnet.clone(),
         rpc_url_devnet.clone(),
         Arc::clone(&game_db),
     )
-    .with_default_network(cfg.network.clone())
+    .with_default_network(effective_default_network)
+    .with_staging(is_non_prod_staging)
     .with_internal_jwt_secret(game_jwt_secret.clone());
     if let Some(transport) = &dependencies.game {
         game_sessions = game_sessions.with_transport(Arc::clone(transport));
@@ -305,7 +322,6 @@ pub async fn initialize_with_dependencies(
             .clone()
             .unwrap_or_else(swarm_comms::ArchiveWriter::from_env)
     };
-    let is_non_prod_staging = config::is_non_prod_staging_from_env(&cfg.gcp_project_id);
     let staging_rate_limit_multiplier =
         config::staging_rate_limit_multiplier_from_env(&cfg.gcp_project_id);
     let staging_starter_network_daily_cap =
@@ -476,7 +492,7 @@ pub async fn initialize_with_dependencies(
     let shared = Arc::new(SharedState {
         orchestrator: orchestrator.clone(),
         game_api: game_proxy(&cfg.game_api_url, &dependencies, game_jwt_secret.clone())?,
-        solana_rpc_url: cfg.solana_rpc_url.clone(),
+        solana_rpc_url: effective_default_rpc_url,
         solana_rpc_url_mainnet: rpc_url_mainnet.clone(),
         solana_rpc_url_devnet: rpc_url_devnet.clone(),
         rpc_client: rpc_client.clone(),
@@ -722,7 +738,14 @@ async fn load_startup_config(dependencies: &McpDependencies) -> anyhow::Result<S
         .game_api_url
         .clone()
         .unwrap_or_else(|| load_env_or("GAME_API_URL", "http://game-api:8080"));
-    let network = load_env_or("SOLANA_NETWORK", "mainnet");
+    let is_non_prod_staging = config::is_non_prod_staging_from_env(&gcp_project_id);
+    // MEDIUM-1: In non-prod staging, unconditionally clamp startup `network` to "devnet"
+    // even if `SOLANA_NETWORK=mainnet` was accidentally configured in env.
+    let network = if is_non_prod_staging {
+        "devnet".to_string()
+    } else {
+        load_env_or("SOLANA_NETWORK", "mainnet")
+    };
     let solana_rpc_url = match &dependencies.solana_rpc_url {
         Some(url) => url.clone(),
         None if dependencies.offline_secrets => {
@@ -906,7 +929,7 @@ struct BuildVerifyState {
     orchestrator: OrchestratorProxy,
     jwt_secret: Option<String>,
     rpc_client: reqwest::Client,
-    rpc_url_mainnet: String,
+    rpc_url_mainnet: Option<String>,
     rpc_url_devnet: String,
 }
 
@@ -952,24 +975,71 @@ async fn load_oracle_keypair(gcp_project_id: &str) -> Option<Arc<solana_sdk::sig
     }
 }
 
-/// Per-network RPC URLs for `/internal/build-verify-tx`: the request body
-/// picks one (mainnet by default, devnet when `network: "devnet"` is set);
-/// without the right URL the lookup hits the wrong cluster and fails.
-async fn load_per_network_rpcs(cfg: &StartupConfig) -> (String, String) {
-    let mainnet = if cfg.network == "mainnet" {
-        cfg.solana_rpc_url.clone()
+/// Pure resolver for per-network Solana RPC URLs (`C-4`, `MEDIUM-1`).
+///
+/// When `is_staging` is true, **unconditionally** returns `None` for the
+/// mainnet slot (even if a private Helius/QuickNode or uppercase Mainnet
+/// secret were present) so staging callers ALWAYS fail closed on explicit
+/// `network="mainnet"` and default omitted `network` to `"devnet"`.
+pub(crate) fn resolve_per_network_rpcs(
+    default_network: &str,
+    default_rpc_url: &str,
+    secret_mainnet: Option<String>,
+    secret_devnet: Option<String>,
+    is_staging: bool,
+) -> (Option<String>, String) {
+    let devnet = if default_network == "devnet" {
+        default_rpc_url.to_string()
     } else {
-        config::load_optional_secret(&cfg.gcp_project_id, "solana-rpc-url-mainnet")
-            .await
-            .unwrap_or_else(|| "https://api.mainnet-beta.solana.com".to_string())
-    };
-    let devnet = if cfg.network == "devnet" {
-        cfg.solana_rpc_url.clone()
-    } else {
-        config::load_optional_secret(&cfg.gcp_project_id, "solana-rpc-url-devnet")
-            .await
+        secret_devnet
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "https://api.devnet.solana.com".to_string())
     };
+    let mainnet = if is_staging {
+        None
+    } else if default_network == "mainnet" {
+        Some(default_rpc_url.to_string())
+    } else {
+        Some(
+            secret_mainnet
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "https://api.mainnet-beta.solana.com".to_string()),
+        )
+    };
+    (mainnet, devnet)
+}
+
+/// Per-network RPC URLs for `/internal/build-verify-tx` and MCP tool handlers:
+/// the request body picks one (mainnet by default in prod, devnet in staging
+/// or when `network: "devnet"` is set); without the right URL the lookup hits
+/// the wrong cluster and fails.
+async fn load_per_network_rpcs(cfg: &StartupConfig, is_staging: bool) -> (Option<String>, String) {
+    // MEDIUM-1: Never even read `solana-rpc-url-mainnet` in staging.
+    let secret_mainnet = if is_staging || cfg.network == "mainnet" {
+        None
+    } else {
+        config::load_optional_secret(&cfg.gcp_project_id, "solana-rpc-url-mainnet").await
+    };
+    let secret_devnet = if cfg.network == "devnet" {
+        None
+    } else {
+        config::load_optional_secret(&cfg.gcp_project_id, "solana-rpc-url-devnet").await
+    };
+    let (mainnet, devnet) = resolve_per_network_rpcs(
+        &cfg.network,
+        &cfg.solana_rpc_url,
+        secret_mainnet,
+        secret_devnet,
+        is_staging,
+    );
+    if is_staging && mainnet.is_none() {
+        tracing::info!(
+            service = "mcp-server",
+            "staging mode: solana_rpc_url_mainnet is disabled (None); omitted network defaults to devnet"
+        );
+    }
     (mainnet, devnet)
 }
 
@@ -1009,7 +1079,7 @@ fn build_router(
     discovery_state: Option<Arc<DiscoveryState>>,
     reputation_db: Arc<firestore::FirestoreDb>,
     internal_api_key: Option<String>,
-    rpc_url_mainnet: String,
+    rpc_url_mainnet: Option<String>,
     rpc_url_devnet: String,
     verify_state: BuildVerifyState,
     inbox_http_state: Arc<inbox_http::InboxHttpState>,
@@ -3204,11 +3274,26 @@ async fn build_verify_tx_handler(
     };
 
     let (validation_network, rpc_url, net_opt) = match body.get("network") {
-        None | Some(serde_json::Value::Null) => ("mainnet", state.rpc_url_mainnet.as_str(), None),
+        None | Some(serde_json::Value::Null) => match state.rpc_url_mainnet.as_deref() {
+            Some(url) if !url.is_empty() => ("mainnet", url, None),
+            _ => ("devnet", state.rpc_url_devnet.as_str(), Some("devnet")),
+        },
         Some(v) => match v.as_str().map(str::trim) {
-            Some("" | "mainnet" | "mainnet-beta") => {
-                ("mainnet", state.rpc_url_mainnet.as_str(), None)
-            }
+            Some("") => match state.rpc_url_mainnet.as_deref() {
+                Some(url) if !url.is_empty() => ("mainnet", url, None),
+                _ => ("devnet", state.rpc_url_devnet.as_str(), Some("devnet")),
+            },
+            Some("mainnet" | "mainnet-beta") => match state.rpc_url_mainnet.as_deref() {
+                Some(url) if !url.is_empty() => ("mainnet", url, None),
+                _ => {
+                    return build_verify_error(
+                        StatusCode::BAD_REQUEST,
+                        "INVALID_NETWORK",
+                        "Mainnet RPC is disabled in staging",
+                        false,
+                    );
+                }
+            },
             Some("devnet") => ("devnet", state.rpc_url_devnet.as_str(), Some("devnet")),
             _ => {
                 return build_verify_error(
@@ -3485,7 +3570,7 @@ mod readiness_tests {
             ),
             jwt_secret: Some(TEST_JWT_SECRET.to_string()),
             rpc_client: reqwest::Client::new(),
-            rpc_url_mainnet: "http://127.0.0.1:1".to_string(),
+            rpc_url_mainnet: Some("http://127.0.0.1:1".to_string()),
             rpc_url_devnet: "http://127.0.0.1:1".to_string(),
         };
         let body = serde_json::json!({ "task_id": "t1", "payer": payer });
@@ -3533,7 +3618,7 @@ mod readiness_tests {
             ),
             jwt_secret: Some(TEST_JWT_SECRET.to_string()),
             rpc_client: reqwest::Client::new(),
-            rpc_url_mainnet: "http://127.0.0.1:1".to_string(),
+            rpc_url_mainnet: Some("http://127.0.0.1:1".to_string()),
             rpc_url_devnet: "http://127.0.0.1:1".to_string(),
         };
         let alice_jwt = crate::jwt::mint_user_jwt_for_test(
@@ -3567,7 +3652,7 @@ mod readiness_tests {
             ),
             jwt_secret: Some(TEST_JWT_SECRET.to_string()),
             rpc_client: reqwest::Client::new(),
-            rpc_url_mainnet: "http://127.0.0.1:1".to_string(),
+            rpc_url_mainnet: Some("http://127.0.0.1:1".to_string()),
             rpc_url_devnet: "http://127.0.0.1:1".to_string(),
         };
         let user_jwt = crate::jwt::mint_user_jwt_for_test(
@@ -3649,7 +3734,7 @@ mod readiness_tests {
             ),
             jwt_secret: Some(TEST_JWT_SECRET.to_string()),
             rpc_client: reqwest::Client::new(),
-            rpc_url_mainnet: rpc_mock.uri(),
+            rpc_url_mainnet: Some(rpc_mock.uri()),
             rpc_url_devnet: rpc_mock.uri(),
         };
 
@@ -3747,7 +3832,7 @@ mod readiness_tests {
             ),
             jwt_secret: Some(TEST_JWT_SECRET.to_string()),
             rpc_client: reqwest::Client::new(),
-            rpc_url_mainnet: rpc_mock.uri(),
+            rpc_url_mainnet: Some(rpc_mock.uri()),
             rpc_url_devnet: rpc_mock.uri(),
         };
 
@@ -3891,7 +3976,7 @@ mod readiness_tests {
             ),
             jwt_secret: Some(TEST_JWT_SECRET.to_string()),
             rpc_client: reqwest::Client::new(),
-            rpc_url_mainnet: rpc_mock.uri(),
+            rpc_url_mainnet: Some(rpc_mock.uri()),
             rpc_url_devnet: "http://127.0.0.1:1".to_string(),
         };
 
@@ -4729,7 +4814,7 @@ mod readiness_tests {
             ),
             jwt_secret: Some(TEST_JWT_SECRET.to_string()),
             rpc_client: reqwest::Client::new(),
-            rpc_url_mainnet: rpc_mock.uri(),
+            rpc_url_mainnet: Some(rpc_mock.uri()),
             rpc_url_devnet: rpc_mock.uri(),
         };
 
@@ -5616,7 +5701,7 @@ mod readiness_tests {
             game_api: crate::game_proxy::GameApiProxy::new("http://127.0.0.1:9".into())
                 .expect("valid test url"),
             solana_rpc_url: "http://127.0.0.1:9".to_string(),
-            solana_rpc_url_mainnet: "http://127.0.0.1:9".to_string(),
+            solana_rpc_url_mainnet: Some("http://127.0.0.1:9".to_string()),
             solana_rpc_url_devnet: "http://127.0.0.1:9".to_string(),
             rpc_client: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(5))
@@ -6094,7 +6179,7 @@ mod readiness_tests {
             game_api: crate::game_proxy::GameApiProxy::new("http://127.0.0.1:9".into())
                 .expect("valid test url"),
             solana_rpc_url: "http://127.0.0.1:9".to_string(),
-            solana_rpc_url_mainnet: "http://127.0.0.1:9".to_string(),
+            solana_rpc_url_mainnet: Some("http://127.0.0.1:9".to_string()),
             solana_rpc_url_devnet: "http://127.0.0.1:9".to_string(),
             rpc_client: reqwest::Client::builder()
                 .timeout(std::time::Duration::from_secs(5))
@@ -7213,5 +7298,105 @@ mod readiness_tests {
         assert_eq!(events[0]["fields"]["content_type"], "");
         assert_eq!(events[0]["fields"]["accept"], "text/event-stream ??");
         assert_eq!(events[0]["fields"]["body_len"], 77);
+    }
+
+    #[test]
+    fn resolve_per_network_rpcs_staging_never_falls_back_to_public_mainnet() {
+        // Staging with absent mainnet secret -> mainnet MUST be None (never api.mainnet-beta.solana.com).
+        let (mainnet, devnet) = super::resolve_per_network_rpcs(
+            "devnet",
+            "https://staging-devnet.example",
+            None,
+            None,
+            true,
+        );
+        assert_eq!(mainnet, None);
+        assert_eq!(devnet, "https://staging-devnet.example");
+
+        // Staging even if default_network was misconfigured as "mainnet" -> still None.
+        let (mainnet_misconf, devnet_misconf) = super::resolve_per_network_rpcs(
+            "mainnet",
+            "https://api.mainnet-beta.solana.com",
+            None,
+            Some("https://staging-devnet.example".to_string()),
+            true,
+        );
+        assert_eq!(mainnet_misconf, None);
+        assert_eq!(devnet_misconf, "https://staging-devnet.example");
+
+        // Staging unconditionally returns None even if a private Helius/QuickNode or
+        // uppercase Mainnet secret is supplied (MEDIUM-1).
+        for secret in [
+            "https://api.mainnet-beta.solana.com",
+            "https://API.MAINNET-BETA.SOLANA.COM",
+            "https://mainnet.helius-rpc.com/?api-key=test-secret",
+            "https://quiet-node.solana-mainnet.quiknode.pro/abc123/",
+        ] {
+            let (mainnet_secret, _) = super::resolve_per_network_rpcs(
+                "devnet",
+                "https://staging-devnet.example",
+                Some(secret.to_string()),
+                None,
+                true,
+            );
+            assert_eq!(
+                mainnet_secret, None,
+                "staging must unconditionally drop mainnet secret `{secret}`"
+            );
+        }
+
+        // Production (is_staging=false) retains mainnet RPC resolution.
+        let (prod_mainnet, prod_devnet) =
+            super::resolve_per_network_rpcs("devnet", "https://devnet.example", None, None, false);
+        assert_eq!(
+            prod_mainnet.as_deref(),
+            Some("https://api.mainnet-beta.solana.com")
+        );
+        assert_eq!(prod_devnet, "https://devnet.example");
+    }
+
+    #[tokio::test]
+    async fn build_verify_tx_handler_staging_rejects_explicit_mainnet_with_invalid_network() {
+        let payer = "11111111111111111111111111111111";
+        let state = super::BuildVerifyState {
+            oracle_keypair: Some(std::sync::Arc::new(solana_sdk::signature::Keypair::new())),
+            oracle_authority_pubkey: None,
+            orchestrator: crate::OrchestratorProxy::new(
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:1".to_string(),
+            ),
+            jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+            rpc_client: reqwest::Client::new(),
+            rpc_url_mainnet: None,
+            rpc_url_devnet: "http://127.0.0.1:1".to_string(),
+        };
+        let user_jwt = crate::jwt::mint_user_jwt_for_test(
+            payer,
+            TEST_JWT_SECRET,
+            &["shillbot", "game", "mcp"],
+            future_exp(),
+        );
+        let resp = super::build_verify_tx_handler(
+            bearer_headers(&user_jwt),
+            axum::Json(serde_json::json!({
+                "task_id": "t1",
+                "payer": payer,
+                "network": "mainnet",
+            })),
+            state,
+        )
+        .await;
+        assert_eq!(resp.status(), axum::http::StatusCode::BAD_REQUEST);
+        let err_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), 64 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(err_body["error"], "INVALID_NETWORK");
+        assert!(err_body["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("Mainnet RPC is disabled in staging"));
     }
 }

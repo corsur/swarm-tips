@@ -6,9 +6,9 @@
 // devnet too — the single source of truth for "how a task lifecycle runs".
 //
 // Keys (persistent, per the no-ephemeral-keypair rule — never Keypair.generate()
-// where value flows): client/authority = id.json, attester = test.json (the
-// devnet oracle_authority), agent = shillbot-game-platform-agent.json (a real
-// arms-length key, distinct from client + attester as kind-1 requires).
+// where value flows): client/authority = dedicated devnet wallet (E2E_WALLET_A /
+// DEVNET_CLIENT_KEYPAIR_PATH / ~/.config/solana/devnet-client.json), attester =
+// test.json (the devnet oracle_authority), agent = shillbot-game-platform-agent.json.
 //
 // NOT a CI test (real devnet, mutates global params). Run individual scripts
 // manually; each exits 0 on pass.
@@ -32,14 +32,16 @@ import {
   ShillbotCtx,
   globalStatePda,
 } from "../../tests/harness/shillbot-steps";
+import {
+  SOLANA_DEVNET_GENESIS_HASH,
+  assertClusterAndWalletGuard,
+  loadE2eWallet,
+  resolveDevnetSolanaRpc,
+} from "./_guard";
 
-export const DEVNET_RPC =
-  process.env.DEVNET_RPC ??
-  process.env.RPC_URL ??
-  "https://api.devnet.solana.com";
+export const DEVNET_RPC = resolveDevnetSolanaRpc();
 
-export const DEVNET_GENESIS_HASH =
-  "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
+export const DEVNET_GENESIS_HASH = SOLANA_DEVNET_GENESIS_HASH;
 
 /** Load a keypair from ~/.config/solana/<name>.json. */
 export function loadKeypair(name: string): Keypair {
@@ -148,7 +150,7 @@ export interface DevnetHarness {
   program: anchor.Program<Shillbot>;
   runtime: SolanaRuntime<Shillbot>;
   globalPda: PublicKey;
-  /** id.json — GlobalState authority AND the default fee payer / client. */
+  /** Dedicated devnet client/authority keypair (E2E_WALLET_A / DEVNET_CLIENT_KEYPAIR_PATH). */
   authority: Keypair;
   /** test.json — the devnet oracle_authority (attester for kind-1). */
   attester: Keypair;
@@ -156,17 +158,30 @@ export interface DevnetHarness {
   agent: Keypair;
 }
 
-/** Bootstrap a devnet connection + Program + a SolanaRuntime<Shillbot> adapter. */
-export function connectDevnet(): DevnetHarness {
-  if (/mainnet/i.test(DEVNET_RPC)) {
-    throw new Error(
-      `Refusing connectDevnet() against mainnet-like RPC URL (${DEVNET_RPC})`
-    );
-  }
-  const authority = loadKeypair("id.json");
+/** Verify live cluster genesis hash via `_guard.ts` BEFORE any transfer or tx. */
+export async function assertDevnetReady(
+  connection: Connection,
+  keypairPath?: string
+): Promise<string> {
+  const res = await assertClusterAndWalletGuard({
+    connection,
+    expectedNetwork: "devnet",
+    keypairPath,
+  });
+  return res.solanaGenesisHash ?? "";
+}
+
+/** Bootstrap a devnet connection + Program + a SolanaRuntime<Shillbot> adapter.
+ *  Verifies live `getGenesisHash()` via `assertDevnetReady()` before returning
+ *  so no caller can ever fund or mutate Mainnet even if a proxy/URL lacks "mainnet". */
+export async function connectDevnet(): Promise<DevnetHarness> {
+  const rpcUrl = resolveDevnetSolanaRpc();
+  const authorityWallet = loadE2eWallet("DEVNET_AUTHORITY_KEYPAIR_PATH");
+  const authority = authorityWallet.keypair;
   const attester = loadKeypair("test.json");
   const agent = loadKeypair("shillbot-game-platform-agent.json");
-  const connection = new Connection(DEVNET_RPC, "confirmed");
+  const connection = new Connection(rpcUrl, "confirmed");
+  await assertDevnetReady(connection, authorityWallet.path);
   const provider = new anchor.AnchorProvider(
     connection,
     new anchor.Wallet(authority),
@@ -245,7 +260,7 @@ export function connectDevnet(): DevnetHarness {
 }
 
 /** A ShillbotCtx over the ALREADY-INITIALIZED devnet global (no `initialize`).
- *  `authority` is the GLOBAL authority (id.json) — the signer resolve_challenge
+ *  `authority` is the GLOBAL authority — the signer resolve_challenge
  *  and update_params require. verify_task_attested needs the oracle_authority
  *  (test.json) instead, so callers pass `h.attester` EXPLICITLY to
  *  verifyTaskAttested; on devnet these are two different keys. */
@@ -302,12 +317,7 @@ export async function applyParams(
   h: DevnetHarness,
   p: ParamSnapshot
 ): Promise<void> {
-  const genesisHash = await h.connection.getGenesisHash();
-  if (genesisHash !== DEVNET_GENESIS_HASH) {
-    throw new Error(
-      `Refusing devnet-harness applyParams/updateParams on non-devnet cluster (${genesisHash}; expected devnet ${DEVNET_GENESIS_HASH})`
-    );
-  }
+  await assertDevnetReady(h.connection);
   await h.program.methods
     .updateParams(
       p.protocolFeeBps,

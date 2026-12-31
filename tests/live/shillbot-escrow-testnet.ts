@@ -45,8 +45,12 @@ import {
   type PinnedReader,
   type TxSender,
 } from "@swarm-tips/client/evm";
+import {
+  assertClusterAndWalletGuard,
+  resolveTestnetEvmRpc,
+} from "../../scripts/e2e/_guard";
 
-const RPC = process.env.RPC_URL ?? "https://sepolia.base.org";
+const RPC = resolveTestnetEvmRpc("https://sepolia.base.org");
 const ESCROW = (process.env.ESCROW_ADDR ??
   "0xaFe061778f9A76fCe7da4124dC89DAF8309E5F3c") as Address;
 const CAIP2 = "eip155:84532";
@@ -177,6 +181,11 @@ function attestationDigest(
 }
 
 async function main(): Promise<void> {
+  await assertClusterAndWalletGuard({
+    expectedNetwork: "devnet",
+    evmRpcUrl: RPC,
+    expectedEvmChainId: baseSepolia.id,
+  });
   const client = privateKeyToAccount(loadKey("xchain-testnet"));
   const worker = privateKeyToAccount(
     loadKey(process.env.WORKER_KEY ?? "evmgame-player-a")

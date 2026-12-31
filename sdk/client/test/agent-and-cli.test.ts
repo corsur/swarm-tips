@@ -106,8 +106,12 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
-function mockConnection(txSig = "5MockSig11111111111111111111111111111111111111"): Connection {
+function mockConnection(
+  txSig = "5MockSig11111111111111111111111111111111111111",
+  genesisHash = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
+): Connection {
   return {
+    getGenesisHash: vi.fn(async () => genesisHash),
     sendRawTransaction: vi.fn(async () => txSig),
     confirmTransaction: vi.fn(async () => ({ value: { err: null } })),
   } as unknown as Connection;
@@ -2319,6 +2323,7 @@ describe("P1-2: On-chain extension-credit Advance RPC verification before auto-a
     });
     const sendOk = vi.fn(async () => "5ValidAdvSig11111111111111111111111111111111111");
     const okConn = {
+      getGenesisHash: vi.fn(async () => "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"),
       getAccountInfo: getAccountInfoOk,
       sendRawTransaction: sendOk,
       confirmTransaction: vi.fn(async () => ({ value: { err: null } })),
@@ -2602,6 +2607,7 @@ describe("P1-2: On-chain extension-credit Advance RPC verification before auto-a
       recoupedLamports: 0n,
     });
     const trustedConn = {
+      getGenesisHash: vi.fn(async () => "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"),
       getAccountInfo: vi.fn(async (pk: PublicKey) =>
         pk.equals(trustedAdv)
           ? {
@@ -2853,6 +2859,7 @@ describe("Onboarding, Devnet Advance PDA, 0x EVM CLI keyfiles, and Python 8aa400
     let balance = 0;
     let claimCalls = 0;
     const conn = {
+      getGenesisHash: async () => "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
       getBalance: async () => {
         events.push(`balance:${balance}`);
         return balance;
@@ -3670,6 +3677,7 @@ describe("Phase 0A: M2 Open-Competition 1-tx verify bundles, $0 off-chain submit
     });
     const sendRawMock = vi.fn(async () => "5M2VerifySig1111111111111111111111111111111");
     const conn = {
+      getGenesisHash: vi.fn(async () => "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"),
       getAccountInfo: getAccountInfoMock,
       sendRawTransaction: sendRawMock,
       confirmTransaction: vi.fn(async () => ({ value: { err: null } })),

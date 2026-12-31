@@ -10,8 +10,8 @@
  *      `reveal_guess` `InstructionData` + `AccountIndex`, `0.008 SOL`).
  *
  * Usage:
- *   npx tsx scripts/e2e/seed-onchain-action-showcase.ts --check-only
- *   npx tsx scripts/e2e/seed-onchain-action-showcase.ts --mainnet
+ *   npx tsx scripts/ops/seed-onchain-action-showcase.ts --check-only
+ *   npx tsx scripts/ops/seed-onchain-action-showcase.ts --mainnet
  */
 import * as crypto from "crypto";
 import { execSync } from "child_process";
@@ -27,7 +27,8 @@ import {
   fromSolanaKeypair,
   verifyBuiltTransaction,
 } from "@swarm-tips/client";
-import { loadKeypair } from "./devnet-harness";
+import { loadKeypair } from "../e2e/devnet-harness";
+import { assertClusterAndWalletGuard } from "../e2e/_guard";
 
 const API_BASE = process.env.SHILLBOT_API ?? "https://api.shillbot.org";
 const ONCHAIN_ACTION_PLATFORM = 11;
@@ -145,18 +146,21 @@ function getSecret(name: string): string {
   }
 }
 
-function getRpcUrl(isMainnet: boolean): string {
+export function getRpcUrl(
+  isMainnet: boolean,
+  env: NodeJS.ProcessEnv = process.env
+): string {
   if (isMainnet) {
     return (
-      process.env.SOLANA_RPC_URL ||
-      process.env.MAINNET_RPC ||
+      env.SOLANA_RPC_URL?.trim() ||
+      env.MAINNET_RPC?.trim() ||
       getSecret("solana-rpc-url-mainnet") ||
       "https://api.mainnet-beta.solana.com"
     );
   }
   return (
-    process.env.DEVNET_RPC ||
-    process.env.SOLANA_RPC_URL ||
+    env.E2E_SOLANA_RPC_URL?.trim() ||
+    env.DEVNET_RPC?.trim() ||
     getSecret("solana-rpc-url-devnet") ||
     "https://api.devnet.solana.com"
   );
@@ -287,9 +291,7 @@ function verifyShowcaseEntriesOffline(entries: OnChainShowcaseEntry[]): void {
 }
 
 async function main(): Promise<void> {
-  const isMainnet =
-    process.argv.includes("--mainnet") ||
-    process.env.SOLANA_NETWORK === "mainnet";
+  const isMainnet = process.argv.includes("--mainnet");
   const checkOnly = process.argv.includes("--check-only");
   const forceReseed = process.argv.includes("--force");
   const network: "mainnet" | "devnet" = isMainnet ? "mainnet" : "devnet";
@@ -309,6 +311,10 @@ async function main(): Promise<void> {
   const targetEntries = isMainnet ? mainnetEntries : devnetEntries;
   const rpcUrl = getRpcUrl(isMainnet);
   const conn = new Connection(rpcUrl, "confirmed");
+  await assertClusterAndWalletGuard({
+    connection: conn,
+    expectedNetwork: network,
+  });
   const authority = loadKeypair("id.json");
   const clientPk = authority.publicKey.toBase58();
   const bearer = await new WalletTokenManager({

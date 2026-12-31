@@ -143,6 +143,17 @@ export {
 } from "./shillbot/prepared.js";
 
 export {
+  SOLANA_DEVNET_GENESIS_HASH,
+  SOLANA_MAINNET_GENESIS_HASH,
+  assertSolanaConnectionMatchesNetwork,
+  assertSolanaRpcMatchesNetwork,
+  clearSolanaGenesisHashCache,
+  redactRpcUrlForError,
+  validateSolanaGenesisHash,
+  type AssertSolanaRpcOptions,
+} from "./solana/primitives.js";
+
+export {
   ADVANCE_ACCOUNT_SPACE,
   EXTENSION_CREDIT_PROGRAM_ID,
   advanceAccountDiscriminator,

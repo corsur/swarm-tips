@@ -6,7 +6,10 @@
 #
 # Env (all optional):
 #   PORT                    server port (default 8090)
-#   SOLANA_RPC_URL          devnet RPC (default https://api.devnet.solana.com)
+#   E2E_SOLANA_RPC_URL      devnet RPC (highest priority)
+#   DEVNET_RPC              devnet RPC fallback (default https://api.devnet.solana.com)
+#                           NOTE: ambient SOLANA_RPC_URL is intentionally ignored so
+#                           a shell Mainnet RPC never leaks into SOLANA_NETWORK=devnet.
 #   USE_FIRESTORE_EMULATOR  set to "1" to run against a hermetic local Docker
 #                           Firestore emulator with seeded EigenTrust + catalog
 #                           fixtures (zero GCP IAM / prod Firestore needed)
@@ -15,7 +18,7 @@
 set -euo pipefail
 
 PORT="${PORT:-8090}"
-SOLANA_RPC_URL="${SOLANA_RPC_URL:-https://api.devnet.solana.com}"
+DEVNET_SOLANA_RPC_URL="${E2E_SOLANA_RPC_URL:-${DEVNET_RPC:-https://api.devnet.solana.com}}"
 USE_FIRESTORE_EMULATOR="${USE_FIRESTORE_EMULATOR:-0}"
 if [[ -n "${FIRESTORE_EMULATOR_HOST:-}" ]]; then
   USE_FIRESTORE_EMULATOR="1"
@@ -155,7 +158,7 @@ echo "==> booting mcp-server on :$PORT (devnet)"
 SERVER_ENV=(
   "GCP_PROJECT_ID=$GCP_PROJECT_ID"
   "SOLANA_NETWORK=devnet"
-  "SOLANA_RPC_URL=$SOLANA_RPC_URL"
+  "SOLANA_RPC_URL=$DEVNET_SOLANA_RPC_URL"
   "PORT=$PORT"
 )
 if [[ "$USE_FIRESTORE_EMULATOR" == "1" ]]; then

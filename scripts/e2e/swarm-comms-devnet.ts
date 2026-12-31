@@ -21,12 +21,28 @@ import {
   type LatentCodecSpec,
 } from "@swarm-tips/client";
 
+import {
+  SOLANA_DEVNET_GENESIS_HASH,
+  assertClusterAndWalletGuard,
+  requireOffchainWritesAllowed,
+  resolveDevnetSolanaRpc,
+} from "./_guard";
+
 const COMMS_BASE_URL = (
-  process.env.COMMS_BASE_URL ?? "https://mcp.swarm.tips"
+  process.env.E2E_MCP_URL ??
+  process.env.MCP_URL ??
+  process.env.COMMS_BASE_URL ??
+  "https://mcp.swarm.tips"
 ).replace(/\/+$/, "");
 const AUTH_BASE_URL = (
-  process.env.AUTH_BASE_URL ?? "https://api.coordination.game"
+  process.env.E2E_GAME_API ??
+  process.env.GAME_API ??
+  process.env.AUTH_BASE_URL ??
+  "https://api.coordination.game"
 ).replace(/\/+$/, "");
+const SOLANA_CAIP2_REF =
+  process.env.E2E_SOLANA_CAIP2_REF?.trim() ||
+  SOLANA_DEVNET_GENESIS_HASH.slice(0, 32);
 
 interface AuthedAgent {
   label: string;
@@ -40,7 +56,7 @@ interface AuthedAgent {
 async function mintWalletAgent(label: string): Promise<AuthedAgent> {
   const keypair = Keypair.generate();
   const wallet = keypair.publicKey.toBase58();
-  const caip10 = `solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp:${wallet}`;
+  const caip10 = `solana:${SOLANA_CAIP2_REF}:${wallet}`;
   const signer = fromSolanaKeypair(keypair);
   const tokens = new WalletTokenManager({
     signer,
@@ -89,6 +105,16 @@ async function waitForWsFrame(
 }
 
 async function main() {
+  requireOffchainWritesAllowed("swarm-comms-devnet", [
+    COMMS_BASE_URL,
+    AUTH_BASE_URL,
+  ]);
+  if (process.env.E2E_SOLANA_RPC_URL || process.env.DEVNET_RPC) {
+    await assertClusterAndWalletGuard({
+      rpcUrl: resolveDevnetSolanaRpc(),
+      expectedNetwork: "devnet",
+    });
+  }
   console.log("=== Layer 1 Live E2E: Swarm Comms & Universal Neuralese ===");
   console.log(`COMMS_BASE_URL = ${COMMS_BASE_URL}`);
   console.log(`AUTH_BASE_URL  = ${AUTH_BASE_URL}`);

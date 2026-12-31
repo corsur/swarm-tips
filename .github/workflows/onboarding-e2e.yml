@@ -84,8 +84,9 @@ jobs:
             exit 1
           fi
           mkdir -p ~/.config/solana
-          printf '%s' "$DEVNET_ONBOARDING_E2E_KEYPAIR" > ~/.config/solana/id.json
-          chmod 600 ~/.config/solana/id.json
+          printf '%s' "$DEVNET_ONBOARDING_E2E_KEYPAIR" > ~/.config/solana/devnet-client.json
+          chmod 600 ~/.config/solana/devnet-client.json
+          echo "DEVNET_CLIENT_KEYPAIR_PATH=$HOME/.config/solana/devnet-client.json" >> "$GITHUB_ENV"
 
       - name: Build IDLs + TS types (extension-registry, extension-credit, shillbot)
         # anchor build accepts only one -p at a time; build each in turn.
@@ -110,8 +111,8 @@ jobs:
       - name: Run the sponsored claim e2e against devnet
         run: |
           set -euo pipefail
-          if [ ! -s ~/.config/solana/id.json ]; then
-            echo "::error::DEVNET_ONBOARDING_E2E_KEYPAIR keypair file missing or empty at ~/.config/solana/id.json." >&2
+          if [ ! -s "${DEVNET_CLIENT_KEYPAIR_PATH:-$HOME/.config/solana/devnet-client.json}" ]; then
+            echo "::error::DEVNET_ONBOARDING_E2E_KEYPAIR keypair file missing or empty at ${DEVNET_CLIENT_KEYPAIR_PATH:-$HOME/.config/solana/devnet-client.json}." >&2
             exit 1
           fi
           DEVNET_RPC="$(gcloud secrets versions access latest --secret=solana-rpc-url-devnet 2>/dev/null || true)"

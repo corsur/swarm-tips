@@ -10,8 +10,9 @@
  * Plus the failing-proof branch: a second task attested with score 0 finalizes
  * with zero payment (full escrow refunded to the client).
  *
- * Keys are persistent (no ephemeral keypairs): client/authority = id.json,
- * attester = test.json, agent = shillbot-game-platform-agent.json (arms-length).
+ * Keys are persistent (no ephemeral keypairs): client/authority = devnet wallet
+ * (E2E_WALLET_A / DEVNET_CLIENT_KEYPAIR_PATH), attester = test.json,
+ * agent = shillbot-game-platform-agent.json (arms-length).
  * The dispute (challenge→defaultResolve) path needs a ≥1h live wait and is
  * exhaustively covered by the bankrun matrix + guards with clock warping, so it
  * is not re-proven here.
@@ -49,7 +50,7 @@ const ESCROW = new BN(2_000_000); // 0.002 SOL
 const DEMO_WINDOW = 6; // seconds — shrunk global challenge window for the demo
 
 async function main(): Promise<void> {
-  const h = connectDevnet();
+  const h = await connectDevnet();
   const ctx = await devnetCtx(h);
   const chk = new Checker();
 

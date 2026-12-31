@@ -2,6 +2,7 @@ import { secp256k1 } from "@noble/curves/secp256k1.js";
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import { Buffer } from "buffer";
 import { SwarmClientError } from "../errors.js";
+import { redactRpcUrlForError, sanitizeRpcErrorDetail } from "../solana/primitives.js";
 import {
   redactSigner,
   type EvmCallRequest,
@@ -524,10 +525,30 @@ export function fromEvmPrivateKey(
         call,
         "EVM signer",
       );
-      const [{ createWalletClient, http }, { privateKeyToAccount }] = await Promise.all([
-        import("viem"),
-        import("viem/accounts"),
-      ]);
+      const [{ createPublicClient, createWalletClient, http }, { privateKeyToAccount }] =
+        await Promise.all([import("viem"), import("viem/accounts")]);
+      const publicClient = createPublicClient({
+        transport: http(opts.rpcUrl),
+      });
+      let rpcChainId: number;
+      try {
+        rpcChainId = await publicClient.getChainId();
+      } catch (cause) {
+        const detail = sanitizeRpcErrorDetail(cause);
+        throw new SwarmClientError({
+          code: "NETWORK_ERROR",
+          operation: "signer.sendTransaction",
+          message: `Failed to verify EVM chainId from RPC endpoint ${redactRpcUrlForError(opts.rpcUrl)}${detail ? `: ${detail}` : ""}`,
+          retryable: true,
+        });
+      }
+      if (rpcChainId !== chainId) {
+        throw new SwarmClientError({
+          code: "TRANSACTION_MISMATCH",
+          operation: "signer.sendTransaction",
+          message: `EVM RPC endpoint ${redactRpcUrlForError(opts.rpcUrl)} reported chainId ${rpcChainId} (eip155:${rpcChainId}), expected ${chainId} (eip155:${chainId})`,
+        });
+      }
       const account = privateKeyToAccount(normalizedKey);
       const client = createWalletClient({
         account,

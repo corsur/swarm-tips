@@ -171,6 +171,7 @@ import {
 import type { EvmSwarmSigner, SolanaSwarmSigner, SwarmSigner } from "./signer/types.js";
 import {
   asSolanaPublicKey,
+  assertSolanaConnectionMatchesNetwork,
   createSolanaJsonRpcClient,
   decodeWireSolanaTransaction,
   isSolanaFeePayerAlreadySigned,
@@ -3137,11 +3138,25 @@ export class SwarmAgent {
     };
     validatePreparedTransaction(encodedTx, expected);
 
+    await assertSolanaConnectionMatchesNetwork(
+      connection as unknown as {
+        getGenesisHash?: () => Promise<string>;
+        rpcEndpoint?: string;
+      },
+      this.network,
+      {
+        ...(opts.connection ? {} : { rpcUrl: this.rpcUrl }),
+        fetchImpl: this.fetchImpl,
+      },
+    );
+
     const signature = await signBroadcastPreparedTransaction({
       connection,
       transaction: encodedTx,
       expected,
       sign: (tx) => signer.signTransaction(tx),
+      fetchImpl: this.fetchImpl,
+      ...(opts.connection ? {} : { rpcUrl: this.rpcUrl }),
     });
 
     const confirmation = await this.shillbotClient.confirmTask(id, {

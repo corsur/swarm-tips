@@ -672,7 +672,7 @@ mod tests {
             orchestrator,
             game_api: GameApiProxy::new("http://127.0.0.1:9".into()).expect("valid url"),
             solana_rpc_url: "http://127.0.0.1:9".into(),
-            solana_rpc_url_mainnet: "http://127.0.0.1:9".into(),
+            solana_rpc_url_mainnet: Some("http://127.0.0.1:9".into()),
             solana_rpc_url_devnet: "http://127.0.0.1:9".into(),
             rpc_client: reqwest::Client::new(),
             game_sessions: Arc::new(GameSessionManager::new_for_test(

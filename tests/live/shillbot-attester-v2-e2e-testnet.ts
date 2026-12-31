@@ -27,7 +27,8 @@
  * Proof convention: `statementProp` is a `def` (opaque to norm_num), so the proof
  * must `unfold statementProp` first. Fixtures: tests/fixtures/lean/v2-{pass,fail}.lean.
  *
- * Keys (persistent, no ephemeral): client/authority = id.json, agent =
+ * Keys (persistent, no ephemeral): client/authority = devnet wallet
+ * (E2E_WALLET_A / DEVNET_CLIENT_KEYPAIR_PATH), agent =
  * shillbot-game-platform-agent.json, attester = test.json (the pod's key).
  *
  * NOT a CI test (real devnet, live pod, mutates the global challenge window and
@@ -59,6 +60,7 @@ import {
   waitUntilClusterTime,
   DevnetHarness,
 } from "../../scripts/e2e/devnet-harness";
+import { requireOffchainWritesAllowed } from "../../scripts/e2e/_guard";
 import {
   ShillbotCtx,
   finalizeTask,
@@ -70,7 +72,16 @@ import {
   MAX_SCORE,
 } from "@swarm-tips/client/shillbot";
 
-const API_BASE = process.env.SHILLBOT_API ?? "https://api.shillbot.org";
+const API_BASE = (
+  process.env.E2E_SHILLBOT_API ??
+  process.env.SHILLBOT_API ??
+  "https://api.shillbot.org"
+).replace(/\/+$/, "");
+const GAME_API = (
+  process.env.E2E_GAME_API ??
+  process.env.GAME_API ??
+  "https://api.coordination.game"
+).replace(/\/+$/, "");
 const ESCROW = new BN(2_000_000); // 0.002 SOL
 const DEMO_WINDOW = 8; // seconds — shrunk global challenge window for the run
 // A mathlib prime fact; the def makes the goal opaque so the proof must unfold
@@ -97,7 +108,10 @@ async function getAuthToken(wallet: Keypair): Promise<string> {
   const pubkey = wallet.publicKey.toBase58();
   let mgr = tokenManagers.get(pubkey);
   if (!mgr) {
-    mgr = new WalletTokenManager({ signer: fromSolanaKeypair(wallet) });
+    mgr = new WalletTokenManager({
+      signer: fromSolanaKeypair(wallet),
+      gameUrl: GAME_API,
+    });
     tokenManagers.set(pubkey, mgr);
   }
   return mgr.authenticate();
@@ -442,7 +456,11 @@ async function runLifecycle(
 }
 
 async function main(): Promise<void> {
-  const h = connectDevnet();
+  requireOffchainWritesAllowed("shillbot-attester-v2-e2e-testnet", [
+    API_BASE,
+    GAME_API,
+  ]);
+  const h = await connectDevnet();
   const ctx = await devnetCtx(h);
   const chk = new Checker();
 

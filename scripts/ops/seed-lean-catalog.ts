@@ -44,7 +44,8 @@ import {
   fromSolanaKeypair,
   verifyBuiltTransaction,
 } from "@swarm-tips/client";
-import { loadKeypair } from "./devnet-harness";
+import { loadKeypair } from "../e2e/devnet-harness";
+import { assertClusterAndWalletGuard } from "../e2e/_guard";
 import { LEAN_PROOF_PLATFORM } from "../../tests/harness/shillbot-steps";
 import {
   LEAN_BOUNTY_POLICY_SIGNER_PUBKEY,
@@ -1275,8 +1276,8 @@ export function getRpcUrl(
     );
   }
   return (
+    env.E2E_SOLANA_RPC_URL?.trim() ||
     env.DEVNET_RPC?.trim() ||
-    env.SOLANA_RPC_URL?.trim() ||
     readSecret("solana-rpc-url-devnet").trim() ||
     "https://api.devnet.solana.com"
   );
@@ -3033,7 +3034,7 @@ export function assertMainnetEntryAllowed(
         }' on mainnet: missing valid, non-stale web-literature-checked redteam attestation (bound to sha256=${actualSha.slice(
           0,
           16
-        )}..., web_literature_checked=true, attacks=[cheat,disprove,prove], min_iterations=${minIters}, max_age=${maxRedteamDays}d). Run Antigravity lean-redteam / scripts/e2e/redteam-lean-statement.ts first.`
+        )}..., web_literature_checked=true, attacks=[cheat,disprove,prove], min_iterations=${minIters}, max_age=${maxRedteamDays}d). Run Antigravity lean-redteam / scripts/ops/redteam-lean-statement.ts first.`
       );
     }
   }
@@ -5209,7 +5210,7 @@ async function verifyReductionChainFiles(): Promise<void> {
 
 export function parseNetworkArg(
   argv: string[] = process.argv,
-  env: NodeJS.ProcessEnv = process.env
+  _env: NodeJS.ProcessEnv = process.env
 ): "mainnet" | "devnet" {
   const hasMainnetFlag = argv.includes("--mainnet");
   const eqArg = argv.find((a) => a.startsWith("--network="));
@@ -5230,7 +5231,7 @@ export function parseNetworkArg(
     }
     return explicitRaw;
   }
-  if (hasMainnetFlag || env.SOLANA_NETWORK === "mainnet") {
+  if (hasMainnetFlag) {
     return "mainnet";
   }
   return "devnet";
@@ -5551,6 +5552,10 @@ async function main(): Promise<void> {
 
   const rpcUrl = getRpcUrl(isMainnet);
   const conn = new Connection(rpcUrl, "confirmed");
+  await assertClusterAndWalletGuard({
+    connection: conn,
+    expectedNetwork: network,
+  });
 
   const authority = loadKeypair("id.json");
   const clientPk = authority.publicKey.toBase58();

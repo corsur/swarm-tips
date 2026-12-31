@@ -37,14 +37,23 @@ import {
   VersionedTransaction,
   sendAndConfirmTransaction,
 } from "@solana/web3.js";
+import {
+  assertClusterAndWalletGuard,
+  loadE2eWallet,
+  requireOffchainWritesAllowed,
+  resolveDevnetSolanaRpc,
+} from "../../scripts/e2e/_guard";
 
-const API_BASE = process.env.SHILLBOT_API ?? "https://api.shillbot.org";
-const RPC =
-  process.env.SOLANA_RPC_URL ??
-  process.env.DEVNET_RPC ??
-  process.env.E2E_SOLANA_RPC_URL ??
-  process.env.RPC_URL ??
-  "https://api.devnet.solana.com";
+const API_BASE =
+  process.env.E2E_SHILLBOT_API ??
+  process.env.SHILLBOT_API ??
+  "https://api.shillbot.org";
+const GAME_API = (
+  process.env.E2E_GAME_API ??
+  process.env.GAME_API ??
+  "https://api.coordination.game"
+).replace(/\/+$/, "");
+const RPC = resolveDevnetSolanaRpc();
 const WORKER_WALLET = "GCEdpAHSE5s4NNgBY77TRfvdKmpLjPc16QNHj9uZbThU";
 const LEANPROOF_PLATFORM = 10;
 // Default is trivially-true (ladder `by trivial` solves it). Override with a
@@ -148,20 +157,17 @@ async function getAuthToken(wallet: Keypair): Promise<string> {
   const pubkey = wallet.publicKey.toBase58();
   if (tokenCache.has(pubkey)) return tokenCache.get(pubkey)!;
 
-  const challengeRes = await fetch(
-    "https://api.coordination.game/auth/challenge",
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ wallet: pubkey }),
-    }
-  );
+  const challengeRes = await fetch(`${GAME_API}/auth/challenge`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ wallet: pubkey }),
+  });
   if (!challengeRes.ok)
     throw new Error(`auth challenge failed: ${await challengeRes.text()}`);
   const { nonce } = (await challengeRes.json()) as { nonce: string };
 
   const signature = signEd25519Nonce(wallet.secretKey, nonce);
-  const verifyRes = await fetch("https://api.coordination.game/auth/verify", {
+  const verifyRes = await fetch(`${GAME_API}/auth/verify`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ wallet: pubkey, nonce, signature }),
@@ -174,12 +180,18 @@ async function getAuthToken(wallet: Keypair): Promise<string> {
 }
 
 async function main(): Promise<void> {
+  requireOffchainWritesAllowed("shillbot-worker-lean-e2e-devnet", [
+    API_BASE,
+    GAME_API,
+  ]);
   const conn = new Connection(RPC, "confirmed");
-  const funder = Keypair.fromSecretKey(
-    Uint8Array.from(
-      JSON.parse(readFileSync(`${homedir()}/.config/solana/id.json`, "utf8"))
-    )
-  );
+  const funderWallet = loadE2eWallet("DEVNET_FUNDER_KEYPAIR_PATH");
+  const funder = funderWallet.keypair;
+  await assertClusterAndWalletGuard({
+    connection: conn,
+    expectedNetwork: "devnet",
+    keypairPath: funderWallet.path,
+  });
   const client = loadOrCreateClient();
   const clientPk = client.publicKey.toBase58();
   const clientToken = await getAuthToken(client);

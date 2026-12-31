@@ -28,8 +28,14 @@ import { homedir } from "os";
 import { join } from "path";
 import { McpHttpClient, verifyBuiltTransaction } from "@swarm-tips/client";
 import { computePayment } from "@swarm-tips/client/shillbot";
+import {
+  assertClusterAndWalletGuard,
+  requireOffchainWritesAllowed,
+  resolveDevnetSolanaRpc,
+} from "../../scripts/e2e/_guard";
 
-const MCP_URL = process.env.MCP_URL ?? "https://mcp.swarm.tips";
+const MCP_URL =
+  process.env.E2E_MCP_URL ?? process.env.MCP_URL ?? "https://mcp.swarm.tips";
 // Devnet global defaults the harness + program initialize with.
 const QUALITY_THRESHOLD = 200_000;
 const PROTOCOL_FEE_BPS = 1000;
@@ -117,8 +123,13 @@ function sampleContentId(platform: number | undefined): string {
 }
 
 async function main(): Promise<void> {
+  requireOffchainWritesAllowed("shillbot-mcp-e2e-testnet", [MCP_URL]);
   const agent = loadKeypairOrNull("test.json");
   if (!agent) skip("no test.json — cannot sign non-custodially");
+  await assertClusterAndWalletGuard({
+    rpcUrl: resolveDevnetSolanaRpc(),
+    expectedNetwork: "devnet",
+  });
   const wallet = agent.publicKey.toBase58();
 
   console.log(`MCP:    ${MCP_URL}`);

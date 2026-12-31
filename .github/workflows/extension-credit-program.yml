@@ -183,6 +183,16 @@ jobs:
       - name: Install Anchor CLI
         run: cargo install --git https://github.com/coral-xyz/anchor --tag v0.32.1 anchor-cli --locked
 
+      - name: Verify Devnet RPC genesis hash
+        run: |
+          set -euo pipefail
+          EXPECTED_DEVNET_GENESIS="EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
+          ACTUAL="$(solana genesis-hash --url "https://api.devnet.solana.com")"
+          if [ "$ACTUAL" != "$EXPECTED_DEVNET_GENESIS" ]; then
+            echo "::error::Devnet RPC genesis hash mismatch: got $ACTUAL, expected $EXPECTED_DEVNET_GENESIS" >&2
+            exit 1
+          fi
+
       - name: Write deploy + program keypairs
         env:
           SOLANA_DEPLOY_KEYPAIR: ${{ secrets.SOLANA_DEPLOY_KEYPAIR }}
@@ -277,6 +287,26 @@ jobs:
       - name: Install Anchor CLI
         run: cargo install --git https://github.com/coral-xyz/anchor --tag v0.32.1 anchor-cli --locked
 
+      - name: Read premium mainnet RPC
+        run: |
+          MAINNET_RPC="$(gcloud secrets versions access latest --secret=solana-rpc-url-mainnet)"
+          if [ -z "$MAINNET_RPC" ]; then
+            echo "::error::could not read solana-rpc-url-mainnet from Secret Manager" >&2
+            exit 1
+          fi
+          echo "::add-mask::$MAINNET_RPC"
+          echo "MAINNET_RPC=$MAINNET_RPC" >> "$GITHUB_ENV"
+
+      - name: Verify Mainnet RPC genesis hash
+        run: |
+          set -euo pipefail
+          EXPECTED_MAINNET_GENESIS="5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
+          ACTUAL="$(solana genesis-hash --url "$MAINNET_RPC")"
+          if [ "$ACTUAL" != "$EXPECTED_MAINNET_GENESIS" ]; then
+            echo "::error::Mainnet RPC genesis hash mismatch: got $ACTUAL, expected $EXPECTED_MAINNET_GENESIS" >&2
+            exit 1
+          fi
+
       - name: Write deploy + program keypairs
         env:
           SOLANA_DEPLOY_KEYPAIR: ${{ secrets.SOLANA_DEPLOY_KEYPAIR }}
@@ -293,16 +323,6 @@ jobs:
           mkdir -p target/idl target/types
           cargo build-sbf --manifest-path programs/extension-credit/Cargo.toml --sbf-out-dir target/deploy --arch v3
           anchor idl build -p extension-credit -o target/idl/extension_credit.json -t target/types/extension_credit.ts
-
-      - name: Read premium mainnet RPC
-        run: |
-          MAINNET_RPC="$(gcloud secrets versions access latest --secret=solana-rpc-url-mainnet)"
-          if [ -z "$MAINNET_RPC" ]; then
-            echo "::error::could not read solana-rpc-url-mainnet from Secret Manager" >&2
-            exit 1
-          fi
-          echo "::add-mask::$MAINNET_RPC"
-          echo "MAINNET_RPC=$MAINNET_RPC" >> "$GITHUB_ENV"
 
       - name: Close orphaned buffer accounts
         run: solana program close --buffers --url "$MAINNET_RPC" --keypair ~/.config/solana/id.json || true

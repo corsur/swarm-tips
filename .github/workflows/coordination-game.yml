@@ -278,6 +278,21 @@ jobs:
 
       - run: pnpm install --frozen-lockfile
 
+      - name: Verify Devnet RPC genesis hash
+        env:
+          SOLANA_RPC_URL_DEVNET: ${{ secrets.SOLANA_RPC_URL_DEVNET }}
+        run: |
+          set -euo pipefail
+          EXPECTED_DEVNET_GENESIS="EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
+          for RPC in "https://api.devnet.solana.com" "${SOLANA_RPC_URL_DEVNET:-}"; do
+            [ -n "$RPC" ] || continue
+            ACTUAL="$(solana genesis-hash --url "$RPC")"
+            if [ "$ACTUAL" != "$EXPECTED_DEVNET_GENESIS" ]; then
+              echo "::error::Devnet RPC genesis hash mismatch: got $ACTUAL, expected $EXPECTED_DEVNET_GENESIS" >&2
+              exit 1
+            fi
+          done
+
       - name: Write deploy keypair
         env:
           SOLANA_DEPLOY_KEYPAIR: ${{ secrets.SOLANA_DEPLOY_KEYPAIR }}
@@ -433,6 +448,36 @@ jobs:
       - name: Install Anchor CLI
         run: cargo install --git https://github.com/coral-xyz/anchor --tag v0.32.1 anchor-cli --locked
 
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: lts/*
+          cache: 'pnpm'
+      # Install JS dependencies BEFORE writing SOLANA_DEPLOY_KEYPAIR to disk so
+      # npm lifecycle scripts never run while the Mainnet authority keyfile exists.
+      - run: pnpm install --frozen-lockfile
+
+      - name: Read premium mainnet RPC
+        # Fail loudly — never fall back to the rate-limited public endpoint.
+        run: |
+          MAINNET_RPC="$(gcloud secrets versions access latest --secret=solana-rpc-url-mainnet)"
+          if [ -z "$MAINNET_RPC" ]; then
+            echo "::error::could not read solana-rpc-url-mainnet from Secret Manager" >&2
+            exit 1
+          fi
+          echo "::add-mask::$MAINNET_RPC"
+          echo "MAINNET_RPC=$MAINNET_RPC" >> "$GITHUB_ENV"
+
+      - name: Verify Mainnet RPC genesis hash
+        run: |
+          set -euo pipefail
+          EXPECTED_MAINNET_GENESIS="5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
+          ACTUAL="$(solana genesis-hash --url "$MAINNET_RPC")"
+          if [ "$ACTUAL" != "$EXPECTED_MAINNET_GENESIS" ]; then
+            echo "::error::Mainnet RPC genesis hash mismatch: got $ACTUAL, expected $EXPECTED_MAINNET_GENESIS" >&2
+            exit 1
+          fi
+
       - name: Write deploy keypair
         env:
           SOLANA_DEPLOY_KEYPAIR: ${{ secrets.SOLANA_DEPLOY_KEYPAIR }}
@@ -460,17 +505,6 @@ jobs:
           mkdir -p target/idl target/types
           cargo build-sbf --manifest-path programs/coordination-game/Cargo.toml --sbf-out-dir target/deploy --arch v3 -- --features mainnet
           anchor idl build -p coordination-game -o target/idl/coordination_game.json -t target/types/coordination_game.ts -- --features mainnet
-
-      - name: Read premium mainnet RPC
-        # Fail loudly — never fall back to the rate-limited public endpoint.
-        run: |
-          MAINNET_RPC="$(gcloud secrets versions access latest --secret=solana-rpc-url-mainnet)"
-          if [ -z "$MAINNET_RPC" ]; then
-            echo "::error::could not read solana-rpc-url-mainnet from Secret Manager" >&2
-            exit 1
-          fi
-          echo "::add-mask::$MAINNET_RPC"
-          echo "MAINNET_RPC=$MAINNET_RPC" >> "$GITHUB_ENV"
 
       - name: Close orphaned buffer accounts
         run: solana program close --buffers --url "$MAINNET_RPC" --keypair ~/.config/solana/id.json || true
@@ -512,21 +546,8 @@ jobs:
       # instruction that touches it — create_game included.
       #
       # Reuses this job's already-proven toolchain (rust, libudev, solana,
-      # anchor, keypair, and the IDL that `anchor build` just emitted). The
-      # script is idempotent: it skips the migration when already applied and
-      # skips the stake write when it already matches the registry.
-      # deploy-mainnet, unlike deploy-devnet and test, does NOT set up pnpm
-      # earlier in the job — so this step needs it. (Removing my duplicated
-      # setup was right for devnet and wrong here; the two jobs are not
-      # symmetric, and I treated them as if they were.)
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
-        with:
-          node-version: lts/*
-          cache: 'pnpm'
-      # The dependency install this job was missing. Mirrors `test` and
-      # `deploy-devnet`; the root deps are public, so no NODE_AUTH_TOKEN.
-      - run: pnpm install --frozen-lockfile
+      # anchor, keypair, pnpm deps installed before keypair write, and the IDL
+      # that `anchor build` just emitted). Idempotent.
       - name: Migrate + reconcile GlobalConfig
         env:
           ANCHOR_WALLET: /home/runner/.config/solana/id.json

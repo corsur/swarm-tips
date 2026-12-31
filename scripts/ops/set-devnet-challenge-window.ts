@@ -5,15 +5,19 @@
  * budget. The per-task override can't do this (create_task bounds it to
  * [3600,604800]); the global only needs > 0. Admin = id.json (GlobalState authority).
  *
- * Run: npx tsx scripts/e2e/set-devnet-challenge-window.ts
+ * Run: npx tsx scripts/ops/set-devnet-challenge-window.ts
  */
 import { BN } from "@coral-xyz/anchor";
-import { connectDevnet, snapshotParams, applyParams } from "./devnet-harness";
+import {
+  connectDevnet,
+  snapshotParams,
+  applyParams,
+} from "../e2e/devnet-harness";
 
 const TARGET_SECS = 30;
 
 async function main(): Promise<void> {
-  const h = connectDevnet();
+  const h = await connectDevnet();
   const before = await snapshotParams(h);
   console.log(
     `authority: ${h.authority.publicKey.toBase58()}\n` +

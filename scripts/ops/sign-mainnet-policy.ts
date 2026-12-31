@@ -15,7 +15,7 @@
  * org-wallet `POST /campaigns?network=mainnet` (`platform == 10`).
  *
  * Usage (in `.github/workflows/sign-mainnet-lean-policy.yml` on `refs/heads/main`):
- *   npx tsx scripts/e2e/sign-mainnet-policy.ts --task=<slug> [--ttl-days=30] [--write] [--out=/tmp/att.json]
+ *   npx tsx scripts/ops/sign-mainnet-policy.ts --task=<slug> [--ttl-days=30] [--write] [--out=/tmp/att.json]
  */
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -237,7 +237,7 @@ async function main(): Promise<void> {
   const slug = parseArg("--task=", argv);
   if (!slug) {
     throw new Error(
-      "Usage: npx tsx scripts/e2e/sign-mainnet-policy.ts --task=<slug> [--ttl-days=30] [--write] [--out=<path>]"
+      "Usage: npx tsx scripts/ops/sign-mainnet-policy.ts --task=<slug> [--ttl-days=30] [--write] [--out=<path>]"
     );
   }
   const ttlRaw = parseArg("--ttl-days=", argv);

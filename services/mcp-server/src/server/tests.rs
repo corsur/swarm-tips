@@ -1609,6 +1609,7 @@ async fn shillbot_submit_work_forwards_proof_lean_and_validates_sponsored_atomic
         &agent.pubkey().to_string(),
         None,
         &trusted_backers,
+        None,
         &SubmitWorkArgs {
             task_id: "camp1:lean1".to_string(),
             content_id: String::new(),
@@ -1694,6 +1695,7 @@ async fn shillbot_submit_work_forwards_proof_lean_and_validates_sponsored_atomic
         &agent.pubkey().to_string(),
         None,
         &trusted_backers,
+        Some("devnet"),
         &SubmitWorkArgs {
             task_id: "camp1:oca1".to_string(),
             content_id: proof_ref.clone(),
@@ -1753,6 +1755,7 @@ async fn shillbot_submit_work_handles_open_competition_202_attempt_at_zero_gas()
         &agent.pubkey().to_string(),
         None,
         &[],
+        None,
         &SubmitWorkArgs {
             task_id: "camp1:openlean".to_string(),
             content_id: String::new(),
@@ -1932,6 +1935,7 @@ async fn shillbot_submit_tx_cosigns_agent_signed_sponsored_tx_and_supports_pre_c
         &agent.pubkey().to_string(),
         None,
         &trusted_backers,
+        None,
         &ShillbotSubmitTxArgs {
             task_id: "camp2:t1".to_string(),
             action: "claim".to_string(),
@@ -1979,6 +1983,7 @@ async fn shillbot_submit_tx_cosigns_agent_signed_sponsored_tx_and_supports_pre_c
         &agent.pubkey().to_string(),
         None,
         &trusted_backers,
+        None,
         &ShillbotSubmitTxArgs {
             task_id: "camp2:t1".to_string(),
             action: "claim".to_string(),
@@ -2034,6 +2039,7 @@ async fn shillbot_submit_tx_cosigns_agent_signed_sponsored_tx_and_supports_pre_c
         &agent.pubkey().to_string(),
         None,
         &trusted_backers,
+        None,
         &ShillbotSubmitTxArgs {
             task_id: "camp2:t1".to_string(),
             action: "claim".to_string(),
@@ -2114,6 +2120,7 @@ async fn shillbot_submit_tx_rejects_unpermitted_sponsored_action_missing_agent_s
         &agent.pubkey().to_string(),
         None,
         &trusted_backers,
+        None,
         &ShillbotSubmitTxArgs {
             task_id: "camp3:t1".to_string(),
             action: "finalize".to_string(),
@@ -2149,6 +2156,7 @@ async fn shillbot_submit_tx_rejects_unpermitted_sponsored_action_missing_agent_s
         &agent.pubkey().to_string(),
         None,
         &trusted_backers,
+        None,
         &ShillbotSubmitTxArgs {
             task_id: "camp3:t1".to_string(),
             action: "claim".to_string(),
@@ -2204,6 +2212,7 @@ async fn shillbot_submit_tx_rejects_unpermitted_sponsored_action_missing_agent_s
         &agent.pubkey().to_string(),
         None,
         &trusted_backers,
+        None,
         &ShillbotSubmitTxArgs {
             task_id: "camp3:t1".to_string(),
             action: "claim".to_string(),
@@ -2241,7 +2250,7 @@ fn build_test_mcp_instance(
         orchestrator: OrchestratorProxy::new(orchestrator_url, "http://127.0.0.1:9".into()),
         game_api: GameApiProxy::new(game_api_url).expect("valid test game_api url"),
         solana_rpc_url: rpc_url.clone(),
-        solana_rpc_url_mainnet: rpc_url.clone(),
+        solana_rpc_url_mainnet: Some(rpc_url.clone()),
         solana_rpc_url_devnet: rpc_url,
         rpc_client,
         game_sessions,
@@ -2839,7 +2848,7 @@ async fn multiplayer_tools_end_to_end_dispatch_auth_and_rate_limit_propagation()
         ),
         game_api: GameApiProxy::new(game_api.uri()).expect("game_api proxy"),
         solana_rpc_url: "http://127.0.0.1:9".into(),
-        solana_rpc_url_mainnet: "http://127.0.0.1:9".into(),
+        solana_rpc_url_mainnet: Some("http://127.0.0.1:9".into()),
         solana_rpc_url_devnet: "http://127.0.0.1:9".into(),
         rpc_client,
         game_sessions,
@@ -3260,7 +3269,7 @@ async fn f4_8_selective_mailbox_and_agent_get_messages_respect_bearer_and_reject
         ),
         game_api: GameApiProxy::new("http://127.0.0.1:9".into()).expect("game_api proxy"),
         solana_rpc_url: "http://127.0.0.1:9".into(),
-        solana_rpc_url_mainnet: "http://127.0.0.1:9".into(),
+        solana_rpc_url_mainnet: Some("http://127.0.0.1:9".into()),
         solana_rpc_url_devnet: "http://127.0.0.1:9".into(),
         rpc_client: reqwest::Client::new(),
         game_sessions: Arc::new(GameSessionManager::new_for_test(
@@ -3400,7 +3409,7 @@ async fn e6_6_reputation_tools_handle_evm_and_caip10_wallets_without_solana_rpc(
         game_api: GameApiProxy::new("http://127.0.0.1:9".into()).expect("game_api proxy"),
         // Unreachable Solana RPC URL proves EVM calls never hit Solana RPC.
         solana_rpc_url: "http://127.0.0.1:9".into(),
-        solana_rpc_url_mainnet: "http://127.0.0.1:9".into(),
+        solana_rpc_url_mainnet: Some("http://127.0.0.1:9".into()),
         solana_rpc_url_devnet: "http://127.0.0.1:9".into(),
         rpc_client: reqwest::Client::new(),
         game_sessions: Arc::new(GameSessionManager::new_for_test(
@@ -3526,7 +3535,7 @@ async fn s09b_p1_09_agent_manage_swarm_room_join_action_enrolls_member() {
         ),
         game_api: GameApiProxy::new("http://127.0.0.1:9".into()).expect("game_api proxy"),
         solana_rpc_url: "http://127.0.0.1:9".into(),
-        solana_rpc_url_mainnet: "http://127.0.0.1:9".into(),
+        solana_rpc_url_mainnet: Some("http://127.0.0.1:9".into()),
         solana_rpc_url_devnet: "http://127.0.0.1:9".into(),
         rpc_client: reqwest::Client::new(),
         game_sessions: Arc::new(GameSessionManager::new_for_test(
@@ -3684,7 +3693,7 @@ async fn shillbot_verify_task_fails_closed_without_cosign_or_oracle_keypair() {
         orchestrator: OrchestratorProxy::new(mock_orch.uri(), mock_orch.uri()),
         game_api: GameApiProxy::new("http://127.0.0.1:9".into()).expect("game_api proxy"),
         solana_rpc_url: "http://127.0.0.1:9".into(),
-        solana_rpc_url_mainnet: "http://127.0.0.1:9".into(),
+        solana_rpc_url_mainnet: Some("http://127.0.0.1:9".into()),
         solana_rpc_url_devnet: "http://127.0.0.1:9".into(),
         rpc_client: reqwest::Client::new(),
         game_sessions: Arc::new(GameSessionManager::new_for_test(
@@ -4153,6 +4162,7 @@ async fn isa_mcp_5_rejects_tampered_payout_recoup_and_sponsor_across_all_actions
             &agent_s,
             Some(&oracle_s),
             &trusted_backers,
+            None,
             &ShillbotSubmitTxArgs {
                 task_id: "camp5:t1".into(),
                 action: action.into(),
@@ -4255,6 +4265,7 @@ async fn isa_mcp_8_rejects_mismatched_task_pda_and_pins_oracle_on_score_zero_reo
         &agent_s,
         Some(&real_oracle_s),
         &trusted_backers,
+        None,
         &ShillbotSubmitTxArgs {
             task_id: "camp8:taskA".into(),
             action: "claim".into(),
@@ -4308,6 +4319,7 @@ async fn isa_mcp_8_rejects_mismatched_task_pda_and_pins_oracle_on_score_zero_reo
         &agent_s,
         Some(&real_oracle_s),
         &trusted_backers,
+        None,
         &ShillbotSubmitTxArgs {
             task_id: "camp8:taskA".into(),
             action: "claim".into(),
@@ -4351,6 +4363,7 @@ async fn isa_mcp_8_rejects_mismatched_task_pda_and_pins_oracle_on_score_zero_reo
         &agent_s,
         Some(&real_oracle_s),
         &trusted_backers,
+        None,
         &ShillbotSubmitTxArgs {
             task_id: "camp8:taskA".into(),
             action: "submit".into(),
@@ -4383,6 +4396,7 @@ async fn isa_mcp_8_rejects_mismatched_task_pda_and_pins_oracle_on_score_zero_reo
         &agent_s,
         Some(&real_oracle_s),
         &trusted_backers,
+        Some("devnet"),
         &SubmitWorkArgs {
             task_id: "camp8:taskA".into(),
             content_id: "cid-a".into(),
@@ -4501,7 +4515,7 @@ async fn resolve_wallet_never_leaks_other_wallet_from_game_sessions_regression_4
         ),
         game_api: GameApiProxy::new("http://127.0.0.1:9".into()).expect("game_api proxy"),
         solana_rpc_url: rpc.uri(),
-        solana_rpc_url_mainnet: rpc.uri(),
+        solana_rpc_url_mainnet: Some(rpc.uri()),
         solana_rpc_url_devnet: rpc.uri(),
         rpc_client: reqwest::Client::new(),
         game_sessions,
@@ -4817,7 +4831,7 @@ async fn ghsa_xhgq_3m43_hxhj_piggyback_stake_verification_gates_mainnet_only_and
         ),
         game_api: GameApiProxy::new("http://127.0.0.1:9".into()).expect("game_api proxy"),
         solana_rpc_url: "http://127.0.0.1:9".into(),
-        solana_rpc_url_mainnet: "http://127.0.0.1:9".into(),
+        solana_rpc_url_mainnet: Some("http://127.0.0.1:9".into()),
         solana_rpc_url_devnet: "http://127.0.0.1:9".into(),
         rpc_client: reqwest::Client::new(),
         game_sessions: Arc::new(
@@ -4989,7 +5003,7 @@ async fn ghsa_xhgq_3m43_hxhj_piggyback_stake_verification_gates_mainnet_only_and
         ),
         game_api: GameApiProxy::new("http://127.0.0.1:9".into()).expect("game_api proxy"),
         solana_rpc_url: "http://127.0.0.1:9".into(),
-        solana_rpc_url_mainnet: "http://127.0.0.1:9".into(),
+        solana_rpc_url_mainnet: Some("http://127.0.0.1:9".into()),
         solana_rpc_url_devnet: "http://127.0.0.1:9".into(),
         rpc_client: reqwest::Client::new(),
         game_sessions: Arc::new(
@@ -5242,7 +5256,7 @@ async fn p0_01_ofac_staked_geo_fence_blocks_ofac_allows_us_gb_de_and_propagates_
             .expect("game_api proxy")
             .with_internal_jwt_secret(Some(secret.into())),
         solana_rpc_url: rpc.uri(),
-        solana_rpc_url_mainnet: rpc.uri(),
+        solana_rpc_url_mainnet: Some(rpc.uri()),
         solana_rpc_url_devnet: rpc.uri(),
         rpc_client: reqwest::Client::new(),
         game_sessions: Arc::clone(&game_sessions),
@@ -5513,7 +5527,7 @@ async fn p2_08_upstream_404_403_409_map_to_semantic_errors_not_internal_reconcil
         orchestrator: OrchestratorProxy::new(orch.uri(), orch.uri()),
         game_api: GameApiProxy::new("http://127.0.0.1:9".into()).expect("game_api proxy"),
         solana_rpc_url: "http://127.0.0.1:9".into(),
-        solana_rpc_url_mainnet: "http://127.0.0.1:9".into(),
+        solana_rpc_url_mainnet: Some("http://127.0.0.1:9".into()),
         solana_rpc_url_devnet: "http://127.0.0.1:9".into(),
         rpc_client: reqwest::Client::new(),
         game_sessions: Arc::new(GameSessionManager::new_for_test(
@@ -5829,7 +5843,7 @@ async fn blind_audit_shillbot_sponsor_tx_step2_enforces_message_invariance_and_a
         orchestrator: OrchestratorProxy::new(mock_orch.uri(), mock_orch.uri()),
         game_api: GameApiProxy::new("http://127.0.0.1:9".into()).expect("game_api proxy"),
         solana_rpc_url: "http://127.0.0.1:9".into(),
-        solana_rpc_url_mainnet: "http://127.0.0.1:9".into(),
+        solana_rpc_url_mainnet: Some("http://127.0.0.1:9".into()),
         solana_rpc_url_devnet: "http://127.0.0.1:9".into(),
         rpc_client: reqwest::Client::new(),
         game_sessions: Arc::new(GameSessionManager::new_for_test(
@@ -5982,4 +5996,350 @@ async fn blind_audit_shillbot_sponsor_tx_step2_enforces_message_invariance_and_a
     assert_eq!(submit_json["action"], "submit");
     assert_eq!(submit_json["task_pda"], task_a.to_string());
     assert_eq!(submit_json["unsigned_tx"], sponsor_valid_submit_a_b64);
+}
+
+#[test]
+fn shillbot_staging_network_resolution_defaults_omitted_to_devnet_and_rejects_mainnet() {
+    // Omitted / empty network in staging defaults to devnet.
+    assert_eq!(
+        resolve_network_arg_for_env(None, false, true).expect("omitted defaults to devnet"),
+        Some("devnet")
+    );
+    assert_eq!(
+        resolve_network_arg_for_env(Some(""), false, true).expect("empty defaults to devnet"),
+        Some("devnet")
+    );
+    assert_eq!(
+        resolve_network_arg_for_env(Some("devnet"), false, true).expect("devnet allowed"),
+        Some("devnet")
+    );
+
+    // Explicit mainnet in staging MUST fail closed with INVALID_NETWORK even if mainnet_rpc_available=true (MEDIUM-1).
+    for mainnet_avail in [false, true] {
+        for token in ["mainnet", "mainnet-beta"] {
+            let err = resolve_network_arg_for_env(Some(token), mainnet_avail, true)
+                .expect_err("explicit mainnet must fail closed in staging");
+            assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+            assert!(
+                err.message.contains("INVALID_NETWORK")
+                    && err.message.contains("Mainnet RPC is disabled in staging"),
+                "unexpected error for {token}: {}",
+                err.message
+            );
+            let data = err.data.expect("structured error data");
+            assert_eq!(data["error"], "INVALID_NETWORK");
+        }
+    }
+
+    // Prod keeps historical None default for omitted and explicit mainnet.
+    assert_eq!(
+        resolve_network_arg_for_env(None, true, false).expect("prod omitted"),
+        None
+    );
+    assert_eq!(
+        resolve_network_arg_for_env(Some("mainnet"), true, false).expect("prod mainnet"),
+        None
+    );
+    assert_eq!(
+        resolve_network_arg_for_env(Some("devnet"), true, false).expect("prod devnet"),
+        Some("devnet")
+    );
+}
+
+#[test]
+fn shillbot_rpc_url_for_network_fails_closed_on_mainnet_in_staging() {
+    let inbox = std::sync::Arc::new(crate::inbox::Inbox::new_for_test());
+    let comms = std::sync::Arc::new(crate::comms::CommsService::new_for_test(
+        std::sync::Arc::clone(&inbox),
+        std::sync::Arc::new(swarm_comms::RealtimeHub::new()),
+        std::sync::Arc::new(swarm_comms::DisabledLatentBlobStorage),
+    ));
+    let networks = std::sync::Arc::new(crate::networks::PrivateNetworkService::new_for_test(
+        std::sync::Arc::clone(&inbox),
+        std::sync::Arc::clone(&comms),
+        std::sync::Arc::clone(comms.hub()),
+    ));
+    let state = std::sync::Arc::new(SharedState {
+        orchestrator: crate::proxy::OrchestratorProxy::new(
+            "http://127.0.0.1:9".into(),
+            "http://127.0.0.1:9".into(),
+        ),
+        game_api: crate::game_proxy::GameApiProxy::new("http://127.0.0.1:9".into())
+            .expect("valid test url"),
+        solana_rpc_url: "https://staging-devnet.example".into(),
+        solana_rpc_url_mainnet: None,
+        solana_rpc_url_devnet: "https://staging-devnet.example".into(),
+        rpc_client: reqwest::Client::new(),
+        game_sessions: std::sync::Arc::new(
+            crate::game_session::GameSessionManager::new_for_test(
+                "http://127.0.0.1:9".into(),
+                "https://staging-devnet.example".into(),
+            )
+            .with_network_rpc_urls(None, "https://staging-devnet.example".into())
+            .with_staging(true),
+        ),
+        session_binding: std::sync::Arc::new(
+            crate::session_binding::McpSessionBinding::new_in_memory_for_test(),
+        ),
+        listings: std::sync::Arc::new(crate::listings::ListingsState::new_for_test()),
+        discovery: None,
+        inbox,
+        comms,
+        networks,
+        inbox_seed_wallets: Default::default(),
+        show_testnet_tools: false,
+        oracle_keypair: None,
+        oracle_authority_pubkey: None,
+        jwt_secret: None,
+        code_mode_limiters: std::sync::Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
+        is_non_prod_staging: true,
+    });
+    let mcp = SwarmTipsMcp::new(state, crate::surfaces::Surface::Shillbot);
+
+    // Omitted network in staging resolves to devnet RPC, never api.mainnet-beta.solana.com.
+    let resolved_default = mcp
+        .rpc_url_for_network(None)
+        .expect("omitted network in staging resolves to devnet");
+    assert_eq!(resolved_default, "https://staging-devnet.example");
+    assert!(!resolved_default.contains("api.mainnet-beta.solana.com"));
+
+    // Explicit devnet resolves to devnet RPC.
+    assert_eq!(
+        mcp.rpc_url_for_network(Some("devnet"))
+            .expect("devnet resolves"),
+        "https://staging-devnet.example"
+    );
+
+    // Explicit mainnet fails closed with INVALID_NETWORK.
+    let err = mcp
+        .rpc_url_for_network(Some("mainnet"))
+        .expect_err("explicit mainnet must fail closed in staging");
+    assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+    assert!(
+        err.message.contains("INVALID_NETWORK")
+            && err.message.contains("Mainnet RPC is disabled in staging"),
+        "unexpected error: {}",
+        err.message
+    );
+}
+
+#[tokio::test]
+async fn shillbot_submit_work_and_submit_tx_staging_isolation_prevents_mainnet_split_brain() {
+    use base64::Engine as _;
+    use solana_sdk::hash::Hash;
+    use solana_sdk::message::{v0, VersionedMessage};
+    use solana_sdk::signature::Keypair;
+    use solana_sdk::signer::Signer;
+    use solana_sdk::transaction::VersionedTransaction;
+    use wiremock::matchers::{method, path, query_param};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let mock_orch = MockServer::start().await;
+    let mock_devnet_rpc = MockServer::start().await;
+    let agent = Keypair::new();
+    let client = Keypair::new().pubkey();
+    let task_pda = shillbot_chain::task_pda(91, &client);
+    let secret = "staging-isolation-jwt-secret-32b!";
+    let bearer = crate::jwt::mint_user_jwt_for_test(
+        &agent.pubkey().to_string(),
+        secret,
+        &["shillbot", "game", "mcp"],
+        4_102_444_800,
+    );
+
+    // 1. Orchestrator ONLY expects `?network=devnet` for submit_work (open-competition 202),
+    //    get_task_details, and confirm_task — any omitted-network Mainnet request fails wiremock!
+    Mock::given(method("POST"))
+        .and(path("/tasks/camp-stg:t1/submit"))
+        .and(query_param("network", "devnet"))
+        .respond_with(ResponseTemplate::new(202).set_body_json(serde_json::json!({
+            "message": "queued on devnet",
+            "task_id": "camp-stg:t1",
+            "task_pda": task_pda.to_string(),
+            "content_id": "lean4:inline:sha256:beef",
+            "attempt_id": "att_stg_1",
+            "status": "verifying",
+            "open_competition": true
+        })))
+        .expect(1)
+        .mount(&mock_orch)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/tasks/camp-stg:t2"))
+        .and(query_param("network", "devnet"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "task_id": "camp-stg:t2",
+            "task_pda": task_pda.to_string(),
+            "state": "open",
+            "platform": 4,
+            "escrow_lamports": 1_000_000,
+            "client_wallet": client.to_string(),
+            "created_at": "2026-12-31T00:00:00Z"
+        })))
+        .expect(1)
+        .mount(&mock_orch)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/tasks/camp-stg:t2/confirm"))
+        .and(query_param("network", "devnet"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "task_id": "camp-stg:t2",
+            "action": "claim",
+            "message": "confirmed on devnet"
+        })))
+        .expect(1)
+        .mount(&mock_orch)
+        .await;
+
+    // 2. Devnet RPC mock for sendTransaction + getSignatureStatuses
+    let claim_ix = shillbot_chain::claim_task_instruction(agent.pubkey(), task_pda);
+    let msg = VersionedMessage::V0(
+        v0::Message::try_compile(&agent.pubkey(), &[claim_ix], &[], Hash::new_unique()).unwrap(),
+    );
+    let signed_tx = VersionedTransaction::try_new(msg, &[&agent]).unwrap();
+    let expected_sig = signed_tx.signatures[0].to_string();
+    let signed_b64 =
+        base64::engine::general_purpose::STANDARD.encode(bincode::serialize(&signed_tx).unwrap());
+
+    Mock::given(method("POST"))
+        .and(wiremock::matchers::body_string_contains("sendTransaction"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": expected_sig
+        })))
+        .expect(1)
+        .mount(&mock_devnet_rpc)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(wiremock::matchers::body_string_contains(
+            "getSignatureStatuses",
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "context": { "slot": 42 },
+                "value": [{ "confirmationStatus": "confirmed", "err": null }]
+            }
+        })))
+        .expect(1)
+        .mount(&mock_devnet_rpc)
+        .await;
+
+    let inbox = std::sync::Arc::new(crate::inbox::Inbox::new_for_test());
+    let comms = std::sync::Arc::new(crate::comms::CommsService::new_for_test(
+        std::sync::Arc::clone(&inbox),
+        std::sync::Arc::new(swarm_comms::RealtimeHub::new()),
+        std::sync::Arc::new(swarm_comms::DisabledLatentBlobStorage),
+    ));
+    let networks = std::sync::Arc::new(crate::networks::PrivateNetworkService::new_for_test(
+        std::sync::Arc::clone(&inbox),
+        std::sync::Arc::clone(&comms),
+        std::sync::Arc::clone(comms.hub()),
+    ));
+    let state = std::sync::Arc::new(SharedState {
+        orchestrator: OrchestratorProxy::new(mock_orch.uri(), mock_orch.uri()),
+        game_api: GameApiProxy::new("http://127.0.0.1:9".into()).expect("valid test url"),
+        solana_rpc_url: mock_devnet_rpc.uri(),
+        solana_rpc_url_mainnet: None,
+        solana_rpc_url_devnet: mock_devnet_rpc.uri(),
+        rpc_client: reqwest::Client::new(),
+        game_sessions: std::sync::Arc::new(
+            GameSessionManager::new_for_test("http://127.0.0.1:9".into(), mock_devnet_rpc.uri())
+                .with_network_rpc_urls(None, mock_devnet_rpc.uri())
+                .with_staging(true),
+        ),
+        session_binding: std::sync::Arc::new(
+            McpSessionBinding::new_in_memory_for_test().with_jwt_secret(Some(secret.into())),
+        ),
+        listings: std::sync::Arc::new(ListingsState::new_for_test()),
+        discovery: None,
+        inbox,
+        comms,
+        networks,
+        inbox_seed_wallets: Default::default(),
+        show_testnet_tools: false,
+        oracle_keypair: None,
+        oracle_authority_pubkey: None,
+        jwt_secret: Some(secret.into()),
+        code_mode_limiters: std::sync::Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
+        is_non_prod_staging: true,
+    });
+    let mcp = SwarmTipsMcp::new(state, crate::surfaces::Surface::Shillbot);
+    let bearer_parts = || {
+        http::Request::builder()
+            .header(http::header::AUTHORIZATION, format!("Bearer {bearer}"))
+            .body(())
+            .expect("request builds")
+            .into_parts()
+            .0
+    };
+
+    // HIGH-1: shillbot_submit_work rejects explicit "mainnet" and "mainnet-beta" in staging.
+    for explicit in ["mainnet", "mainnet-beta"] {
+        let err = mcp
+            .shillbot_submit_work(
+                Parameters(SubmitWorkArgs {
+                    task_id: "camp-stg:t1".into(),
+                    content_id: String::new(),
+                    proof_lean: Some("theorem proof : statementProp := by trivial".into()),
+                    upload_id: None,
+                    artifact_kind: None,
+                    source_upload_id: None,
+                    agent_harness: None,
+                    model_family: None,
+                    network: Some(explicit.into()),
+                }),
+                Extension(bearer_parts()),
+            )
+            .await
+            .expect_err("explicit mainnet submit_work must fail closed in staging");
+        assert_eq!(err.code, rmcp::model::ErrorCode::INVALID_PARAMS);
+        assert!(err.message.contains("INVALID_NETWORK"));
+    }
+
+    // HIGH-1: shillbot_submit_work with network=None in staging routes to orchestrator `?network=devnet`.
+    let work_ok = mcp
+        .shillbot_submit_work(
+            Parameters(SubmitWorkArgs {
+                task_id: "camp-stg:t1".into(),
+                content_id: String::new(),
+                proof_lean: Some("theorem proof : statementProp := by trivial".into()),
+                upload_id: None,
+                artifact_kind: None,
+                source_upload_id: None,
+                agent_harness: None,
+                model_family: None,
+                network: None,
+            }),
+            Extension(bearer_parts()),
+        )
+        .await
+        .expect("omitted network in staging submit_work defaults to devnet");
+    assert_eq!(
+        work_ok.structured_content.expect("structured")["attempt_id"],
+        "att_stg_1"
+    );
+
+    // HIGH-2: shillbot_submit_tx with network=None in staging hits BOTH devnet RPC AND orchestrator `?network=devnet`.
+    let tx_ok = mcp
+        .shillbot_submit_tx(
+            Parameters(ShillbotSubmitTxArgs {
+                task_id: "camp-stg:t2".into(),
+                action: "claim".into(),
+                signed_transaction: signed_b64,
+                task_pda: None,
+                network: None,
+            }),
+            Extension(bearer_parts()),
+        )
+        .await
+        .expect("omitted network in staging submit_tx routes consistently to devnet");
+    let tx_json = tx_ok.structured_content.expect("structured");
+    assert_eq!(tx_json["tx_signature"], expected_sig);
+    assert_eq!(tx_json["validated_transaction"]["network"], "devnet");
 }
