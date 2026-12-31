@@ -23,8 +23,8 @@
       "description": "Solana extension-credit and extension-registry bankrun program test suites"
     },
     "mcp_server": {
-      "workflows": ["mcp-server.yml", "e2e.yml", "eigentrust.yml"],
-      "description": "MCP server, shared Rust crates, EigenTrust engine, and Firestore emulator devnet reputation E2E"
+      "workflows": ["mcp-server.yml", "eigentrust.yml"],
+      "description": "MCP server, shared Rust crates, and EigenTrust engine"
     },
     "sdk_client": {
       "workflows": ["client-publish.yml", "harness-unit.yml"],
@@ -59,9 +59,9 @@
     "coordination-game": ["coordination_game", "xchain_dual", "aeneas_verity"],
     "eigentrust": ["mcp_server", "aeneas_verity"],
     "evm-chain": [],
-    "extension-credit": ["extension_programs", "mcp_server", "aeneas_verity", "onboarding_devnet"],
+    "extension-credit": ["extension_programs", "aeneas_verity", "onboarding_devnet"],
     "extension-credit-core": ["aeneas_verity"],
-    "extension-registry": ["extension_programs", "mcp_server", "onboarding_devnet"],
+    "extension-registry": ["extension_programs", "onboarding_devnet"],
     "game-api-client": [],
     "game-chain": ["coordination_game"],
     "lean-check": ["lean_catalog", "aeneas_verity"],

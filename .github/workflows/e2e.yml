@@ -8,43 +8,10 @@ name: Reputation E2E (devnet)
 # EigenTrust / catalog fixtures in the emulator. Zero GCP credentials or
 # production Firestore permissions are required, and NO SOL is spent.
 
+# Manual on-demand Devnet verification only (`workflow_dispatch`): routine pushes
+# are covered hermetically by local unit/bankrun/emulator tests and GCP
+# `staging-localnet` so CI never flakes on external Devnet RPCs.
 on:
-  push:
-    branches: [main]
-    paths:
-      - 'services/mcp-server/**'
-      - 'services/eigentrust/**'
-      - 'programs/coordination-game/**'
-      - 'programs/shillbot/**'
-      - 'programs/extension-registry/**'
-      - 'programs/extension-credit/**'
-      - 'crates/api-transport/**'
-      - 'crates/chain-core/**'
-      - 'crates/chain-registry/**'
-      - 'crates/evm-chain/**'
-      - 'crates/extension-credit-core/**'
-      - 'crates/game-api-client/**'
-      - 'crates/game-chain/**'
-      - 'crates/lean-check/**'
-      - 'crates/mcp-code-sandbox/**'
-      - 'crates/protocol-math/**'
-      - 'crates/reputation-indexer/**'
-      - 'crates/safe-http-fetch/**'
-      - 'crates/shared/**'
-      - 'crates/shillbot-chain/**'
-      - 'crates/shillbot-core/**'
-      - 'crates/swarm-comms/**'
-      - 'crates/xchain-core/**'
-      - 'Cargo.toml'
-      - 'Cargo.lock'
-      - 'package.json'
-      - 'pnpm-lock.yaml'
-      - 'pnpm-workspace.yaml'
-      - 'sdk/client/**'
-      - 'policies/platform-constants.json'
-      - 'scripts/e2e/mcp-reputation-devnet.ts'
-      - 'scripts/e2e/run-mcp-reputation-devnet.sh'
-      - '.github/workflows/e2e.yml'
   workflow_dispatch:
 
 concurrency:

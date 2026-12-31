@@ -13,28 +13,11 @@ name: Gasless Onboarding E2E (devnet)
 # `SOLANA_DEPLOY_KEYPAIR`). Triggered on path-filtered pushes to main and manual
 # workflow_dispatch (no redundant weekly cron).
 
+# Manual on-demand Devnet verification only (`workflow_dispatch`): routine pushes
+# are covered hermetically by local bankrun (`extension-credit-program.yml`,
+# `extension-registry-program.yml`, `shillbot-program.yml`) and GCP
+# `staging-localnet` so CI never depends on external Devnet RPCs or SOL.
 on:
-  push:
-    branches: [main]
-    paths:
-      - "programs/extension-registry/**"
-      - "programs/extension-credit/**"
-      - "programs/shillbot/**"
-      - "crates/extension-credit-core/**"
-      - "crates/protocol-math/**"
-      - "crates/shared/**"
-      - "crates/shillbot-core/**"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "Anchor.toml"
-      - "package.json"
-      - "pnpm-lock.yaml"
-      - "pnpm-workspace.yaml"
-      - "sdk/client/**"
-      - "scripts/e2e/zero-funds-onboarding-devnet.ts"
-      - "scripts/e2e/sponsored-claim-devnet.ts"
-      - "scripts/e2e/devnet-harness.ts"
-      - ".github/workflows/onboarding-e2e.yml"
   workflow_dispatch:
 
 concurrency:

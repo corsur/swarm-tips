@@ -18,7 +18,11 @@ on:
       - 'sdk/client/src/evm/**'
       - 'sdk/client/src/coordination-game/evm/**'
       - 'sdk/client/src/shillbot/payout-oracle.ts'
-      - 'policies/**'
+      - 'policies/platform-constants.json'
+      - 'policies/toolchains.json'
+      - 'policies/security-floors.json'
+      - 'policies/onchain-action-policy-v1.json'
+      - 'policies/lean-attester-policy-v8.json'
       - '.github/workflows/evm-ci.yml'
   pull_request:
     paths:
@@ -36,7 +40,11 @@ on:
       - 'sdk/client/src/evm/**'
       - 'sdk/client/src/coordination-game/evm/**'
       - 'sdk/client/src/shillbot/payout-oracle.ts'
-      - 'policies/**'
+      - 'policies/platform-constants.json'
+      - 'policies/toolchains.json'
+      - 'policies/security-floors.json'
+      - 'policies/onchain-action-policy-v1.json'
+      - 'policies/lean-attester-policy-v8.json'
       - '.github/workflows/evm-ci.yml'
   workflow_dispatch:
 
