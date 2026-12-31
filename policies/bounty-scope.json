@@ -88,10 +88,14 @@
     {
       "id": "mcp-server-and-reputation",
       "name": "MCP Server, Inbox Quarantine, Auth & EigenTrust",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
-      "networks": [],
+      "networks": [
+        "solana:mainnet",
+        "eip155:8453",
+        "eip155:1"
+      ],
       "paths": [
         "services/mcp-server",
         "services/mcp-server/src/a2a.rs",
@@ -146,15 +150,15 @@
         "services/mcp-server/src/dag",
         "services/mcp-server/src/networks"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-30",
+      "audit_commit": "1e44f63cad0093cc970bc67e04555fd1462baa1f",
       "required_checks": [
         "mcp-server.yml",
         "eigentrust.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Unified MCP Server, Selective Inbox, and EigenTrust reputation service. Hardened in PR #148 (`ATB-1`), PR #152 (`6064a063`), PR #162 (`9356fa98`), PR #164 (`52e9098a`), and PR #168 (`93f07eb5`, staging-only `SUPPORT_RESPONDER_WALLET` alias, blind audit CLEAN 0/0/0/0). Discovery GCS catalog snapshot (`services/mcp-server/src/discovery/snapshot.rs` + CAS `ifGenerationMatch`, streaming bounded decompression, fail-closed refresh, cache-thrash guard) blind patch audit + re-audit CLEAN (0/0/0/0 at 3a0c81d9); temporarily pre_audit until combined post-squash `audit_commit` promotion PR."
+      "notes": "Unified MCP Server, Selective Inbox, and EigenTrust reputation service. Hardened in PR #148 (`ATB-1`), PR #152 (`6064a063`), PR #162 (`9356fa98`), PR #164 (`52e9098a`), PR #168 (`93f07eb5`, fail-closed staging-only `SUPPORT_RESPONDER_WALLET` sender alias, blind audits CLEAN 0/0/0/0), PR #169 (`a0218215`, gzipped GCS discovery catalog snapshot + CAS, blind audits CLEAN 0/0/0/0), and PR #170 (`1e44f63c`, structured `mcp_http_5xx` logging + `read_mcp_post_body` 400/413 stream error normalization, blind audits CLEAN 0/0/0/0); re-promoted to in_scope at 1e44f63c."
     },
     {
       "id": "sdk-client",
