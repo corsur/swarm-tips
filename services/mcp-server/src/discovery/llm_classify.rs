@@ -63,6 +63,7 @@ pub const MAX_SERVERS_PER_CYCLE: usize = 200;
 pub struct LlmClassifier {
     client: reqwest::Client,
     api_key: String,
+    api_url: String,
 }
 
 impl LlmClassifier {
@@ -71,6 +72,17 @@ impl LlmClassifier {
         Self {
             client: http,
             api_key,
+            api_url: API_URL.to_string(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_api_url(api_key: String, http: reqwest::Client, api_url: String) -> Self {
+        assert!(!api_key.is_empty(), "xAI API key must not be empty");
+        Self {
+            client: http,
+            api_key,
+            api_url,
         }
     }
 
@@ -94,7 +106,7 @@ impl LlmClassifier {
 
         let resp = self
             .client
-            .post(API_URL)
+            .post(&self.api_url)
             .bearer_auth(&self.api_key)
             .json(&body)
             .send()
