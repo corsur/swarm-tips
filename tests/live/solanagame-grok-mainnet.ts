@@ -39,6 +39,7 @@ import {
 } from "@solana/web3.js";
 import { assert } from "chai";
 import type { CoordinationGame } from "../../target/types/coordination_game";
+import { assertClusterAndWalletGuard } from "../../scripts/e2e/_guard";
 
 // The runtime IDL (JSON) drives Program construction; the `.ts` sibling is a
 // type-only helper. `require` avoids needing `resolveJsonModule` in tsconfig.
@@ -449,6 +450,10 @@ async function main() {
   }
 
   const connection = new Connection(RPC, "confirmed");
+  await assertClusterAndWalletGuard({
+    connection,
+    expectedNetwork: "mainnet",
+  });
   const provider = new AnchorProvider(connection, new Wallet(human), {
     commitment: "confirmed",
     preflightCommitment: "confirmed",

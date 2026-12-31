@@ -15,6 +15,7 @@ import { utils } from "@coral-xyz/anchor";
 import { Keypair, Transaction, VersionedTransaction } from "@solana/web3.js";
 import { McpHttpClient, verifyBuiltTransaction } from "@swarm-tips/client";
 import { readFileSync } from "fs";
+import { assertClusterAndWalletGuard } from "../../scripts/e2e/_guard";
 
 const MCP_URL = process.env.MCP_URL ?? "https://mcp.swarm.tips";
 const NETWORK = "mainnet";
@@ -113,6 +114,12 @@ async function signSubmitTx(
 }
 
 async function main(): Promise<void> {
+  await assertClusterAndWalletGuard({
+    rpcUrl:
+      process.env.SOLANA_RPC_URL?.trim() ||
+      "https://api.mainnet-beta.solana.com",
+    expectedNetwork: "mainnet",
+  });
   console.log(`MCP: ${MCP_URL}\nagent: ${wallet}\ntask: ${TASK_ID}`);
   const mcp = new McpHttpClient({ url: MCP_URL });
   await mcp.initialize();

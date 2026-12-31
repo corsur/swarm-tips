@@ -27,10 +27,10 @@
  *     an isolated Antigravity `lean-redteam` subagent bound to `statement_sha256`)
  *
  * Usage:
- *   pnpm exec tsx scripts/e2e/redteam-lean-statement.ts --task=<slug> --provider=xai --allow-unsafe-local-lean [--iterations=10] [--lake-root=<dir>] [--write-attestation]
- *   pnpm exec tsx scripts/e2e/redteam-lean-statement.ts --task=<slug> --trivial-closure-only --allow-unsafe-local-lean [--lake-root=<dir>]
- *   pnpm exec tsx scripts/e2e/redteam-lean-statement.ts --statement-file=<path.lean> --provider=xai --allow-unsafe-local-lean --iterations=3 --attacks=cheat
- *   pnpm exec tsx scripts/e2e/redteam-lean-statement.ts --task=<slug> --record-antigravity-audit --model=<model> --iterations=15 --duration-secs=420 --notes="..."
+ *   pnpm exec tsx scripts/ops/redteam-lean-statement.ts --task=<slug> --provider=xai --allow-unsafe-local-lean [--iterations=10] [--lake-root=<dir>] [--write-attestation]
+ *   pnpm exec tsx scripts/ops/redteam-lean-statement.ts --task=<slug> --trivial-closure-only --allow-unsafe-local-lean [--lake-root=<dir>]
+ *   pnpm exec tsx scripts/ops/redteam-lean-statement.ts --statement-file=<path.lean> --provider=xai --allow-unsafe-local-lean --iterations=3 --attacks=cheat
+ *   pnpm exec tsx scripts/ops/redteam-lean-statement.ts --task=<slug> --record-antigravity-audit --model=<model> --iterations=15 --duration-secs=420 --notes="..."
  */
 import * as fs from "fs";
 import * as os from "os";

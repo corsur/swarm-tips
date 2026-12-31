@@ -30,6 +30,7 @@ pub(crate) fn wallet_address(raw: &str) -> Result<String, &'static str> {
     Ok(native)
 }
 
+#[cfg(test)]
 fn network(raw: Option<&String>) -> Result<&str, &'static str> {
     match raw.map(String::as_str) {
         None | Some("mainnet") => Ok("mainnet"),
@@ -66,7 +67,7 @@ fn build_reputation_http_client() -> reqwest::Client {
 
 pub fn handler(
     db: Arc<FirestoreDb>,
-    mainnet: String,
+    mainnet: Option<String>,
     devnet: String,
 ) -> axum::routing::MethodRouter {
     let client = build_reputation_http_client();
@@ -87,13 +88,29 @@ pub fn handler(
                             )
                         }
                     };
-                let rpc = match network(query.get("network")) {
-                    Ok("mainnet") => &mainnet,
-                    Ok(_) => &devnet,
-                    Err(error) => {
+                let rpc = match query.get("network").map(String::as_str) {
+                    None | Some("") => match mainnet.as_deref() {
+                        Some(url) if !url.is_empty() => url,
+                        _ => &devnet,
+                    },
+                    Some("mainnet") => match mainnet.as_deref() {
+                        Some(url) if !url.is_empty() => url,
+                        _ => {
+                            return response(
+                                StatusCode::BAD_REQUEST,
+                                serde_json::json!({
+                                    "error": "INVALID_NETWORK",
+                                    "message": "Mainnet RPC is disabled in staging",
+                                    "retryable": false,
+                                }),
+                            )
+                        }
+                    },
+                    Some("devnet") => &devnet,
+                    Some(_) => {
                         return response(
                             StatusCode::BAD_REQUEST,
-                            serde_json::json!({"error":error}),
+                            serde_json::json!({"error": "network must be mainnet or devnet"}),
                         )
                     }
                 };
@@ -172,7 +189,7 @@ fn parse_extensions_query(query: &HashMap<String, String>) -> Result<ExtensionsQ
 
 /// Public read-only REST handler for `GET /v1/extensions`, reusing the exact
 /// `web_position::read_cached_extensions` singleflight cache as `list_extensions`.
-pub fn extensions_handler(mainnet: String, devnet: String) -> axum::routing::MethodRouter {
+pub fn extensions_handler(mainnet: Option<String>, devnet: String) -> axum::routing::MethodRouter {
     let client = build_reputation_http_client();
     axum::routing::get(
         move |axum::extract::Query(query): axum::extract::Query<HashMap<String, String>>| {
@@ -193,10 +210,23 @@ pub fn extensions_handler(mainnet: String, devnet: String) -> axum::routing::Met
                         );
                     }
                 };
+                let explicit_mainnet =
+                    matches!(query.get("network").map(String::as_str), Some("mainnet"));
                 let rpc = if parsed.network == "devnet" {
                     &devnet
+                } else if let Some(url) = mainnet.as_deref().filter(|u| !u.is_empty()) {
+                    url
+                } else if explicit_mainnet {
+                    return response(
+                        StatusCode::BAD_REQUEST,
+                        serde_json::json!({
+                            "error": "INVALID_NETWORK",
+                            "message": "Mainnet RPC is disabled in staging",
+                            "retryable": false,
+                        }),
+                    );
                 } else {
-                    &mainnet
+                    &devnet
                 };
                 match crate::web_position::read_cached_extensions(&client, rpc).await {
                     Ok(extensions) => {
@@ -383,7 +413,7 @@ mod tests {
 
         let app = axum::Router::new().route(
             "/v1/extensions",
-            extensions_handler(rpc_url.clone(), rpc_url),
+            extensions_handler(Some(rpc_url.clone()), rpc_url),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();

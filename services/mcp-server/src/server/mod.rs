@@ -57,9 +57,10 @@ pub struct SharedState {
     /// override (currently the on-chain reads in `agent_profile` and the
     /// game leaderboard).
     pub solana_rpc_url: String,
-    /// Mainnet RPC URL. Used by `shillbot_submit_tx` and
-    /// `shillbot_verify_task` when `network == None | Some("mainnet")`.
-    pub solana_rpc_url_mainnet: String,
+    /// Mainnet RPC URL (`None` in non-prod staging where Mainnet RPC is
+    /// disabled). Used by `shillbot_submit_tx` and `shillbot_verify_task`
+    /// when `network == None | Some("mainnet")` in production.
+    pub solana_rpc_url_mainnet: Option<String>,
     /// Devnet RPC URL. Used by `shillbot_submit_tx` and
     /// `shillbot_verify_task` when `network == Some("devnet")`. Without
     /// the right URL the broadcast lands on a different cluster from
@@ -712,6 +713,20 @@ pub(crate) fn to_mcp_error(err: &McpServiceError) -> McpError {
 
 pub(crate) fn invalid_input(msg: &str) -> McpError {
     McpError::invalid_params(msg.to_string(), None)
+}
+
+/// Fail-closed structured MCP error returned when a caller explicitly requests
+/// `network="mainnet"` while running in non-prod staging (`solana_rpc_url_mainnet`
+/// is `None`).
+pub(crate) fn invalid_network_staging_error() -> McpError {
+    McpError::invalid_params(
+        "INVALID_NETWORK: Mainnet RPC is disabled in staging".to_string(),
+        Some(serde_json::json!({
+            "error": "INVALID_NETWORK",
+            "message": "Mainnet RPC is disabled in staging",
+            "retryable": false,
+        })),
+    )
 }
 
 /// Accept the aggregator's own id for first-party tasks. The final cold-agent

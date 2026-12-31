@@ -27,7 +27,8 @@
  * Proof convention: `statementProp` is a `def` (opaque to norm_num), so the proof
  * must `unfold statementProp` first. Fixtures: tests/fixtures/lean/v2-{pass,fail}.lean.
  *
- * Keys (persistent, no ephemeral): client/authority = id.json, agent =
+ * Keys (persistent, no ephemeral): client/authority = devnet wallet
+ * (E2E_WALLET_A / DEVNET_CLIENT_KEYPAIR_PATH), agent =
  * shillbot-game-platform-agent.json, attester = test.json (the pod's key).
  *
  * NOT a CI test (real devnet, live pod, mutates the global challenge window and
@@ -442,7 +443,7 @@ async function runLifecycle(
 }
 
 async function main(): Promise<void> {
-  const h = connectDevnet();
+  const h = await connectDevnet();
   const ctx = await devnetCtx(h);
   const chk = new Checker();
 

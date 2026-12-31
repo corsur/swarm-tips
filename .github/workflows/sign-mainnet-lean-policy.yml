@@ -303,7 +303,7 @@ jobs:
           SLUG: ${{ inputs.slug }}
         run: |
           set -euo pipefail
-          pnpm exec tsx scripts/e2e/seed-lean-catalog.ts --check-only --mathlib-only --strict-fv-env --tasks="${SLUG}"
+          pnpm exec tsx scripts/ops/seed-lean-catalog.ts --check-only --mathlib-only --strict-fv-env --tasks="${SLUG}"
 
       - name: Run deterministic Lean 4 trivial-closure attack (prove + cheat + disprove)
         env:
@@ -315,7 +315,7 @@ jobs:
             echo "Skipping trivial-closure attack for capped verified-frontier-benchmark '${SLUG}'."
             exit 0
           fi
-          pnpm exec tsx scripts/e2e/redteam-lean-statement.ts --task="${SLUG}" --trivial-closure-only --allow-unsafe-local-lean
+          pnpm exec tsx scripts/ops/redteam-lean-statement.ts --task="${SLUG}" --trivial-closure-only --allow-unsafe-local-lean
 
   # F-P0-10: Dedicated signing runner VM — NEVER installs Lean/Lake and NEVER
   # invokes `redteam-lean-statement.ts`. Runs only after `verify-lean-guardrails`
@@ -401,7 +401,7 @@ jobs:
           # `verified_sha`; this signing VM omits Lean by design, so pass
           # `--nonvacuous-verified-by-isolated-job` (still runs static/import/
           # forbidden-token checks and binds exact disk `nonvacuous_sha256`).
-          pnpm exec tsx scripts/e2e/sign-mainnet-policy.ts \
+          pnpm exec tsx scripts/ops/sign-mainnet-policy.ts \
             --task="${SLUG}" \
             --ttl-days="${TTL_DAYS}" \
             --nonvacuous-verified-by-isolated-job \

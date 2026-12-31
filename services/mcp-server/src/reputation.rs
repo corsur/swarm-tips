@@ -2244,7 +2244,7 @@ mod tests {
                 backfill_router_opt(
                     None,
                     reqwest::Client::new(),
-                    "http://127.0.0.1:9".into(),
+                    Some("http://127.0.0.1:9".into()),
                     Some("internal-secret".into()),
                 ),
             )
@@ -3429,7 +3429,7 @@ async fn write_edge(
 pub fn backfill_handler(
     db: Arc<FirestoreDb>,
     http: reqwest::Client,
-    rpc_url: String,
+    rpc_url: Option<String>,
     expected_key: Option<String>,
 ) -> axum::routing::MethodRouter {
     backfill_router_opt(Some(db), http, rpc_url, expected_key)
@@ -3438,7 +3438,7 @@ pub fn backfill_handler(
 fn backfill_router_opt(
     db: Option<Arc<FirestoreDb>>,
     http: reqwest::Client,
-    rpc_url: String,
+    rpc_url: Option<String>,
     expected_key: Option<String>,
 ) -> axum::routing::MethodRouter {
     use axum::response::IntoResponse;
@@ -3456,6 +3456,17 @@ fn backfill_router_opt(
                 )
                     .into_response();
             }
+            let Some(rpc_url) = rpc_url.as_deref().filter(|u| !u.is_empty()) else {
+                return (
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::Json(serde_json::json!({
+                        "error": "INVALID_NETWORK",
+                        "message": "Mainnet RPC is disabled in staging",
+                        "retryable": false,
+                    })),
+                )
+                    .into_response();
+            };
             let Some(db) = db else {
                 return axum::Json(BackfillSummary {
                     signatures_scanned: 0,
@@ -3468,7 +3479,7 @@ fn backfill_router_opt(
                 })
                 .into_response();
             };
-            match backfill(&db, &http, &rpc_url).await {
+            match backfill(&db, &http, rpc_url).await {
                 Ok(summary) => axum::Json(summary).into_response(),
                 Err(e) => {
                     tracing::error!(error = %e, "trust_edges backfill failed");

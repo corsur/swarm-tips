@@ -11,9 +11,9 @@
  * deriveTaskOutcome (the same payout oracle as bankrun/EVM), and challenger ≥ its
  * expected bond return. This is the live counterpart of tests/shillbot-matrix.ts.
  *
- * Keys (persistent): client/global-authority = id.json, attester/oracle_authority
- * = test.json, agent = shillbot-game-platform-agent.json, challenger =
- * shillbot-x-agent.json. NOT CI (real devnet, mutates global params). Run:
+ * Keys (persistent): client/global-authority = devnet wallet (E2E_WALLET_A /
+ * DEVNET_CLIENT_KEYPAIR_PATH), attester/oracle_authority = test.json, agent =
+ * shillbot-game-platform-agent.json, challenger = shillbot-x-agent.json. NOT CI:
  *   DEVNET_RPC=$(gcloud secrets versions access latest --secret=solana-rpc-url-devnet --project coordination-game-prod) \
  *   npx tsx scripts/e2e/matrix-devnet.ts
  */
@@ -92,7 +92,7 @@ const CELLS: Cell[] = [
 // bankrun matrix (tests/shillbot-matrix.ts) with clock-warp.
 
 async function main(): Promise<void> {
-  const h = connectDevnet();
+  const h = await connectDevnet();
   const ctx = await devnetCtx(h);
   const chk = new Checker();
   const challenger = loadKeypair("shillbot-x-agent.json");

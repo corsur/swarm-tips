@@ -149,22 +149,50 @@ fn pick_rpc_url_for_network_routes_per_arg() {
     let mainnet = "https://mainnet.example";
     let devnet = "https://devnet.example";
     assert_eq!(
-        pick_rpc_url_for_network(Some("devnet"), default, mainnet, devnet),
+        pick_rpc_url_for_network(Some("devnet"), default, Some(mainnet), devnet, false).unwrap(),
         devnet
     );
     assert_eq!(
-        pick_rpc_url_for_network(Some("mainnet"), default, mainnet, devnet),
+        pick_rpc_url_for_network(Some("mainnet"), default, Some(mainnet), devnet, false).unwrap(),
         mainnet
     );
     assert_eq!(
-        pick_rpc_url_for_network(None, default, mainnet, devnet),
+        pick_rpc_url_for_network(None, default, Some(mainnet), devnet, false).unwrap(),
         default
     );
     // Unknown network falls through to default — never silently picks
     // mainnet or devnet from an arbitrary string.
     assert_eq!(
-        pick_rpc_url_for_network(Some("stagenet"), default, mainnet, devnet),
+        pick_rpc_url_for_network(Some("stagenet"), default, Some(mainnet), devnet, false).unwrap(),
         default
+    );
+}
+
+#[test]
+fn pick_rpc_url_for_network_staging_fails_closed_on_mainnet_and_defaults_to_devnet() {
+    let default = "https://devnet.example";
+    let devnet = "https://devnet.example";
+
+    // Explicit mainnet in staging (mainnet RPC is None) MUST fail closed.
+    let err = pick_rpc_url_for_network(Some("mainnet"), default, None, devnet, true)
+        .expect_err("explicit mainnet must fail closed in staging");
+    assert!(
+        err.to_string().contains("INVALID_NETWORK")
+            && err
+                .to_string()
+                .contains("Mainnet RPC is disabled in staging"),
+        "unexpected error: {err}"
+    );
+    assert!(pick_rpc_url_for_network(Some("mainnet-beta"), default, None, devnet, true).is_err());
+
+    // Omitted network in staging defaults to devnet even if default URL differed.
+    assert_eq!(
+        pick_rpc_url_for_network(None, "https://other.example", None, devnet, true).unwrap(),
+        devnet
+    );
+    assert_eq!(
+        pick_rpc_url_for_network(Some("devnet"), default, None, devnet, true).unwrap(),
+        devnet
     );
 }
 
@@ -2285,7 +2313,7 @@ async fn isa_mcp_3_verified_find_match_cannot_overwrite_committed_network_or_wip
         .await;
 
     let manager = GameSessionManager::new_for_test(mock_api.uri(), mainnet_rpc.uri())
-        .with_network_rpc_urls(mainnet_rpc.uri(), devnet_rpc.uri());
+        .with_network_rpc_urls(Some(mainnet_rpc.uri()), devnet_rpc.uri());
 
     let session = Arc::new(Mutex::new(GameSession {
         wallet: wallet.clone(),
@@ -2622,7 +2650,7 @@ async fn blind_audit_adopt_persisted_match_reconciles_jwt_tournament_and_network
 
     let shared_store = Arc::new(std::sync::Mutex::new(HashMap::new()));
     let pod_b = GameSessionManager::new_for_test(mock_api.uri(), mainnet_rpc.uri())
-        .with_network_rpc_urls(mainnet_rpc.uri(), devnet_rpc.uri())
+        .with_network_rpc_urls(Some(mainnet_rpc.uri()), devnet_rpc.uri())
         .with_test_persisted_store(Arc::clone(&shared_store));
 
     // (a) Fresh `Connected` pod (`jwt: ""`, `tournament_id: None`, `network: None`)
@@ -2925,7 +2953,7 @@ async fn blind_audit_committed_cluster_respected_by_restore_and_get_result() {
     );
 
     let manager = GameSessionManager::new_for_test("http://127.0.0.1:9".into(), mainnet_rpc.uri())
-        .with_network_rpc_urls(mainnet_rpc.uri(), devnet_rpc.uri())
+        .with_network_rpc_urls(Some(mainnet_rpc.uri()), devnet_rpc.uri())
         .with_test_persisted_store(Arc::clone(&shared_store));
 
     // 1. Restore MUST check game liveness against `committed_cluster` (Mainnet),

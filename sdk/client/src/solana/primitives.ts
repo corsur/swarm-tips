@@ -12,6 +12,7 @@ import { ed25519 } from "@noble/curves/ed25519.js";
 import bs58 from "bs58";
 import { Buffer } from "buffer";
 import { sha256 } from "js-sha256";
+import { SwarmClientError, TransactionMismatchError } from "../errors.js";
 import {
   DEFAULT_MAX_ERROR_RESPONSE_BYTES,
   DEFAULT_MAX_HTTP_RESPONSE_BYTES,
@@ -1220,11 +1221,229 @@ export interface LightweightSolanaRpcClient {
   ): Promise<{ value: { err: unknown } }>;
 }
 
+/** Canonical Solana Mainnet-Beta genesis hash. */
+export const SOLANA_MAINNET_GENESIS_HASH =
+  "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d" as const;
+
+/** Canonical Solana Devnet genesis hash. */
+export const SOLANA_DEVNET_GENESIS_HASH =
+  "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG" as const;
+
 /** Canonical public Solana Mainnet JSON-RPC endpoint. */
 export const DEFAULT_SOLANA_MAINNET_RPC = "https://api.mainnet-beta.solana.com" as const;
 
 /** Public Solana Mainnet fallback RPC used automatically when the default Mainnet RPC returns HTTP 429. */
 export const FALLBACK_SOLANA_MAINNET_RPC = "https://solana-rpc.publicnode.com" as const;
+
+export interface AssertSolanaRpcOptions {
+  /** Allow non-Devnet localnet validator genesis hashes when `network === "devnet"` (Mainnet genesis is STILL unconditionally rejected). */
+  allowLocalnetGenesis?: boolean;
+  /** Optional custom `fetch` implementation routed through `safeFetch` / `createSolanaJsonRpcClient`. */
+  fetchImpl?: FetchLike;
+  /** Optional existing RPC connection exposing `getGenesisHash()`. */
+  connection?: {
+    getGenesisHash?: () => Promise<string>;
+    rpcEndpoint?: string;
+  };
+}
+
+const DEFAULT_GENESIS_CACHE_KEY: object = {};
+const GENESIS_CACHE_TTL_MS = 5 * 60 * 1_000;
+const MAX_GENESIS_CACHE_ENTRIES = 128;
+
+interface CachedGenesisEntry {
+  genesisHash: string;
+  expiresAt: number;
+}
+
+let genesisCacheByFetch = new WeakMap<object, Map<string, CachedGenesisEntry>>();
+
+/** Clear cached `getGenesisHash()` entries (primarily for unit tests). */
+export function clearSolanaGenesisHashCache(): void {
+  genesisCacheByFetch = new WeakMap<object, Map<string, CachedGenesisEntry>>();
+}
+
+function isLocalnetGenesisAllowedFromEnv(): boolean {
+  if (typeof process === "undefined" || !process.env) return false;
+  return (
+    process.env.SOLANA_ALLOW_LOCALNET_GENESIS === "1" ||
+    process.env.E2E_RPC_HOST_POLICY === "localnet-only"
+  );
+}
+
+/**
+ * Pure validation of a Solana cluster `getGenesisHash()` string against the
+ * requested logical `network` (`"mainnet"` | `"devnet"`).
+ *
+ * - `"mainnet"` strictly requires `SOLANA_MAINNET_GENESIS_HASH`.
+ * - `"devnet"` ALWAYS refuses `SOLANA_MAINNET_GENESIS_HASH` and empty genesis;
+ *   requires `SOLANA_DEVNET_GENESIS_HASH` unless `allowLocalnetGenesis` is
+ *   explicitly enabled (or `SOLANA_ALLOW_LOCALNET_GENESIS=1` /
+ *   `E2E_RPC_HOST_POLICY=localnet-only`).
+ */
+export function validateSolanaGenesisHash(
+  rawGenesisHash: unknown,
+  network: "mainnet" | "devnet",
+  opts?: { allowLocalnetGenesis?: boolean; rpcUrl?: string },
+): string {
+  const genesisHash = typeof rawGenesisHash === "string" ? rawGenesisHash.trim() : "";
+  const targetLabel = opts?.rpcUrl ? ` (${opts.rpcUrl})` : "";
+  if (!genesisHash) {
+    throw new TransactionMismatchError({
+      operation: "solana.assertRpcMatchesNetwork",
+      message: `Solana RPC${targetLabel} returned an empty or invalid genesis hash for network "${network}"`,
+    });
+  }
+  if (network === "mainnet") {
+    if (genesisHash !== SOLANA_MAINNET_GENESIS_HASH) {
+      throw new TransactionMismatchError({
+        operation: "solana.assertRpcMatchesNetwork",
+        message: `Solana RPC${targetLabel} genesis hash mismatch for network "mainnet": got ${genesisHash}, expected ${SOLANA_MAINNET_GENESIS_HASH}`,
+      });
+    }
+    return genesisHash;
+  }
+  // network === "devnet"
+  if (genesisHash === SOLANA_MAINNET_GENESIS_HASH) {
+    throw new TransactionMismatchError({
+      operation: "solana.assertRpcMatchesNetwork",
+      message: `Refusing to use Solana Mainnet RPC${targetLabel} (genesis ${SOLANA_MAINNET_GENESIS_HASH}) for network "devnet"`,
+    });
+  }
+  if (genesisHash === SOLANA_DEVNET_GENESIS_HASH) {
+    return genesisHash;
+  }
+  const allowLocalnet =
+    opts?.allowLocalnetGenesis !== undefined
+      ? opts.allowLocalnetGenesis
+      : isLocalnetGenesisAllowedFromEnv();
+  if (allowLocalnet) {
+    return genesisHash;
+  }
+  throw new TransactionMismatchError({
+    operation: "solana.assertRpcMatchesNetwork",
+    message: `Solana RPC${targetLabel} genesis hash mismatch for network "devnet": got ${genesisHash}, expected ${SOLANA_DEVNET_GENESIS_HASH} (set allowLocalnetGenesis or SOLANA_ALLOW_LOCALNET_GENESIS=1 for localnet)`,
+  });
+}
+
+/**
+ * Pre-sign cluster-identity check (`C-2`): queries `getGenesisHash()` via
+ * `createSolanaJsonRpcClient` (zero bare `fetch`), caches verified genesis
+ * hashes per `(fetchImpl, rpcUrl)`, and fails closed on cluster mismatch.
+ */
+export async function assertSolanaRpcMatchesNetwork(
+  rpcUrl: string,
+  network: "mainnet" | "devnet",
+  opts?: AssertSolanaRpcOptions,
+): Promise<string> {
+  const trimmedUrl = rpcUrl.trim();
+  const conn = opts?.connection;
+  const hasConnGenesis = Boolean(conn && typeof conn.getGenesisHash === "function");
+
+  if (!hasConnGenesis && !trimmedUrl) {
+    throw new SwarmClientError({
+      code: "INVALID_ARGUMENT",
+      operation: "solana.assertRpcMatchesNetwork",
+      message: `Solana rpcUrl is required to verify genesis hash for network "${network}"`,
+    });
+  }
+
+  const cacheScope: object = hasConnGenesis
+    ? (conn as object)
+    : ((opts?.fetchImpl as unknown as object | undefined) ?? DEFAULT_GENESIS_CACHE_KEY);
+  const cacheKey = hasConnGenesis
+    ? normalizeRpcUrlKey(conn?.rpcEndpoint ?? trimmedUrl ?? "__connection__")
+    : normalizeRpcUrlKey(trimmedUrl);
+
+  let scopeMap = genesisCacheByFetch.get(cacheScope);
+  const now = Date.now();
+  const cached = scopeMap?.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return validateSolanaGenesisHash(cached.genesisHash, network, {
+      allowLocalnetGenesis: opts?.allowLocalnetGenesis,
+      rpcUrl: conn?.rpcEndpoint ?? trimmedUrl,
+    });
+  }
+
+  let genesisHash: string;
+  try {
+    if (hasConnGenesis) {
+      genesisHash = await conn!.getGenesisHash!();
+    } else {
+      const rpc = createSolanaJsonRpcClient(trimmedUrl, { fetch: opts?.fetchImpl });
+      genesisHash = await rpc.getGenesisHash();
+    }
+  } catch (cause) {
+    if (cause instanceof SwarmClientError) throw cause;
+    throw new SwarmClientError({
+      code: "NETWORK_ERROR",
+      operation: "solana.assertRpcMatchesNetwork",
+      message: `Failed to verify Solana RPC genesis hash for network "${network}" (${conn?.rpcEndpoint ?? trimmedUrl}): ${cause instanceof Error ? cause.message : String(cause)}`,
+      retryable: true,
+      cause,
+    });
+  }
+
+  const validated = validateSolanaGenesisHash(genesisHash, network, {
+    allowLocalnetGenesis: opts?.allowLocalnetGenesis,
+    rpcUrl: conn?.rpcEndpoint ?? trimmedUrl,
+  });
+
+  if (!scopeMap) {
+    scopeMap = new Map<string, CachedGenesisEntry>();
+    genesisCacheByFetch.set(cacheScope, scopeMap);
+  }
+  if (scopeMap.size >= MAX_GENESIS_CACHE_ENTRIES) {
+    const oldestKey = scopeMap.keys().next().value;
+    if (oldestKey !== undefined) scopeMap.delete(oldestKey);
+  }
+  scopeMap.set(cacheKey, { genesisHash: validated, expiresAt: now + GENESIS_CACHE_TTL_MS });
+  return validated;
+}
+
+/**
+ * Verify a Solana `Connection` / `LightweightSolanaRpcClient` against `network`.
+ * Always verifies when the connection exposes `getGenesisHash()` or `rpcEndpoint`
+ * (true for every real `@solana/web3.js` `Connection` and `createSolanaJsonRpcClient`).
+ * Returns `undefined` only for pure minimal in-memory unit-test stubs that lack
+ * both `getGenesisHash` and `rpcEndpoint`.
+ */
+export async function assertSolanaConnectionMatchesNetwork(
+  connection:
+    | {
+        getGenesisHash?: () => Promise<string>;
+        rpcEndpoint?: string;
+      }
+    | null
+    | undefined,
+  network: "mainnet" | "devnet",
+  opts?: { allowLocalnetGenesis?: boolean; fetchImpl?: FetchLike; rpcUrl?: string },
+): Promise<string | undefined> {
+  if (!connection) {
+    if (opts?.rpcUrl) {
+      return assertSolanaRpcMatchesNetwork(opts.rpcUrl, network, opts);
+    }
+    return undefined;
+  }
+  if (typeof connection.getGenesisHash === "function") {
+    return assertSolanaRpcMatchesNetwork(
+      connection.rpcEndpoint ?? opts?.rpcUrl ?? "connection",
+      network,
+      {
+        allowLocalnetGenesis: opts?.allowLocalnetGenesis,
+        fetchImpl: opts?.fetchImpl,
+        connection,
+      },
+    );
+  }
+  if (typeof connection.rpcEndpoint === "string" && connection.rpcEndpoint.trim().length > 0) {
+    return assertSolanaRpcMatchesNetwork(connection.rpcEndpoint, network, {
+      allowLocalnetGenesis: opts?.allowLocalnetGenesis,
+      fetchImpl: opts?.fetchImpl,
+    });
+  }
+  return undefined;
+}
 
 const RETRYABLE_RPC_HTTP_STATUSES = new Set<number>([429, 502, 503, 504]);
 const MAX_RPC_ATTEMPTS = 4;

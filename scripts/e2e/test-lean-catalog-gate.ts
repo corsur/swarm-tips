@@ -12,7 +12,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
-import * as catalogModule from "./seed-lean-catalog";
+import * as catalogModule from "../ops/seed-lean-catalog";
 import {
   ALLOWED_SWARM_LIBRARY_IMPORTS,
   assertBountyScopeEligibleForMainnet,
@@ -60,7 +60,7 @@ import {
   stripLeanComments,
   verifyNonVacuousWitness,
   verifyStatementElaborates,
-} from "./seed-lean-catalog";
+} from "../ops/seed-lean-catalog";
 
 const DEFAULT_GROK_MODEL = (
   JSON.parse(
@@ -84,7 +84,7 @@ import {
   resolveRedTeamLakeRoot,
   runTrivialClosureAttack,
   verifyRedTeamStatementElaborates,
-} from "./redteam-lean-statement";
+} from "../ops/redteam-lean-statement";
 import {
   base58Decode,
   base58Encode,
@@ -93,8 +93,8 @@ import {
   LEAN_BOUNTY_POLICY_SIGNER_PUBKEY,
   signPolicyAttestationWithSeedHex,
   verifySignedPolicyAttestation,
-} from "./lean-policy-attestation";
-import { signMainnetPolicyEntry } from "./sign-mainnet-policy";
+} from "../ops/lean-policy-attestation";
+import { signMainnetPolicyEntry } from "../ops/sign-mainnet-policy";
 
 function mockJsonResponse(status: number, body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -113,7 +113,7 @@ async function runUnitTests(): Promise<void> {
     "PROBE_MATHLIB_UMBRELLAS must be completely removed (S1)"
   );
   const seedSrc = fs.readFileSync(
-    path.join(REPO_ROOT, "scripts/e2e/seed-lean-catalog.ts"),
+    path.join(REPO_ROOT, "scripts/ops/seed-lean-catalog.ts"),
     "utf8"
   );
   assert.equal(
@@ -223,6 +223,13 @@ async function runUnitTests(): Promise<void> {
 
   // 1. Default policy-4, --network parsing (W7) & structured ladder metadata + exact file bytes parity (B1)
   assert.equal(parseNetworkArg(["node", "seed-lean-catalog.ts"], {}), "devnet");
+  assert.equal(
+    parseNetworkArg(["node", "seed-lean-catalog.ts"], {
+      SOLANA_NETWORK: "mainnet",
+    }),
+    "devnet",
+    "env SOLANA_NETWORK=mainnet must NOT auto-escalate to mainnet without explicit CLI flag"
+  );
   assert.equal(
     parseNetworkArg(
       ["node", "seed-lean-catalog.ts", "--network", "devnet"],
@@ -858,7 +865,7 @@ async function runUnitTests(): Promise<void> {
       "npx",
       [
         "tsx",
-        path.join(REPO_ROOT, "scripts/e2e/seed-lean-catalog.ts"),
+        path.join(REPO_ROOT, "scripts/ops/seed-lean-catalog.ts"),
         "--check-only",
         "--runner-only",
         "--tasks=chain-bsd-2-fermat-noncongruent-1",
@@ -883,7 +890,7 @@ async function runUnitTests(): Promise<void> {
       "npx",
       [
         "tsx",
-        path.join(REPO_ROOT, "scripts/e2e/seed-lean-catalog.ts"),
+        path.join(REPO_ROOT, "scripts/ops/seed-lean-catalog.ts"),
         "--skip-precheck",
       ],
       {
@@ -2657,7 +2664,10 @@ async function runUnitTests(): Promise<void> {
       );
       assert.equal(
         getRpcUrl(false, {
-          env: { DEVNET_RPC: "", SOLANA_RPC_URL: "" },
+          env: {
+            DEVNET_RPC: "",
+            SOLANA_RPC_URL: "https://mainnet.helius-rpc.com/?api-key=secret",
+          },
           secretReader: () => "",
         }),
         "https://api.devnet.solana.com"
@@ -3067,7 +3077,7 @@ async function runUnitTests(): Promise<void> {
         "npx",
         [
           "tsx",
-          path.join(REPO_ROOT, "scripts/e2e/seed-lean-catalog.ts"),
+          path.join(REPO_ROOT, "scripts/ops/seed-lean-catalog.ts"),
           "--check-only",
           "--mathlib-only",
           "--strict-fv-env",
@@ -3424,7 +3434,7 @@ async function runUnitTests(): Promise<void> {
         "npx",
         [
           "tsx",
-          path.join(REPO_ROOT, "scripts/e2e/seed-lean-catalog.ts"),
+          path.join(REPO_ROOT, "scripts/ops/seed-lean-catalog.ts"),
           "--check-only",
           "--mathlib-only",
           "--network=mainnet",

@@ -108,8 +108,37 @@ jobs:
           anchor idl build -o ../../target/idl/coordination_game.json
           test -s ../../target/idl/coordination_game.json
 
+      - name: Install Solana CLI
+        run: |
+          curl -sSfL https://release.anza.xyz/v4.3.0/install -o /tmp/anza-install.sh
+          echo "de7be8bb4fdf52751680c967d05bac435affadbdbfb0efd0d6e33c365bd84fff  /tmp/anza-install.sh" | sha256sum -c -
+          sh /tmp/anza-install.sh
+          rm -f /tmp/anza-install.sh
+          echo "$HOME/.local/share/solana/install/active_release/bin" >> $GITHUB_PATH
+
       - name: Install deps
         run: pnpm install --frozen-lockfile
+
+      - name: Verify target RPC genesis hash
+        env:
+          DEVNET_RPC: ${{ secrets.SOLANA_RPC_URL_DEVNET }}
+          MAINNET_RPC: ${{ secrets.SOLANA_RPC_URL_MAINNET }}
+        run: |
+          set -euo pipefail
+          CLUSTER="${{ matrix.cluster }}"
+          [ -n "$CLUSTER" ] || { echo "::error::matrix.cluster is empty"; exit 1; }
+          if [ "$CLUSTER" = "mainnet" ]; then
+            RPC="${MAINNET_RPC:-https://api.mainnet-beta.solana.com}"
+            EXPECTED="5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d"
+          else
+            RPC="${DEVNET_RPC:-https://api.devnet.solana.com}"
+            EXPECTED="EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
+          fi
+          ACTUAL="$(solana genesis-hash --url "$RPC")"
+          if [ "$ACTUAL" != "$EXPECTED" ]; then
+            echo "::error::Solana RPC genesis hash mismatch for $CLUSTER: got $ACTUAL, expected $EXPECTED" >&2
+            exit 1
+          fi
 
       - name: Write the authority keypair
         env:

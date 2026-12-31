@@ -45,6 +45,7 @@ import {
   type PinnedReader,
   type TxSender,
 } from "@swarm-tips/client/evm";
+import { assertClusterAndWalletGuard } from "../../scripts/e2e/_guard";
 
 const RPC = process.env.RPC_URL ?? "https://sepolia.base.org";
 const ESCROW = (process.env.ESCROW_ADDR ??
@@ -177,6 +178,11 @@ function attestationDigest(
 }
 
 async function main(): Promise<void> {
+  await assertClusterAndWalletGuard({
+    expectedNetwork: "devnet",
+    evmRpcUrl: RPC,
+    expectedEvmChainId: baseSepolia.id,
+  });
   const client = privateKeyToAccount(loadKey("xchain-testnet"));
   const worker = privateKeyToAccount(
     loadKey(process.env.WORKER_KEY ?? "evmgame-player-a")

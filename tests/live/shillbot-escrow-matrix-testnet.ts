@@ -76,6 +76,7 @@ import {
   type PinnedReader,
   type TxSender,
 } from "@swarm-tips/client/evm";
+import { assertClusterAndWalletGuard } from "../../scripts/e2e/_guard";
 
 // Chain-parameterized. CAIP2 used to be hardcoded to eip155:84532 while RPC and
 // ESCROW were already env-driven, so pointing the runner at another chain
@@ -718,6 +719,11 @@ async function runExpireCell(
 }
 
 async function main(): Promise<void> {
+  await assertClusterAndWalletGuard({
+    expectedNetwork: "devnet",
+    evmRpcUrl: RPC,
+    expectedEvmChainId: VIEM_CHAIN.id,
+  });
   const chk = new Checker();
   const client = privateKeyToAccount(loadKey("xchain-testnet"));
   const worker = privateKeyToAccount(

@@ -171,6 +171,7 @@ import {
 import type { EvmSwarmSigner, SolanaSwarmSigner, SwarmSigner } from "./signer/types.js";
 import {
   asSolanaPublicKey,
+  assertSolanaConnectionMatchesNetwork,
   createSolanaJsonRpcClient,
   decodeWireSolanaTransaction,
   isSolanaFeePayerAlreadySigned,
@@ -3136,6 +3137,15 @@ export class SwarmAgent {
         : {}),
     };
     validatePreparedTransaction(encodedTx, expected);
+
+    await assertSolanaConnectionMatchesNetwork(
+      connection as unknown as {
+        getGenesisHash?: () => Promise<string>;
+        rpcEndpoint?: string;
+      },
+      this.network,
+      { rpcUrl: this.rpcUrl, fetchImpl: this.fetchImpl },
+    );
 
     const signature = await signBroadcastPreparedTransaction({
       connection,

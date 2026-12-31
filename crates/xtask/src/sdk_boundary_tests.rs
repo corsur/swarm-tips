@@ -1644,8 +1644,8 @@ fn validate_sign_mainnet_lean_policy_job2(yaml: &str) -> Vec<String> {
     if !sign_job.contains("needs: verify-lean-guardrails") {
         violations.push("Job 2 must declare `needs: verify-lean-guardrails`".to_string());
     }
-    if !sign_job.contains("scripts/e2e/sign-mainnet-policy.ts") {
-        violations.push("Job 2 must invoke `scripts/e2e/sign-mainnet-policy.ts`".to_string());
+    if !sign_job.contains("scripts/ops/sign-mainnet-policy.ts") {
+        violations.push("Job 2 must invoke `scripts/ops/sign-mainnet-policy.ts`".to_string());
     }
     if !sign_job.contains("--nonvacuous-verified-by-isolated-job") {
         violations.push(
@@ -1858,5 +1858,215 @@ fn sign_mainnet_lean_policy_job2_is_zero_lean_and_passes_isolated_flag() {
     assert!(
         errs_lean.iter().any(|e| e.contains("elan-init.sh")),
         "expected Lean installation in Job 2 to fail guard, got: {errs_lean:#?}"
+    );
+}
+
+#[test]
+fn e2e_and_live_scripts_enforce_cluster_and_wallet_isolation_guards() {
+    let root = repo_root();
+    let e2e_dir = root.join("scripts/e2e");
+    let ops_dir = root.join("scripts/ops");
+    let live_dir = root.join("tests/live");
+
+    assert!(
+        e2e_dir.join("_guard.ts").is_file(),
+        "scripts/e2e/_guard.ts must exist as the canonical E2E cluster & wallet isolation guard"
+    );
+
+    // 1. Scan scripts/e2e/**:
+    //    - No Mainnet ops/seeding scripts (`seed-*`, `sign-mainnet-*`, `redteam-*`, `lean-policy-attestation*`, `set-devnet-challenge-window*`)
+    //    - No `~/.config/solana/id.json` or `.config/solana/id.json` literal
+    //    - Every mutating TS script must wire `_guard`, `connectDevnet`, `getGenesisHash`, or `getChainId`
+    let readonly_e2e_ts = ["mcp-reputation-devnet.ts", "test-lean-catalog-gate.ts"];
+    for entry in std::fs::read_dir(&e2e_dir).expect("read scripts/e2e") {
+        let entry = entry.expect("dir entry");
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !entry.file_type().expect("file type").is_file() {
+            continue;
+        }
+        for forbidden_prefix in [
+            "seed-",
+            "sign-mainnet-",
+            "redteam-",
+            "lean-policy-attestation",
+            "set-devnet-challenge-window",
+        ] {
+            assert!(
+                !name.starts_with(forbidden_prefix),
+                "Mainnet/ops script `{name}` must live in scripts/ops/, not scripts/e2e/"
+            );
+        }
+        let src = std::fs::read_to_string(entry.path()).expect("read scripts/e2e file");
+        assert!(
+            !src.contains("~/.config/solana/id.json") && !src.contains(".config/solana/id.json"),
+            "scripts/e2e/{name} must NOT reference ~/.config/solana/id.json (use loadE2eWallet from ./_guard)"
+        );
+        if name == "run-mcp-reputation-devnet.sh" {
+            assert!(
+                !src.contains("${SOLANA_RPC_URL:-"),
+                "scripts/e2e/run-mcp-reputation-devnet.sh must NOT silently inherit ambient SOLANA_RPC_URL under SOLANA_NETWORK=devnet"
+            );
+        }
+        if name.ends_with(".ts") && !readonly_e2e_ts.contains(&name.as_str()) {
+            let has_guard = src.contains("./_guard")
+                || src.contains("assertClusterAndWalletGuard")
+                || src.contains("connectDevnet")
+                || src.contains("getGenesisHash")
+                || src.contains("getChainId");
+            assert!(
+                has_guard,
+                "mutating scripts/e2e/{name} must enforce _guard / getGenesisHash / getChainId before sending transactions"
+            );
+        }
+    }
+
+    // 2. Scan scripts/ops/seed-*.ts:
+    //    - Must NOT auto-escalate to Mainnet via `SOLANA_NETWORK === "mainnet"`
+    //    - Must enforce `getGenesisHash` / `assertClusterAndWalletGuard` before seeding
+    let mut seed_count = 0usize;
+    for entry in std::fs::read_dir(&ops_dir).expect("read scripts/ops") {
+        let entry = entry.expect("dir entry");
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("seed-") || !name.ends_with(".ts") {
+            continue;
+        }
+        seed_count += 1;
+        let src = std::fs::read_to_string(entry.path()).expect("read scripts/ops/seed-*");
+        assert!(
+            !src.contains("SOLANA_NETWORK === \"mainnet\"")
+                && !src.contains("SOLANA_NETWORK === 'mainnet'"),
+            "scripts/ops/{name} must NOT auto-escalate to mainnet from env SOLANA_NETWORK; require explicit --mainnet CLI flag"
+        );
+        assert!(
+            src.contains("assertClusterAndWalletGuard") || src.contains("getGenesisHash"),
+            "scripts/ops/{name} must verify live getGenesisHash() cluster parity before seeding"
+        );
+    }
+    assert!(
+        seed_count >= 2,
+        "expected at least 2 seed-*.ts scripts in scripts/ops/, found {seed_count}"
+    );
+
+    // 3. Scan tests/live/**.ts:
+    //    - Devnet/testnet scripts must NOT reference `~/.config/solana/id.json` or `.config/solana/id.json`
+    //    - Every mutating live script (all except pure helper `rpc-endpoints.ts`) must wire `_guard`, `connectDevnet`, `getGenesisHash`, or `getChainId`
+    for entry in std::fs::read_dir(&live_dir).expect("read tests/live") {
+        let entry = entry.expect("dir entry");
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(".ts") || name == "rpc-endpoints.ts" {
+            continue;
+        }
+        let src = std::fs::read_to_string(entry.path()).expect("read tests/live file");
+        let is_mainnet_script = name.contains("mainnet");
+        if !is_mainnet_script {
+            assert!(
+                !src.contains("~/.config/solana/id.json")
+                    && !src.contains(".config/solana/id.json"),
+                "devnet/testnet tests/live/{name} must NOT reference ~/.config/solana/id.json (use loadE2eWallet from ../../scripts/e2e/_guard)"
+            );
+        }
+        let has_guard = src.contains("scripts/e2e/_guard")
+            || src.contains("assertClusterAndWalletGuard")
+            || src.contains("connectDevnet")
+            || src.contains("getGenesisHash")
+            || src.contains("getChainId");
+        assert!(
+            has_guard,
+            "mutating tests/live/{name} must enforce _guard / getGenesisHash / getChainId before sending transactions"
+        );
+    }
+}
+
+#[test]
+fn solana_deploy_and_reconcile_workflows_verify_genesis_hash_before_keypair_write() {
+    let root = repo_root();
+    let wf_dir = root.join(".github/workflows");
+
+    const DEVNET_GENESIS: &str = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG";
+    const MAINNET_GENESIS: &str = "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d";
+
+    // Helper: slice a top-level job body from a workflow YAML file.
+    let extract_job = |yaml: &str, job_name: &str| -> String {
+        let marker = format!("\n  {job_name}:\n");
+        let start = yaml
+            .find(&marker)
+            .unwrap_or_else(|| panic!("missing job `{job_name}`"));
+        let rest = &yaml[start + marker.len()..];
+        let mut out = String::new();
+        for line in rest.lines() {
+            // Next top-level job starts at 2-space indent with non-space, non-comment key.
+            if line.starts_with("  ")
+                && !line.starts_with("   ")
+                && !line.trim_start().starts_with('#')
+                && line.contains(':')
+            {
+                break;
+            }
+            let stripped = strip_yaml_comment_from_line(line);
+            out.push_str(stripped);
+            out.push('\n');
+        }
+        out
+    };
+
+    for wf_name in [
+        "coordination-game.yml",
+        "shillbot-program.yml",
+        "extension-credit-program.yml",
+        "extension-registry-program.yml",
+    ] {
+        let yaml = std::fs::read_to_string(wf_dir.join(wf_name)).expect("read workflow");
+        for (job_name, expected_genesis) in [
+            ("deploy-devnet", DEVNET_GENESIS),
+            ("deploy-mainnet", MAINNET_GENESIS),
+        ] {
+            let job = extract_job(&yaml, job_name);
+            let genesis_pos = job.find("solana genesis-hash").unwrap_or_else(|| {
+                panic!("{wf_name}:{job_name} must verify `solana genesis-hash` before keyfile write/deploy")
+            });
+            assert!(
+                job.contains(expected_genesis),
+                "{wf_name}:{job_name} must pin exact expected genesis hash {expected_genesis}"
+            );
+            let keypair_pos = job.find("SOLANA_DEPLOY_KEYPAIR").unwrap_or_else(|| {
+                panic!("{wf_name}:{job_name} missing SOLANA_DEPLOY_KEYPAIR step")
+            });
+            assert!(
+                genesis_pos < keypair_pos,
+                "{wf_name}:{job_name} must run `solana genesis-hash` BEFORE writing SOLANA_DEPLOY_KEYPAIR"
+            );
+            if let Some(pnpm_pos) = job.find("pnpm install --frozen-lockfile") {
+                assert!(
+                    pnpm_pos < keypair_pos,
+                    "{wf_name}:{job_name} must run `pnpm install --frozen-lockfile` BEFORE writing SOLANA_DEPLOY_KEYPAIR"
+                );
+            }
+        }
+    }
+
+    // reconcile-solana-stake.yml: verifies both genesis hashes BEFORE writing keypair AND runs pnpm install BEFORE keypair write.
+    let reconcile_yaml =
+        std::fs::read_to_string(wf_dir.join("reconcile-solana-stake.yml")).expect("read reconcile");
+    let reconcile_job = extract_job(&reconcile_yaml, "reconcile");
+    let genesis_pos = reconcile_job
+        .find("solana genesis-hash")
+        .expect("reconcile-solana-stake.yml must run `solana genesis-hash`");
+    assert!(
+        reconcile_job.contains(DEVNET_GENESIS) && reconcile_job.contains(MAINNET_GENESIS),
+        "reconcile-solana-stake.yml must pin both Devnet and Mainnet genesis hashes"
+    );
+    let keypair_pos = reconcile_job
+        .find("SOLANA_DEPLOY_KEYPAIR")
+        .expect("reconcile-solana-stake.yml missing SOLANA_DEPLOY_KEYPAIR");
+    assert!(
+        genesis_pos < keypair_pos,
+        "reconcile-solana-stake.yml must verify `solana genesis-hash` BEFORE writing SOLANA_DEPLOY_KEYPAIR"
+    );
+    let pnpm_pos = reconcile_job
+        .find("pnpm install --frozen-lockfile")
+        .expect("reconcile-solana-stake.yml missing pnpm install");
+    assert!(
+        pnpm_pos < keypair_pos,
+        "reconcile-solana-stake.yml must run `pnpm install --frozen-lockfile` BEFORE writing SOLANA_DEPLOY_KEYPAIR"
     );
 }

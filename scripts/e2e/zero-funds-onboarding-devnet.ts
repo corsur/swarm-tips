@@ -7,14 +7,14 @@
  * root-vouched grok[0]).
  *
  * Flow:
- *   1. root (id.json) vouches the onboarding authority  (root -> onbAuth)
+ *   1. root (devnet wallet) vouches the onboarding authority  (root -> onbAuth)
  *   2. onbAuth vouches the fresh agent                  (onbAuth -> agent)
  *      => agent is reachable from the root => has web standing
  *   3. onbAuth open_advance -> agent (fronts the AgentState rent, recoupable via
  *      the already-proven route_and_recoup)
  *   4. assert the DEPLOYED mcp.swarm.tips reputation endpoint reports the agent
  *      as having standing (the real reputation system sees the vouch chain)
- *   5. client (id.json) creates a shillbot task
+ *   5. client (root) creates a shillbot task
  *   6. the agent — having funded itself with NOTHING — does a SPONSORED claim
  *      (onbAuth pays gas; the agent pays its AgentState rent out of the fronted
  *      advance) and the task lands Claimed by the agent.
@@ -50,12 +50,26 @@ import type { ExtensionRegistry } from "../../target/types/extension_registry";
 import type { ExtensionCredit } from "../../target/types/extension_credit";
 import type { Shillbot } from "../../target/types/shillbot";
 import { waitAccountsClosed, waitUntilClusterTime } from "./devnet-harness";
+import {
+  assertClusterAndWalletGuard,
+  loadE2eWallet,
+  resolveDevnetSolanaRpc,
+} from "./_guard";
 
-const DEVNET =
-  process.env.DEVNET_RPC ??
-  process.env.RPC_URL ??
-  "https://api.devnet.solana.com";
-const REPUTATION_URL = "https://mcp.swarm.tips/internal/agent-reputation";
+const DEVNET = resolveDevnetSolanaRpc();
+const REPUTATION_URL =
+  process.env.E2E_REPUTATION_URL?.trim() ||
+  (process.env.E2E_MCP_URL?.trim()
+    ? `${process.env.E2E_MCP_URL.trim().replace(
+        /\/+$/,
+        ""
+      )}/internal/agent-reputation`
+    : process.env.MCP_URL?.trim()
+    ? `${process.env.MCP_URL.trim().replace(
+        /\/+$/,
+        ""
+      )}/internal/agent-reputation`
+    : "https://mcp.swarm.tips/internal/agent-reputation");
 const TYPE_CAP = 0;
 const BOND = new BN(1_000_000); // 0.001 SOL min bond per vouch
 // Fronts the agent enough to (a) pay the one-time AgentState rent (~0.0015 SOL,
@@ -150,11 +164,19 @@ async function fetchTaskInState(
 }
 
 async function main(): Promise<void> {
-  const root = loadKeypair(join(homedir(), ".config/solana/id.json"));
+  const rootWallet = loadE2eWallet("DEVNET_ONBOARDING_ROOT_KEYPAIR_PATH");
+  const root = rootWallet.keypair;
+  const connection = new Connection(DEVNET, "confirmed");
+  // Pre-flight cluster & wallet guard BEFORE Step 0 funding transfers!
+  await assertClusterAndWalletGuard({
+    connection,
+    expectedNetwork: "devnet",
+    keypairPath: rootWallet.path,
+  });
   // Reuse a persistent devnet onboarding authority so we never burn a fresh
   // 0.001 SOL root->onbAuth bond into 7-day unbond cooldown on every run.
   // In CI (where `~/.config/solana/shillbot-x-agent.json` is absent), derive a
-  // deterministic Devnet-only keypair from the root deploy keypair so every run
+  // deterministic Devnet-only keypair from the root keypair so every run
   // reuses the same persistent authority without extra secrets.
   const explicitOnbAuthPath = process.env.DEVNET_ONBOARDING_AUTHORITY_KEYPAIR;
   const defaultOnbAuthPath = join(
@@ -172,7 +194,6 @@ async function main(): Promise<void> {
           .digest()
       );
   const agent = Keypair.generate(); // the fresh, $0 agent
-  const connection = new Connection(DEVNET, "confirmed");
   const provider = new anchor.AnchorProvider(
     connection,
     new anchor.Wallet(root),

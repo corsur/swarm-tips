@@ -5,7 +5,7 @@
  * This is the completion-gate proof that the two deployed programs + the
  * operator key + the shared certificate encoding all agree across chains:
  *
- *   Solana: create_xmatch (matchmaker-cosigned, id.json player) -> lock_xtranche
+ *   Solana: create_xmatch (matchmaker-cosigned, dedicated devnet player) -> lock_xtranche
  *   EVM:    createMatch (0x9962 player)                          -> lockTranche
  *     -> build ONE canonical cert (legA = Solana state, legB = EVM state)
  *     -> co-sign liveDigest + ocDigest with legA + legB + operator
@@ -60,10 +60,14 @@ import {
   type MatchLiveCert,
   type OutcomeCert,
 } from "../helpers/xchain-cert";
+import {
+  assertClusterAndWalletGuard,
+  loadE2eWallet,
+  resolveDevnetSolanaRpc,
+} from "../../scripts/e2e/_guard";
 
 // ---- Config (all verified live 2026-06-12) --------------------------------
-const SOLANA_RPC =
-  process.env.SOLANA_RPC_URL ?? "https://api.devnet.solana.com";
+const SOLANA_RPC = resolveDevnetSolanaRpc();
 const EVM_RPC = process.env.RPC_URL ?? "https://sepolia.base.org";
 const PROGRAM_ID = new PublicKey(
   "2qqVk7kUqffnahiJpcQJCsSd8ErbEUgKTgCn1zYsw64P"
@@ -346,9 +350,8 @@ function ocForAbi(o: OutcomeCert) {
     it("funds + locks + settles ONE cert across both chains with conservation", async () => {
       // ---- keys ----
       const operator = signerFromHex(OPERATOR_SK);
-      const player = loadKeypair(
-        readFileSync(`${homedir()}/.config/solana/id.json`, "utf8")
-      );
+      const playerWallet = loadE2eWallet("DEVNET_PLAYER_KEYPAIR_PATH");
+      const player = playerWallet.keypair;
       const matchmaker = loadKeypair(MATCHMAKER_KEY);
       const evmPlayer = privateKeyToAccount(
         (EVM_KEY.startsWith("0x") ? EVM_KEY : `0x${EVM_KEY}`) as `0x${string}`
@@ -359,6 +362,13 @@ function ocForAbi(o: OutcomeCert) {
 
       // ---- Anchor program (Solana) ----
       const connection = new Connection(SOLANA_RPC, "confirmed");
+      await assertClusterAndWalletGuard({
+        connection,
+        expectedNetwork: "devnet",
+        keypairPath: playerWallet.path,
+        evmRpcUrl: EVM_RPC,
+        expectedEvmChainId: baseSepolia.id,
+      });
       const provider = new AnchorProvider(connection, new Wallet(player), {
         commitment: "confirmed",
       });

@@ -29,6 +29,7 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 import { base, baseSepolia } from "viem/chains";
 import { assert } from "chai";
+import { assertClusterAndWalletGuard } from "../../scripts/e2e/_guard";
 
 const GAME_API = process.env.GAME_API ?? "https://api.coordination.game";
 const RPC = process.env.RPC_URL ?? "https://base-rpc.publicnode.com";
@@ -147,6 +148,11 @@ async function untilStatus(
 }
 
 async function main() {
+  await assertClusterAndWalletGuard({
+    expectedNetwork: VIEM_CHAIN.id === base.id ? "mainnet" : "devnet",
+    evmRpcUrl: RPC,
+    expectedEvmChainId: VIEM_CHAIN.id,
+  });
   const aAcct = privateKeyToAccount(
     loadKey(
       process.env.A_KEYFILE ?? "~/.foundry/keystores/evmgame-player-a.key"

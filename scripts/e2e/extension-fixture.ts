@@ -8,7 +8,8 @@
  *   npx tsx scripts/e2e/extension-fixture.ts unbond  # request_unbond (starts 7-day cooldown)
  *   npx tsx scripts/e2e/extension-fixture.ts close   # request_unbond if active; withdraw_extension once cooldown elapsed
  *
- * Signers: id.json = root (= web-position root). The recipient never signs
+ * Signers: devnet root wallet (E2E_WALLET_A / DEVNET_CLIENT_KEYPAIR_PATH) = root
+ * (= web-position root). The recipient never signs
  * (only the extender attests), so it can be any pubkey: defaults to test.json,
  * override with RECIPIENT_PUBKEY=<base58> (used to open the permanent dogfood
  * extension the human reputation-UI CI reads). Prints the agent pubkey on `open`
@@ -21,11 +22,13 @@ import { readFileSync } from "fs";
 import { homedir } from "os";
 import { join } from "path";
 import type { ExtensionRegistry } from "../../target/types/extension_registry";
+import {
+  assertClusterAndWalletGuard,
+  loadE2eWallet,
+  resolveDevnetSolanaRpc,
+} from "./_guard";
 
-const DEVNET =
-  process.env.DEVNET_RPC ??
-  process.env.RPC_URL ??
-  "https://api.devnet.solana.com";
+const DEVNET = resolveDevnetSolanaRpc();
 const TYPE_CAPABILITY_VALIDATION = 0;
 const BOND = new BN(5_000_000);
 export const UNBOND_COOLDOWN_SECS = 7 * 86_400;
@@ -49,13 +52,19 @@ async function main(): Promise<void> {
   if (mode !== "open" && mode !== "unbond" && mode !== "close") {
     throw new Error("usage: extension-fixture.ts <open|unbond|close>");
   }
-  const root = loadKeypair(join(homedir(), ".config/solana/id.json"));
+  const rootWallet = loadE2eWallet("DEVNET_ROOT_KEYPAIR_PATH");
+  const root = rootWallet.keypair;
   // Recipient is account-only (never a signer): prefer RECIPIENT_PUBKEY, else
   // fall back to the test.json keypair's pubkey.
   const recipientPubkey = process.env.RECIPIENT_PUBKEY
     ? new PublicKey(process.env.RECIPIENT_PUBKEY)
     : loadKeypair(join(homedir(), ".config/solana/test.json")).publicKey;
   const connection = new Connection(DEVNET, "confirmed");
+  await assertClusterAndWalletGuard({
+    connection,
+    expectedNetwork: "devnet",
+    keypairPath: rootWallet.path,
+  });
   const provider = new anchor.AnchorProvider(
     connection,
     new anchor.Wallet(root),

@@ -316,7 +316,17 @@
     { "exact": "scripts/tournament-1-proofs.json", "ignore": true },
     { "exact": "scripts/triage-bug-report.ts", "ignore": true },
     { "prefix": "scripts/ops/", "ignore": true },
+    { "exact": "scripts/ops/lean-policy-attestation.ts", "suites": ["lean_catalog"] },
+    { "exact": "scripts/ops/redteam-lean-statement.ts", "suites": ["lean_catalog"] },
+    { "exact": "scripts/ops/seed-lean-catalog.ts", "suites": ["lean_catalog"] },
+    { "exact": "scripts/ops/seed-onchain-action-showcase.ts", "suites": ["shillbot_program"] },
+    { "exact": "scripts/ops/set-devnet-challenge-window.ts", "ignore": true },
+    { "exact": "scripts/ops/sign-mainnet-policy.ts", "suites": ["lean_catalog"] },
 
+    {
+      "exact": "scripts/e2e/_guard.ts",
+      "suites": ["sdk_client", "shillbot_program", "extension_programs", "onboarding_devnet", "mcp_server"]
+    },
     { "exact": "scripts/e2e/attested-lifecycle-devnet.ts", "suites": ["shillbot_program"] },
     {
       "exact": "scripts/e2e/credit-flow-devnet.ts",
@@ -330,19 +340,13 @@
       "exact": "scripts/e2e/extension-fixture.ts",
       "suites": ["extension_programs", "onboarding_devnet"]
     },
-    { "exact": "scripts/e2e/lean-policy-attestation.ts", "suites": ["lean_catalog"] },
     { "exact": "scripts/e2e/matrix-devnet.ts", "suites": ["shillbot_program"] },
     { "exact": "scripts/e2e/mcp-reputation-devnet.ts", "suites": ["mcp_server"] },
     {
       "exact": "scripts/e2e/recoupment-loop-devnet.ts",
       "suites": ["extension_programs", "shillbot_program"]
     },
-    { "exact": "scripts/e2e/redteam-lean-statement.ts", "suites": ["lean_catalog"] },
     { "exact": "scripts/e2e/run-mcp-reputation-devnet.sh", "suites": ["mcp_server"] },
-    { "exact": "scripts/e2e/seed-lean-catalog.ts", "suites": ["lean_catalog"] },
-    { "exact": "scripts/e2e/seed-onchain-action-showcase.ts", "suites": ["shillbot_program"] },
-    { "exact": "scripts/e2e/set-devnet-challenge-window.ts", "ignore": true },
-    { "exact": "scripts/e2e/sign-mainnet-policy.ts", "suites": ["lean_catalog"] },
     { "exact": "scripts/e2e/sponsored-claim-devnet.ts", "suites": ["onboarding_devnet"] },
     { "exact": "scripts/e2e/swarm-comms-devnet.ts", "suites": ["mcp_server", "neuralese"] },
     { "exact": "scripts/e2e/test-lean-catalog-gate.ts", "suites": ["lean_catalog"] },

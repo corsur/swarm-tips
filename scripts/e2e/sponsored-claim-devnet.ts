@@ -5,15 +5,16 @@
  * orchestrator's build_sponsored_claim_task_tx produces. Asserts the sponsor
  * (not the agent) paid the transaction fee.
  *
- * Roles: id.json = client (creates + escrows the task) + funder; a fresh
- * `sponsor` keypair = the gas sponsor (stand-in for grok-agent-keypair[0]); a
- * fresh `agent` = the claimer. The agent pays only the one-time AgentState rent
- * (a C1 credit advance would front that); the sponsor pays the per-tx gas — the
+ * Roles: devnet client wallet (E2E_WALLET_A / DEVNET_CLIENT_KEYPAIR_PATH) =
+ * client (creates + escrows the task) + funder; a fresh `sponsor` keypair =
+ * the gas sponsor (stand-in for grok-agent-keypair[0]); a fresh `agent` = the
+ * claimer. The agent pays only the one-time AgentState rent (a C1 credit
+ * advance would front that); the sponsor pays the per-tx gas — the
  * complementary split by design.
  *
  * Money accounting: the run recovers everything it can in-run. emergency_return
- * (authority = id.json) closes the claimed task and returns its escrow + PDA rent
- * to the client; the fresh sponsor + agent leftovers are swept back to id.json.
+ * (authority = client) closes the claimed task and returns its escrow + PDA rent
+ * to the client; the fresh sponsor + agent leftovers are swept back to client.
  * The ONLY un-recovered lamports are the throwaway agent's AgentState rent — a
  * Claimed task can't reset claimed_count, so close_agent_state (which needs
  * claimed_count == 0) can't run in the same pass. That residual keeps this a
@@ -39,11 +40,13 @@ import { homedir } from "os";
 import { join } from "path";
 import type { Shillbot } from "../../target/types/shillbot";
 import { waitAccountsClosed } from "./devnet-harness";
+import {
+  assertClusterAndWalletGuard,
+  loadE2eWallet,
+  resolveDevnetSolanaRpc,
+} from "./_guard";
 
-const DEVNET =
-  process.env.DEVNET_RPC ??
-  process.env.RPC_URL ??
-  "https://api.devnet.solana.com";
+const DEVNET = resolveDevnetSolanaRpc();
 const ESCROW = new BN(500_000); // 0.0005 SOL — minimal; stays locked (see header)
 const AGENT_FUNDING = 4_000_000; // ~enough for AgentState rent (no fee buffer needed — sponsored)
 
@@ -59,10 +62,16 @@ function loadKeypair(path: string): Keypair {
 }
 
 async function main(): Promise<void> {
-  const client = loadKeypair(join(homedir(), ".config/solana/id.json"));
+  const clientWallet = loadE2eWallet("DEVNET_CLIENT_KEYPAIR_PATH");
+  const client = clientWallet.keypair;
   const sponsor = Keypair.generate();
   const agent = Keypair.generate();
   const connection = new Connection(DEVNET, "confirmed");
+  await assertClusterAndWalletGuard({
+    connection,
+    expectedNetwork: "devnet",
+    keypairPath: clientWallet.path,
+  });
   const provider = new anchor.AnchorProvider(
     connection,
     new anchor.Wallet(client),
@@ -89,7 +98,7 @@ async function main(): Promise<void> {
   console.log(`sponsor (gas):    ${sponsor.publicKey.toBase58()}`);
   console.log(`agent (claimer):  ${agent.publicKey.toBase58()}`);
 
-  // --- fund the fresh sponsor + agent from id.json ---
+  // --- fund the fresh sponsor + agent from client ---
   const clientStart = await bal(client.publicKey);
   await provider.sendAndConfirm(
     new Transaction().add(
@@ -239,7 +248,7 @@ async function main(): Promise<void> {
   );
 
   // --- recover the escrow: emergency_return closes the Claimed task and returns
-  //     its escrow + PDA rent to the client (authority = id.json). The only
+  //     its escrow + PDA rent to the client (authority = client). The only
   //     residual is the throwaway agent's AgentState rent — close_agent_state
   //     requires claimed_count == 0, which emergency_return cannot reset on a
   //     Claimed task, so this test stays devnet-only (the residual is free SOL). ---
@@ -264,8 +273,8 @@ async function main(): Promise<void> {
     "task closed + escrow returned via emergency_return"
   );
 
-  // --- cleanup: drain the fresh sponsor + agent leftovers back to id.json ---
-  console.log("\n[cleanup] drain sponsor + agent leftovers back to id.json");
+  // --- cleanup: drain the fresh sponsor + agent leftovers back to client ---
+  console.log("\n[cleanup] drain sponsor + agent leftovers back to client");
   for (const kp of [sponsor, agent]) {
     const remaining = await bal(kp.publicKey);
     const sweep = remaining - 5_000; // leave a hair for the sweep fee

@@ -12,6 +12,7 @@ import {
   SPL_TOKEN_PROGRAM_ID_STR,
   WireSolanaTransaction,
   asSolanaPublicKey,
+  assertSolanaRpcMatchesNetwork,
   associatedTokenAddress,
   buildComputeBudgetSetLimitInstruction,
   buildComputeBudgetSetPriceInstruction,
@@ -477,6 +478,11 @@ async function signSolanaTransferCheckedPayment(
         message: `solanaRpcUrl or recentBlockhash is required for Solana network ${canonicalNetwork}`,
       });
     }
+    const expectedSolanaNetwork =
+      canonicalNetwork === X402_NETWORK_SOLANA_MAINNET ? "mainnet" : "devnet";
+    await assertSolanaRpcMatchesNetwork(rpcUrl, expectedSolanaNetwork, {
+      fetchImpl: opts.fetch,
+    });
     const rpc = createSolanaJsonRpcClient(rpcUrl, { fetch: opts.fetch });
     const latest = await rpc.getLatestBlockhash("confirmed");
     blockhash = latest.blockhash;

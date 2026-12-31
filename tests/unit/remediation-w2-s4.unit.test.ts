@@ -18,11 +18,11 @@ import {
   buildShowcaseEntries,
   resolveBaseV4Proxy,
   verifyAndSignCreateBase64 as verifyShowcaseCreateTx,
-} from "../../scripts/e2e/seed-onchain-action-showcase";
+} from "../../scripts/ops/seed-onchain-action-showcase";
 import {
   getRpcUrl,
   verifyAndSignCreateBase64 as verifyCatalogCreateTx,
-} from "../../scripts/e2e/seed-lean-catalog";
+} from "../../scripts/ops/seed-lean-catalog";
 import {
   buildAttackPrompt,
   buildIsolatedLeanEnv,
@@ -31,7 +31,7 @@ import {
   findForbiddenLeanToken,
   resolveRedTeamLakeRoot,
   verifyRedTeamStatementElaborates,
-} from "../../scripts/e2e/redteam-lean-statement";
+} from "../../scripts/ops/redteam-lean-statement";
 import { buildSeason } from "../../scripts/season-core";
 import {
   normalizeAndValidateEvmPlayers,
@@ -148,7 +148,10 @@ describe("Wave-2 S4 security remediation regressions", () => {
       );
       assert.equal(
         getRpcUrl(false, {
-          env: { DEVNET_RPC: "", SOLANA_RPC_URL: "" },
+          env: {
+            DEVNET_RPC: "",
+            SOLANA_RPC_URL: "https://api.mainnet-beta.solana.com",
+          },
           secretReader: () => "",
         }),
         "https://api.devnet.solana.com"

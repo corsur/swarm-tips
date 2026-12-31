@@ -524,10 +524,19 @@ export function fromEvmPrivateKey(
         call,
         "EVM signer",
       );
-      const [{ createWalletClient, http }, { privateKeyToAccount }] = await Promise.all([
-        import("viem"),
-        import("viem/accounts"),
-      ]);
+      const [{ createPublicClient, createWalletClient, http }, { privateKeyToAccount }] =
+        await Promise.all([import("viem"), import("viem/accounts")]);
+      const publicClient = createPublicClient({
+        transport: http(opts.rpcUrl),
+      });
+      const rpcChainId = await publicClient.getChainId();
+      if (rpcChainId !== chainId) {
+        throw new SwarmClientError({
+          code: "TRANSACTION_MISMATCH",
+          operation: "signer.sendTransaction",
+          message: `EVM RPC endpoint ${opts.rpcUrl} reported chainId ${rpcChainId} (eip155:${rpcChainId}), expected ${chainId} (eip155:${chainId})`,
+        });
+      }
       const account = privateKeyToAccount(normalizedKey);
       const client = createWalletClient({
         account,

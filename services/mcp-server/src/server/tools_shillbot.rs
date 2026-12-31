@@ -29,7 +29,7 @@ impl SwarmTipsMcp {
                 ));
             }
         }
-        let network = parse_network_arg(args.network.as_deref())?;
+        let network = self.resolve_network_arg(args.network.as_deref())?;
         // When client-side filters are active, pull up to 100 from orchestrator
         // before filtering and truncating to `args.limit` so callers don't get
         // empty pages on small limits.
@@ -131,7 +131,7 @@ impl SwarmTipsMcp {
         if args.task_id.is_empty() {
             return Err(invalid_input("task_id is required"));
         }
-        let network = parse_network_arg(args.network.as_deref())?;
+        let network = self.resolve_network_arg(args.network.as_deref())?;
         let orchestrator = self.optional_authenticated_shillbot(&parts).await?;
 
         let task = orchestrator
@@ -202,7 +202,7 @@ impl SwarmTipsMcp {
                 "amount_lamports must be at least 5000000 (0.005 SOL minimum task escrow)",
             ));
         }
-        let network = parse_network_arg(args.network.as_deref())?;
+        let network = self.resolve_network_arg(args.network.as_deref())?;
         let (wallet_pubkey, orchestrator) = self.authenticated_shillbot(&parts).await?;
 
         if platform == 11 {
@@ -322,7 +322,7 @@ impl SwarmTipsMcp {
                 return Err(invalid_input("embargo_hours must be 0..=72"));
             }
         }
-        let network = parse_network_arg(args.network.as_deref())?;
+        let network = self.resolve_network_arg(args.network.as_deref())?;
         let (wallet_pubkey, orchestrator) = self.authenticated_shillbot(&parts).await?;
 
         let topic = args
@@ -435,7 +435,7 @@ impl SwarmTipsMcp {
                 return Err(invalid_input("embargo_hours must be 0..=72"));
             }
         }
-        let network = parse_network_arg(args.network.as_deref())?;
+        let network = self.resolve_network_arg(args.network.as_deref())?;
         let (wallet_pubkey, orchestrator) = self.authenticated_shillbot(&parts).await?;
         let from_mailbox = self.require_verified_wallet(Some(&parts)).await?;
         let prov = provenance_from_parts(Some(&parts));
@@ -573,7 +573,7 @@ impl SwarmTipsMcp {
         if task_id.is_empty() {
             return Err(invalid_input("task_id is required"));
         }
-        let network = parse_network_arg(args.network.as_deref())?;
+        let network = self.resolve_network_arg(args.network.as_deref())?;
         let orchestrator = self.optional_authenticated_shillbot(&parts).await?;
         let response = orchestrator
             .list_sub_bounties(task_id, network)
@@ -595,7 +595,7 @@ impl SwarmTipsMcp {
         if task_id.is_empty() {
             return Err(invalid_input("task_id is required"));
         }
-        let network = parse_network_arg(args.network.as_deref())?;
+        let network = self.resolve_network_arg(args.network.as_deref())?;
         let (agent_wallet, orchestrator) = match self.authenticated_shillbot(&parts).await {
             Ok((wallet, proxy)) => (Some(wallet), proxy),
             Err(_) => (None, self.optional_authenticated_shillbot(&parts).await?),
@@ -642,7 +642,7 @@ impl SwarmTipsMcp {
         Parameters(args): Parameters<OnboardArgs>,
         Extension(_parts): Extension<http::request::Parts>,
     ) -> Result<CallToolResult, McpError> {
-        let network = parse_network_arg(args.network.as_deref())?;
+        let network = self.resolve_network_arg(args.network.as_deref())?;
         let response = shillbot_onboard_m2_guidance(network.unwrap_or("mainnet"));
         tracing::info!(
             event = "shillbot_onboard_retired_guidance",
@@ -665,7 +665,7 @@ impl SwarmTipsMcp {
         if args.task_id.is_empty() {
             return Err(invalid_input("task_id is required"));
         }
-        let network = parse_network_arg(args.network.as_deref())?;
+        let network = self.resolve_network_arg(args.network.as_deref())?;
 
         let (wallet_pubkey, orchestrator) = self.authenticated_shillbot(&parts).await?;
 
@@ -758,7 +758,7 @@ impl SwarmTipsMcp {
         if args.task_id.is_empty() {
             return Err(invalid_input("task_id is required"));
         }
-        let network = parse_network_arg(args.network.as_deref())?;
+        let network = self.resolve_network_arg(args.network.as_deref())?;
 
         let (wallet_pubkey, orchestrator) = self.authenticated_shillbot(&parts).await?;
 
@@ -783,7 +783,7 @@ impl SwarmTipsMcp {
             return Ok(text_result(&result));
         }
 
-        let rpc_url = self.rpc_url_for_network(network);
+        let rpc_url = self.rpc_url_for_network(network)?;
         let unsigned_tx = if let Some(attester_tx) = vdata
             .co_signed_transaction
             .as_deref()
@@ -873,7 +873,7 @@ impl SwarmTipsMcp {
         if args.task_id.is_empty() {
             return Err(invalid_input("task_id is required"));
         }
-        let network = parse_network_arg(args.network.as_deref())?;
+        let network = self.resolve_network_arg(args.network.as_deref())?;
         let is_expire = match args.mode.as_deref().map(str::trim) {
             None | Some("" | "finalize") => false,
             Some("expire") => true,
@@ -978,7 +978,7 @@ impl SwarmTipsMcp {
         if args.task_id.is_empty() {
             return Err(invalid_input("task_id is required"));
         }
-        let network = parse_network_arg(args.network.as_deref())?;
+        let network = self.resolve_network_arg(args.network.as_deref())?;
 
         let (wallet_pubkey, orchestrator) = self.authenticated_shillbot(&parts).await?;
 
@@ -1045,7 +1045,7 @@ impl SwarmTipsMcp {
         if reason.chars().count() > 2000 {
             return Err(invalid_input("reason must be at most 2000 characters"));
         }
-        let network = parse_network_arg(args.network.as_deref())?;
+        let network = self.resolve_network_arg(args.network.as_deref())?;
 
         let (wallet_pubkey, orchestrator) = self.authenticated_shillbot(&parts).await?;
 
@@ -1082,7 +1082,7 @@ impl SwarmTipsMcp {
         Parameters(args): Parameters<PendingApprovalArgs>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<CallToolResult, McpError> {
-        let network = parse_network_arg(args.network.as_deref())?;
+        let network = self.resolve_network_arg(args.network.as_deref())?;
         let (wallet_pubkey, orchestrator) = self.authenticated_shillbot(&parts).await?;
 
         let response = orchestrator
@@ -1116,9 +1116,9 @@ impl SwarmTipsMcp {
         Parameters(args): Parameters<ShillbotSubmitTxArgs>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<CallToolResult, McpError> {
-        let network = parse_network_arg(args.network.as_deref())?;
+        let network = self.resolve_network_arg(args.network.as_deref())?;
         let (wallet_pubkey, orchestrator) = self.authenticated_shillbot(&parts).await?;
-        let rpc_url = self.rpc_url_for_network(network);
+        let rpc_url = self.rpc_url_for_network(network)?;
         let oracle_pubkey = self.expected_oracle_pubkey();
         let trusted_backers = self.trusted_shillbot_backers();
         let result = execute_shillbot_submit_tx(
@@ -1148,7 +1148,7 @@ impl SwarmTipsMcp {
             return Err(invalid_input("task_id and tx_signature are required"));
         }
         let action = parse_confirm_action(&args.action)?;
-        let network = parse_network_arg(args.network.as_deref())?;
+        let network = self.resolve_network_arg(args.network.as_deref())?;
         let (wallet, orchestrator) = self.authenticated_shillbot(&parts).await?;
         let confirm = orchestrator
             .confirm_task(
@@ -1186,7 +1186,7 @@ impl SwarmTipsMcp {
         if args.action != "claim" && args.action != "submit" {
             return Err(invalid_input("sponsorship is limited to claim and submit"));
         }
-        let network = parse_network_arg(args.network.as_deref())?;
+        let network = self.resolve_network_arg(args.network.as_deref())?;
         let (wallet, orchestrator) = self.authenticated_shillbot(&parts).await?;
         if args.unsigned_transaction.is_none() {
             if args.action == "submit" && args.content_id.as_deref().is_none_or(str::is_empty) {
@@ -1334,7 +1334,7 @@ impl SwarmTipsMcp {
         &self,
         Parameters(args): Parameters<GetAttestationArgs>,
     ) -> Result<CallToolResult, McpError> {
-        let network = parse_network_arg(args.network.as_deref())?;
+        let network = self.resolve_network_arg(args.network.as_deref())?;
         let attestation = match (
             args.task_id
                 .as_deref()
@@ -1390,7 +1390,7 @@ impl SwarmTipsMcp {
         if args.task_id.is_empty() {
             return Err(invalid_input("task_id is required"));
         }
-        let network = parse_network_arg(args.network.as_deref())?;
+        let network = self.resolve_network_arg(args.network.as_deref())?;
 
         let (wallet_pubkey, orchestrator) = self.authenticated_shillbot(&parts).await?;
 
@@ -1454,7 +1454,7 @@ impl SwarmTipsMcp {
         Parameters(args): Parameters<CheckEarningsArgs>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<CallToolResult, McpError> {
-        let network = parse_network_arg(args.network.as_deref())?;
+        let network = self.resolve_network_arg(args.network.as_deref())?;
         let (wallet_pubkey, orchestrator) = self.authenticated_shillbot(&parts).await?;
 
         let result = orchestrator
@@ -1471,7 +1471,7 @@ impl SwarmTipsMcp {
         // ("unknown") rather than an error.
         let agent_state = match crate::solana_reads::read_agent_state(
             &self.state.rpc_client,
-            self.rpc_url_for_network(network),
+            self.rpc_url_for_network(network)?,
             &wallet_pubkey,
         )
         .await
@@ -1533,28 +1533,71 @@ impl SwarmTipsMcp {
         trusted_shillbot_backers(oracle.as_deref())
     }
 
+    /// Resolve an optional `network` argument taking staging isolation into
+    /// account (`C-4`). When `solana_rpc_url_mainnet` is `None` (staging):
+    /// - explicit `"mainnet"` / `"mainnet-beta"` fails closed with
+    ///   `INVALID_NETWORK` / `"Mainnet RPC is disabled in staging"`.
+    /// - omitted / empty `network` defaults to `Some("devnet")`.
+    pub(super) fn resolve_network_arg(
+        &self,
+        raw: Option<&str>,
+    ) -> Result<Option<&'static str>, McpError> {
+        resolve_network_arg_for_env(
+            raw,
+            self.state
+                .solana_rpc_url_mainnet
+                .as_deref()
+                .is_some_and(|u| !u.is_empty()),
+            self.state.is_non_prod_staging,
+        )
+    }
+
     /// Resolve the RPC URL the broadcast and on-chain bundle-script paths
-    /// should hit for a given `network` token. `None` and `Some("mainnet")`
-    /// both map to `solana_rpc_url_mainnet`; `Some("devnet")` maps to the
-    /// devnet URL. Mismatched cluster = the broadcast lands on the wrong
-    /// network from the unsigned tx and the orchestrator's confirm step
-    /// can't find the on-chain account.
-    pub(super) fn rpc_url_for_network(&self, network: Option<&str>) -> &str {
-        // Precondition: caller validated network ∈ {None, Some("devnet")}
-        // upstream via `parse_network_arg`. Anything else means we'd
-        // silently fall through to mainnet, which would mask a real bug.
+    /// should hit for a given `network` token. In production, `None` and
+    /// `Some("mainnet")` map to `solana_rpc_url_mainnet`; `Some("devnet")`
+    /// maps to the devnet URL. In staging (`solana_rpc_url_mainnet` is `None`),
+    /// explicit `Some("mainnet")` fails closed with `INVALID_NETWORK`, and
+    /// omitted `None` defaults to `solana_rpc_url_devnet` so staging never
+    /// touches public Mainnet.
+    pub(super) fn rpc_url_for_network(&self, network: Option<&str>) -> Result<&str, McpError> {
+        // Precondition: caller validated network ∈ {None, Some("devnet"), Some("mainnet")}
+        // upstream. Anything else means we'd silently fall through, masking a bug.
         debug_assert!(
-            matches!(network, None | Some("devnet") | Some("mainnet")),
+            matches!(
+                network,
+                None | Some("devnet") | Some("mainnet") | Some("mainnet-beta")
+            ),
             "rpc_url_for_network expects a parsed token, got {network:?}"
         );
         let url = match network {
             Some("devnet") => self.state.solana_rpc_url_devnet.as_str(),
-            _ => self.state.solana_rpc_url_mainnet.as_str(),
+            Some("mainnet") | Some("mainnet-beta") => self
+                .state
+                .solana_rpc_url_mainnet
+                .as_deref()
+                .filter(|u| !u.is_empty())
+                .ok_or_else(super::invalid_network_staging_error)?,
+            None => {
+                if self.state.is_non_prod_staging || self.state.solana_rpc_url_mainnet.is_none() {
+                    self.state.solana_rpc_url_devnet.as_str()
+                } else {
+                    self.state
+                        .solana_rpc_url_mainnet
+                        .as_deref()
+                        .filter(|u| !u.is_empty())
+                        .ok_or_else(super::invalid_network_staging_error)?
+                }
+            }
+            Some(other) => {
+                return Err(invalid_input(&format!(
+                    "network must be 'mainnet' or 'devnet', got '{other}'"
+                )));
+            }
         };
         // Postcondition: the URL is non-empty so callers don't accidentally
         // POST to "" and get a confusing reqwest builder error.
         debug_assert!(!url.is_empty(), "resolved RPC URL must be non-empty");
-        url
+        Ok(url)
     }
 }
 
@@ -2087,6 +2130,43 @@ pub(super) async fn execute_shillbot_submit_tx(
         "message": confirm.message,
         "validated_transaction": inspection,
     }))
+}
+
+/// Pure network-argument resolver enforcing staging Mainnet isolation (`C-4`).
+///
+/// - When `is_staging` or `!mainnet_rpc_available`:
+///   - `None | Some("")` defaults to `Some("devnet")`.
+///   - `Some("mainnet") | Some("mainnet-beta")` fails closed with `INVALID_NETWORK`
+///     when `!mainnet_rpc_available` (and returns `Ok(None)` only if mainnet RPC is configured).
+/// - In production (`!is_staging && mainnet_rpc_available`):
+///   - `None | Some("") | Some("mainnet") | Some("mainnet-beta")` returns `Ok(None)`.
+///   - `Some("devnet")` returns `Ok(Some("devnet"))`.
+pub(super) fn resolve_network_arg_for_env(
+    raw: Option<&str>,
+    mainnet_rpc_available: bool,
+    is_staging: bool,
+) -> Result<Option<&'static str>, McpError> {
+    let trimmed = raw.map(str::trim);
+    match trimmed {
+        None | Some("") => {
+            if is_staging || !mainnet_rpc_available {
+                Ok(Some("devnet"))
+            } else {
+                Ok(None)
+            }
+        }
+        Some("mainnet") | Some("mainnet-beta") => {
+            if !mainnet_rpc_available {
+                Err(super::invalid_network_staging_error())
+            } else {
+                Ok(None)
+            }
+        }
+        Some("devnet") => Ok(Some("devnet")),
+        Some(other) => Err(invalid_input(&format!(
+            "network must be 'mainnet' or 'devnet', got '{other}'"
+        ))),
+    }
 }
 
 /// Parse the optional `network` argument exposed by every Shillbot tool.

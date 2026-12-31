@@ -44,6 +44,7 @@ import {
   type MatchLiveCert,
   type OutcomeCert,
 } from "../helpers/xchain-cert";
+import { assertClusterAndWalletGuard } from "../../scripts/e2e/_guard";
 
 const RPC = process.env.RPC_URL ?? "https://sepolia.base.org";
 const CONTRACT = (process.env.CONTRACT ??
@@ -216,6 +217,11 @@ const randBytes32 = (): Uint8Array => {
       BigInt(cast(["balance", CONTRACT, "--rpc-url", RPC]).split(" ")[0]);
 
     it("runs a full match lifecycle and settles with conservation", async () => {
+      await assertClusterAndWalletGuard({
+        expectedNetwork: "devnet",
+        evmRpcUrl: RPC,
+        expectedEvmChainId: 84532,
+      });
       // Sanity: operator key matches the on-chain operatorSigner.
       const operator = signerFromHex(OPERATOR_SK);
       expect(toHex(operator.address).toLowerCase()).to.equal(

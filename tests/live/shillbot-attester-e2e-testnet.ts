@@ -28,8 +28,9 @@
  *   PASS: https://gist.githubusercontent.com/corsur/d035dac4ff095e9565e9be2f10bd4bc5/raw/pass.lean
  *   FAIL: https://gist.githubusercontent.com/corsur/7eced376d3db00cbe4c9bfa3e5f31396/raw/fail.lean
  *
- * Keys (persistent, no ephemeral keypairs): client/authority = id.json,
- * agent = shillbot-game-platform-agent.json, attester = test.json (the pod's key).
+ * Keys (persistent, no ephemeral keypairs): client/authority = devnet wallet
+ * (E2E_WALLET_A / DEVNET_CLIENT_KEYPAIR_PATH), agent =
+ * shillbot-game-platform-agent.json, attester = test.json (the pod's key).
  *
  * NOT a CI test (real devnet, live pod, mutates the global challenge window
  * for the run and restores it). Run manually:
@@ -466,7 +467,7 @@ async function runLifecycle(
 }
 
 async function main(): Promise<void> {
-  const h = connectDevnet();
+  const h = await connectDevnet();
   const ctx = await devnetCtx(h);
   const chk = new Checker();
 

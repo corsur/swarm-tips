@@ -1,5 +1,6 @@
 import type { BlockhashWithExpiryBlockHeight, Connection } from "@solana/web3.js";
 import { SwarmClientError } from "../errors.js";
+import { assertSolanaConnectionMatchesNetwork } from "../solana/primitives.js";
 import {
   EXTENSION_CREDIT_PROGRAM_ID,
   signAndBroadcast,
@@ -59,10 +60,19 @@ export async function signBroadcastPreparedTransaction(input: {
   sign: WalletSignCallback;
   confirmation?: BlockhashWithExpiryBlockHeight;
   timeoutMs?: number;
+  allowLocalnetGenesis?: boolean;
   setTimeout?: typeof globalThis.setTimeout;
   clearTimeout?: typeof globalThis.clearTimeout;
 }): Promise<string> {
   validatePreparedTransaction(input.transaction, input.expected);
+  await assertSolanaConnectionMatchesNetwork(
+    input.connection as unknown as {
+      getGenesisHash?: () => Promise<string>;
+      rpcEndpoint?: string;
+    },
+    input.expected.network,
+    { allowLocalnetGenesis: input.allowLocalnetGenesis },
+  );
   const timeoutMs = input.timeoutMs ?? 60_000;
   let timeout: ReturnType<typeof globalThis.setTimeout> | undefined;
   try {
