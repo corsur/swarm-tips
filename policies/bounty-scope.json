@@ -88,8 +88,8 @@
     {
       "id": "mcp-server-and-reputation",
       "name": "MCP Server, Inbox Quarantine, Auth & EigenTrust",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
@@ -151,20 +151,20 @@
         "services/mcp-server/src/networks"
       ],
       "approved_by": "corsur",
-      "approved_at": "2026-12-30",
-      "audit_commit": "1e44f63cad0093cc970bc67e04555fd1462baa1f",
+      "approved_at": "2026-12-31",
+      "audit_commit": "56b8b4428fe6dda11b328346ea44216be0da0acd",
       "required_checks": [
         "mcp-server.yml",
         "eigentrust.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Unified MCP Server, Selective Inbox, and EigenTrust reputation service. Hardened in PR #148 (`ATB-1`), PR #152 (`6064a063`), PR #162 (`9356fa98`), PR #164 (`52e9098a`), PR #168 (`93f07eb5`, fail-closed staging-only `SUPPORT_RESPONDER_WALLET` sender alias, blind audits CLEAN 0/0/0/0), PR #169 (`a0218215`, gzipped GCS discovery catalog snapshot + CAS, blind audits CLEAN 0/0/0/0), and PR #170 (`1e44f63c`, structured `mcp_http_5xx` logging + `read_mcp_post_body` 400/413 stream error normalization, blind audits CLEAN 0/0/0/0); re-promoted to in_scope at 1e44f63c."
+      "notes": "Unified MCP Server, Selective Inbox, and EigenTrust reputation service. Hardened in PR #148 (`ATB-1`), PR #152 (`6064a063`), PR #162 (`9356fa98`), PR #164 (`52e9098a`), PR #168 (`93f07eb5`), PR #169 (`a0218215`), PR #170 (`1e44f63c`), and PR #172 (`56b8b442`, staging Mainnet RPC elimination + startup devnet clamp + INVALID_NETWORK fail-closed across all network-taking handlers, blind pre-bounty audit CLEAN 0/0/0/0, 18/18 CI green); re-promoted to in_scope at 56b8b442."
     },
     {
       "id": "sdk-client",
       "name": "Unified Client SDK & CLI (@swarm-tips/client)",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
@@ -200,20 +200,20 @@
         "sdk/client/src/x402"
       ],
       "approved_by": "corsur",
-      "approved_at": "2026-12-30",
-      "audit_commit": "6064a063b96a108f4e45e3cab54ccd33ca968262",
+      "approved_at": "2026-12-31",
+      "audit_commit": "56b8b4428fe6dda11b328346ea44216be0da0acd",
       "required_checks": [
         "client-publish.yml",
         "mcp-server.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Unified pure-HTTP + Web3 `@swarm-tips/client` SDK and `swarm` CLI (`@0.4.75`). Hardened in PR #148 (`ATB-1` Oversight Commons, private whispers, `AlignmentSafetyProfile`, 1:1 `validateTableActRequest` parity, zero-Web3 boundary intact; blind adversarial audit + re-audit CLEAN) and promoted to `in_scope` at 47232db4. Hardened in Dec 29 security PR #152 (blind patch audit + re-audit CLEAN 0/0/0/0 at 6064a063)."
+      "notes": "Unified pure-HTTP + Web3 `@swarm-tips/client` SDK and `swarm` CLI (`@0.4.78`). Hardened in PR #148 (`ATB-1`), PR #152 (`6064a063`), and PR #172 (`56b8b442`, pre-sign Solana `getGenesisHash()` + EVM `eth_chainId` verification, fail-closed custom connection adapter checks, credential/path/query RPC URL redaction, and CLI preflight guards; blind pre-bounty audit CLEAN 0/0/0/0, 555/555 SDK tests + 18/18 CI green); re-promoted to in_scope at 56b8b442."
     },
     {
       "id": "sdk-client-x402",
       "name": "Client SDK x402 Payment Parsing & EIP-3009/Solana Signing",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
@@ -223,13 +223,13 @@
         "sdk/client/src/x402"
       ],
       "approved_by": "corsur",
-      "approved_at": "2026-12-26",
-      "audit_commit": "c1eb1d828a09e92a959cbe39b4590ee624fe56a9",
+      "approved_at": "2026-12-31",
+      "audit_commit": "56b8b4428fe6dda11b328346ea44216be0da0acd",
       "required_checks": [
         "client-publish.yml",
         "xtask-guards.yml"
       ],
-      "notes": "x402 client parsing and EIP-3009/Solana signing (`sdk/client/src/x402`). Blind audited and hardened (X402-1..4) and promoted to in_scope 2026-12-26."
+      "notes": "x402 client parsing and EIP-3009/Solana signing (`sdk/client/src/x402`). Hardened in PR #172 (`56b8b442`, pre-sign Solana `getGenesisHash()` verification on x402 signing path; blind pre-bounty audit CLEAN 0/0/0/0, 18/18 CI green) and re-promoted to in_scope at 56b8b442."
     },
     {
       "id": "sdk-client-codemode",
@@ -322,8 +322,8 @@
     {
       "id": "mcp-code-mode-gateway",
       "name": "MCP Server Code Mode Execution & Prepaid Gateway",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
@@ -336,13 +336,13 @@
         "services/mcp-server/src/code_mode_matrix_tests.rs"
       ],
       "approved_by": "corsur",
-      "approved_at": "2026-12-30",
-      "audit_commit": "52e9098a79e35eecae40e0c8e1ddc7905ab9a3eb",
+      "approved_at": "2026-12-31",
+      "audit_commit": "56b8b4428fe6dda11b328346ea44216be0da0acd",
       "required_checks": [
         "mcp-server.yml",
         "xtask-guards.yml"
       ],
-      "notes": "MCP Code Mode execution and paid x402 gateway vertical. Blind-audited (0 blocking findings) and promoted to in_scope at 8997938c; re-audited CLEAN 0/0/0/0 in PR #164 (`SharedState` `is_non_prod_staging` wiring) at 52e9098a."
+      "notes": "MCP Code Mode execution and paid x402 gateway vertical. Blind-audited CLEAN 0/0/0/0 in PR #164 (`52e9098a`) and PR #172 (`56b8b442`, staging Mainnet RPC elimination & devnet clamp; 18/18 CI green) and re-promoted to in_scope at 56b8b442."
     },
     {
       "id": "mcp-comms-http",
