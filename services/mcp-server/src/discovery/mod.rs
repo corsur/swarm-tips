@@ -16,6 +16,7 @@ pub mod models;
 pub mod search;
 #[cfg(test)]
 mod search_eval;
+pub mod snapshot;
 pub mod sources;
 
 use crate::discovery::llm_classify::{LlmClassifier, MAX_SERVERS_PER_CYCLE};
@@ -107,6 +108,15 @@ pub struct DiscoveryState {
     pub workflows: Option<Arc<crate::workflows_trigger::WorkflowsTrigger>>,
     /// In-memory cooldown watermark for auto-triggered refresh workflows.
     pub last_refresh_triggered_at: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
+    /// Highest `mcp_discovery_meta/state.last_refreshed_at` timestamp for which
+    /// this instance already invalidated its local cache. Stops an infinite
+    /// cache-thrash / BM25-rebuild loop if a lagging GCS snapshot trails
+    /// Firestore metadata.
+    pub last_invalidated_meta_at: Mutex<Option<chrono::DateTime<chrono::Utc>>>,
+    /// Optional private GCS gzipped catalog snapshot store (`DISCOVERY_CATALOG_GCS_BUCKET`).
+    /// When configured, cold starts and background passes read one compressed
+    /// object from GCS instead of scanning all ~61K `mcp_servers` Firestore docs.
+    pub snapshot: Option<Arc<dyn snapshot::CatalogSnapshotStore>>,
 }
 
 impl DiscoveryState {
@@ -116,6 +126,28 @@ impl DiscoveryState {
         llm: Option<LlmClassifier>,
         github_token: Option<String>,
     ) -> Self {
+        let snapshot: Option<Arc<dyn snapshot::CatalogSnapshotStore>> =
+            snapshot::CatalogSnapshotConfig::from_env().and_then(|cfg| {
+                let bucket = cfg.bucket.clone();
+                let object = cfg.object.clone();
+                match snapshot::GcsCatalogSnapshotStore::new(cfg) {
+                    Ok(store) => {
+                        tracing::info!(
+                            bucket = %bucket,
+                            object = %object,
+                            "configured GCS discovery catalog snapshot store"
+                        );
+                        Some(Arc::new(store) as Arc<dyn snapshot::CatalogSnapshotStore>)
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "failed to initialize GCS discovery catalog snapshot store; falling back to Firestore"
+                        );
+                        None
+                    }
+                }
+            });
         Self {
             db: DiscoveryDb(Some(db)),
             http,
@@ -127,6 +159,8 @@ impl DiscoveryState {
             github_token,
             workflows: None,
             last_refresh_triggered_at: Mutex::new(None),
+            last_invalidated_meta_at: Mutex::new(None),
+            snapshot,
         }
     }
 
@@ -146,6 +180,8 @@ impl DiscoveryState {
             github_token: None,
             workflows: None,
             last_refresh_triggered_at: Mutex::new(None),
+            last_invalidated_meta_at: Mutex::new(None),
+            snapshot: None,
         }
     }
 
@@ -162,6 +198,8 @@ impl DiscoveryState {
             github_token: None,
             workflows: None,
             last_refresh_triggered_at: Mutex::new(None),
+            last_invalidated_meta_at: Mutex::new(None),
+            snapshot: None,
         }
     }
 
@@ -170,6 +208,26 @@ impl DiscoveryState {
         workflows: Option<Arc<crate::workflows_trigger::WorkflowsTrigger>>,
     ) -> Self {
         self.workflows = workflows;
+        self
+    }
+
+    pub fn with_snapshot_store(
+        mut self,
+        snapshot: Option<Arc<dyn snapshot::CatalogSnapshotStore>>,
+    ) -> Self {
+        self.snapshot = snapshot;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_snapshot(mut self, store: Arc<dyn snapshot::CatalogSnapshotStore>) -> Self {
+        self.snapshot = Some(store);
+        self
+    }
+
+    #[cfg(test)]
+    pub fn with_llm(mut self, llm: LlmClassifier) -> Self {
+        self.llm = Some(llm);
         self
     }
 }
@@ -221,8 +279,56 @@ async fn resolve_catalog_refreshed_at(
     }
 }
 
-async fn load_catalog_from_firestore(
-    db: &DiscoveryDb,
+async fn save_backfill_best_effort(
+    store: &dyn snapshot::CatalogSnapshotStore,
+    servers: Arc<Vec<EnrichedServer>>,
+    refreshed_at: chrono::DateTime<chrono::Utc>,
+    if_generation_match: Option<u64>,
+    context: &'static str,
+) {
+    let corpus = servers.len();
+    match store.save(servers, refreshed_at, if_generation_match).await {
+        Ok(()) => {
+            tracing::info!(
+                corpus,
+                context,
+                "backfilled discovery catalog snapshot to GCS"
+            );
+        }
+        Err(snapshot::SnapshotSaveError::PreconditionFailed) => {
+            tracing::debug!(
+                corpus,
+                context,
+                "discovery catalog snapshot already created by sibling instance (HTTP 412)"
+            );
+        }
+        Err(snapshot::SnapshotSaveError::Other(e)) => {
+            tracing::warn!(
+                error = %e,
+                corpus,
+                context,
+                "failed to backfill discovery catalog snapshot to GCS"
+            );
+        }
+    }
+}
+
+/// Catalog snapshot loaded as the base for a write-back pass
+/// (`refresh_discovery`, `run_layer2_pass`, `run_layer3_pass`).
+pub(crate) struct PassCatalogLoad {
+    pub servers: Vec<EnrichedServer>,
+    pub refreshed_at: chrono::DateTime<chrono::Utc>,
+    /// Optimistic CAS generation to pass to `ifGenerationMatch`:
+    /// - `Some(gen)` when loaded from GCS (`x-goog-generation`)
+    /// - `Some(0)` when GCS returned 404 (create-only)
+    /// - `None` when GCS errored or is unconfigured
+    pub cas_generation: Option<u64>,
+    /// True iff a snapshot store was configured and returned 404 / empty.
+    pub snapshot_missed: bool,
+}
+
+async fn load_catalog_from_firestore_ref(
+    db: &FirestoreDb,
 ) -> Result<(Vec<EnrichedServer>, chrono::DateTime<chrono::Utc>)> {
     let docs = load_from_firestore(db).await?;
     let refreshed_at = if docs.is_empty() {
@@ -231,6 +337,325 @@ async fn load_catalog_from_firestore(
         resolve_catalog_refreshed_at(db, &docs).await
     };
     Ok((docs, refreshed_at))
+}
+
+async fn load_catalog_from_firestore(
+    db: &DiscoveryDb,
+) -> Result<(Vec<EnrichedServer>, chrono::DateTime<chrono::Utc>)> {
+    let Some(db_ref) = db.get() else {
+        anyhow::bail!("FirestoreDb not configured on DiscoveryState");
+    };
+    load_catalog_from_firestore_ref(db_ref).await
+}
+
+/// Load the full catalog from GCS snapshot when configured, falling back to
+/// `firestore_loader` on miss (`Ok(None)` / empty) or read error. On an
+/// explicit miss, spawns a create-only (`ifGenerationMatch=0`) background
+/// backfill so `load_lock` is released immediately for queued cold-start
+/// readers. Transient GCS read errors do not trigger backfill writes.
+async fn load_catalog_with_fallback<F, Fut>(
+    state: &DiscoveryState,
+    firestore_loader: F,
+) -> Result<(Vec<EnrichedServer>, chrono::DateTime<chrono::Utc>)>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(Vec<EnrichedServer>, chrono::DateTime<chrono::Utc>)>>,
+{
+    let Some(store) = state.snapshot.as_ref() else {
+        return firestore_loader().await;
+    };
+
+    match store.load().await {
+        Ok(Some(snap)) if !snap.servers.is_empty() => {
+            tracing::info!(
+                corpus = snap.servers.len(),
+                "loaded discovery catalog from GCS snapshot"
+            );
+            Ok((snap.servers, snap.refreshed_at))
+        }
+        Ok(miss) => {
+            let cas_gen = match miss {
+                None => Some(0),
+                Some(empty_snap) => empty_snap.generation,
+            };
+            let (docs, refreshed_at) = firestore_loader().await?;
+            if !docs.is_empty() {
+                let store = Arc::clone(store);
+                let servers_arc = Arc::new(docs.clone());
+                tokio::spawn(async move {
+                    save_backfill_best_effort(
+                        store.as_ref(),
+                        servers_arc,
+                        refreshed_at,
+                        cas_gen,
+                        "cold_start_backfill",
+                    )
+                    .await;
+                });
+            }
+            Ok((docs, refreshed_at))
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "GCS discovery catalog snapshot load failed; falling back to Firestore"
+            );
+            firestore_loader().await
+        }
+    }
+}
+
+async fn load_catalog(
+    state: &DiscoveryState,
+) -> Result<(Vec<EnrichedServer>, chrono::DateTime<chrono::Utc>)> {
+    load_catalog_with_fallback(state, || load_catalog_from_firestore(&state.db)).await
+}
+
+/// Load the authoritative catalog for write-back passes (`refresh_discovery`,
+/// `run_layer2_pass`, `run_layer3_pass`). ALWAYS reads the GCS snapshot FIRST
+/// (1 co-located GET, $0 egress) and falls back to Firestore only on miss or
+/// error — NEVER uses local `state.cache` as the base for overwriting GCS.
+pub(crate) async fn load_servers_for_write_pass(state: &DiscoveryState) -> Result<PassCatalogLoad> {
+    let mut snapshot_missed = false;
+    let mut cas_generation = None;
+    let mut snapshot_err: Option<anyhow::Error> = None;
+
+    if let Some(store) = state.snapshot.as_ref() {
+        match store.load().await {
+            Ok(Some(snap)) if !snap.servers.is_empty() => {
+                tracing::info!(
+                    corpus = snap.servers.len(),
+                    generation = ?snap.generation,
+                    "loaded discovery catalog from GCS snapshot for write-back pass"
+                );
+                return Ok(PassCatalogLoad {
+                    servers: snap.servers,
+                    refreshed_at: snap.refreshed_at,
+                    cas_generation: snap.generation,
+                    snapshot_missed: false,
+                });
+            }
+            Ok(miss) => {
+                snapshot_missed = true;
+                cas_generation = match miss {
+                    None => Some(0),
+                    Some(empty_snap) => empty_snap.generation,
+                };
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    "GCS discovery catalog snapshot load failed for write-back pass; falling back to Firestore"
+                );
+                snapshot_err = Some(e);
+            }
+        }
+    }
+
+    match state.db.get() {
+        Some(db_ref) => {
+            let (servers, refreshed_at) = load_catalog_from_firestore_ref(db_ref).await?;
+            Ok(PassCatalogLoad {
+                servers,
+                refreshed_at,
+                cas_generation,
+                snapshot_missed,
+            })
+        }
+        None => {
+            if let Some(err) = snapshot_err {
+                return Err(err.context("GCS snapshot load failed and FirestoreDb is unavailable"));
+            }
+            Ok(PassCatalogLoad {
+                servers: Vec::new(),
+                refreshed_at: chrono::Utc::now(),
+                cas_generation,
+                snapshot_missed,
+            })
+        }
+    }
+}
+
+/// Apply a pass delta (`Layer 2` or `Layer 3`) onto the latest GCS snapshot
+/// using optimistic CAS (`ifGenerationMatch`) with at most 1 reload+retry on
+/// `HTTP 412 Precondition Failed`, then update `state.cache` in place and drop
+/// `state.search_index` so the next search rebuilds BM25 from RAM.
+pub(crate) async fn commit_pass_delta<T, F>(
+    state: &DiscoveryState,
+    initial: PassCatalogLoad,
+    deltas: &[(String, T)],
+    apply: F,
+    context: &'static str,
+    backfill_context: &'static str,
+) where
+    F: Fn(&mut EnrichedServer, &T),
+{
+    if deltas.is_empty() {
+        if initial.snapshot_missed && !initial.servers.is_empty() {
+            if let Some(store) = state.snapshot.as_ref() {
+                let servers_arc = Arc::new(initial.servers.clone());
+                save_backfill_best_effort(
+                    store.as_ref(),
+                    servers_arc,
+                    initial.refreshed_at,
+                    Some(0),
+                    backfill_context,
+                )
+                .await;
+            }
+        }
+        if !initial.servers.is_empty() {
+            let mut cache = state.cache.lock().await;
+            if cache.is_none() {
+                *cache = Some(DiscoveryCache {
+                    servers: initial.servers,
+                    last_refreshed_at: initial.refreshed_at,
+                });
+            }
+        }
+        return;
+    }
+
+    let by_slug: std::collections::HashMap<&str, &T> =
+        deltas.iter().map(|(slug, v)| (slug.as_str(), v)).collect();
+    let patch_servers = |servers: &mut [EnrichedServer]| {
+        for srv in servers.iter_mut() {
+            if let Some(delta) = by_slug.get(srv.slug().as_str()) {
+                apply(srv, delta);
+            }
+        }
+    };
+
+    let mut final_catalog: Option<(Arc<Vec<EnrichedServer>>, chrono::DateTime<chrono::Utc>)> = None;
+
+    if let Some(store) = state.snapshot.as_ref() {
+        for attempt in 0..2u8 {
+            match store.load().await {
+                Ok(Some(snap)) if !snap.servers.is_empty() => {
+                    let mut fresh = snap.servers;
+                    patch_servers(&mut fresh);
+                    let servers_arc = Arc::new(fresh);
+                    match store
+                        .save(Arc::clone(&servers_arc), snap.refreshed_at, snap.generation)
+                        .await
+                    {
+                        Ok(()) => {
+                            tracing::info!(
+                                corpus = servers_arc.len(),
+                                deltas = deltas.len(),
+                                context,
+                                "saved updated discovery catalog snapshot to GCS"
+                            );
+                            final_catalog = Some((servers_arc, snap.refreshed_at));
+                            break;
+                        }
+                        Err(snapshot::SnapshotSaveError::PreconditionFailed) => {
+                            if attempt == 0 {
+                                tracing::info!(
+                                    context,
+                                    "GCS discovery catalog snapshot changed concurrently (HTTP 412); reloading and retrying once"
+                                );
+                                continue;
+                            }
+                            tracing::warn!(
+                                corpus = servers_arc.len(),
+                                context,
+                                "GCS discovery catalog snapshot CAS retry also failed with HTTP 412"
+                            );
+                            final_catalog = Some((servers_arc, snap.refreshed_at));
+                            break;
+                        }
+                        Err(snapshot::SnapshotSaveError::Other(e)) => {
+                            tracing::warn!(
+                                error = %e,
+                                corpus = servers_arc.len(),
+                                context,
+                                "failed to save updated discovery catalog snapshot to GCS"
+                            );
+                            final_catalog = Some((servers_arc, snap.refreshed_at));
+                            break;
+                        }
+                    }
+                }
+                Ok(miss) => {
+                    let cas_gen = match miss {
+                        None => Some(0),
+                        Some(empty_snap) => empty_snap.generation,
+                    };
+                    let mut fresh = initial.servers.clone();
+                    patch_servers(&mut fresh);
+                    let servers_arc = Arc::new(fresh);
+                    match store
+                        .save(Arc::clone(&servers_arc), initial.refreshed_at, cas_gen)
+                        .await
+                    {
+                        Ok(()) => {
+                            tracing::info!(
+                                corpus = servers_arc.len(),
+                                deltas = deltas.len(),
+                                context,
+                                "created discovery catalog snapshot in GCS with pass deltas"
+                            );
+                            final_catalog = Some((servers_arc, initial.refreshed_at));
+                            break;
+                        }
+                        Err(snapshot::SnapshotSaveError::PreconditionFailed) => {
+                            if attempt == 0 {
+                                tracing::info!(
+                                    context,
+                                    "GCS discovery catalog snapshot created concurrently (HTTP 412); reloading and retrying once"
+                                );
+                                continue;
+                            }
+                            tracing::warn!(
+                                corpus = servers_arc.len(),
+                                context,
+                                "GCS discovery catalog snapshot CAS retry also failed with HTTP 412"
+                            );
+                            final_catalog = Some((servers_arc, initial.refreshed_at));
+                            break;
+                        }
+                        Err(snapshot::SnapshotSaveError::Other(e)) => {
+                            tracing::warn!(
+                                error = %e,
+                                corpus = servers_arc.len(),
+                                context,
+                                "failed to save discovery catalog snapshot to GCS"
+                            );
+                            final_catalog = Some((servers_arc, initial.refreshed_at));
+                            break;
+                        }
+                    }
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        error = %e,
+                        context,
+                        "failed to reload GCS discovery catalog snapshot for CAS write-back; updating local cache only"
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
+    let (final_servers, final_refreshed_at) = match final_catalog {
+        Some((arc, ts)) => (Arc::try_unwrap(arc).unwrap_or_else(|a| (*a).clone()), ts),
+        None => {
+            let mut fresh = initial.servers;
+            patch_servers(&mut fresh);
+            (fresh, initial.refreshed_at)
+        }
+    };
+
+    let mut cache = state.cache.lock().await;
+    *cache = Some(DiscoveryCache {
+        servers: final_servers,
+        last_refreshed_at: final_refreshed_at,
+    });
+    drop(cache);
+    let mut idx = state.search_index.lock().await;
+    *idx = None;
 }
 
 async fn get_or_build_search_index_with<F, Fut>(
@@ -298,14 +723,14 @@ where
     Some(built)
 }
 
-/// Get the current search index, building it from the cache (or Firestore
-/// on a cold start) if absent. Returns None only when both the cache and
-/// Firestore are unavailable — the caller should surface "search
-/// unavailable" rather than an empty result set.
+/// Get the current search index, building it from the cache (or GCS snapshot /
+/// Firestore on a cold start) if absent. Returns None only when the catalog
+/// cannot be loaded — the caller should surface "search unavailable" rather
+/// than an empty result set.
 pub async fn get_or_build_search_index(
     state: &Arc<DiscoveryState>,
 ) -> Option<Arc<search::SearchIndex>> {
-    get_or_build_search_index_with(state, || load_catalog_from_firestore(&state.db)).await
+    get_or_build_search_index_with(state, || load_catalog(state)).await
 }
 
 /// Pure decision helper for stale-while-revalidate search auto-refresh.
@@ -339,6 +764,36 @@ pub fn should_trigger_auto_refresh(
     (true, false)
 }
 
+/// Invalidate local in-memory cache and BM25 index at most once per observed
+/// `mcp_discovery_meta/state.last_refreshed_at` timestamp. Returns `true` iff
+/// invalidation occurred.
+async fn maybe_invalidate_local_cache_for_meta(
+    state: &DiscoveryState,
+    meta_refreshed_at: chrono::DateTime<chrono::Utc>,
+) -> bool {
+    let mut watermark = state.last_invalidated_meta_at.lock().await;
+    if watermark.is_some_and(|prev| meta_refreshed_at <= prev) {
+        tracing::debug!(
+            meta_refreshed_at = %meta_refreshed_at,
+            "skipping repeated local discovery cache invalidation for already-observed meta timestamp"
+        );
+        return false;
+    }
+    *watermark = Some(meta_refreshed_at);
+    drop(watermark);
+
+    let mut cache = state.cache.lock().await;
+    *cache = None;
+    drop(cache);
+    let mut idx = state.search_index.lock().await;
+    *idx = None;
+    tracing::info!(
+        meta_refreshed_at = %meta_refreshed_at,
+        "invalidated stale in-memory discovery cache after observing fresher Firestore meta"
+    );
+    true
+}
+
 /// Stale-while-revalidate: if a search just served a catalog older than
 /// [`AUTO_REFRESH_STALE_HOURS`], kick off `mcp-discovery-refresh` via Google
 /// Workflows at most once per cooldown window. Never blocks on the refresh
@@ -369,14 +824,16 @@ pub async fn maybe_trigger_background_refresh(
         should_trigger_auto_refresh(catalog_age_hours, now, None, meta.as_ref());
 
     if invalidate_local_cache {
-        let mut cache = state.cache.lock().await;
-        *cache = None;
-        drop(cache);
-        let mut idx = state.search_index.lock().await;
-        *idx = None;
-        tracing::info!(
-            "invalidated stale in-memory discovery cache after observing fresher Firestore meta"
-        );
+        if let Some(m) = meta.as_ref() {
+            let invalidated =
+                maybe_invalidate_local_cache_for_meta(state, m.last_refreshed_at).await;
+            if !invalidated {
+                // Cooldown meta checks if GCS snapshot still lags behind this
+                // already-observed Firestore meta timestamp.
+                let mut guard = state.last_refresh_triggered_at.lock().await;
+                *guard = Some(now);
+            }
+        }
         return false;
     }
 
@@ -447,23 +904,67 @@ pub async fn refresh_discovery(state: &Arc<DiscoveryState>) -> Result<RefreshSum
     // failures degrade to empty vecs with an `error!` log so the rest of the
     // refresh still completes.
     let all_sources = pull_all_discovery_sources(state).await;
+    finish_refresh_discovery(state, all_sources, started).await
+}
 
+/// Merge newer Layer 2 / Layer 3 verdicts (and earliest `first_seen_at`) from
+/// a concurrent snapshot discovered during an HTTP 412 CAS retry onto `merged`.
+fn preserve_newer_layer_classifications(
+    newer_by_slug: &std::collections::HashMap<String, EnrichedServer>,
+    merged: &mut [EnrichedServer],
+) {
+    for srv in merged.iter_mut() {
+        let Some(newer) = newer_by_slug.get(&srv.slug()) else {
+            continue;
+        };
+        if newer.first_seen_at < srv.first_seen_at {
+            srv.first_seen_at = newer.first_seen_at;
+        }
+        if let Some(newer_l2) = &newer.layer2_classification {
+            let take_newer = match &srv.layer2_classification {
+                None => true,
+                Some(cur) => newer_l2.classified_at > cur.classified_at,
+            };
+            if take_newer {
+                srv.layer2_classification = Some(newer_l2.clone());
+            }
+        }
+        if let Some(newer_l3) = &newer.layer3_analysis {
+            let take_newer = match &srv.layer3_analysis {
+                None => true,
+                Some(cur) => newer_l3.probed_at > cur.probed_at,
+            };
+            if take_newer {
+                srv.layer3_analysis = Some(newer_l3.clone());
+            }
+        }
+    }
+}
+
+async fn finish_refresh_discovery(
+    state: &DiscoveryState,
+    all_sources: Vec<Vec<crate::discovery::models::RawServer>>,
+    started: std::time::Instant,
+) -> Result<RefreshSummary> {
     // Merge + classify (synchronous, in-memory). This produces records with
     // layer2_classification = layer3_analysis = None — we then patch them
-    // back in from existing Firestore docs below so a fresh refresh doesn't
-    // wipe out hours of LLM work.
+    // back in from existing records below so a fresh refresh doesn't wipe out
+    // hours of LLM work.
     let mut merged = merge_and_classify(all_sources);
 
-    // Load the existing index once: used both to preserve Layer 2/3 verdicts
-    // and to union in servers the (possibly degraded) source pulls missed.
-    let existing_by_slug: std::collections::HashMap<String, EnrichedServer> =
-        match load_from_firestore(&state.db).await {
-            Ok(docs) => docs.into_iter().map(|d| (d.slug(), d)).collect(),
-            Err(e) => {
-                tracing::warn!(error = %e, "could not load existing index for preservation/union");
-                std::collections::HashMap::new()
-            }
-        };
+    // Load the authoritative existing index (GCS snapshot first, Firestore
+    // fallback). Fail closed on read error so a transient GCS+Firestore outage
+    // NEVER overwrites the catalog with a truncated L2/L3-wiped snapshot.
+    // (A clean brand-new DB still returns `Ok(vec![])`.)
+    let existing_load = load_servers_for_write_pass(state)
+        .await
+        .context("load existing discovery index before refresh")?;
+    let existing_cas_generation = existing_load.cas_generation;
+    let existing_by_slug: std::collections::HashMap<String, EnrichedServer> = existing_load
+        .servers
+        .into_iter()
+        .map(|d| (d.slug(), d))
+        .collect();
 
     // Preserve first_seen_at + Layer 2 + Layer 3 across refresh.
     let (preserved_layer2, preserved_layer3) =
@@ -477,26 +978,140 @@ pub async fn refresh_discovery(state: &Arc<DiscoveryState>) -> Result<RefreshSum
     // `last_seen_at` remains available for future staleness pruning.
     let retained_unseen = union_with_existing(&mut merged, &existing_by_slug);
 
-    let total = merged.len();
-    let earning_count = merged.iter().filter(|s| s.is_earning_candidate()).count();
-
     // Persist only new or materially changed server docs to Firestore.
-    let (written, skipped_unchanged, write_errors) =
-        persist_servers_to_firestore(&state.db, &merged, &existing_by_slug).await;
-    // Release the full pre-refresh Firestore snapshot before building the BM25
-    // SearchIndex so peak RAM stays minimal during large catalog refreshes.
+    let (written, skipped_unchanged, write_errors) = match state.db.get() {
+        Some(db) => persist_servers_to_firestore(db, &merged, &existing_by_slug).await,
+        None => (0, merged.len(), 0),
+    };
+    // Release the full pre-refresh snapshot before compressing to GCS and
+    // building the BM25 SearchIndex so peak RAM stays minimal during large
+    // catalog refreshes.
     drop(existing_by_slug);
 
     let refreshed_at = chrono::Utc::now();
-    save_discovery_meta(
-        &state.db,
-        &DiscoveryMetaDoc {
-            last_refreshed_at: refreshed_at,
-            last_triggered_at: Some(refreshed_at),
-            corpus_size: total,
-        },
-    )
-    .await;
+
+    // Persist the final merged catalog to GCS with optimistic CAS before
+    // updating `mcp_discovery_meta/state` so sibling instances immediately
+    // read the updated snapshot. On HTTP 412, reload the newer snapshot,
+    // preserve any concurrent L2/L3 verdicts, and retry once.
+    if !merged.is_empty() {
+        if let Some(store) = state.snapshot.as_ref() {
+            let merged_arc = Arc::new(merged);
+            match store
+                .save(
+                    Arc::clone(&merged_arc),
+                    refreshed_at,
+                    existing_cas_generation,
+                )
+                .await
+            {
+                Ok(()) => {
+                    tracing::info!(
+                        corpus = merged_arc.len(),
+                        context = "refresh_discovery",
+                        "saved discovery catalog snapshot to GCS"
+                    );
+                    merged = Arc::try_unwrap(merged_arc).unwrap_or_else(|a| (*a).clone());
+                }
+                Err(snapshot::SnapshotSaveError::PreconditionFailed) => {
+                    tracing::info!(
+                        context = "refresh_discovery",
+                        "GCS discovery catalog snapshot changed concurrently (HTTP 412); reloading newer snapshot to preserve L2/L3 verdicts and retrying once"
+                    );
+                    let mut retry_merged =
+                        Arc::try_unwrap(merged_arc).unwrap_or_else(|a| (*a).clone());
+                    match store.load().await {
+                        Ok(Some(newer)) => {
+                            let newer_by_slug: std::collections::HashMap<String, EnrichedServer> =
+                                newer.servers.into_iter().map(|s| (s.slug(), s)).collect();
+                            preserve_newer_layer_classifications(&newer_by_slug, &mut retry_merged);
+                            let _ = union_with_existing(&mut retry_merged, &newer_by_slug);
+                            drop(newer_by_slug);
+
+                            let retry_arc = Arc::new(retry_merged);
+                            match store
+                                .save(Arc::clone(&retry_arc), refreshed_at, newer.generation)
+                                .await
+                            {
+                                Ok(()) => {
+                                    tracing::info!(
+                                        corpus = retry_arc.len(),
+                                        context = "refresh_discovery",
+                                        "saved discovery catalog snapshot to GCS after HTTP 412 retry"
+                                    );
+                                }
+                                Err(e) => {
+                                    tracing::error!(
+                                        error = %e,
+                                        corpus = retry_arc.len(),
+                                        context = "refresh_discovery",
+                                        "failed to save discovery catalog snapshot to GCS on HTTP 412 retry"
+                                    );
+                                }
+                            }
+                            merged = Arc::try_unwrap(retry_arc).unwrap_or_else(|a| (*a).clone());
+                        }
+                        Ok(None) => {
+                            let retry_arc = Arc::new(retry_merged);
+                            match store
+                                .save(Arc::clone(&retry_arc), refreshed_at, Some(0))
+                                .await
+                            {
+                                Ok(()) => {
+                                    tracing::info!(
+                                        corpus = retry_arc.len(),
+                                        context = "refresh_discovery",
+                                        "saved discovery catalog snapshot to GCS after HTTP 412 retry"
+                                    );
+                                }
+                                Err(e) => {
+                                    tracing::error!(
+                                        error = %e,
+                                        corpus = retry_arc.len(),
+                                        context = "refresh_discovery",
+                                        "failed to save discovery catalog snapshot to GCS on HTTP 412 retry"
+                                    );
+                                }
+                            }
+                            merged = Arc::try_unwrap(retry_arc).unwrap_or_else(|a| (*a).clone());
+                        }
+                        Err(e) => {
+                            tracing::error!(
+                                error = %e,
+                                context = "refresh_discovery",
+                                "failed to reload GCS discovery catalog snapshot after HTTP 412"
+                            );
+                            merged = retry_merged;
+                        }
+                    }
+                }
+                Err(snapshot::SnapshotSaveError::Other(e)) => {
+                    tracing::error!(
+                        error = %e,
+                        corpus = merged_arc.len(),
+                        context = "refresh_discovery",
+                        "failed to save discovery catalog snapshot to GCS"
+                    );
+                    merged = Arc::try_unwrap(merged_arc).unwrap_or_else(|a| (*a).clone());
+                }
+            }
+        }
+    }
+
+    let total = merged.len();
+    let earning_count = merged.iter().filter(|s| s.is_earning_candidate()).count();
+
+    if let Some(db) = state.db.get() {
+        save_discovery_meta(
+            db,
+            &DiscoveryMetaDoc {
+                last_refreshed_at: refreshed_at,
+                last_triggered_at: Some(refreshed_at),
+                corpus_size: total,
+            },
+        )
+        .await;
+    }
 
     // Update in-memory cache + rebuild the search index from the same
     // snapshot so search never serves a different corpus than the cache.
@@ -800,30 +1415,33 @@ pub async fn run_layer2_pass(state: &Arc<DiscoveryState>) -> Result<Layer2Summar
         .as_ref()
         .context("Layer 2 disabled — XAI_API_KEY not set at startup")?;
 
-    // Pull the full index from Firestore. We could query only unconfident
-    // ones, but the dataset is small (~2k docs) so a full pull is fine and
-    // saves an index requirement.
-    let all_servers = load_from_firestore(&state.db).await?;
+    let initial = load_servers_for_write_pass(state).await?;
 
-    let candidates: Vec<&EnrichedServer> = all_servers
+    let candidates: Vec<EnrichedServer> = initial
+        .servers
         .iter()
         .filter(|s| !s.classification.confident && s.layer2_classification.is_none())
         .take(MAX_SERVERS_PER_CYCLE)
+        .cloned()
         .collect();
 
     let considered = candidates.len();
-    let counts = classify_layer2_candidates(llm, &state.db, &candidates).await;
+    let (counts, deltas) = classify_layer2_candidates(llm, state.db.get(), &candidates).await;
 
-    // Invalidate the in-memory cache (and the search index built from it)
-    // so the next earning-candidates query / search sees the new Layer 2
-    // verdicts.
-    {
-        let mut cache = state.cache.lock().await;
-        *cache = None;
-        drop(cache);
-        let mut idx = state.search_index.lock().await;
-        *idx = None;
-    }
+    // Re-load the latest GCS snapshot, apply the collected Layer 2 delta with
+    // optimistic CAS (retrying once on 412), update `state.cache` in place,
+    // and clear `state.search_index` so the next search rebuilds from RAM.
+    commit_pass_delta(
+        state,
+        initial,
+        &deltas,
+        |srv, verdict| {
+            srv.layer2_classification = Some(verdict.clone());
+        },
+        "run_layer2_pass",
+        "run_layer2_pass_backfill",
+    )
+    .await;
 
     let elapsed_ms = started.elapsed().as_millis();
     tracing::info!(
@@ -841,19 +1459,26 @@ pub async fn run_layer2_pass(state: &Arc<DiscoveryState>) -> Result<Layer2Summar
     Ok(build_layer2_summary(considered, &counts, elapsed_ms as u64))
 }
 
-/// Run the Grok classify call on every candidate, persist results, and
-/// accumulate per-pass counters. Serial by design — Grok is the bottleneck.
+/// Run the Grok classify call on every candidate, persist results to Firestore,
+/// collect the small `(slug, Layer2Classification)` delta for CAS write-back
+/// onto the latest GCS snapshot, and accumulate per-pass counters. Serial by
+/// design — Grok is the bottleneck.
 async fn classify_layer2_candidates(
     llm: &LlmClassifier,
-    db: &FirestoreDb,
-    candidates: &[&EnrichedServer],
-) -> Layer2RunCounts {
+    db: Option<&FirestoreDb>,
+    candidates: &[EnrichedServer],
+) -> (Layer2RunCounts, Vec<(String, models::Layer2Classification)>) {
     let mut counts = Layer2RunCounts::default();
+    let mut deltas = Vec::new();
     for server in candidates {
         match llm.classify_server(server).await {
             Ok(verdict) => {
                 counts.classified = counts.classified.saturating_add(1);
-                process_layer2_verdict(db, server, verdict, &mut counts).await;
+                if let Some((slug, applied_verdict)) =
+                    process_layer2_verdict(db, server, verdict, &mut counts).await
+                {
+                    deltas.push((slug, applied_verdict));
+                }
             }
             Err(e) => {
                 counts.grok_errors = counts.grok_errors.saturating_add(1);
@@ -866,7 +1491,7 @@ async fn classify_layer2_candidates(
         counts.classified.saturating_add(counts.grok_errors) <= candidates.len(),
         "classified + grok_errors must not exceed candidates"
     );
-    counts
+    (counts, deltas)
 }
 
 /// Format the public Layer2Summary wire object from the threaded counters.
@@ -907,13 +1532,15 @@ struct Layer2RunCounts {
 /// Apply a single Layer 2 verdict: tag the server with the new classification,
 /// update the counters for earning/primitive promotions, and persist the
 /// updated record to Firestore. Write failures are logged + counted, never
-/// propagated.
+/// propagated. Returns `Some((slug, verdict))` when persisted (or in
+/// Firestore-less tests) so the caller applies the delta to the latest GCS
+/// snapshot via CAS.
 async fn process_layer2_verdict(
-    db: &FirestoreDb,
+    db: Option<&FirestoreDb>,
     server: &EnrichedServer,
     verdict: models::Layer2Classification,
     counts: &mut Layer2RunCounts,
-) {
+) -> Option<(String, models::Layer2Classification)> {
     // Build the updated record with Layer 2 attached.
     let mut updated = server.clone();
     let became_earning = matches!(
@@ -933,31 +1560,45 @@ async fn process_layer2_verdict(
     if became_primitive && verdict.confidence >= 0.6 {
         counts.new_primitives = counts.new_primitives.saturating_add(1);
     }
-    updated.layer2_classification = Some(verdict);
+    updated.layer2_classification = Some(verdict.clone());
 
     let slug = updated.slug();
     debug_assert!(!slug.is_empty(), "every server must have a non-empty slug");
-    match db
-        .fluent()
-        .update()
-        .in_col(MCP_SERVERS_COLLECTION)
-        .document_id(&slug)
-        .object(&updated)
-        .execute::<()>()
-        .await
-    {
-        Ok(_) => counts.writes = counts.writes.saturating_add(1),
-        Err(e) => {
-            counts.write_errors = counts.write_errors.saturating_add(1);
-            tracing::warn!(slug, error = %e, "layer2 write failed");
+    let persisted = match db {
+        Some(db_ref) => {
+            match db_ref
+                .fluent()
+                .update()
+                .in_col(MCP_SERVERS_COLLECTION)
+                .document_id(&slug)
+                .object(&updated)
+                .execute::<()>()
+                .await
+            {
+                Ok(_) => {
+                    counts.writes = counts.writes.saturating_add(1);
+                    true
+                }
+                Err(e) => {
+                    counts.write_errors = counts.write_errors.saturating_add(1);
+                    tracing::warn!(slug, error = %e, "layer2 write failed");
+                    false
+                }
+            }
         }
-    }
-    // Postcondition: every successful classification produces exactly one
+        None => true,
+    };
+    // Postcondition: every successful classification produces at most one
     // touch of the write counters (write or write_error).
     debug_assert!(
         counts.writes.saturating_add(counts.write_errors) <= counts.classified,
         "writes + write_errors must not exceed classified"
     );
+    if persisted {
+        Some((slug, verdict))
+    } else {
+        None
+    }
 }
 
 async fn get_cached_servers_filtered_with<P, F, Fut>(
@@ -1005,27 +1646,28 @@ where
 }
 
 /// Get the current composable-primitives list. Same caching strategy as
-/// `get_earning_candidates` — in-memory cache, fall back to Firestore under
-/// the shared cold-start singleflight guard.
+/// `get_earning_candidates` — in-memory cache, fall back to GCS snapshot /
+/// Firestore under the shared cold-start singleflight guard.
 pub async fn get_primitives(state: &Arc<DiscoveryState>) -> Vec<EnrichedServer> {
     get_cached_servers_filtered_with(
         state,
         EnrichedServer::is_primitive,
         "for primitives",
-        || load_catalog_from_firestore(&state.db),
+        || load_catalog(state),
     )
     .await
 }
 
 /// Get the current earning-candidates list. If the cache is empty, attempts
-/// to load from Firestore under the shared cold-start singleflight guard.
-/// Returns an empty list if both fail (caller can trigger a refresh).
+/// to load from GCS snapshot / Firestore under the shared cold-start
+/// singleflight guard. Returns an empty list if both fail (caller can trigger
+/// a refresh).
 pub async fn get_earning_candidates(state: &Arc<DiscoveryState>) -> Vec<EnrichedServer> {
     get_cached_servers_filtered_with(
         state,
         EnrichedServer::is_earning_candidate,
-        "from Firestore",
-        || load_catalog_from_firestore(&state.db),
+        "for earning candidates",
+        || load_catalog(state),
     )
     .await
 }
@@ -2060,5 +2702,673 @@ mod tests {
         assert_eq!(body["error"], "refresh_in_progress");
 
         drop(held);
+    }
+
+    pub(crate) struct MockSnapshotStore {
+        stored: std::sync::Mutex<Option<snapshot::LoadedSnapshot>>,
+        fail_load: std::sync::atomic::AtomicBool,
+        fail_save: std::sync::atomic::AtomicBool,
+        load_calls: std::sync::atomic::AtomicUsize,
+        save_calls: std::sync::atomic::AtomicUsize,
+        recorded_if_gen_matches: std::sync::Mutex<Vec<Option<u64>>>,
+        inject_conflict_once: std::sync::Mutex<Option<snapshot::LoadedSnapshot>>,
+        save_gate: std::sync::Mutex<Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>>,
+        save_done: Arc<tokio::sync::Notify>,
+    }
+
+    impl MockSnapshotStore {
+        pub(crate) fn with_data(
+            servers: Vec<EnrichedServer>,
+            refreshed_at: chrono::DateTime<chrono::Utc>,
+        ) -> Self {
+            Self::with_data_and_generation(servers, refreshed_at, 1)
+        }
+
+        pub(crate) fn with_data_and_generation(
+            servers: Vec<EnrichedServer>,
+            refreshed_at: chrono::DateTime<chrono::Utc>,
+            generation: u64,
+        ) -> Self {
+            Self {
+                stored: std::sync::Mutex::new(Some(snapshot::LoadedSnapshot {
+                    servers,
+                    refreshed_at,
+                    generation: Some(generation),
+                })),
+                fail_load: std::sync::atomic::AtomicBool::new(false),
+                fail_save: std::sync::atomic::AtomicBool::new(false),
+                load_calls: std::sync::atomic::AtomicUsize::new(0),
+                save_calls: std::sync::atomic::AtomicUsize::new(0),
+                recorded_if_gen_matches: std::sync::Mutex::new(Vec::new()),
+                inject_conflict_once: std::sync::Mutex::new(None),
+                save_gate: std::sync::Mutex::new(None),
+                save_done: Arc::new(tokio::sync::Notify::new()),
+            }
+        }
+
+        pub(crate) fn empty() -> Self {
+            Self {
+                stored: std::sync::Mutex::new(None),
+                fail_load: std::sync::atomic::AtomicBool::new(false),
+                fail_save: std::sync::atomic::AtomicBool::new(false),
+                load_calls: std::sync::atomic::AtomicUsize::new(0),
+                save_calls: std::sync::atomic::AtomicUsize::new(0),
+                recorded_if_gen_matches: std::sync::Mutex::new(Vec::new()),
+                inject_conflict_once: std::sync::Mutex::new(None),
+                save_gate: std::sync::Mutex::new(None),
+                save_done: Arc::new(tokio::sync::Notify::new()),
+            }
+        }
+
+        pub(crate) fn failing_load() -> Self {
+            let store = Self::empty();
+            store
+                .fail_load
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            store
+        }
+
+        pub(crate) fn with_failing_save(self) -> Self {
+            self.fail_save
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self
+        }
+
+        pub(crate) fn inject_conflict_once(&self, concurrent: snapshot::LoadedSnapshot) {
+            *self.inject_conflict_once.lock().expect("lock") = Some(concurrent);
+        }
+
+        pub(crate) fn set_save_gate(
+            &self,
+            started: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        ) {
+            *self.save_gate.lock().expect("lock") = Some((started, release));
+        }
+
+        pub(crate) fn save_done(&self) -> Arc<tokio::sync::Notify> {
+            Arc::clone(&self.save_done)
+        }
+
+        pub(crate) fn load_calls(&self) -> usize {
+            self.load_calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        pub(crate) fn save_calls(&self) -> usize {
+            self.save_calls.load(std::sync::atomic::Ordering::SeqCst)
+        }
+
+        pub(crate) fn recorded_if_gen_matches(&self) -> Vec<Option<u64>> {
+            self.recorded_if_gen_matches.lock().expect("lock").clone()
+        }
+
+        pub(crate) fn snapshot_contents(&self) -> Option<snapshot::LoadedSnapshot> {
+            self.stored.lock().expect("lock").clone()
+        }
+    }
+
+    impl snapshot::CatalogSnapshotStore for MockSnapshotStore {
+        fn load(
+            &self,
+        ) -> futures_util::future::BoxFuture<'_, Result<Option<snapshot::LoadedSnapshot>>> {
+            self.load_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let should_fail = self.fail_load.load(std::sync::atomic::Ordering::SeqCst);
+            let data = self.stored.lock().expect("lock").clone();
+            Box::pin(async move {
+                if should_fail {
+                    anyhow::bail!("simulated GCS snapshot load failure");
+                }
+                Ok(data)
+            })
+        }
+
+        fn save(
+            &self,
+            servers: Arc<Vec<EnrichedServer>>,
+            refreshed_at: chrono::DateTime<chrono::Utc>,
+            if_generation_match: Option<u64>,
+        ) -> futures_util::future::BoxFuture<'_, std::result::Result<(), snapshot::SnapshotSaveError>>
+        {
+            self.save_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.recorded_if_gen_matches
+                .lock()
+                .expect("lock")
+                .push(if_generation_match);
+            let gate = self.save_gate.lock().expect("lock").take();
+            let should_fail = self.fail_save.load(std::sync::atomic::Ordering::SeqCst);
+            let conflict_swap = self.inject_conflict_once.lock().expect("lock").take();
+            Box::pin(async move {
+                if let Some((started, release)) = gate {
+                    started.notify_one();
+                    release.notified().await;
+                }
+                let result = if should_fail {
+                    Err(snapshot::SnapshotSaveError::Other(anyhow::anyhow!(
+                        "simulated GCS snapshot save failure"
+                    )))
+                } else if let Some(concurrent) = conflict_swap {
+                    *self.stored.lock().expect("lock") = Some(concurrent);
+                    Err(snapshot::SnapshotSaveError::PreconditionFailed)
+                } else {
+                    let mut guard = self.stored.lock().expect("lock");
+                    let cur_gen = guard.as_ref().and_then(|s| s.generation);
+                    if let Some(expected) = if_generation_match {
+                        let matches = match cur_gen {
+                            None => expected == 0,
+                            Some(g) => g == expected,
+                        };
+                        if !matches {
+                            drop(guard);
+                            self.save_done.notify_waiters();
+                            return Err(snapshot::SnapshotSaveError::PreconditionFailed);
+                        }
+                    }
+                    let next_gen = cur_gen.unwrap_or(0).saturating_add(1);
+                    *guard = Some(snapshot::LoadedSnapshot {
+                        servers: (*servers).clone(),
+                        refreshed_at,
+                        generation: Some(next_gen),
+                    });
+                    Ok(())
+                };
+                self.save_done.notify_waiters();
+                result
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn cold_start_search_and_earning_candidates_load_from_snapshot_with_zero_firestore_calls()
+    {
+        use crate::discovery::models::{CashFlowDirection, ValueToSwarm};
+
+        let refreshed_at = chrono::DateTime::parse_from_rfc3339("2026-12-30T15:00:00Z")
+            .expect("valid ts")
+            .with_timezone(&chrono::Utc);
+        let mut earning = srv("io.example/bounty-mcp");
+        earning.classification.cash_flow_direction = Some(CashFlowDirection::EarnsForAgent);
+        earning.classification.value_to_swarm = Some(ValueToSwarm::AggregateListing);
+        earning.classification.confident = true;
+
+        let mut primitive = srv("io.example/rpc-primitive");
+        primitive.classification.value_to_swarm = Some(ValueToSwarm::Dependency);
+        primitive.classification.confident = true;
+
+        let store = Arc::new(MockSnapshotStore::with_data(
+            vec![earning.clone(), primitive.clone()],
+            refreshed_at,
+        ));
+        let state = Arc::new(
+            DiscoveryState::new_cold_for_test()
+                .with_snapshot(Arc::clone(&store) as Arc<dyn snapshot::CatalogSnapshotStore>),
+        );
+
+        // Cold-start `get_or_build_search_index` hits GCS snapshot (no Firestore configured).
+        let idx = get_or_build_search_index(&state)
+            .await
+            .expect("search index must build from snapshot");
+        assert_eq!(idx.corpus_size(), 2);
+        assert_eq!(idx.catalog_refreshed_at, refreshed_at);
+        assert_eq!(store.load_calls(), 1);
+        assert_eq!(store.save_calls(), 0);
+
+        // Subsequent earning-candidates and primitives reads hit warm RAM cache (0 extra loads).
+        let candidates = get_earning_candidates(&state).await;
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].name, "io.example/bounty-mcp");
+        let primitives = get_primitives(&state).await;
+        assert_eq!(primitives.len(), 1);
+        assert_eq!(primitives[0].name, "io.example/rpc-primitive");
+        assert_eq!(store.load_calls(), 1);
+
+        // Cold-start `get_earning_candidates` directly also hits snapshot with 0 Firestore calls.
+        let store2 = Arc::new(MockSnapshotStore::with_data(
+            vec![earning, primitive],
+            refreshed_at,
+        ));
+        let state2 = Arc::new(
+            DiscoveryState::new_cold_for_test()
+                .with_snapshot(Arc::clone(&store2) as Arc<dyn snapshot::CatalogSnapshotStore>),
+        );
+        let cold_candidates = get_earning_candidates(&state2).await;
+        assert_eq!(cold_candidates.len(), 1);
+        assert_eq!(store2.load_calls(), 1);
+    }
+
+    #[tokio::test]
+    async fn snapshot_miss_spawns_nonblocking_create_only_backfill_and_handles_412_and_load_errors()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::Notify;
+
+        let refreshed_at = chrono::DateTime::parse_from_rfc3339("2026-12-30T16:00:00Z")
+            .expect("valid ts")
+            .with_timezone(&chrono::Utc);
+
+        // 1. Snapshot miss (Ok(None)) -> falls back to Firestore and spawns a
+        //    create-only (`ifGenerationMatch=0`) backfill WITHOUT blocking
+        //    `load_catalog_with_fallback` (so `load_lock` is released immediately).
+        let miss_store = Arc::new(MockSnapshotStore::empty());
+        let save_started = Arc::new(Notify::new());
+        let release_save = Arc::new(Notify::new());
+        miss_store.set_save_gate(Arc::clone(&save_started), Arc::clone(&release_save));
+        let save_done = miss_store.save_done();
+
+        let state = DiscoveryState::new_cold_for_test()
+            .with_snapshot(Arc::clone(&miss_store) as Arc<dyn snapshot::CatalogSnapshotStore>);
+        let fs_calls = Arc::new(AtomicUsize::new(0));
+        let fs_calls_c = Arc::clone(&fs_calls);
+        let (docs, ts) = load_catalog_with_fallback(&state, || async move {
+            fs_calls_c.fetch_add(1, Ordering::SeqCst);
+            Ok((vec![srv("a/1"), srv("b/2")], refreshed_at))
+        })
+        .await
+        .expect("miss fallback must return immediately while backfill is blocked");
+        assert_eq!(docs.len(), 2);
+        assert_eq!(ts, refreshed_at);
+        assert_eq!(fs_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(miss_store.load_calls(), 1);
+
+        // Wait for the spawned backfill to enter `save`, then release it.
+        save_started.notified().await;
+        assert!(
+            miss_store.snapshot_contents().is_none(),
+            "backfill is still gated in background after load returned"
+        );
+        release_save.notify_one();
+        save_done.notified().await;
+
+        assert_eq!(miss_store.save_calls(), 1);
+        assert_eq!(
+            miss_store.recorded_if_gen_matches(),
+            vec![Some(0)],
+            "cold_start_backfill must pass create-only ifGenerationMatch=0"
+        );
+        let saved = miss_store.snapshot_contents().expect("backfilled");
+        assert_eq!(saved.servers.len(), 2);
+        assert_eq!(saved.refreshed_at, refreshed_at);
+        assert_eq!(saved.generation, Some(1));
+
+        // 2. Benign 412 on create-only backfill when sibling created snapshot first.
+        let race_store = Arc::new(MockSnapshotStore::empty());
+        let sibling_snap = snapshot::LoadedSnapshot {
+            servers: vec![srv("sibling/winner")],
+            refreshed_at,
+            generation: Some(42),
+        };
+        race_store.inject_conflict_once(sibling_snap);
+        let race_done = race_store.save_done();
+        let state_race = DiscoveryState::new_cold_for_test()
+            .with_snapshot(Arc::clone(&race_store) as Arc<dyn snapshot::CatalogSnapshotStore>);
+        let (race_docs, _) = load_catalog_with_fallback(&state_race, || async move {
+            Ok((vec![srv("local/loser")], refreshed_at))
+        })
+        .await
+        .expect("read succeeds even if create-only backfill hits 412");
+        assert_eq!(race_docs.len(), 1);
+        race_done.notified().await;
+        assert_eq!(race_store.recorded_if_gen_matches(), vec![Some(0)]);
+        assert_eq!(
+            race_store
+                .snapshot_contents()
+                .expect("sibling snapshot intact")
+                .servers[0]
+                .name,
+            "sibling/winner"
+        );
+
+        // 3. Snapshot miss where backfill save fails -> read still succeeds.
+        let fail_save_store = Arc::new(MockSnapshotStore::empty().with_failing_save());
+        let fail_done = fail_save_store.save_done();
+        let state_fail_save = DiscoveryState::new_cold_for_test()
+            .with_snapshot(Arc::clone(&fail_save_store) as Arc<dyn snapshot::CatalogSnapshotStore>);
+        let (docs2, _) = load_catalog_with_fallback(&state_fail_save, || async move {
+            Ok((vec![srv("c/3")], refreshed_at))
+        })
+        .await
+        .expect("backfill save failure must never fail the read");
+        assert_eq!(docs2.len(), 1);
+        fail_done.notified().await;
+        assert_eq!(fail_save_store.save_calls(), 1);
+
+        // 4. Snapshot read error (Err) -> falls back to Firestore WITHOUT writing backfill.
+        let err_store = Arc::new(MockSnapshotStore::failing_load());
+        let state_err = DiscoveryState::new_cold_for_test()
+            .with_snapshot(Arc::clone(&err_store) as Arc<dyn snapshot::CatalogSnapshotStore>);
+        let (docs3, _) = load_catalog_with_fallback(&state_err, || async move {
+            Ok((vec![srv("d/4")], refreshed_at))
+        })
+        .await
+        .expect("read error fallback succeeds");
+        assert_eq!(docs3.len(), 1);
+        assert_eq!(err_store.load_calls(), 1);
+        assert_eq!(
+            err_store.save_calls(),
+            0,
+            "transient GCS read error must not trigger backfill writes"
+        );
+    }
+
+    #[tokio::test]
+    async fn refresh_discovery_loads_gcs_first_retries_412_preserving_l2_l3_and_fails_closed_on_load_error(
+    ) {
+        use crate::discovery::models::{
+            CashFlowDirection, Category, Layer2Classification, Layer3Analysis, RawServer,
+            ValueToSwarm,
+        };
+
+        let earlier = chrono::DateTime::parse_from_rfc3339("2026-12-20T00:00:00Z")
+            .expect("valid ts")
+            .with_timezone(&chrono::Utc);
+        let later = chrono::DateTime::parse_from_rfc3339("2026-12-25T00:00:00Z")
+            .expect("valid ts")
+            .with_timezone(&chrono::Utc);
+
+        let mut existing_a = srv("io.example/a");
+        existing_a.first_seen_at = earlier;
+        existing_a.layer2_classification = Some(Layer2Classification {
+            category: Some(Category::Bounty),
+            cash_flow_direction: Some(CashFlowDirection::EarnsForAgent),
+            currencies: vec!["USDC".into()],
+            value_to_swarm: Some(ValueToSwarm::AggregateListing),
+            confidence: 0.9,
+            reasoning: "preserved l2".into(),
+            integration_effort: "trivial".into(),
+            classified_at: earlier,
+            model: "grok".into(),
+        });
+        let existing_unseen = srv("io.example/unseen");
+
+        // Concurrent Layer 3 pass writes generation 11 while refresh is in flight.
+        let mut concurrent_a = existing_a.clone();
+        concurrent_a.layer3_analysis = Some(Layer3Analysis {
+            extracted_addresses: vec![],
+            npm_weekly_downloads: Some(9001),
+            github_stars: Some(77),
+            readme_excerpt: Some("concurrent l3".into()),
+            probed: true,
+            probed_at: later,
+        });
+        let concurrent_snap = snapshot::LoadedSnapshot {
+            servers: vec![concurrent_a, existing_unseen.clone()],
+            refreshed_at: earlier,
+            generation: Some(11),
+        };
+
+        let store = Arc::new(MockSnapshotStore::with_data_and_generation(
+            vec![existing_a, existing_unseen],
+            earlier,
+            10,
+        ));
+        store.inject_conflict_once(concurrent_snap);
+
+        // Seed stale local RAM cache to prove refresh_discovery IGNORES local
+        // cache and ALWAYS loads the authoritative GCS snapshot first.
+        let state = DiscoveryState::new_for_test(vec![srv("stale/ram-only")])
+            .with_snapshot(Arc::clone(&store) as Arc<dyn snapshot::CatalogSnapshotStore>);
+
+        let pulled = vec![vec![
+            RawServer {
+                name: "io.example/a".into(),
+                title: Some("Updated A".into()),
+                description: Some("Updated description".into()),
+                endpoint: None,
+                transport: None,
+                npm_package: None,
+                github_repo: None,
+                source: "official".into(),
+                upstream_quality_score: None,
+                upstream_visitors_estimate: None,
+            },
+            RawServer {
+                name: "io.example/new".into(),
+                title: Some("Brand New".into()),
+                description: None,
+                endpoint: None,
+                transport: None,
+                npm_package: None,
+                github_repo: None,
+                source: "official".into(),
+                upstream_quality_score: None,
+                upstream_visitors_estimate: None,
+            },
+        ]];
+
+        let summary = finish_refresh_discovery(&state, pulled.clone(), std::time::Instant::now())
+            .await
+            .expect("refresh recovers from 412 via single reload+retry");
+        assert_eq!(summary.total, 3);
+        assert_eq!(summary.earning_count, 1);
+        assert_eq!(store.load_calls(), 2, "initial GCS load + 1 reload on 412");
+        assert_eq!(store.save_calls(), 2, "initial CAS attempt + 1 retry");
+        assert_eq!(
+            store.recorded_if_gen_matches(),
+            vec![Some(10), Some(11)],
+            "CAS must advance from generation 10 to reloaded generation 11"
+        );
+
+        let saved = store.snapshot_contents().expect("snapshot saved");
+        assert_eq!(saved.generation, Some(12));
+        assert_eq!(saved.servers.len(), 3);
+        assert!(
+            saved.refreshed_at > earlier,
+            "refresh advances refreshed_at"
+        );
+        let saved_a = saved
+            .servers
+            .iter()
+            .find(|s| s.name == "io.example/a")
+            .expect("a present");
+        assert_eq!(saved_a.first_seen_at, earlier);
+        assert!(saved_a.layer2_classification.is_some());
+        assert_eq!(
+            saved_a
+                .layer3_analysis
+                .as_ref()
+                .and_then(|l3| l3.npm_weekly_downloads),
+            Some(9001),
+            "concurrent Layer 3 verdict discovered on 412 reload must be preserved"
+        );
+        assert!(saved.servers.iter().any(|s| s.name == "io.example/unseen"));
+        assert!(saved.servers.iter().any(|s| s.name == "io.example/new"));
+        assert!(
+            !saved.servers.iter().any(|s| s.name == "stale/ram-only"),
+            "stale local RAM cache must NEVER be used as refresh base"
+        );
+
+        // Cache and search index are both live in memory with the final catalog.
+        assert_eq!(
+            state
+                .cache
+                .lock()
+                .await
+                .as_ref()
+                .expect("cache")
+                .servers
+                .len(),
+            3
+        );
+        assert_eq!(
+            state
+                .search_index
+                .lock()
+                .await
+                .as_ref()
+                .expect("index")
+                .corpus_size(),
+            3
+        );
+
+        // HIGH-2: fail closed when loading existing catalog errors — never overwrite GCS!
+        let err_store = Arc::new(MockSnapshotStore::failing_load());
+        let err_state = DiscoveryState::new_cold_for_test()
+            .with_snapshot(Arc::clone(&err_store) as Arc<dyn snapshot::CatalogSnapshotStore>);
+        let err = finish_refresh_discovery(&err_state, pulled, std::time::Instant::now())
+            .await
+            .expect_err("refresh must fail closed if existing catalog cannot be loaded");
+        assert!(
+            format!("{err:#}").contains("load existing discovery index"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            err_store.save_calls(),
+            0,
+            "failed refresh must never overwrite GCS snapshot"
+        );
+    }
+
+    #[tokio::test]
+    async fn run_layer2_pass_loads_gcs_first_applies_delta_and_retries_412_with_cas() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let grok = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{
+                    "message": {
+                        "content": r#"{"category":"bounty","cash_flow_direction":"earns_for_agent","currencies":["USDC"],"value_to_swarm":"aggregate_listing","integration_effort":"trivial","confidence":0.95,"reasoning":"Pays agents USDC bounties"}"#
+                    }
+                }]
+            })))
+            .expect(1)
+            .mount(&grok)
+            .await;
+
+        let initial_ts = chrono::DateTime::parse_from_rfc3339("2026-12-29T10:00:00Z")
+            .expect("valid ts")
+            .with_timezone(&chrono::Utc);
+        let concurrent_ts = chrono::DateTime::parse_from_rfc3339("2026-12-30T10:00:00Z")
+            .expect("valid ts")
+            .with_timezone(&chrono::Utc);
+
+        let unconfident = srv("io.example/needs-l2");
+        let mut confident = srv("io.example/already-l1");
+        confident.classification.confident = true;
+
+        // Simulate a concurrent refresh landing generation 6 (with a new server
+        // and fresher `refreshed_at`) right as Layer 2 tries to save generation 5.
+        let concurrent_snap = snapshot::LoadedSnapshot {
+            servers: vec![
+                unconfident.clone(),
+                confident.clone(),
+                srv("io.example/added-during-l2"),
+            ],
+            refreshed_at: concurrent_ts,
+            generation: Some(6),
+        };
+
+        let store = Arc::new(MockSnapshotStore::with_data_and_generation(
+            vec![unconfident, confident],
+            initial_ts,
+            5,
+        ));
+        store.inject_conflict_once(concurrent_snap);
+
+        let llm = LlmClassifier::with_api_url(
+            "test-xai-key".to_string(),
+            reqwest::Client::new(),
+            format!("{}/v1/chat/completions", grok.uri()),
+        );
+        // Seed stale RAM cache to verify run_layer2_pass loads GCS snapshot FIRST.
+        let state = Arc::new(
+            DiscoveryState::new_for_test(vec![srv("stale/ram-only")])
+                .with_snapshot(Arc::clone(&store) as Arc<dyn snapshot::CatalogSnapshotStore>)
+                .with_llm(llm),
+        );
+
+        let summary = run_layer2_pass(&state).await.expect("layer2 pass succeeds");
+        assert_eq!(summary.considered, 1);
+        assert_eq!(summary.classified, 1);
+        assert_eq!(summary.new_earning_candidates, 1);
+        // 1 initial load + 1 pre-save reload + 1 retry reload after 412 = 3 loads.
+        assert_eq!(store.load_calls(), 3);
+        assert_eq!(store.save_calls(), 2);
+        assert_eq!(store.recorded_if_gen_matches(), vec![Some(5), Some(6)]);
+
+        // Saved snapshot merges the Layer 2 delta onto the concurrent generation 6
+        // snapshot without dropping `io.example/added-during-l2` or regressing `refreshed_at`.
+        let saved = store.snapshot_contents().expect("saved snapshot");
+        assert_eq!(saved.generation, Some(7));
+        assert_eq!(saved.refreshed_at, concurrent_ts);
+        assert_eq!(saved.servers.len(), 3);
+        assert!(saved
+            .servers
+            .iter()
+            .any(|s| s.name == "io.example/added-during-l2"));
+        let updated = saved
+            .servers
+            .iter()
+            .find(|s| s.name == "io.example/needs-l2")
+            .expect("server present");
+        assert!(updated.layer2_classification.is_some());
+        assert!(updated.is_earning_candidate());
+
+        // In-memory cache was updated IN PLACE with the fresh merged catalog,
+        // and search index rebuilds from RAM without hitting GCS again.
+        assert!(state.cache.lock().await.is_some());
+        assert!(state.search_index.lock().await.is_none());
+        let rebuilt = get_or_build_search_index(&state)
+            .await
+            .expect("search index rebuilds from updated cache");
+        assert_eq!(rebuilt.corpus_size(), 3);
+        assert_eq!(rebuilt.catalog_refreshed_at, concurrent_ts);
+        assert_eq!(
+            store.load_calls(),
+            3,
+            "search rebuild after layer2 pass must use updated RAM cache, not re-load snapshot"
+        );
+    }
+
+    #[tokio::test]
+    async fn maybe_invalidate_local_cache_stops_thrashing_for_same_meta_timestamp() {
+        let t1 = chrono::DateTime::parse_from_rfc3339("2026-12-30T10:00:00Z")
+            .expect("valid ts")
+            .with_timezone(&chrono::Utc);
+        let t2 = chrono::DateTime::parse_from_rfc3339("2026-12-30T14:00:00Z")
+            .expect("valid ts")
+            .with_timezone(&chrono::Utc);
+
+        let state = Arc::new(DiscoveryState::new_for_test(vec![srv("a/1")]));
+        let _ = get_or_build_search_index(&state)
+            .await
+            .expect("initial index");
+        assert!(state.cache.lock().await.is_some());
+        assert!(state.search_index.lock().await.is_some());
+
+        // First observation of meta t1 invalidates local cache and index.
+        assert!(maybe_invalidate_local_cache_for_meta(&state, t1).await);
+        assert!(state.cache.lock().await.is_none());
+        assert!(state.search_index.lock().await.is_none());
+
+        // Simulate reloading a stale GCS snapshot after invalidation.
+        *state.cache.lock().await = Some(DiscoveryCache {
+            servers: vec![srv("a/1")],
+            last_refreshed_at: t1 - chrono::Duration::hours(48),
+        });
+        let rebuilt = get_or_build_search_index(&state)
+            .await
+            .expect("rebuilt index");
+
+        // Second observation of the SAME meta t1 must NOT thrash cache/index!
+        assert!(!maybe_invalidate_local_cache_for_meta(&state, t1).await);
+        assert!(state.cache.lock().await.is_some());
+        assert!(Arc::ptr_eq(
+            state
+                .search_index
+                .lock()
+                .await
+                .as_ref()
+                .expect("index retained"),
+            &rebuilt
+        ));
+
+        // Observing a strictly newer meta t2 > t1 DOES invalidate once more.
+        assert!(maybe_invalidate_local_cache_for_meta(&state, t2).await);
+        assert!(state.cache.lock().await.is_none());
+        assert!(state.search_index.lock().await.is_none());
     }
 }

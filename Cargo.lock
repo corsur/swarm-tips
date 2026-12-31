@@ -3763,6 +3763,7 @@ dependencies = [
  "eigentrust",
  "evm-chain",
  "firestore",
+ "flate2",
  "futures-util",
  "game-api-client",
  "game-chain",

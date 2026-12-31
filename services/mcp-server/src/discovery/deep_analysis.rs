@@ -44,21 +44,32 @@ const DEEP_ANALYSIS_CONCURRENCY: usize = 6;
 
 const USER_AGENT: &str = "SwarmTipsDiscovery/0.1 (+https://swarm.tips)";
 
+struct DeepAnalysisOutcome {
+    was_probed: bool,
+    addrs: usize,
+    wrote: bool,
+    write_err: bool,
+    applied: Option<(String, Layer3Analysis)>,
+}
+
 /// Run a Layer 3 pass over the selected candidates with bounded concurrency
-/// (`buffer_unordered(6)`) and write results back to Firestore. Caller is
-/// responsible for picking which servers to analyze — see `select_top_candidates`.
+/// (`buffer_unordered(6)`) and write results back to Firestore. Returns both
+/// the summary and the `(slug, Layer3Analysis)` updates persisted (or probed
+/// in Firestore-less tests) so callers can refresh the in-memory cache and GCS
+/// snapshot without re-scanning Firestore.
 async fn run_deep_analysis_opt(
     db: Option<&FirestoreDb>,
     http: &reqwest::Client,
     candidates: &[EnrichedServer],
     github_token: Option<&str>,
-) -> Result<DeepAnalysisSummary> {
+    bases: &Bases,
+) -> Result<(DeepAnalysisSummary, Vec<(String, Layer3Analysis)>)> {
     let started = std::time::Instant::now();
     let total = candidates.len();
 
-    let outcomes: Vec<(bool, usize, bool, bool)> = stream::iter(candidates.iter().cloned())
+    let outcomes: Vec<DeepAnalysisOutcome> = stream::iter(candidates.iter().cloned())
         .map(|server| async move {
-            let analysis = analyze_one(http, &server, github_token).await;
+            let analysis = analyze_one_from(http, &server, github_token, bases).await;
             let was_probed = analysis.probed;
             let addrs = if was_probed {
                 analysis.extracted_addresses.len()
@@ -68,27 +79,40 @@ async fn run_deep_analysis_opt(
 
             let mut wrote = false;
             let mut write_err = false;
-            if let Some(db_ref) = db {
-                let mut updated = server;
-                updated.layer3_analysis = Some(analysis);
-                let slug = updated.slug();
-                match db_ref
-                    .fluent()
-                    .update()
-                    .in_col(MCP_SERVERS_COLLECTION)
-                    .document_id(&slug)
-                    .object(&updated)
-                    .execute::<()>()
-                    .await
-                {
-                    Ok(_) => wrote = true,
-                    Err(e) => {
-                        write_err = true;
-                        tracing::warn!(slug, error = %e, "layer3 write failed");
+            let applied = match db {
+                Some(db_ref) => {
+                    let mut updated = server;
+                    updated.layer3_analysis = Some(analysis.clone());
+                    let slug = updated.slug();
+                    match db_ref
+                        .fluent()
+                        .update()
+                        .in_col(MCP_SERVERS_COLLECTION)
+                        .document_id(&slug)
+                        .object(&updated)
+                        .execute::<()>()
+                        .await
+                    {
+                        Ok(_) => {
+                            wrote = true;
+                            Some((slug, analysis))
+                        }
+                        Err(e) => {
+                            write_err = true;
+                            tracing::warn!(slug, error = %e, "layer3 write failed");
+                            None
+                        }
                     }
                 }
+                None => Some((server.slug(), analysis)),
+            };
+            DeepAnalysisOutcome {
+                was_probed,
+                addrs,
+                wrote,
+                write_err,
+                applied,
             }
-            (was_probed, addrs, wrote, write_err)
         })
         .buffer_unordered(DEEP_ANALYSIS_CONCURRENCY)
         .collect()
@@ -99,19 +123,23 @@ async fn run_deep_analysis_opt(
     let mut writes = 0usize;
     let mut write_errors = 0usize;
     let mut addresses_found = 0usize;
+    let mut applied_updates = Vec::new();
 
-    for (was_probed, addrs, wrote, write_err) in outcomes {
-        if was_probed {
+    for outcome in outcomes {
+        if outcome.was_probed {
             probed = probed.saturating_add(1);
-            addresses_found = addresses_found.saturating_add(addrs);
+            addresses_found = addresses_found.saturating_add(outcome.addrs);
         } else {
             skipped = skipped.saturating_add(1);
         }
-        if wrote {
+        if outcome.wrote {
             writes = writes.saturating_add(1);
         }
-        if write_err {
+        if outcome.write_err {
             write_errors = write_errors.saturating_add(1);
+        }
+        if let Some(update) = outcome.applied {
+            applied_updates.push(update);
         }
     }
 
@@ -127,15 +155,18 @@ async fn run_deep_analysis_opt(
         "run_deep_analysis complete"
     );
 
-    Ok(DeepAnalysisSummary {
-        considered: total,
-        probed,
-        skipped,
-        addresses_found,
-        firestore_writes: writes,
-        firestore_write_errors: write_errors,
-        elapsed_ms,
-    })
+    Ok((
+        DeepAnalysisSummary {
+            considered: total,
+            probed,
+            skipped,
+            addresses_found,
+            firestore_writes: writes,
+            firestore_write_errors: write_errors,
+            elapsed_ms,
+        },
+        applied_updates,
+    ))
 }
 
 /// Pick the top N candidates to deep-analyze: earning candidates, multi-source
@@ -144,12 +175,17 @@ async fn run_deep_analysis_opt(
 /// 7 days so cycles cover the catalog rather than re-probing the same head.
 /// Sort key: `source_count` desc, earning candidate desc, live endpoint desc,
 /// then `name` asc for stable ordering.
+#[cfg(test)]
 pub fn select_top_candidates(servers: Vec<EnrichedServer>, n: usize) -> Vec<EnrichedServer> {
+    select_top_candidates_from_slice(&servers, n)
+}
+
+fn select_top_candidates_from_slice(servers: &[EnrichedServer], n: usize) -> Vec<EnrichedServer> {
     let cutoff = Utc::now()
         .checked_sub_signed(chrono::Duration::days(REPROBE_INTERVAL_DAYS))
         .unwrap_or_else(Utc::now);
-    let mut candidates: Vec<EnrichedServer> = servers
-        .into_iter()
+    let mut candidates: Vec<&EnrichedServer> = servers
+        .iter()
         .filter(|s| {
             (s.is_earning_candidate() || s.source_count >= 2 || s.endpoint.is_some())
                 && !s
@@ -166,7 +202,7 @@ pub fn select_top_candidates(servers: Vec<EnrichedServer>, n: usize) -> Vec<Enri
             .then_with(|| a.name.cmp(&b.name))
     });
     candidates.truncate(n);
-    candidates
+    candidates.into_iter().cloned().collect()
 }
 
 /// Upstream hosts the Layer 3 probes hit. Injectable ONLY so the flow tests can
@@ -191,14 +227,6 @@ impl Default for Bases {
 
 /// Analyze one server. Best-effort across npm + GitHub — any individual
 /// lookup failure is swallowed and the relevant field is left None.
-async fn analyze_one(
-    http: &reqwest::Client,
-    server: &EnrichedServer,
-    github_token: Option<&str>,
-) -> Layer3Analysis {
-    analyze_one_from(http, server, github_token, &Bases::default()).await
-}
-
 async fn analyze_one_from(
     http: &reqwest::Client,
     server: &EnrichedServer,
@@ -624,44 +652,48 @@ fn build_no_redirect_client() -> Result<reqwest::Client> {
         .context("build no-redirect layer3 HTTP client")
 }
 
-/// Top-level entry point — pulls candidates from Firestore via the discovery
-/// state, picks the top N, runs deep analysis on each, and invalidates the
-/// in-memory cache so the next earning-candidates query sees the new
-/// `layer3_analysis` fields.
+/// Top-level entry point — pulls the authoritative catalog from GCS snapshot
+/// first (falling back to Firestore only on miss/error), picks the top N
+/// candidates, runs deep analysis on each, re-loads the latest GCS snapshot
+/// to apply the Layer 3 delta via CAS (`ifGenerationMatch` + 1 retry on 412),
+/// updates `state.cache` in place, and clears the BM25 index so the next
+/// search rebuilds from RAM with zero extra Firestore/GCS reads.
 pub async fn run_layer3_pass(
     state: &Arc<crate::discovery::DiscoveryState>,
 ) -> Result<DeepAnalysisSummary> {
-    let all_servers = match state.db.get() {
-        Some(db_ref) => crate::discovery::load_from_firestore(db_ref)
-            .await
-            .context("load discovery index for layer 3")?,
-        None => state
-            .cache
-            .lock()
-            .await
-            .as_ref()
-            .map(|c| c.servers.clone())
-            .unwrap_or_default(),
-    };
-    let candidates = select_top_candidates(all_servers, MAX_SERVERS_PER_CYCLE);
     let http = build_no_redirect_client()?;
-    let summary = run_deep_analysis_opt(
+    run_layer3_pass_with_bases(state, &http, &Bases::default()).await
+}
+
+async fn run_layer3_pass_with_bases(
+    state: &Arc<crate::discovery::DiscoveryState>,
+    http: &reqwest::Client,
+    bases: &Bases,
+) -> Result<DeepAnalysisSummary> {
+    let initial = crate::discovery::load_servers_for_write_pass(state)
+        .await
+        .context("load discovery index for layer 3")?;
+    let candidates = select_top_candidates_from_slice(&initial.servers, MAX_SERVERS_PER_CYCLE);
+    let (summary, applied_updates) = run_deep_analysis_opt(
         state.db.get(),
-        &http,
+        http,
         &candidates,
         state.github_token.as_deref(),
+        bases,
     )
     .await?;
 
-    // Invalidate the cache and BM25 search index so subsequent /earning-candidates,
-    // /primitives, and /search calls pick up the new Layer 3 fields.
-    {
-        let mut cache = state.cache.lock().await;
-        *cache = None;
-        drop(cache);
-        let mut idx = state.search_index.lock().await;
-        *idx = None;
-    }
+    crate::discovery::commit_pass_delta(
+        state,
+        initial,
+        &applied_updates,
+        |srv, analysis| {
+            srv.layer3_analysis = Some(analysis.clone());
+        },
+        "run_layer3_pass",
+        "run_layer3_pass_backfill",
+    )
+    .await;
 
     Ok(summary)
 }
@@ -1216,6 +1248,116 @@ mod tests {
                 None,
                 "oversized GitHub JSON response must be rejected"
             );
+        }
+
+        #[tokio::test]
+        async fn run_layer3_pass_loads_gcs_first_applies_delta_and_retries_412_with_cas() {
+            let mock = MockServer::start().await;
+            Mock::given(method("GET"))
+                .and(path("/downloads/point/last-week/my-pkg"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "downloads": 4321u64 })),
+                )
+                .mount(&mock)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/repos/o/r"))
+                .respond_with(
+                    ResponseTemplate::new(200)
+                        .set_body_json(serde_json::json!({ "stargazers_count": 99 })),
+                )
+                .mount(&mock)
+                .await;
+            Mock::given(method("GET"))
+                .and(path("/o/r/main/README.md"))
+                .respond_with(
+                    ResponseTemplate::new(200).set_body_string(
+                        "pays to 0x1111111111111111111111111111111111111111 on Base",
+                    ),
+                )
+                .mount(&mock)
+                .await;
+
+            let initial_ts = chrono::DateTime::parse_from_rfc3339("2026-12-28T08:00:00Z")
+                .expect("valid ts")
+                .with_timezone(&Utc);
+            let concurrent_ts = chrono::DateTime::parse_from_rfc3339("2026-12-29T08:00:00Z")
+                .expect("valid ts")
+                .with_timezone(&Utc);
+            let mut candidate = server_with(Some("my-pkg"), Some("https://github.com/o/r"));
+            candidate.name = "io.example/l3-target".to_string();
+            candidate.source_count = 3;
+            let untouched = server_with(None, None);
+            let mut concurrent_extra = server_with(None, None);
+            concurrent_extra.name = "io.example/added-during-l3".to_string();
+
+            let concurrent_snap = crate::discovery::snapshot::LoadedSnapshot {
+                servers: vec![candidate.clone(), untouched.clone(), concurrent_extra],
+                refreshed_at: concurrent_ts,
+                generation: Some(21),
+            };
+
+            let store = Arc::new(
+                crate::discovery::tests::MockSnapshotStore::with_data_and_generation(
+                    vec![candidate, untouched],
+                    initial_ts,
+                    20,
+                ),
+            );
+            store.inject_conflict_once(concurrent_snap);
+
+            // Seed stale local RAM cache to prove run_layer3_pass loads GCS first.
+            let state = Arc::new(
+                crate::discovery::DiscoveryState::new_for_test(vec![server_with(None, None)])
+                    .with_snapshot(Arc::clone(&store)
+                        as Arc<dyn crate::discovery::snapshot::CatalogSnapshotStore>),
+            );
+
+            let summary =
+                run_layer3_pass_with_bases(&state, &reqwest::Client::new(), &bases(&mock.uri()))
+                    .await
+                    .expect("layer3 pass succeeds");
+            assert_eq!(summary.considered, 1);
+            assert_eq!(summary.probed, 1);
+            assert_eq!(summary.addresses_found, 1);
+            // 1 initial load + 1 pre-save reload + 1 retry reload on 412 = 3 loads.
+            assert_eq!(store.load_calls(), 3);
+            assert_eq!(store.save_calls(), 2);
+            assert_eq!(store.recorded_if_gen_matches(), vec![Some(20), Some(21)]);
+
+            let saved = store.snapshot_contents().expect("saved snapshot");
+            assert_eq!(saved.generation, Some(22));
+            assert_eq!(saved.refreshed_at, concurrent_ts);
+            assert_eq!(saved.servers.len(), 3);
+            assert!(saved
+                .servers
+                .iter()
+                .any(|s| s.name == "io.example/added-during-l3"));
+            let updated = saved
+                .servers
+                .iter()
+                .find(|s| s.name == "io.example/l3-target")
+                .expect("target server present");
+            let l3 = updated
+                .layer3_analysis
+                .as_ref()
+                .expect("layer3 analysis attached");
+            assert!(l3.probed);
+            assert_eq!(l3.npm_weekly_downloads, Some(4321));
+            assert_eq!(l3.github_stars, Some(99));
+            assert_eq!(l3.extracted_addresses.len(), 1);
+
+            // Cache was updated in place (not cleared to None), so next search
+            // rebuilds BM25 from RAM without re-reading GCS or Firestore.
+            assert!(state.cache.lock().await.is_some());
+            assert!(state.search_index.lock().await.is_none());
+            let idx = crate::discovery::get_or_build_search_index(&state)
+                .await
+                .expect("search index builds from updated cache");
+            assert_eq!(idx.corpus_size(), 3);
+            assert_eq!(idx.catalog_refreshed_at, concurrent_ts);
+            assert_eq!(store.load_calls(), 3);
         }
     }
 }

@@ -154,7 +154,7 @@
         "eigentrust.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Unified MCP Server, Selective Inbox, and EigenTrust reputation service. Hardened in PR #148 (`ATB-1` Oversight Commons, private whispers, `audit_bps` cross-field validation, control/bidi filtering, strict seat aliases, closed commit keys, `untrusted_fields` framing; blind adversarial audit + re-audit CLEAN) and promoted to `in_scope` at 47232db4. Hardened in Dec 29 security PR #152 (blind patch audit + re-audit CLEAN 0/0/0/0 at 6064a063). Hardened in PR #162 (slash-safe Firestore `quota_doc_id`, sensitive `.run.app` OIDC auth, staging-only rate-limit gate with prod project-number guard; blind patch audit + re-audit CLEAN 0/0/0/0 at 9356fa98). Hardened in PR #164 (400/422 upstream error classification, selective `expires_at`, authoritative startup `is_non_prod_staging`, staging-only cluster quota multiplier, bounded top-K discovery & first-party seed with singleflight refresh; blind patch audit + re-audit CLEAN 0/0/0/0 at 52e9098a)."
+      "notes": "Unified MCP Server, Selective Inbox, and EigenTrust reputation service. Hardened in PR #148 (`ATB-1`), PR #152 (`6064a063`), PR #162 (`9356fa98`), PR #164 (`52e9098a`), and PR #168 (`93f07eb5`, staging-only `SUPPORT_RESPONDER_WALLET` alias, blind audit CLEAN 0/0/0/0). Discovery GCS catalog snapshot (`services/mcp-server/src/discovery/snapshot.rs` + CAS `ifGenerationMatch`, streaming bounded decompression, fail-closed refresh, cache-thrash guard) blind patch audit + re-audit CLEAN (0/0/0/0 at 3a0c81d9); temporarily pre_audit until combined post-squash `audit_commit` promotion PR."
     },
     {
       "id": "sdk-client",
