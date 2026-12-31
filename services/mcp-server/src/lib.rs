@@ -1384,6 +1384,205 @@ fn streamable_code_service(
 }
 
 const MAX_MCP_REQUEST_BYTES: usize = 1_048_576;
+const MAX_MCP_5XX_LOG_HEADER_LEN: usize = 128;
+const MAX_MCP_5XX_LOG_METHOD_LEN: usize = 32;
+const MAX_MCP_5XX_LOG_SCAN_BYTES: usize = 512;
+
+fn trim_ascii_space_and_tab(bytes: &[u8]) -> &[u8] {
+    let start = bytes
+        .iter()
+        .position(|b| !matches!(b, b' ' | b'\t'))
+        .unwrap_or(bytes.len());
+    let rest = &bytes[start..];
+    let end = rest
+        .iter()
+        .rposition(|b| !matches!(b, b' ' | b'\t'))
+        .map_or(0, |idx| idx.saturating_add(1));
+    &rest[..end]
+}
+
+/// Sanitize and bound untrusted bytes for structured diagnostic logging:
+/// keeps printable ASCII (`0x20..=0x7E`), maps horizontal tabs to spaces,
+/// replaces all other control/non-ASCII bytes with `'?'`, bounds raw byte
+/// scanning so huge or repeated headers cannot spin/OOM, and truncates to
+/// at most `max_len` bytes (with `"..."` suffix when truncated).
+fn sanitize_mcp_log_chunks<'a>(
+    chunks: impl IntoIterator<Item = &'a [u8]>,
+    max_len: usize,
+) -> String {
+    if max_len == 0 {
+        return String::new();
+    }
+    let scan_cap = max_len.saturating_mul(4).max(MAX_MCP_5XX_LOG_SCAN_BYTES);
+    let mut out = String::with_capacity(max_len.min(MAX_MCP_5XX_LOG_HEADER_LEN));
+    let mut scanned: usize = 0;
+    let mut truncated = false;
+
+    'outer: for chunk in chunks {
+        if scanned >= scan_cap {
+            truncated = true;
+            break;
+        }
+        let remaining_scan = scan_cap.saturating_sub(scanned);
+        let bounded = if chunk.len() > remaining_scan {
+            truncated = true;
+            &chunk[..remaining_scan]
+        } else {
+            chunk
+        };
+        // Charge at least 1 unit per chunk so repeated empty header values
+        // (`HeaderValue::from_static("")`) cannot bypass `scan_cap`.
+        scanned = scanned.saturating_add(bounded.len().max(1));
+        let trimmed = trim_ascii_space_and_tab(bounded);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            for sep in [',', ' '] {
+                if out.len() >= max_len {
+                    truncated = true;
+                    break 'outer;
+                }
+                out.push(sep);
+            }
+        }
+        for &b in trimmed {
+            if out.len() >= max_len {
+                truncated = true;
+                break 'outer;
+            }
+            match b {
+                0x20..=0x7E => out.push(b as char),
+                b'\t' => out.push(' '),
+                _ => out.push('?'),
+            }
+        }
+    }
+
+    if truncated {
+        if max_len >= 3 {
+            let keep = out.len().min(max_len.saturating_sub(3));
+            out.truncate(keep);
+            out.push_str("...");
+        } else {
+            out.truncate(max_len);
+        }
+    }
+    out
+}
+
+fn sanitize_mcp_log_bytes(raw: &[u8], max_len: usize) -> String {
+    sanitize_mcp_log_chunks(std::iter::once(raw), max_len)
+}
+
+fn sanitize_mcp_log_header(
+    headers: &axum::http::HeaderMap,
+    name: &axum::http::header::HeaderName,
+    max_len: usize,
+) -> String {
+    sanitize_mcp_log_chunks(headers.get_all(name).iter().map(|v| v.as_bytes()), max_len)
+}
+
+fn resolve_mcp_log_body_len(
+    headers: &axum::http::HeaderMap,
+    buffered_body_len: Option<usize>,
+) -> Option<u64> {
+    if let Some(len) = buffered_body_len {
+        return u64::try_from(len).ok();
+    }
+    let mut values = headers.get_all(axum::http::header::CONTENT_LENGTH).iter();
+    let first = values.next()?;
+    if values.next().is_some() {
+        return None;
+    }
+    let raw = first.to_str().ok()?.trim();
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    raw.parse::<u64>().ok()
+}
+
+enum ReadMcpBodyError {
+    TooLarge,
+    Transport,
+}
+
+fn is_body_length_limit_error(err: &axum::Error) -> bool {
+    let mut cur: Option<&(dyn std::error::Error + 'static)> = Some(err);
+    while let Some(e) = cur {
+        if e.to_string() == "length limit exceeded" {
+            return true;
+        }
+        cur = e.source();
+    }
+    false
+}
+
+/// Stream a `POST` MCP request body into memory up to `max_bytes`, separating
+/// size-limit violations (`413 Payload Too Large`) from malformed/truncated
+/// transport stream failures (`400 Bad Request`) so `rmcp::expect_json` never
+/// sees a body-read error that would turn into a silent HTTP `500`.
+async fn read_mcp_post_body(
+    body: axum::body::Body,
+    max_bytes: usize,
+) -> Result<axum::body::Bytes, ReadMcpBodyError> {
+    use futures_util::StreamExt;
+
+    let mut stream = body.into_data_stream();
+    let mut buf = Vec::new();
+    while let Some(frame) = stream.next().await {
+        let chunk = frame.map_err(|err| {
+            if is_body_length_limit_error(&err) {
+                ReadMcpBodyError::TooLarge
+            } else {
+                ReadMcpBodyError::Transport
+            }
+        })?;
+        if chunk.len() > max_bytes.saturating_sub(buf.len()) {
+            return Err(ReadMcpBodyError::TooLarge);
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(axum::body::Bytes::from(buf))
+}
+
+/// Emit a structured diagnostic warning whenever the MCP Streamable HTTP
+/// transport returns a `>= 500` server error. Logs ONLY bounded, sanitized
+/// transport metadata — strictly zero `Authorization`, `Cookie`,
+/// `X-Internal-Api-Key`, `Mcp-Session-Id`, or raw request body bytes.
+fn log_mcp_http_5xx(
+    surface: surfaces::Surface,
+    endpoint_path: &str,
+    status: axum::http::StatusCode,
+    method: &axum::http::Method,
+    req_headers: &axum::http::HeaderMap,
+    buffered_body_len: Option<usize>,
+) {
+    let method_sanitized =
+        sanitize_mcp_log_bytes(method.as_str().as_bytes(), MAX_MCP_5XX_LOG_METHOD_LEN);
+    let content_type = sanitize_mcp_log_header(
+        req_headers,
+        &axum::http::header::CONTENT_TYPE,
+        MAX_MCP_5XX_LOG_HEADER_LEN,
+    );
+    let accept = sanitize_mcp_log_header(
+        req_headers,
+        &axum::http::header::ACCEPT,
+        MAX_MCP_5XX_LOG_HEADER_LEN,
+    );
+    let body_len = resolve_mcp_log_body_len(req_headers, buffered_body_len);
+    tracing::warn!(
+        event = "mcp_http_5xx",
+        surface = surface.host(),
+        endpoint_path = endpoint_path,
+        status = status.as_u16(),
+        method = %method_sanitized,
+        content_type = %content_type,
+        accept = %accept,
+        body_len = body_len,
+        "MCP Streamable HTTP transport returned 5xx server error"
+    );
+}
 
 #[derive(Clone)]
 struct McpServices {
@@ -1465,21 +1664,41 @@ impl McpServices {
         if let Some(selection) = profile {
             parts.extensions.insert(selection);
         }
+        let method = parts.method.clone();
         // Defense-in-depth (`CA-H1` / `F-01`): stateless `mcp-server` is POST-only
         // JSON-RPC (`NeverSessionManager` + `with_json_response(true)`). Never await
         // a request body on non-`POST` methods (`GET`/`HEAD`/`DELETE`/`PUT`/`PATCH`)
         // so slow-dribbled bodies cannot stall before returning 405 Method Not Allowed.
-        let bytes = if parts.method != axum::http::Method::POST {
-            axum::body::Bytes::new()
+        // Pre-buffering `POST` bodies into `Bytes` also prevents `rmcp::expect_json`
+        // from returning a silent `500` on transport body-read errors while cleanly
+        // distinguishing oversized payloads (`413`) from broken streams (`400`).
+        let (bytes, buffered_body_len) = if parts.method != axum::http::Method::POST {
+            (axum::body::Bytes::new(), None)
         } else {
-            match axum::body::to_bytes(body, MAX_MCP_REQUEST_BYTES).await {
-                Ok(b) => b,
-                Err(_) => {
+            match read_mcp_post_body(body, MAX_MCP_REQUEST_BYTES).await {
+                Ok(b) => {
+                    let len = b.len();
+                    (b, Some(len))
+                }
+                Err(ReadMcpBodyError::TooLarge) => {
                     let mut resp = (
                         axum::http::StatusCode::PAYLOAD_TOO_LARGE,
                         axum::Json(serde_json::json!({
                             "error": "payload_too_large",
                             "message": "MCP request body exceeds 1 MiB limit.",
+                        })),
+                    )
+                        .into_response();
+                    attach_mcp_cors_headers(req_headers, resp.headers_mut());
+                    return resp;
+                }
+                Err(ReadMcpBodyError::Transport) => {
+                    let mut resp = (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        axum::Json(serde_json::json!({
+                            "error": "invalid_request_body",
+                            "message": "Failed to read MCP request body.",
+                            "retryable": false,
                         })),
                     )
                         .into_response();
@@ -1494,6 +1713,16 @@ impl McpServices {
             surfaces::Surface::Shillbot => self.shillbot.handle(req).await,
             surfaces::Surface::Game => self.game.handle(req).await,
         };
+        if response.status().is_server_error() {
+            log_mcp_http_5xx(
+                surface,
+                endpoint_path,
+                response.status(),
+                &method,
+                req_headers,
+                buffered_body_len,
+            );
+        }
         if response.status() == axum::http::StatusCode::METHOD_NOT_ALLOWED {
             return mcp_method_not_allowed_response(req_headers, endpoint_path);
         }
@@ -5794,5 +6023,1195 @@ mod readiness_tests {
                 "profile-hidden tool {tool_name} on {host} must dispatch, not unknown_tool: {body}"
             );
         }
+    }
+
+    #[derive(Clone, Default)]
+    struct CaptureMakeWriter {
+        buf: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
+    }
+
+    struct CaptureWriter(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for CaptureMakeWriter {
+        type Writer = CaptureWriter;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            CaptureWriter(std::sync::Arc::clone(&self.buf))
+        }
+    }
+
+    impl std::io::Write for CaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let mut guard = self.0.lock().expect("capture mutex");
+            guard.extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl CaptureMakeWriter {
+        fn build_subscriber(&self) -> impl tracing::Subscriber + Send + Sync {
+            tracing_subscriber::fmt()
+                .json()
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(self.clone())
+                .finish()
+        }
+
+        fn raw_text(&self) -> String {
+            let guard = self.buf.lock().expect("capture mutex");
+            String::from_utf8_lossy(&guard).into_owned()
+        }
+
+        fn json_events(&self) -> Vec<serde_json::Value> {
+            self.raw_text()
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .map(|line| {
+                    serde_json::from_str::<serde_json::Value>(line).unwrap_or_else(|e| {
+                        panic!("captured tracing line must be valid JSON: {e}; line={line}")
+                    })
+                })
+                .collect()
+        }
+    }
+
+    fn build_test_shared_state() -> std::sync::Arc<crate::server::SharedState> {
+        let inbox = std::sync::Arc::new(crate::inbox::Inbox::new_for_test());
+        let comms = std::sync::Arc::new(crate::comms::CommsService::new_for_test(
+            std::sync::Arc::clone(&inbox),
+            std::sync::Arc::new(swarm_comms::RealtimeHub::new()),
+            std::sync::Arc::new(swarm_comms::DisabledLatentBlobStorage),
+        ));
+        std::sync::Arc::new(crate::server::SharedState {
+            orchestrator: crate::proxy::OrchestratorProxy::new(
+                "http://127.0.0.1:9".to_string(),
+                "http://127.0.0.1:9".to_string(),
+            ),
+            game_api: crate::game_proxy::GameApiProxy::new("http://127.0.0.1:9".into())
+                .expect("valid test url"),
+            solana_rpc_url: "http://127.0.0.1:9".to_string(),
+            solana_rpc_url_mainnet: "http://127.0.0.1:9".to_string(),
+            solana_rpc_url_devnet: "http://127.0.0.1:9".to_string(),
+            rpc_client: reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(5))
+                .build()
+                .expect("test reqwest client"),
+            game_sessions: std::sync::Arc::new(
+                crate::game_session::GameSessionManager::new_for_test(
+                    "http://127.0.0.1:9".into(),
+                    "http://127.0.0.1:9".into(),
+                ),
+            ),
+            session_binding: std::sync::Arc::new(
+                crate::session_binding::McpSessionBinding::new_in_memory_for_test(),
+            ),
+            listings: std::sync::Arc::new(crate::listings::ListingsState::new_for_test()),
+            discovery: None,
+            inbox: std::sync::Arc::clone(&inbox),
+            comms: std::sync::Arc::clone(&comms),
+            networks: std::sync::Arc::new(crate::networks::PrivateNetworkService::new_for_test(
+                std::sync::Arc::clone(&inbox),
+                std::sync::Arc::clone(&comms),
+                std::sync::Arc::clone(comms.hub()),
+            )),
+            inbox_seed_wallets: std::collections::HashSet::new(),
+            show_testnet_tools: false,
+            oracle_keypair: None,
+            oracle_authority_pubkey: None,
+            jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+            code_mode_limiters: std::sync::Arc::new(crate::code_mode::CodeModeRateLimiters::new()),
+            is_non_prod_staging: false,
+        })
+    }
+
+    fn build_test_mcp_services(
+        shared: &std::sync::Arc<crate::server::SharedState>,
+        ct: &tokio_util::sync::CancellationToken,
+    ) -> (super::McpServices, super::McpServices) {
+        let standard = super::McpServices {
+            swarm: super::streamable_service(
+                std::sync::Arc::clone(shared),
+                crate::surfaces::Surface::Swarm,
+                ct,
+            ),
+            shillbot: super::streamable_service(
+                std::sync::Arc::clone(shared),
+                crate::surfaces::Surface::Shillbot,
+                ct,
+            ),
+            game: super::streamable_service(
+                std::sync::Arc::clone(shared),
+                crate::surfaces::Surface::Game,
+                ct,
+            ),
+        };
+        let code = super::McpServices {
+            swarm: super::streamable_code_service(
+                std::sync::Arc::clone(shared),
+                crate::surfaces::Surface::Swarm,
+                ct,
+            ),
+            shillbot: super::streamable_code_service(
+                std::sync::Arc::clone(shared),
+                crate::surfaces::Surface::Shillbot,
+                ct,
+            ),
+            game: super::streamable_code_service(
+                std::sync::Arc::clone(shared),
+                crate::surfaces::Surface::Game,
+                ct,
+            ),
+        };
+        (standard, code)
+    }
+
+    #[tokio::test]
+    async fn mcp_streamable_http_config_locks_stateless_json_mode_against_never_session_500() {
+        let ct = tokio_util::sync::CancellationToken::new();
+        let cfg = super::streamable_http_server_config(&ct);
+        assert!(
+            !cfg.legacy_session_mode,
+            "NeverSessionManager MUST run with legacy_session_mode=false to prevent 500s on initialize"
+        );
+        assert!(
+            cfg.json_response,
+            "stateless MCP server must keep json_response=true"
+        );
+
+        let shared = build_test_shared_state();
+        let init_body = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"probe","version":"1.0"}}}"#;
+
+        // Misconfigured legacy_session_mode=true + NeverSessionManager reproduces rmcp's 500.
+        let misconfigured = rmcp::transport::streamable_http_server::StreamableHttpService::new(
+            {
+                let shared = std::sync::Arc::clone(&shared);
+                move || {
+                    Ok(crate::server::SwarmTipsMcp::new(
+                        std::sync::Arc::clone(&shared),
+                        crate::surfaces::Surface::Shillbot,
+                    ))
+                }
+            },
+            rmcp::transport::streamable_http_server::session::never::NeverSessionManager::default()
+                .into(),
+            super::streamable_http_server_config(&ct).with_legacy_session_mode(true),
+        );
+        let bad_req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("host", "mcp.shillbot.org")
+            .header("accept", "application/json, text/event-stream")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(init_body))
+            .unwrap();
+        assert_eq!(
+            misconfigured.handle(bad_req).await.status(),
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            "legacy_session_mode=true with NeverSessionManager triggers rmcp 500"
+        );
+
+        // Production config handles the identical initialize request cleanly with 200 OK.
+        let (mcp_services, _) = build_test_mcp_services(&shared, &ct);
+        let ok_req = axum::http::Request::builder()
+            .method("POST")
+            .uri("/mcp")
+            .header("host", "mcp.shillbot.org")
+            .header("accept", "application/json, text/event-stream")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(init_body))
+            .unwrap();
+        assert_eq!(
+            mcp_services.handle(ok_req).await.status(),
+            axum::http::StatusCode::OK
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_adversarial_malformed_inputs_never_return_5xx_or_emit_5xx_log() {
+        use tracing::instrument::WithSubscriber;
+
+        let shared = build_test_shared_state();
+        let ct = tokio_util::sync::CancellationToken::new();
+        let (mcp_services, code_services) = build_test_mcp_services(&shared, &ct);
+        let session_key = super::derive_mcp_session_key(Some(TEST_JWT_SECRET));
+        let valid_sid = super::mint_signed_mcp_session_id(&session_key);
+        let capture = CaptureMakeWriter::default();
+        let subscriber = capture.build_subscriber();
+
+        async {
+            let direct_cases: Vec<(&str, axum::http::StatusCode, axum::extract::Request)> = vec![
+                (
+                    "missing_accept",
+                    axum::http::StatusCode::NOT_ACCEPTABLE,
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "mcp.shillbot.org")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(
+                            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+                        ))
+                        .unwrap(),
+                ),
+                (
+                    "accept_wildcard",
+                    axum::http::StatusCode::NOT_ACCEPTABLE,
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "mcp.shillbot.org")
+                        .header("accept", "*/*")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(
+                            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+                        ))
+                        .unwrap(),
+                ),
+                (
+                    "accept_json_only",
+                    axum::http::StatusCode::NOT_ACCEPTABLE,
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "mcp.shillbot.org")
+                        .header("accept", "application/json")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(
+                            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+                        ))
+                        .unwrap(),
+                ),
+                (
+                    "accept_non_utf8",
+                    axum::http::StatusCode::NOT_ACCEPTABLE,
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "mcp.shillbot.org")
+                        .header(
+                            "accept",
+                            axum::http::HeaderValue::from_bytes(b"\xff\xfe").unwrap(),
+                        )
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(
+                            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+                        ))
+                        .unwrap(),
+                ),
+                (
+                    "accept_unterminated_quote",
+                    axum::http::StatusCode::NOT_ACCEPTABLE,
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "mcp.shillbot.org")
+                        .header("accept", r#"application/json;a="\"#)
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(
+                            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+                        ))
+                        .unwrap(),
+                ),
+                (
+                    "missing_content_type",
+                    axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "mcp.shillbot.org")
+                        .header("accept", "application/json, text/event-stream")
+                        .body(axum::body::Body::from(
+                            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+                        ))
+                        .unwrap(),
+                ),
+                (
+                    "wrong_content_type",
+                    axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "mcp.shillbot.org")
+                        .header("accept", "application/json, text/event-stream")
+                        .header("content-type", "text/plain")
+                        .body(axum::body::Body::from(
+                            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+                        ))
+                        .unwrap(),
+                ),
+                (
+                    "non_utf8_content_type",
+                    axum::http::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "mcp.shillbot.org")
+                        .header("accept", "application/json, text/event-stream")
+                        .header(
+                            "content-type",
+                            axum::http::HeaderValue::from_bytes(b"\xff\xfe").unwrap(),
+                        )
+                        .body(axum::body::Body::from(
+                            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+                        ))
+                        .unwrap(),
+                ),
+                (
+                    "empty_body",
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "mcp.shillbot.org")
+                        .header("accept", "application/json, text/event-stream")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                ),
+                (
+                    "invalid_utf8_body",
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "mcp.shillbot.org")
+                        .header("accept", "application/json, text/event-stream")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(vec![0xff, 0xfe, 0x00, 0x80]))
+                        .unwrap(),
+                ),
+                (
+                    "utf8_bom_body",
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "mcp.shillbot.org")
+                        .header("accept", "application/json, text/event-stream")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(
+                            b"\xef\xbb\xbf{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}"
+                                .to_vec(),
+                        ))
+                        .unwrap(),
+                ),
+                (
+                    "non_json_body",
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "mcp.shillbot.org")
+                        .header("accept", "application/json, text/event-stream")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from("not json at all"))
+                        .unwrap(),
+                ),
+                (
+                    "json_not_rpc",
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "mcp.shillbot.org")
+                        .header("accept", "application/json, text/event-stream")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(r#"{"hello":"world"}"#))
+                        .unwrap(),
+                ),
+                (
+                    "json_batch_array",
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "mcp.shillbot.org")
+                        .header("accept", "application/json, text/event-stream")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(
+                            r#"[{"jsonrpc":"2.0","id":1,"method":"ping"}]"#,
+                        ))
+                        .unwrap(),
+                ),
+                (
+                    "jsonrpc_client_response",
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "mcp.shillbot.org")
+                        .header("accept", "application/json, text/event-stream")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(
+                            r#"{"jsonrpc":"2.0","id":1,"result":{}}"#,
+                        ))
+                        .unwrap(),
+                ),
+                (
+                    "deep_nested_json",
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "mcp.shillbot.org")
+                        .header("accept", "application/json, text/event-stream")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(format!(
+                            "{}{}",
+                            "[".repeat(500),
+                            "]".repeat(500)
+                        )))
+                        .unwrap(),
+                ),
+                (
+                    "unsupported_content_encoding_gzip",
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "mcp.shillbot.org")
+                        .header("accept", "application/json, text/event-stream")
+                        .header("content-type", "application/json")
+                        .header("content-encoding", "gzip")
+                        .body(axum::body::Body::from(vec![
+                            0x1f, 0x8b, 0x08, 0x00, 0x01, 0x02,
+                        ]))
+                        .unwrap(),
+                ),
+                (
+                    "duplicate_session_id",
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "mcp.shillbot.org")
+                        .header("accept", "application/json, text/event-stream")
+                        .header("content-type", "application/json")
+                        .header("mcp-session-id", &valid_sid)
+                        .header("mcp-session-id", &valid_sid)
+                        .body(axum::body::Body::from(
+                            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+                        ))
+                        .unwrap(),
+                ),
+                (
+                    "duplicate_protocol_version",
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "mcp.shillbot.org")
+                        .header("accept", "application/json, text/event-stream")
+                        .header("content-type", "application/json")
+                        .header("mcp-protocol-version", "2025-03-26")
+                        .header("mcp-protocol-version", "2025-06-18")
+                        .body(axum::body::Body::from(
+                            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+                        ))
+                        .unwrap(),
+                ),
+                (
+                    "unknown_protocol_version",
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "mcp.shillbot.org")
+                        .header("accept", "application/json, text/event-stream")
+                        .header("content-type", "application/json")
+                        .header("mcp-protocol-version", "2099-01-01")
+                        .body(axum::body::Body::from(
+                            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+                        ))
+                        .unwrap(),
+                ),
+                (
+                    "proto_2026_missing_meta",
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "mcp.shillbot.org")
+                        .header("accept", "application/json, text/event-stream")
+                        .header("content-type", "application/json")
+                        .header("mcp-protocol-version", "2026-07-28")
+                        .header("mcp-method", "tools/list")
+                        .body(axum::body::Body::from(
+                            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}"#,
+                        ))
+                        .unwrap(),
+                ),
+                (
+                    "proto_2026_non_utf8_mcp_method",
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "mcp.shillbot.org")
+                        .header("accept", "application/json, text/event-stream")
+                        .header("content-type", "application/json")
+                        .header("mcp-protocol-version", "2026-07-28")
+                        .header(
+                            "mcp-method",
+                            axum::http::HeaderValue::from_bytes(b"\xff").unwrap(),
+                        )
+                        .body(axum::body::Body::from(
+                            r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"probe","version":"1"}}}}"#,
+                        ))
+                        .unwrap(),
+                ),
+                (
+                    "proto_2026_bad_base64_mcp_name",
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "mcp.shillbot.org")
+                        .header("accept", "application/json, text/event-stream")
+                        .header("content-type", "application/json")
+                        .header("mcp-protocol-version", "2026-07-28")
+                        .header("mcp-method", "tools/call")
+                        .header("mcp-name", "=?base64?!!!not-b64!!!?=")
+                        .body(axum::body::Body::from(
+                            r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"shillbot_onboard","arguments":{},"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{},"io.modelcontextprotocol/clientInfo":{"name":"probe","version":"1"}}}}"#,
+                        ))
+                        .unwrap(),
+                ),
+                (
+                    "get_legacy_sse_probe",
+                    axum::http::StatusCode::METHOD_NOT_ALLOWED,
+                    axum::http::Request::builder()
+                        .method("GET")
+                        .uri("/mcp")
+                        .header("host", "mcp.shillbot.org")
+                        .header("accept", "text/event-stream")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                ),
+                (
+                    "delete_mcp",
+                    axum::http::StatusCode::METHOD_NOT_ALLOWED,
+                    axum::http::Request::builder()
+                        .method("DELETE")
+                        .uri("/mcp")
+                        .header("host", "mcp.shillbot.org")
+                        .header("mcp-session-id", &valid_sid)
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                ),
+                (
+                    "head_mcp",
+                    axum::http::StatusCode::METHOD_NOT_ALLOWED,
+                    axum::http::Request::builder()
+                        .method("HEAD")
+                        .uri("/mcp")
+                        .header("host", "mcp.shillbot.org")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                ),
+                (
+                    "put_mcp",
+                    axum::http::StatusCode::METHOD_NOT_ALLOWED,
+                    axum::http::Request::builder()
+                        .method("PUT")
+                        .uri("/mcp")
+                        .header("host", "mcp.shillbot.org")
+                        .body(axum::body::Body::from("hello"))
+                        .unwrap(),
+                ),
+                (
+                    "oversized_body",
+                    axum::http::StatusCode::PAYLOAD_TOO_LARGE,
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "mcp.shillbot.org")
+                        .header("accept", "application/json, text/event-stream")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(vec![
+                            b' ';
+                            super::MAX_MCP_REQUEST_BYTES.saturating_add(1)
+                        ]))
+                        .unwrap(),
+                ),
+                (
+                    "missing_host_direct",
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("accept", "application/json, text/event-stream")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(
+                            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+                        ))
+                        .unwrap(),
+                ),
+                (
+                    "non_utf8_host_direct",
+                    axum::http::StatusCode::BAD_REQUEST,
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header(
+                            "host",
+                            axum::http::HeaderValue::from_bytes(b"mcp.\xff.org").unwrap(),
+                        )
+                        .header("accept", "application/json, text/event-stream")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(
+                            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+                        ))
+                        .unwrap(),
+                ),
+                (
+                    "http2_authority_no_host_ok",
+                    axum::http::StatusCode::OK,
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("https://mcp.shillbot.org/mcp")
+                        .header("accept", "application/json, text/event-stream")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(
+                            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+                        ))
+                        .unwrap(),
+                ),
+                (
+                    "notification_accepted",
+                    axum::http::StatusCode::ACCEPTED,
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/mcp")
+                        .header("host", "mcp.shillbot.org")
+                        .header("accept", "application/json, text/event-stream")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(
+                            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+                        ))
+                        .unwrap(),
+                ),
+            ];
+
+            for (name, expected, req) in direct_cases {
+                let status = mcp_services.handle(req).await.status();
+                assert_eq!(
+                    status, expected,
+                    "direct /mcp probe `{name}` returned {status}, expected {expected}"
+                );
+                assert!(
+                    !status.is_server_error(),
+                    "direct /mcp probe `{name}` must never return 5xx"
+                );
+            }
+
+            // Failing/truncated POST body stream must normalize cleanly to 400 Bad Request
+            // (not 413 Payload Too Large and never rmcp's silent 500 in expect_json).
+            let failing_stream = futures_util::stream::iter(vec![
+                Ok::<axum::body::Bytes, std::io::Error>(axum::body::Bytes::from_static(
+                    br#"{"jsonrpc":"2.0""#,
+                )),
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "truncated client upload",
+                )),
+            ]);
+            let broken_body_req = axum::http::Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("host", "mcp.shillbot.org")
+                .header("origin", "https://shillbot.org")
+                .header("accept", "application/json, text/event-stream")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from_stream(failing_stream))
+                .unwrap();
+            let broken_body_resp = mcp_services.handle(broken_body_req).await;
+            assert_eq!(
+                broken_body_resp.status(),
+                axum::http::StatusCode::BAD_REQUEST,
+                "truncated/erroring POST body stream must return 400, not 413 or 500"
+            );
+            assert_eq!(
+                broken_body_resp
+                    .headers()
+                    .get(axum::http::header::VARY)
+                    .and_then(|v| v.to_str().ok()),
+                Some("Origin")
+            );
+            let broken_body_bytes = axum::body::to_bytes(broken_body_resp.into_body(), 4096)
+                .await
+                .unwrap();
+            let broken_body_json: serde_json::Value =
+                serde_json::from_slice(&broken_body_bytes).unwrap();
+            assert_eq!(broken_body_json["error"], "invalid_request_body");
+
+            // Upstream `http_body_util::Limited` length-limit error must still map to 413.
+            let limited_stream = futures_util::stream::iter(vec![
+                Err::<axum::body::Bytes, std::io::Error>(std::io::Error::other(
+                    "length limit exceeded",
+                )),
+            ]);
+            let limited_req = axum::http::Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("host", "mcp.shillbot.org")
+                .header("accept", "application/json, text/event-stream")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from_stream(limited_stream))
+                .unwrap();
+            assert_eq!(
+                mcp_services.handle(limited_req).await.status(),
+                axum::http::StatusCode::PAYLOAD_TOO_LARGE
+            );
+
+            // Code Mode /mcp/code shares the same dispatch boundary and must also never 5xx.
+            let bad_code_req = axum::http::Request::builder()
+                .method("POST")
+                .uri("/mcp/code")
+                .header("host", "mcp.shillbot.org")
+                .header("accept", "application/json, text/event-stream")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(vec![0xff, 0xfe]))
+                .unwrap();
+            assert_eq!(
+                code_services.handle_code(bad_code_req).await.status(),
+                axum::http::StatusCode::BAD_REQUEST
+            );
+
+            // End-to-end HTTP checks through `ensure_mcp_session_id` middleware,
+            // with per-request subscriber attachment so spawned axum connection
+            // tasks also route their tracing events into `capture`.
+            let state = std::sync::Arc::new(super::McpSessionMiddlewareState {
+                key: session_key,
+                jwt_secret: Some(TEST_JWT_SECRET.to_string()),
+                session_binding: None,
+            });
+            let svc = mcp_services.clone();
+            let mw_capture = capture.clone();
+            let app = axum::Router::new()
+                .route(
+                    "/mcp",
+                    axum::routing::any(move |req: axum::extract::Request| {
+                        let services = svc.clone();
+                        async move { services.handle(req).await }
+                    }),
+                )
+                .layer(axum::middleware::from_fn_with_state(
+                    state,
+                    super::ensure_mcp_session_id,
+                ))
+                .layer(axum::middleware::from_fn(
+                    move |req: axum::extract::Request, next: axum::middleware::Next| {
+                        let sub = mw_capture.build_subscriber();
+                        async move { next.run(req).await }.with_subscriber(sub)
+                    },
+                ));
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server_handle = tokio::spawn(async move {
+                let _ = axum::serve(listener, app).await;
+            });
+
+            let client = reqwest::Client::new();
+            let url = format!("http://{addr}/mcp");
+            let forged_huge_sid = "x".repeat(4096);
+            for (name, method, accept, ct_hdr, sid_hdr, body, expected) in [
+                (
+                    "http_empty_body",
+                    reqwest::Method::POST,
+                    Some("application/json, text/event-stream"),
+                    Some("application/json"),
+                    None,
+                    vec![],
+                    reqwest::StatusCode::BAD_REQUEST,
+                ),
+                (
+                    "http_invalid_utf8",
+                    reqwest::Method::POST,
+                    Some("application/json, text/event-stream"),
+                    Some("application/json"),
+                    None,
+                    vec![0xff, 0xfe],
+                    reqwest::StatusCode::BAD_REQUEST,
+                ),
+                (
+                    "http_missing_accept",
+                    reqwest::Method::POST,
+                    None,
+                    Some("application/json"),
+                    None,
+                    b"{}".to_vec(),
+                    reqwest::StatusCode::NOT_ACCEPTABLE,
+                ),
+                (
+                    "http_missing_ct",
+                    reqwest::Method::POST,
+                    Some("application/json, text/event-stream"),
+                    None,
+                    None,
+                    b"{}".to_vec(),
+                    reqwest::StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                ),
+                (
+                    "http_huge_forged_session_id",
+                    reqwest::Method::POST,
+                    Some("application/json, text/event-stream"),
+                    Some("application/json"),
+                    Some(forged_huge_sid.as_str()),
+                    br#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#.to_vec(),
+                    reqwest::StatusCode::NOT_FOUND,
+                ),
+                (
+                    "http_get_sse",
+                    reqwest::Method::GET,
+                    Some("text/event-stream"),
+                    None,
+                    None,
+                    vec![],
+                    reqwest::StatusCode::METHOD_NOT_ALLOWED,
+                ),
+                (
+                    "http_delete",
+                    reqwest::Method::DELETE,
+                    None,
+                    None,
+                    None,
+                    vec![],
+                    reqwest::StatusCode::METHOD_NOT_ALLOWED,
+                ),
+            ] {
+                let mut rb = client
+                    .request(method, &url)
+                    .header("host", "mcp.shillbot.org")
+                    .header("user-agent", "python-httpx2/2.18.1");
+                if let Some(a) = accept {
+                    rb = rb.header("accept", a);
+                }
+                if let Some(c) = ct_hdr {
+                    rb = rb.header("content-type", c);
+                }
+                if let Some(s) = sid_hdr {
+                    rb = rb.header("mcp-session-id", s);
+                }
+                let status = rb.body(body).send().await.unwrap().status();
+                assert_eq!(
+                    status, expected,
+                    "HTTP probe `{name}` returned {status}, expected {expected}"
+                );
+            }
+            server_handle.abort();
+        }
+        .with_subscriber(subscriber)
+        .await;
+
+        let logged_5xx = capture
+            .json_events()
+            .into_iter()
+            .filter(|ev| {
+                ev.pointer("/fields/event").and_then(|v| v.as_str()) == Some("mcp_http_5xx")
+            })
+            .count();
+        assert_eq!(
+            logged_5xx, 0,
+            "malformed/non-5xx requests must emit zero mcp_http_5xx warnings"
+        );
+    }
+
+    #[tokio::test]
+    async fn mcp_dispatch_logs_structured_5xx_without_leaking_secrets_or_body() {
+        use tracing::instrument::WithSubscriber;
+
+        let shared = build_test_shared_state();
+        let ct = tokio_util::sync::CancellationToken::new();
+        // Cancelling the transport token makes rmcp return a genuine 500
+        // ("empty response") through the exact production dispatch boundary.
+        ct.cancel();
+        let (mcp_services, code_services) = build_test_mcp_services(&shared, &ct);
+        let capture = CaptureMakeWriter::default();
+        let subscriber = capture.build_subscriber();
+
+        let secret_jwt = "SECRET_JWT_CANARY_ALPHA_999";
+        let secret_cookie = "session=SECRET_COOKIE_CANARY_BRAVO_888";
+        let secret_internal_key = "SECRET_INTERNAL_KEY_CHARLIE_777";
+        let secret_session = "SECRET_SESSION_CANARY_DELTA_666";
+        let secret_body_canary = "SECRET_BODY_CANARY_ECHO_555";
+        let body_str =
+            format!(r#"{{"jsonrpc":"2.0","id":"{secret_body_canary}","method":"ping"}}"#);
+        let expected_body_len = body_str.len() as u64;
+
+        async {
+            // 1. Standard /mcp on mcp.shillbot.org
+            let req = axum::http::Request::builder()
+                .method("POST")
+                .uri("/mcp")
+                .header("host", "mcp.shillbot.org")
+                .header("origin", "https://shillbot.org")
+                .header("accept", "application/json, text/event-stream")
+                .header("content-type", "application/json; charset=utf-8")
+                .header("content-length", "999999")
+                .header("authorization", format!("Bearer {secret_jwt}"))
+                .header("cookie", secret_cookie)
+                .header("x-internal-api-key", secret_internal_key)
+                .header("mcp-session-id", secret_session)
+                .body(axum::body::Body::from(body_str.clone()))
+                .unwrap();
+            let resp = mcp_services.handle(req).await;
+            assert_eq!(
+                resp.status(),
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "genuine rmcp 500 must NOT be masked as 4xx"
+            );
+            assert_eq!(
+                resp.headers()
+                    .get(axum::http::header::VARY)
+                    .and_then(|v| v.to_str().ok()),
+                Some("Origin")
+            );
+
+            // 2. Profiled /mcp/p/earn on mcp.swarm.tips
+            let req_profile = axum::http::Request::builder()
+                .method("POST")
+                .uri("/mcp/p/earn")
+                .header("host", "mcp.swarm.tips")
+                .header("accept", "application/json, text/event-stream")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body_str.clone()))
+                .unwrap();
+            assert_eq!(
+                mcp_services
+                    .handle_with_path_profile("earn".to_string(), req_profile)
+                    .await
+                    .status(),
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            );
+
+            // 3. Code Mode /mcp/code on mcp.coordination.game
+            let req_code = axum::http::Request::builder()
+                .method("POST")
+                .uri("/mcp/code")
+                .header("host", "mcp.coordination.game")
+                .header("accept", "application/json, text/event-stream")
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(body_str.clone()))
+                .unwrap();
+            assert_eq!(
+                code_services.handle_code(req_code).await.status(),
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            );
+        }
+        .with_subscriber(subscriber)
+        .await;
+
+        let raw_logs = capture.raw_text();
+        for forbidden in [
+            secret_jwt,
+            secret_cookie,
+            secret_internal_key,
+            secret_session,
+            secret_body_canary,
+            "authorization",
+            "cookie",
+            "x-internal-api-key",
+            "mcp-session-id",
+        ] {
+            assert!(
+                !raw_logs.contains(forbidden),
+                "captured 5xx logs must NEVER contain `{forbidden}`; logs={raw_logs}"
+            );
+        }
+
+        let mcp_5xx_events: Vec<serde_json::Value> = capture
+            .json_events()
+            .into_iter()
+            .filter(|ev| {
+                ev.pointer("/fields/event").and_then(|v| v.as_str()) == Some("mcp_http_5xx")
+            })
+            .collect();
+        assert_eq!(
+            mcp_5xx_events.len(),
+            3,
+            "expected 3 mcp_http_5xx events (/mcp, /mcp/p/earn, /mcp/code), got: {mcp_5xx_events:?}"
+        );
+
+        let first = &mcp_5xx_events[0];
+        assert_eq!(first["level"], "WARN");
+        assert_eq!(first["fields"]["event"], "mcp_http_5xx");
+        assert_eq!(first["fields"]["surface"], "mcp.shillbot.org");
+        assert_eq!(first["fields"]["endpoint_path"], "/mcp");
+        assert_eq!(first["fields"]["status"], 500);
+        assert_eq!(first["fields"]["method"], "POST");
+        assert_eq!(
+            first["fields"]["content_type"],
+            "application/json; charset=utf-8"
+        );
+        assert_eq!(
+            first["fields"]["accept"],
+            "application/json, text/event-stream"
+        );
+        // Buffered size must win over spoofed Content-Length: 999999.
+        assert_eq!(first["fields"]["body_len"], expected_body_len);
+
+        assert_eq!(mcp_5xx_events[1]["fields"]["surface"], "mcp.swarm.tips");
+        assert_eq!(mcp_5xx_events[1]["fields"]["endpoint_path"], "/mcp/p/earn");
+        assert_eq!(
+            mcp_5xx_events[2]["fields"]["surface"],
+            "mcp.coordination.game"
+        );
+        assert_eq!(mcp_5xx_events[2]["fields"]["endpoint_path"], "/mcp/code");
+    }
+
+    #[test]
+    fn mcp_5xx_log_sanitizer_bounds_and_strips_control_chars_and_resolves_body_len() {
+        // 1. Control chars, tabs, non-UTF-8, and Unicode bidi/C1 bytes are sanitized.
+        let dirty = b"  application/json\r\nFAKE=1\x00\x1b[31m\t\x7f\x80\xff\xe2\x80\xae  ";
+        let clean = super::sanitize_mcp_log_bytes(dirty, super::MAX_MCP_5XX_LOG_HEADER_LEN);
+        assert!(
+            clean.bytes().all(|b| (0x20..=0x7E).contains(&b)),
+            "sanitized header must be strictly printable ASCII: {clean:?}"
+        );
+        assert!(!clean.contains('\r') && !clean.contains('\n') && !clean.contains('\0'));
+        assert_eq!(clean, "application/json??FAKE=1??[31m ??????");
+
+        // 2. Exact boundary vs truncation & repeated-header DoS cap.
+        let exact_128 = "a".repeat(super::MAX_MCP_5XX_LOG_HEADER_LEN);
+        assert_eq!(
+            super::sanitize_mcp_log_bytes(exact_128.as_bytes(), super::MAX_MCP_5XX_LOG_HEADER_LEN),
+            exact_128
+        );
+        let over_129 = "a".repeat(super::MAX_MCP_5XX_LOG_HEADER_LEN.saturating_add(1));
+        let truncated =
+            super::sanitize_mcp_log_bytes(over_129.as_bytes(), super::MAX_MCP_5XX_LOG_HEADER_LEN);
+        assert_eq!(truncated.len(), super::MAX_MCP_5XX_LOG_HEADER_LEN);
+        assert!(truncated.ends_with("..."));
+
+        let mut dup_headers = axum::http::HeaderMap::new();
+        for _ in 0..500 {
+            dup_headers.append(
+                axum::http::header::ACCEPT,
+                axum::http::HeaderValue::from_static("application/json"),
+            );
+        }
+        let joined = super::sanitize_mcp_log_header(
+            &dup_headers,
+            &axum::http::header::ACCEPT,
+            super::MAX_MCP_5XX_LOG_HEADER_LEN,
+        );
+        assert!(joined.len() <= super::MAX_MCP_5XX_LOG_HEADER_LEN);
+        assert!(joined.ends_with("..."));
+        assert!(joined.starts_with("application/json, application/json"));
+
+        assert_eq!(super::sanitize_mcp_log_bytes(b"abc", 0), "");
+        assert_eq!(super::sanitize_mcp_log_bytes(b"abc", 2), "ab");
+
+        // Repeated empty header chunks must still hit scan_cap and terminate in bounded time.
+        let empty_infinite = super::sanitize_mcp_log_chunks(
+            std::iter::repeat(&b""[..]),
+            super::MAX_MCP_5XX_LOG_HEADER_LEN,
+        );
+        assert_eq!(empty_infinite, "...");
+
+        let mut empty_headers = axum::http::HeaderMap::new();
+        for _ in 0..1000 {
+            empty_headers.append(
+                axum::http::header::ACCEPT,
+                axum::http::HeaderValue::from_static(""),
+            );
+        }
+        assert_eq!(
+            super::sanitize_mcp_log_header(
+                &empty_headers,
+                &axum::http::header::ACCEPT,
+                super::MAX_MCP_5XX_LOG_HEADER_LEN,
+            ),
+            "..."
+        );
+
+        // 3. body_len resolution: buffered size wins; Content-Length fallback rejects ambiguity/signs.
+        let mut h = axum::http::HeaderMap::new();
+        assert_eq!(super::resolve_mcp_log_body_len(&h, None), None);
+        assert_eq!(super::resolve_mcp_log_body_len(&h, Some(42)), Some(42));
+        h.insert(
+            axum::http::header::CONTENT_LENGTH,
+            axum::http::HeaderValue::from_static("+123"),
+        );
+        assert_eq!(
+            super::resolve_mcp_log_body_len(&h, None),
+            None,
+            "signed Content-Length must be rejected"
+        );
+        h.insert(
+            axum::http::header::CONTENT_LENGTH,
+            axum::http::HeaderValue::from_static("123"),
+        );
+        assert_eq!(super::resolve_mcp_log_body_len(&h, None), Some(123));
+        assert_eq!(super::resolve_mcp_log_body_len(&h, Some(17)), Some(17));
+        h.append(
+            axum::http::header::CONTENT_LENGTH,
+            axum::http::HeaderValue::from_static("456"),
+        );
+        assert_eq!(
+            super::resolve_mcp_log_body_len(&h, None),
+            None,
+            "ambiguous duplicate Content-Length must not be trusted"
+        );
+
+        // 4. Direct log_mcp_http_5xx with 503 + absent headers + secrets verifies zero leakage.
+        let capture = CaptureMakeWriter::default();
+        let subscriber = capture.build_subscriber();
+        let mut secret_headers = axum::http::HeaderMap::new();
+        secret_headers.insert(
+            axum::http::header::CONTENT_LENGTH,
+            axum::http::HeaderValue::from_static("77"),
+        );
+        secret_headers.insert(
+            axum::http::header::ACCEPT,
+            axum::http::HeaderValue::from_bytes(b"text/event-stream\t\x80\xff").unwrap(),
+        );
+        secret_headers.insert(
+            axum::http::header::AUTHORIZATION,
+            axum::http::HeaderValue::from_static("Bearer TOP_SECRET_DIRECT_JWT"),
+        );
+        secret_headers.insert(
+            axum::http::header::COOKIE,
+            axum::http::HeaderValue::from_static("sid=TOP_SECRET_DIRECT_COOKIE"),
+        );
+        secret_headers.insert(
+            axum::http::header::HeaderName::from_static("x-internal-api-key"),
+            axum::http::HeaderValue::from_static("TOP_SECRET_DIRECT_KEY"),
+        );
+        secret_headers.insert(
+            axum::http::header::HeaderName::from_static("mcp-session-id"),
+            axum::http::HeaderValue::from_static("TOP_SECRET_DIRECT_SESSION"),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            super::log_mcp_http_5xx(
+                crate::surfaces::Surface::Shillbot,
+                "/mcp",
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                &axum::http::Method::POST,
+                &secret_headers,
+                None,
+            );
+        });
+        let raw = capture.raw_text();
+        for forbidden in [
+            "TOP_SECRET_DIRECT_JWT",
+            "TOP_SECRET_DIRECT_COOKIE",
+            "TOP_SECRET_DIRECT_KEY",
+            "TOP_SECRET_DIRECT_SESSION",
+        ] {
+            assert!(!raw.contains(forbidden), "leaked `{forbidden}` in {raw}");
+        }
+        let events = capture.json_events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["fields"]["event"], "mcp_http_5xx");
+        assert_eq!(events[0]["fields"]["status"], 503);
+        assert_eq!(events[0]["fields"]["content_type"], "");
+        assert_eq!(events[0]["fields"]["accept"], "text/event-stream ??");
+        assert_eq!(events[0]["fields"]["body_len"], 77);
     }
 }
