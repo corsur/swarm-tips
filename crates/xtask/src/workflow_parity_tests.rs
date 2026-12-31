@@ -533,14 +533,6 @@ const RUST_WORKFLOW_SPECS: &[RustWorkflowSpec] = &[
         deployed_program: None,
     },
     RustWorkflowSpec {
-        file: "e2e.yml",
-        roots: &["mcp-server", "extension-registry", "extension-credit"],
-        auxiliary_build_only: &[],
-        include_dev_deps: false,
-        require_cargo_lock: true,
-        deployed_program: None,
-    },
-    RustWorkflowSpec {
         file: "eigentrust.yml",
         roots: &["eigentrust"],
         auxiliary_build_only: &[],
@@ -559,14 +551,6 @@ const RUST_WORKFLOW_SPECS: &[RustWorkflowSpec] = &[
     RustWorkflowSpec {
         file: "xchain-localnet.yml",
         roots: &["coordination-game"],
-        auxiliary_build_only: &[],
-        include_dev_deps: false,
-        require_cargo_lock: true,
-        deployed_program: None,
-    },
-    RustWorkflowSpec {
-        file: "onboarding-e2e.yml",
-        roots: &["extension-registry", "extension-credit", "shillbot"],
         auxiliary_build_only: &[],
         include_dev_deps: false,
         require_cargo_lock: true,
@@ -938,6 +922,11 @@ fn ci_path_map_suites_match_github_workflow_path_filters() {
         let probe = format!("{rel_dir}/src/lib.rs");
         let selection = select_for_files(&manifest, &rev_graph, std::slice::from_ref(&probe));
         for suite in &selection.selected_suites {
+            if suite == "onboarding_devnet" {
+                // Manual workflow_dispatch-only external Devnet suite (hermetic
+                // localnet coverage runs via extension_programs / shillbot_program).
+                continue;
+            }
             let def = &manifest.suites[suite];
             let push_matched = def.workflows.iter().any(|wf| {
                 parsed_workflows[wf]
@@ -1028,20 +1017,71 @@ fn wave_a_security_and_trigger_invariants() {
         "mcp-server.yml must preserve sandbox-and-isolation and test-and-lint jobs"
     );
 
-    // 3. Zero E2E workflows on pull_request: e2e.yml, onboarding-e2e.yml, and
-    //    xchain-localnet.yml must run only on push (main) + workflow_dispatch,
-    //    with explicit push.paths filters and no pull_request trigger.
-    for e2e_wf in ["e2e.yml", "onboarding-e2e.yml", "xchain-localnet.yml"] {
-        let raw = fs::read_to_string(wf_dir.join(e2e_wf))
-            .unwrap_or_else(|e| panic!("read {e2e_wf}: {e}"));
+    // 3. Zero E2E workflows on pull_request & zero automatic external-Devnet push triggers:
+    //    - xchain-localnet.yml (hermetic localnet) runs on path-filtered push (main) + workflow_dispatch.
+    //    - e2e.yml & onboarding-e2e.yml (external Devnet RPC) are manual workflow_dispatch-only.
+    let xchain_raw =
+        fs::read_to_string(wf_dir.join("xchain-localnet.yml")).expect("read xchain-localnet.yml");
+    let xchain_triggers = parse_workflow_triggers(&xchain_raw);
+    assert!(
+        xchain_triggers.has_push && xchain_triggers.push_paths.is_some(),
+        "xchain-localnet.yml must keep path-filtered push trigger on main"
+    );
+    assert!(
+        !xchain_triggers.has_pull_request && xchain_triggers.pull_request_paths.is_none(),
+        "xchain-localnet.yml must NOT trigger on pull_request"
+    );
+
+    for devnet_wf in ["e2e.yml", "onboarding-e2e.yml"] {
+        let raw = fs::read_to_string(wf_dir.join(devnet_wf))
+            .unwrap_or_else(|e| panic!("read {devnet_wf}: {e}"));
         let triggers = parse_workflow_triggers(&raw);
         assert!(
-            triggers.has_push && triggers.push_paths.is_some(),
-            "{e2e_wf} must keep path-filtered push trigger on main"
+            !triggers.has_push && triggers.push_paths.is_none(),
+            "{devnet_wf} must be manual workflow_dispatch-only (zero external Devnet push triggers)"
         );
         assert!(
             !triggers.has_pull_request && triggers.pull_request_paths.is_none(),
-            "{e2e_wf} must NOT trigger on pull_request (E2E suites run on main / staging only)"
+            "{devnet_wf} must NOT trigger on pull_request"
         );
+        assert!(
+            !triggers.has_schedule,
+            "{devnet_wf} must NOT run on cron schedule"
+        );
+    }
+
+    // 4. Scoped policies filter in evm-ci.yml: policies/bounty-scope.json must NOT
+    //    trigger EVM Contracts, while EVM-relevant policy files MUST still match.
+    let evm_raw = fs::read_to_string(wf_dir.join("evm-ci.yml")).expect("read evm-ci.yml");
+    let evm_triggers = parse_workflow_triggers(&evm_raw);
+    for (label, pats) in [
+        (
+            "push",
+            evm_triggers.push_paths.as_deref().expect("evm push paths"),
+        ),
+        (
+            "pull_request",
+            evm_triggers
+                .pull_request_paths
+                .as_deref()
+                .expect("evm pr paths"),
+        ),
+    ] {
+        assert!(
+            !paths_filter_matches(pats, "policies/bounty-scope.json"),
+            "evm-ci.yml {label}.paths must NOT trigger on policies/bounty-scope.json"
+        );
+        for required_policy in [
+            "policies/platform-constants.json",
+            "policies/toolchains.json",
+            "policies/security-floors.json",
+            "policies/onchain-action-policy-v1.json",
+            "policies/lean-attester-policy-v8.json",
+        ] {
+            assert!(
+                paths_filter_matches(pats, required_policy),
+                "evm-ci.yml {label}.paths must still trigger on {required_policy}"
+            );
+        }
     }
 }
