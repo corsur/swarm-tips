@@ -11,6 +11,7 @@ import {
   evmGameView,
   evmPhaseView,
 } from "../harness/evm-target";
+import { assertClusterAndWalletGuard } from "../../scripts/e2e/_guard";
 import { backendPhase, backendPhaseView } from "../harness/backend-target";
 import { assertCrossLayer, assertMetamorphic } from "../harness/assertions";
 import { OutcomeKind } from "../helpers/outcome-oracle";
@@ -116,5 +117,43 @@ describe("harness/battery metamorphic across runtimes", () => {
         ),
       /metamorphic/
     );
+  });
+});
+
+describe("scripts/e2e/_guard EVM RPC error redaction (LOW-A)", () => {
+  it("redacts path and query API keys when viem getChainId() throws HttpRequestError", async () => {
+    const secretRpcUrl =
+      "https://base-sepolia.g.alchemy.com/v2/SUPER_SECRET_KEY?api-key=TOP_SECRET";
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async () =>
+      new Response("Unauthorized", {
+        status: 401,
+        statusText: "Unauthorized",
+      })) as unknown as typeof fetch;
+
+    try {
+      let thrown: unknown = null;
+      try {
+        await assertClusterAndWalletGuard({
+          expectedNetwork: "devnet",
+          evmRpcUrl: secretRpcUrl,
+          expectedEvmChainId: 84532,
+        });
+      } catch (err) {
+        thrown = err;
+      }
+      assert.ok(thrown instanceof Error, "expected guard to throw Error");
+      assert.match(thrown.message, /https:\/\/base-sepolia\.g\.alchemy\.com/);
+      assert.ok(
+        !thrown.message.includes("SUPER_SECRET_KEY"),
+        `leaked path token in error: ${thrown.message}`
+      );
+      assert.ok(
+        !thrown.message.includes("TOP_SECRET"),
+        `leaked query token in error: ${thrown.message}`
+      );
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 });

@@ -1288,6 +1288,24 @@ export function redactRpcUrlForError(rawUrl: string): string {
 }
 
 /**
+ * Extract a concise, credential-free error detail from an RPC transport error
+ * (e.g. viem `HttpRequestError` or fetch error) so embedded path/query API
+ * keys (`URL: https://host/v2/SECRET?api-key=SECRET`) never leak (`LOW-A`).
+ */
+export function sanitizeRpcErrorDetail(cause: unknown): string {
+  const shortMsg =
+    typeof (cause as { shortMessage?: unknown } | null)?.shortMessage === "string"
+      ? (cause as { shortMessage: string }).shortMessage.trim()
+      : "";
+  const raw = shortMsg || (cause instanceof Error ? cause.message : String(cause));
+  const firstLine = (raw.split(/\r?\n/)[0] ?? raw).trim();
+  return firstLine
+    .replace(/\b(?:https?|wss?):\/\/[^\s"'<>)]+/gi, (match) => redactRpcUrlForError(match))
+    .replace(/([?&](?:api[-_]?key|token|key|secret|auth)=)[^&\s"'<>)]+/gi, "$1<redacted>")
+    .trim();
+}
+
+/**
  * Pure validation of a Solana cluster `getGenesisHash()` string against the
  * requested logical `network` (`"mainnet"` | `"devnet"`).
  *
@@ -1391,12 +1409,12 @@ export async function assertSolanaRpcMatchesNetwork(
     }
   } catch (cause) {
     if (cause instanceof SwarmClientError) throw cause;
+    const detail = sanitizeRpcErrorDetail(cause);
     throw new SwarmClientError({
       code: "NETWORK_ERROR",
       operation: "solana.assertRpcMatchesNetwork",
-      message: `Failed to verify Solana RPC genesis hash for network "${network}" (${redactRpcUrlForError(conn?.rpcEndpoint ?? trimmedUrl)}): ${cause instanceof Error ? cause.message : String(cause)}`,
+      message: `Failed to verify Solana RPC genesis hash for network "${network}" (${redactRpcUrlForError(conn?.rpcEndpoint ?? trimmedUrl)})${detail ? `: ${detail}` : ""}`,
       retryable: true,
-      cause,
     });
   }
 

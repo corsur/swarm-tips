@@ -484,4 +484,103 @@ describe("C-2: Pre-sign Solana getGenesisHash & EVM eth_chainId cluster isolatio
     expect(out).toContain("TRANSACTION_MISMATCH");
     expect(out).not.toContain("CLI_SECRET_77");
   });
+
+  it("MEDIUM-A: caller-supplied minimal opts.connection lacking getGenesisHash/rpcEndpoint fails closed without touching agent.rpcUrl or signing", async () => {
+    const agentKp = Keypair.generate();
+    const clientKp = Keypair.generate();
+    const taskNonce = 777n;
+    const derivedTaskPda = taskPda(taskNonce, clientKp.publicKey);
+    const txB64 = makeClaimTxBase64(agentKp.publicKey, derivedTaskPda);
+
+    const baseSigner = fromSolanaKeypair(agentKp);
+    const signSpy = vi.fn();
+    const wrappedSigner = {
+      ...baseSigner,
+      signTransaction: <T extends Transaction | VersionedTransaction>(t: T): Promise<T> => {
+        signSpy(t);
+        return baseSigner.signTransaction(t);
+      },
+    };
+
+    const seenUrls: string[] = [];
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      seenUrls.push(url);
+      if (url.includes("/tasks/camp%3Amin/claim")) {
+        return new Response(
+          JSON.stringify({
+            task_id: "camp:min",
+            task_pda: derivedTaskPda.toBase58(),
+            transaction: txB64,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      throw new Error(`Unexpected fetch to ${url}`);
+    });
+
+    const agent = new SwarmAgent({
+      signer: wrappedSigner,
+      token: "jwt-test",
+      network: "devnet",
+      rpcUrl: "https://unrelated-agent-devnet.example",
+      fetch: fetchMock as unknown as typeof fetch,
+    });
+
+    const minimalConn = {
+      sendRawTransaction: vi.fn(),
+      confirmTransaction: vi.fn(),
+    };
+
+    await expect(
+      agent.tasks.claimAndExecute("camp:min", {
+        sponsor: "none",
+        connection: minimalConn as never,
+      }),
+    ).rejects.toMatchObject({ code: "TRANSACTION_MISMATCH" });
+
+    expect(signSpy).not.toHaveBeenCalled();
+    expect(minimalConn.sendRawTransaction).not.toHaveBeenCalled();
+    expect(seenUrls.some((u) => u.includes("unrelated-agent-devnet.example"))).toBe(false);
+  });
+
+  it("LOW-A: fromEvmPrivateKey.sendTransaction redacts secret path/query API keys when getChainId() throws HttpRequestError", async () => {
+    const secretRpcUrl =
+      "https://base-sepolia.g.alchemy.com/v2/SUPER_SECRET_KEY?api-key=TOP_SECRET";
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = vi.fn(async () => {
+      return new Response("Unauthorized", {
+        status: 401,
+        statusText: "Unauthorized",
+      });
+    }) as unknown as typeof fetch;
+
+    try {
+      const signer = fromEvmPrivateKey(TEST_EVM_KEY, {
+        chainId: 84532,
+        rpcUrl: secretRpcUrl,
+      });
+
+      const err = await signer
+        .sendTransaction!({
+          to: "0x000000000000000000000000000000000000dEaD",
+          data: "0x",
+          value: 0n,
+          chainId: 84532,
+        })
+        .catch((e: unknown) => e);
+
+      expect(err).toBeInstanceOf(SwarmClientError);
+      const clientErr = err as SwarmClientError;
+      expect(clientErr.code).toBe("NETWORK_ERROR");
+      expect(clientErr.message).toContain("https://base-sepolia.g.alchemy.com");
+      expect(clientErr.message).not.toContain("SUPER_SECRET_KEY");
+      expect(clientErr.message).not.toContain("TOP_SECRET");
+      expect(String(clientErr)).not.toContain("SUPER_SECRET_KEY");
+      expect(String(clientErr)).not.toContain("TOP_SECRET");
+      expect(clientErr.cause).toBeUndefined();
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  });
 });

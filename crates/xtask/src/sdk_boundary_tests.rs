@@ -1973,7 +1973,17 @@ fn e2e_and_live_scripts_enforce_cluster_and_wallet_isolation_guards() {
     //    - No `~/.config/solana/id.json`, `loadKeypair("id.json")`, or segmented `id.json` path joins (except `_guard.ts` which enforces the blocklist)
     //    - No ambient `process.env.SOLANA_RPC_URL` or `process.env.RPC_URL` in TS scripts
     //    - Every mutating TS script must wire `_guard`, `connectDevnet`, `getGenesisHash`, or `getChainId` in non-comment code
+    //    - Every mutating TS script targeting prod off-chain hosts (`api.shillbot.org` / `api.coordination.game` / `mcp.swarm.tips`)
+    //      must call `requireOffchainWritesAllowed(` (except `zero-funds-onboarding-devnet.ts`, verified read-only GET on `/internal/agent-reputation`)
+    let prod_offchain_hosts = [
+        "api.shillbot.org",
+        "api.coordination.game",
+        "mcp.swarm.tips",
+    ];
+    let targets_prod_offchain =
+        |code: &str| -> bool { prod_offchain_hosts.iter().any(|host| code.contains(host)) };
     let readonly_e2e_ts = ["mcp-reputation-devnet.ts", "test-lean-catalog-gate.ts"];
+    let readonly_offchain_e2e_ts = ["zero-funds-onboarding-devnet.ts"];
     let mut e2e_files = Vec::new();
     walk_files_recursive(&e2e_dir, &mut e2e_files);
     for path in e2e_files {
@@ -2029,6 +2039,28 @@ fn e2e_and_live_scripts_enforce_cluster_and_wallet_isolation_guards() {
                     has_guard,
                     "mutating scripts/e2e/{rel} must enforce _guard / getGenesisHash / getChainId in executable code before sending transactions"
                 );
+                if rel != "_guard.ts" && targets_prod_offchain(&code) {
+                    if readonly_offchain_e2e_ts.contains(&rel.as_str()) {
+                        assert!(
+                            !code.contains("method: \"POST\"")
+                                && !code.contains("method: 'POST'")
+                                && !code.contains("method: \"PUT\"")
+                                && !code.contains("method: 'PUT'")
+                                && !code.contains("method: \"PATCH\"")
+                                && !code.contains("method: 'PATCH'")
+                                && !code.contains("method: \"DELETE\"")
+                                && !code.contains("method: 'DELETE'")
+                                && !code.contains("WalletTokenManager")
+                                && !code.contains("McpHttpClient"),
+                            "scripts/e2e/{rel} is allowlisted as read-only off-chain HTTP; if it writes off-chain, it must call requireOffchainWritesAllowed("
+                        );
+                    } else {
+                        assert!(
+                            code.contains("requireOffchainWritesAllowed("),
+                            "non-mainnet mutating scripts/e2e/{rel} targeting prod API/MCP hosts must call requireOffchainWritesAllowed("
+                        );
+                    }
+                }
             }
         }
     }
@@ -2085,6 +2117,16 @@ fn e2e_and_live_scripts_enforce_cluster_and_wallet_isolation_guards() {
                 !contains_forbidden_id_json_reference(&code),
                 "devnet/testnet tests/live/{rel} must NOT reference id.json (use loadE2eWallet from ../../scripts/e2e/_guard)"
             );
+            assert!(
+                !code.contains("process.env.SOLANA_RPC_URL"),
+                "devnet/testnet tests/live/{rel} must NOT read bare process.env.SOLANA_RPC_URL (use resolveDevnetSolanaRpc from ../../scripts/e2e/_guard)"
+            );
+            if targets_prod_offchain(&code) {
+                assert!(
+                    code.contains("requireOffchainWritesAllowed("),
+                    "devnet/testnet tests/live/{rel} targeting prod API/MCP hosts must call requireOffchainWritesAllowed("
+                );
+            }
         }
         let has_guard = code.contains("scripts/e2e/_guard")
             || code.contains("assertClusterAndWalletGuard")

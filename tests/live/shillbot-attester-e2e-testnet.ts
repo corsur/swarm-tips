@@ -61,6 +61,7 @@ import {
   waitUntilClusterTime,
   DevnetHarness,
 } from "../../scripts/e2e/devnet-harness";
+import { requireOffchainWritesAllowed } from "../../scripts/e2e/_guard";
 import {
   ShillbotCtx,
   finalizeTask,
@@ -72,7 +73,16 @@ import {
   MAX_SCORE,
 } from "@swarm-tips/client/shillbot";
 
-const API_BASE = process.env.SHILLBOT_API ?? "https://api.shillbot.org";
+const API_BASE = (
+  process.env.E2E_SHILLBOT_API ??
+  process.env.SHILLBOT_API ??
+  "https://api.shillbot.org"
+).replace(/\/+$/, "");
+const GAME_API = (
+  process.env.E2E_GAME_API ??
+  process.env.GAME_API ??
+  "https://api.coordination.game"
+).replace(/\/+$/, "");
 const ESCROW = new BN(2_000_000); // 0.002 SOL
 const DEMO_WINDOW = 8; // seconds — shrunk global challenge window for the run
 const STATEMENT = "def statementProp : Prop := True";
@@ -95,7 +105,10 @@ async function getAuthToken(wallet: Keypair): Promise<string> {
   const pubkey = wallet.publicKey.toBase58();
   let mgr = tokenManagers.get(pubkey);
   if (!mgr) {
-    mgr = new WalletTokenManager({ signer: fromSolanaKeypair(wallet) });
+    mgr = new WalletTokenManager({
+      signer: fromSolanaKeypair(wallet),
+      gameUrl: GAME_API,
+    });
     tokenManagers.set(pubkey, mgr);
   }
   return mgr.authenticate();
@@ -467,6 +480,10 @@ async function runLifecycle(
 }
 
 async function main(): Promise<void> {
+  requireOffchainWritesAllowed("shillbot-attester-e2e-testnet", [
+    API_BASE,
+    GAME_API,
+  ]);
   const h = await connectDevnet();
   const ctx = await devnetCtx(h);
   const chk = new Checker();

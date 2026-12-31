@@ -3144,7 +3144,10 @@ export class SwarmAgent {
         rpcEndpoint?: string;
       },
       this.network,
-      { rpcUrl: this.rpcUrl, fetchImpl: this.fetchImpl },
+      {
+        ...(opts.connection ? {} : { rpcUrl: this.rpcUrl }),
+        fetchImpl: this.fetchImpl,
+      },
     );
 
     const signature = await signBroadcastPreparedTransaction({
@@ -3153,7 +3156,7 @@ export class SwarmAgent {
       expected,
       sign: (tx) => signer.signTransaction(tx),
       fetchImpl: this.fetchImpl,
-      rpcUrl: this.rpcUrl,
+      ...(opts.connection ? {} : { rpcUrl: this.rpcUrl }),
     });
 
     const confirmation = await this.shillbotClient.confirmTask(id, {

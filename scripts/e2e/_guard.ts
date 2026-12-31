@@ -262,6 +262,31 @@ export interface ClusterAndWalletGuardResult {
  * Pre-flight cluster identity + wallet path guard (`C-1`, `H-6`).
  * Call BEFORE any balance transfer, funding tx, or on-chain mutation.
  */
+/**
+ * Extract a concise, credential-free error detail from an RPC transport error
+ * (e.g. viem `HttpRequestError` whose `.message` contains `URL: https://...`)
+ * so path/query API keys never leak into terminal or CI logs (`LOW-A`).
+ */
+export function sanitizeRpcErrorDetail(cause: unknown): string {
+  const shortMsg =
+    typeof (cause as { shortMessage?: unknown } | null)?.shortMessage ===
+    "string"
+      ? (cause as { shortMessage: string }).shortMessage.trim()
+      : "";
+  const raw =
+    shortMsg || (cause instanceof Error ? cause.message : String(cause));
+  const firstLine = (raw.split(/\r?\n/)[0] ?? raw).trim();
+  return firstLine
+    .replace(/\b(?:https?|wss?):\/\/[^\s"'<>)]+/gi, (match) =>
+      redactRpcUrlForError(match)
+    )
+    .replace(
+      /([?&](?:api[-_]?key|token|key|secret|auth)=)[^&\s"'<>)]+/gi,
+      "$1<redacted>"
+    )
+    .trim();
+}
+
 export async function assertClusterAndWalletGuard(
   opts: ClusterAndWalletGuardOptions
 ): Promise<ClusterAndWalletGuardResult> {
@@ -294,7 +319,17 @@ export async function assertClusterAndWalletGuard(
     const conn =
       opts.connection ?? new Connection(opts.rpcUrl!.trim(), "confirmed");
     const safeSolanaRpc = redactRpcUrlForError(opts.rpcUrl ?? conn.rpcEndpoint);
-    const genesis = (await conn.getGenesisHash()).trim();
+    let genesis: string;
+    try {
+      genesis = (await conn.getGenesisHash()).trim();
+    } catch (cause) {
+      const detail = sanitizeRpcErrorDetail(cause);
+      throw new Error(
+        `Failed to query Solana getGenesisHash from RPC (${safeSolanaRpc})${
+          detail ? `: ${detail}` : ""
+        }`
+      );
+    }
     if (!genesis) {
       throw new Error(
         `Solana RPC (${safeSolanaRpc}) returned empty genesis hash`
@@ -331,7 +366,17 @@ export async function assertClusterAndWalletGuard(
     const pub = createPublicClient({
       transport: http(opts.evmRpcUrl.trim()),
     });
-    const actualChainId = await pub.getChainId();
+    let actualChainId: number;
+    try {
+      actualChainId = await pub.getChainId();
+    } catch (cause) {
+      const detail = sanitizeRpcErrorDetail(cause);
+      throw new Error(
+        `Failed to query eth_chainId from EVM RPC (${safeEvmRpc})${
+          detail ? `: ${detail}` : ""
+        }`
+      );
+    }
     if (
       opts.expectedNetwork === "devnet" &&
       EVM_MAINNET_CHAIN_IDS.has(actualChainId)
