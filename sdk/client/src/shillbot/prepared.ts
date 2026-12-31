@@ -1,5 +1,6 @@
 import type { BlockhashWithExpiryBlockHeight, Connection } from "@solana/web3.js";
 import { SwarmClientError } from "../errors.js";
+import type { FetchLike } from "../http.js";
 import { assertSolanaConnectionMatchesNetwork } from "../solana/primitives.js";
 import {
   EXTENSION_CREDIT_PROGRAM_ID,
@@ -61,6 +62,8 @@ export async function signBroadcastPreparedTransaction(input: {
   confirmation?: BlockhashWithExpiryBlockHeight;
   timeoutMs?: number;
   allowLocalnetGenesis?: boolean;
+  fetchImpl?: FetchLike;
+  rpcUrl?: string;
   setTimeout?: typeof globalThis.setTimeout;
   clearTimeout?: typeof globalThis.clearTimeout;
 }): Promise<string> {
@@ -71,7 +74,11 @@ export async function signBroadcastPreparedTransaction(input: {
       rpcEndpoint?: string;
     },
     input.expected.network,
-    { allowLocalnetGenesis: input.allowLocalnetGenesis },
+    {
+      allowLocalnetGenesis: input.allowLocalnetGenesis,
+      fetchImpl: input.fetchImpl,
+      rpcUrl: input.rpcUrl,
+    },
   );
   const timeoutMs = input.timeoutMs ?? 60_000;
   let timeout: ReturnType<typeof globalThis.setTimeout> | undefined;

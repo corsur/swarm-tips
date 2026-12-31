@@ -3152,6 +3152,8 @@ export class SwarmAgent {
       transaction: encodedTx,
       expected,
       sign: (tx) => signer.signTransaction(tx),
+      fetchImpl: this.fetchImpl,
+      rpcUrl: this.rpcUrl,
     });
 
     const confirmation = await this.shillbotClient.confirmTask(id, {

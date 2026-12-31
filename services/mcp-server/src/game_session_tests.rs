@@ -185,6 +185,16 @@ fn pick_rpc_url_for_network_staging_fails_closed_on_mainnet_and_defaults_to_devn
     );
     assert!(pick_rpc_url_for_network(Some("mainnet-beta"), default, None, devnet, true).is_err());
 
+    // Even if a non-None mainnet URL were passed alongside is_staging=true, fail closed (MEDIUM-1).
+    assert!(pick_rpc_url_for_network(
+        Some("mainnet"),
+        default,
+        Some("https://mainnet.helius-rpc.com"),
+        devnet,
+        true
+    )
+    .is_err());
+
     // Omitted network in staging defaults to devnet even if default URL differed.
     assert_eq!(
         pick_rpc_url_for_network(None, "https://other.example", None, devnet, true).unwrap(),

@@ -30,6 +30,7 @@ import { McpHttpClient, verifyBuiltTransaction } from "@swarm-tips/client";
 import { computePayment } from "@swarm-tips/client/shillbot";
 import {
   assertClusterAndWalletGuard,
+  requireOffchainWritesAllowed,
   resolveDevnetSolanaRpc,
 } from "../../scripts/e2e/_guard";
 
@@ -122,6 +123,7 @@ function sampleContentId(platform: number | undefined): string {
 }
 
 async function main(): Promise<void> {
+  requireOffchainWritesAllowed("shillbot-mcp-e2e-testnet", [MCP_URL]);
   const agent = loadKeypairOrNull("test.json");
   if (!agent) skip("no test.json — cannot sign non-custodially");
   await assertClusterAndWalletGuard({

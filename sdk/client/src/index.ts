@@ -148,6 +148,7 @@ export {
   assertSolanaConnectionMatchesNetwork,
   assertSolanaRpcMatchesNetwork,
   clearSolanaGenesisHashCache,
+  redactRpcUrlForError,
   validateSolanaGenesisHash,
   type AssertSolanaRpcOptions,
 } from "./solana/primitives.js";

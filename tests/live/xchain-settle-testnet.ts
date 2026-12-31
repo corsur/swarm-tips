@@ -44,9 +44,12 @@ import {
   type MatchLiveCert,
   type OutcomeCert,
 } from "../helpers/xchain-cert";
-import { assertClusterAndWalletGuard } from "../../scripts/e2e/_guard";
+import {
+  assertClusterAndWalletGuard,
+  resolveTestnetEvmRpc,
+} from "../../scripts/e2e/_guard";
 
-const RPC = process.env.RPC_URL ?? "https://sepolia.base.org";
+const RPC = resolveTestnetEvmRpc("https://sepolia.base.org");
 const CONTRACT = (process.env.CONTRACT ??
   "0x7Cc7667f4B71c8eb1D4d3fADE088BFD8d01290AB") as `0x${string}`;
 // Live-network, manual-only. The Anchor.toml test glob (tests/**/*.ts) and a

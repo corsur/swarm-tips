@@ -40,6 +40,7 @@ import {
 import {
   assertClusterAndWalletGuard,
   loadE2eWallet,
+  requireOffchainWritesAllowed,
   resolveDevnetSolanaRpc,
 } from "../../scripts/e2e/_guard";
 
@@ -154,6 +155,10 @@ function loadOrCreateClient(): Keypair {
 }
 
 async function main(): Promise<void> {
+  requireOffchainWritesAllowed("shillbot-worker-e2e-devnet", [
+    API_BASE,
+    GAME_API,
+  ]);
   const conn = new Connection(RPC, "confirmed");
   const funderWallet = loadE2eWallet("DEVNET_FUNDER_KEYPAIR_PATH");
   const funder = funderWallet.keypair;

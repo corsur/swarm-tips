@@ -76,7 +76,10 @@ import {
   type PinnedReader,
   type TxSender,
 } from "@swarm-tips/client/evm";
-import { assertClusterAndWalletGuard } from "../../scripts/e2e/_guard";
+import {
+  assertClusterAndWalletGuard,
+  resolveTestnetEvmRpc,
+} from "../../scripts/e2e/_guard";
 
 // Chain-parameterized. CAIP2 used to be hardcoded to eip155:84532 while RPC and
 // ESCROW were already env-driven, so pointing the runner at another chain
@@ -125,8 +128,13 @@ if (!CHAIN) {
 // dropped write mid-battery reads as a cell failure when it is really the RPC.
 // An RPC_URL override goes FIRST but does not replace the list — see
 // rpc-endpoints.ts for why both halves of that matter.
-const RPC_ENDPOINTS = resolveRpcEndpoints(process.env.RPC_URL, CHAIN.rpcs);
-const RPC = RPC_ENDPOINTS[0];
+const RPC_ENDPOINTS = resolveRpcEndpoints(
+  process.env.E2E_EVM_RPC_URL?.trim() ||
+    process.env.TESTNET_RPC_URL?.trim() ||
+    process.env.RPC_URL,
+  CHAIN.rpcs
+);
+const RPC = resolveTestnetEvmRpc(RPC_ENDPOINTS[0]);
 const TRANSPORT = fallback(RPC_ENDPOINTS.map((u) => http(u)));
 const ESCROW = (process.env.ESCROW_ADDR ?? CHAIN.escrow) as Address;
 const VIEM_CHAIN = CHAIN.viemChain;

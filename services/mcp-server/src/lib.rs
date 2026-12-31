@@ -257,14 +257,24 @@ pub async fn initialize_with_dependencies(
         tracing::warn!("jwt-secret unavailable — game-api /internal/* calls go unauthenticated, Bearer /mcp auth disabled, and session JWT auto-refresh disabled");
     }
 
+    let effective_default_rpc_url = if is_non_prod_staging {
+        rpc_url_devnet.clone()
+    } else {
+        cfg.solana_rpc_url.clone()
+    };
+    let effective_default_network = if is_non_prod_staging {
+        "devnet".to_string()
+    } else {
+        cfg.network.clone()
+    };
     let mut game_sessions = GameSessionManager::new(
         cfg.game_api_url.clone(),
-        cfg.solana_rpc_url.clone(),
+        effective_default_rpc_url.clone(),
         rpc_url_mainnet.clone(),
         rpc_url_devnet.clone(),
         Arc::clone(&game_db),
     )
-    .with_default_network(cfg.network.clone())
+    .with_default_network(effective_default_network)
     .with_staging(is_non_prod_staging)
     .with_internal_jwt_secret(game_jwt_secret.clone());
     if let Some(transport) = &dependencies.game {
@@ -482,7 +492,7 @@ pub async fn initialize_with_dependencies(
     let shared = Arc::new(SharedState {
         orchestrator: orchestrator.clone(),
         game_api: game_proxy(&cfg.game_api_url, &dependencies, game_jwt_secret.clone())?,
-        solana_rpc_url: cfg.solana_rpc_url.clone(),
+        solana_rpc_url: effective_default_rpc_url,
         solana_rpc_url_mainnet: rpc_url_mainnet.clone(),
         solana_rpc_url_devnet: rpc_url_devnet.clone(),
         rpc_client: rpc_client.clone(),
@@ -729,14 +739,13 @@ async fn load_startup_config(dependencies: &McpDependencies) -> anyhow::Result<S
         .clone()
         .unwrap_or_else(|| load_env_or("GAME_API_URL", "http://game-api:8080"));
     let is_non_prod_staging = config::is_non_prod_staging_from_env(&gcp_project_id);
-    let network = load_env_or(
-        "SOLANA_NETWORK",
-        if is_non_prod_staging {
-            "devnet"
-        } else {
-            "mainnet"
-        },
-    );
+    // MEDIUM-1: In non-prod staging, unconditionally clamp startup `network` to "devnet"
+    // even if `SOLANA_NETWORK=mainnet` was accidentally configured in env.
+    let network = if is_non_prod_staging {
+        "devnet".to_string()
+    } else {
+        load_env_or("SOLANA_NETWORK", "mainnet")
+    };
     let solana_rpc_url = match &dependencies.solana_rpc_url {
         Some(url) => url.clone(),
         None if dependencies.offline_secrets => {
@@ -966,12 +975,12 @@ async fn load_oracle_keypair(gcp_project_id: &str) -> Option<Arc<solana_sdk::sig
     }
 }
 
-/// Pure resolver for per-network Solana RPC URLs (`C-4`).
+/// Pure resolver for per-network Solana RPC URLs (`C-4`, `MEDIUM-1`).
 ///
-/// When `is_staging` is true, **NEVER** falls back to public Solana Mainnet
-/// (`https://api.mainnet-beta.solana.com`) when `solana-rpc-url-mainnet` is
-/// absent — returns `None` for the mainnet slot so callers fail closed on
-/// explicit `network="mainnet"` and default omitted `network` to `"devnet"`.
+/// When `is_staging` is true, **unconditionally** returns `None` for the
+/// mainnet slot (even if a private Helius/QuickNode or uppercase Mainnet
+/// secret were present) so staging callers ALWAYS fail closed on explicit
+/// `network="mainnet"` and default omitted `network` to `"devnet"`.
 pub(crate) fn resolve_per_network_rpcs(
     default_network: &str,
     default_rpc_url: &str,
@@ -988,9 +997,7 @@ pub(crate) fn resolve_per_network_rpcs(
             .unwrap_or_else(|| "https://api.devnet.solana.com".to_string())
     };
     let mainnet = if is_staging {
-        secret_mainnet
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && !s.contains("api.mainnet-beta.solana.com"))
+        None
     } else if default_network == "mainnet" {
         Some(default_rpc_url.to_string())
     } else {
@@ -1009,7 +1016,8 @@ pub(crate) fn resolve_per_network_rpcs(
 /// or when `network: "devnet"` is set); without the right URL the lookup hits
 /// the wrong cluster and fails.
 async fn load_per_network_rpcs(cfg: &StartupConfig, is_staging: bool) -> (Option<String>, String) {
-    let secret_mainnet = if !is_staging && cfg.network == "mainnet" {
+    // MEDIUM-1: Never even read `solana-rpc-url-mainnet` in staging.
+    let secret_mainnet = if is_staging || cfg.network == "mainnet" {
         None
     } else {
         config::load_optional_secret(&cfg.gcp_project_id, "solana-rpc-url-mainnet").await
@@ -7316,15 +7324,26 @@ mod readiness_tests {
         assert_eq!(mainnet_misconf, None);
         assert_eq!(devnet_misconf, "https://staging-devnet.example");
 
-        // Staging even if a secret accidentally contained public api.mainnet-beta.solana.com -> filtered to None.
-        let (mainnet_pub, _) = super::resolve_per_network_rpcs(
-            "devnet",
-            "https://staging-devnet.example",
-            Some("https://api.mainnet-beta.solana.com".to_string()),
-            None,
-            true,
-        );
-        assert_eq!(mainnet_pub, None);
+        // Staging unconditionally returns None even if a private Helius/QuickNode or
+        // uppercase Mainnet secret is supplied (MEDIUM-1).
+        for secret in [
+            "https://api.mainnet-beta.solana.com",
+            "https://API.MAINNET-BETA.SOLANA.COM",
+            "https://mainnet.helius-rpc.com/?api-key=test-secret",
+            "https://quiet-node.solana-mainnet.quiknode.pro/abc123/",
+        ] {
+            let (mainnet_secret, _) = super::resolve_per_network_rpcs(
+                "devnet",
+                "https://staging-devnet.example",
+                Some(secret.to_string()),
+                None,
+                true,
+            );
+            assert_eq!(
+                mainnet_secret, None,
+                "staging must unconditionally drop mainnet secret `{secret}`"
+            );
+        }
 
         // Production (is_staging=false) retains mainnet RPC resolution.
         let (prod_mainnet, prod_devnet) =

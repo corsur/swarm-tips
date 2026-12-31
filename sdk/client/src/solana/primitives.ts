@@ -1272,6 +1272,22 @@ function isLocalnetGenesisAllowedFromEnv(): boolean {
 }
 
 /**
+ * Strip userinfo, query string, hash, and path tokens from an RPC URL before
+ * embedding it in error messages or logs so API keys (`?api-key=...`,
+ * `/v2/<token>`, `https://user:pass@...`) never leak (`MEDIUM-3`).
+ */
+export function redactRpcUrlForError(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return "<empty-rpc-url>";
+  try {
+    const parsed = new URL(trimmed);
+    return `${parsed.protocol}//${parsed.host}`;
+  } catch {
+    return "<invalid-rpc-url>";
+  }
+}
+
+/**
  * Pure validation of a Solana cluster `getGenesisHash()` string against the
  * requested logical `network` (`"mainnet"` | `"devnet"`).
  *
@@ -1287,7 +1303,7 @@ export function validateSolanaGenesisHash(
   opts?: { allowLocalnetGenesis?: boolean; rpcUrl?: string },
 ): string {
   const genesisHash = typeof rawGenesisHash === "string" ? rawGenesisHash.trim() : "";
-  const targetLabel = opts?.rpcUrl ? ` (${opts.rpcUrl})` : "";
+  const targetLabel = opts?.rpcUrl ? ` (${redactRpcUrlForError(opts.rpcUrl)})` : "";
   if (!genesisHash) {
     throw new TransactionMismatchError({
       operation: "solana.assertRpcMatchesNetwork",
@@ -1378,7 +1394,7 @@ export async function assertSolanaRpcMatchesNetwork(
     throw new SwarmClientError({
       code: "NETWORK_ERROR",
       operation: "solana.assertRpcMatchesNetwork",
-      message: `Failed to verify Solana RPC genesis hash for network "${network}" (${conn?.rpcEndpoint ?? trimmedUrl}): ${cause instanceof Error ? cause.message : String(cause)}`,
+      message: `Failed to verify Solana RPC genesis hash for network "${network}" (${redactRpcUrlForError(conn?.rpcEndpoint ?? trimmedUrl)}): ${cause instanceof Error ? cause.message : String(cause)}`,
       retryable: true,
       cause,
     });
@@ -1403,10 +1419,9 @@ export async function assertSolanaRpcMatchesNetwork(
 
 /**
  * Verify a Solana `Connection` / `LightweightSolanaRpcClient` against `network`.
- * Always verifies when the connection exposes `getGenesisHash()` or `rpcEndpoint`
- * (true for every real `@solana/web3.js` `Connection` and `createSolanaJsonRpcClient`).
- * Returns `undefined` only for pure minimal in-memory unit-test stubs that lack
- * both `getGenesisHash` and `rpcEndpoint`.
+ * Always fails closed (`MEDIUM-2`): checks `connection.getGenesisHash()`, then
+ * `connection.rpcEndpoint`, then `opts?.rpcUrl`; if none are available, throws
+ * `TransactionMismatchError` rather than skipping cluster verification.
  */
 export async function assertSolanaConnectionMatchesNetwork(
   connection:
@@ -1418,14 +1433,8 @@ export async function assertSolanaConnectionMatchesNetwork(
     | undefined,
   network: "mainnet" | "devnet",
   opts?: { allowLocalnetGenesis?: boolean; fetchImpl?: FetchLike; rpcUrl?: string },
-): Promise<string | undefined> {
-  if (!connection) {
-    if (opts?.rpcUrl) {
-      return assertSolanaRpcMatchesNetwork(opts.rpcUrl, network, opts);
-    }
-    return undefined;
-  }
-  if (typeof connection.getGenesisHash === "function") {
+): Promise<string> {
+  if (connection && typeof connection.getGenesisHash === "function") {
     return assertSolanaRpcMatchesNetwork(
       connection.rpcEndpoint ?? opts?.rpcUrl ?? "connection",
       network,
@@ -1436,13 +1445,20 @@ export async function assertSolanaConnectionMatchesNetwork(
       },
     );
   }
-  if (typeof connection.rpcEndpoint === "string" && connection.rpcEndpoint.trim().length > 0) {
-    return assertSolanaRpcMatchesNetwork(connection.rpcEndpoint, network, {
+  const fallbackEndpoint =
+    (connection && typeof connection.rpcEndpoint === "string" && connection.rpcEndpoint.trim()) ||
+    opts?.rpcUrl?.trim() ||
+    "";
+  if (fallbackEndpoint) {
+    return assertSolanaRpcMatchesNetwork(fallbackEndpoint, network, {
       allowLocalnetGenesis: opts?.allowLocalnetGenesis,
       fetchImpl: opts?.fetchImpl,
     });
   }
-  return undefined;
+  throw new TransactionMismatchError({
+    operation: "solana.assertRpcMatchesNetwork",
+    message: `Refusing to sign/broadcast Solana transaction for network "${network}": connection lacks both getGenesisHash() and rpcEndpoint`,
+  });
 }
 
 const RETRYABLE_RPC_HTTP_STATUSES = new Set<number>([429, 502, 503, 504]);
@@ -1451,8 +1467,24 @@ const RPC_BACKOFF_BASE_MS = 200;
 const RPC_BACKOFF_MAX_MS = 4_000;
 const RPC_RETRY_AFTER_MAX_MS = 10_000;
 
+/**
+ * Normalize an RPC URL for cache keys and endpoint comparisons (`MEDIUM-3`):
+ * lowercases ONLY `protocol` and `hostname`, preserving case-sensitive
+ * `pathname` and `search` (e.g. provider path/query tokens) while stripping
+ * trailing slashes from `pathname`.
+ */
 function normalizeRpcUrlKey(url: string): string {
-  return url.trim().replace(/\/+$/, "").toLowerCase();
+  const trimmed = url.trim();
+  try {
+    const parsed = new URL(trimmed);
+    const protocol = parsed.protocol.toLowerCase();
+    const hostname = parsed.hostname.toLowerCase();
+    const host = parsed.port ? `${hostname}:${parsed.port}` : hostname;
+    const pathname = parsed.pathname.replace(/\/+$/, "");
+    return `${protocol}//${host}${pathname}${parsed.search}`;
+  } catch {
+    return trimmed.replace(/\/+$/, "");
+  }
 }
 
 function parseRetryAfterMs(headerValue: string | null | undefined, nowMs = Date.now()): number | null {

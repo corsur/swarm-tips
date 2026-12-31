@@ -6,10 +6,12 @@ import {
   SOLANA_MAINNET_GENESIS_HASH,
   SwarmAgent,
   SwarmClientError,
+  assertSolanaConnectionMatchesNetwork,
   assertSolanaRpcMatchesNetwork,
   clearSolanaGenesisHashCache,
   fromEvmPrivateKey,
   fromSolanaKeypair,
+  redactRpcUrlForError,
   signBroadcastPreparedTransaction,
 } from "../src/index.js";
 import { agentStatePda, buildShillbotInstruction, globalStatePda, taskPda } from "../src/shillbot/index.js";
@@ -423,5 +425,63 @@ describe("C-2: Pre-sign Solana getGenesisHash & EVM eth_chainId cluster isolatio
     } finally {
       await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
     }
+  });
+
+  it("MEDIUM-2 & MEDIUM-3: fails closed on connection without getGenesisHash/rpcEndpoint, preserves case-sensitive RPC paths, and redacts API keys in errors", async () => {
+    // 1. Connection lacking both getGenesisHash and rpcEndpoint (and no rpcUrl fallback) MUST fail closed!
+    await expect(
+      assertSolanaConnectionMatchesNetwork({} as never, "devnet"),
+    ).rejects.toMatchObject({ code: "TRANSACTION_MISMATCH" });
+    await expect(
+      assertSolanaConnectionMatchesNetwork(null, "mainnet"),
+    ).rejects.toMatchObject({ code: "TRANSACTION_MISMATCH" });
+
+    // 2. redactRpcUrlForError strips userinfo, path tokens, query params, and hashes.
+    expect(redactRpcUrlForError("https://user:pass@mainnet.helius-rpc.com/v2/SecretToken?api-key=TOPSECRET#frag")).toBe(
+      "https://mainnet.helius-rpc.com",
+    );
+    expect(redactRpcUrlForError("not-a-url?api-key=LEAK")).toBe("<invalid-rpc-url>");
+
+    // 3. Error messages from assertSolanaRpcMatchesNetwork NEVER leak embedded API keys or path tokens.
+    const secretRpc = "https://user:pw@mainnet.helius-rpc.com/v2/PathSecret99?api-key=QuerySecret88";
+    const mismatchErr = await assertSolanaRpcMatchesNetwork(secretRpc, "devnet", {
+      fetchImpl: rpcFetchMock(SOLANA_MAINNET_GENESIS_HASH).fetchMock as unknown as typeof fetch,
+    }).catch((e: unknown) => e);
+    expect(mismatchErr).toBeInstanceOf(SwarmClientError);
+    const errMsg = (mismatchErr as Error).message;
+    expect(errMsg).toContain("https://mainnet.helius-rpc.com");
+    expect(errMsg).not.toContain("QuerySecret88");
+    expect(errMsg).not.toContain("PathSecret99");
+    expect(errMsg).not.toContain("user:pw");
+
+    // 4. Cache key preserves case-sensitive path/query tokens (distinct keys -> 2 RPC calls, not 1 collision).
+    const multiFetch = rpcFetchMock(SOLANA_DEVNET_GENESIS_HASH);
+    await assertSolanaRpcMatchesNetwork("https://rpc.example/v2/TokenA", "devnet", {
+      fetchImpl: multiFetch.fetchMock as unknown as typeof fetch,
+    });
+    await assertSolanaRpcMatchesNetwork("https://rpc.example/v2/tokena", "devnet", {
+      fetchImpl: multiFetch.fetchMock as unknown as typeof fetch,
+    });
+    expect(multiFetch.seenMethods).toEqual(["getGenesisHash", "getGenesisHash"]);
+
+    // 5. CLI pre-flight also runs on mainnet + credits prepaid-deposit + tasks onboard when SOLANA_RPC_URL is set.
+    const devnetOnMainnet = rpcFetchMock(SOLANA_DEVNET_GENESIS_HASH);
+    let out = "";
+    const code = await runSwarmCli(
+      ["--network", "mainnet", "credits", "prepaid-deposit", "--amount-usdc", "1", "--json"],
+      {
+        stdout: { write: (s) => ((out += s), true), isTTY: false },
+        stderr: { write: () => true },
+        env: {
+          SOLANA_RPC_URL: "https://devnet-poison.example/?api-key=CLI_SECRET_77",
+          SWARM_AUTH_TOKEN: "jwt-test",
+        },
+        fetch: devnetOnMainnet.fetchMock as unknown as typeof fetch,
+      },
+    );
+    expect(code).toBe(1);
+    expect(devnetOnMainnet.seenMethods).toEqual(["getGenesisHash"]);
+    expect(out).toContain("TRANSACTION_MISMATCH");
+    expect(out).not.toContain("CLI_SECRET_77");
   });
 });

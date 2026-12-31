@@ -2,6 +2,7 @@ import { secp256k1 } from "@noble/curves/secp256k1.js";
 import { keccak_256 } from "@noble/hashes/sha3.js";
 import { Buffer } from "buffer";
 import { SwarmClientError } from "../errors.js";
+import { redactRpcUrlForError } from "../solana/primitives.js";
 import {
   redactSigner,
   type EvmCallRequest,
@@ -534,7 +535,7 @@ export function fromEvmPrivateKey(
         throw new SwarmClientError({
           code: "TRANSACTION_MISMATCH",
           operation: "signer.sendTransaction",
-          message: `EVM RPC endpoint ${opts.rpcUrl} reported chainId ${rpcChainId} (eip155:${rpcChainId}), expected ${chainId} (eip155:${chainId})`,
+          message: `EVM RPC endpoint ${redactRpcUrlForError(opts.rpcUrl)} reported chainId ${rpcChainId} (eip155:${rpcChainId}), expected ${chainId} (eip155:${chainId})`,
         });
       }
       const account = privateKeyToAccount(normalizedKey);

@@ -732,6 +732,7 @@ impl SwarmTipsMcp {
         Parameters(args): Parameters<SubmitWorkArgs>,
         Extension(parts): Extension<http::request::Parts>,
     ) -> Result<CallToolResult, McpError> {
+        let network = self.resolve_network_arg(args.network.as_deref())?;
         let (wallet_pubkey, orchestrator) = self.authenticated_shillbot(&parts).await?;
         let oracle_pubkey = self.expected_oracle_pubkey();
         let trusted_backers = self.trusted_shillbot_backers();
@@ -740,6 +741,7 @@ impl SwarmTipsMcp {
             &wallet_pubkey,
             oracle_pubkey.as_deref(),
             &trusted_backers,
+            network,
             &args,
         )
         .await
@@ -1128,6 +1130,7 @@ impl SwarmTipsMcp {
             &wallet_pubkey,
             oracle_pubkey.as_deref(),
             &trusted_backers,
+            network,
             &args,
         )
         .await?;
@@ -1571,12 +1574,16 @@ impl SwarmTipsMcp {
         );
         let url = match network {
             Some("devnet") => self.state.solana_rpc_url_devnet.as_str(),
-            Some("mainnet") | Some("mainnet-beta") => self
-                .state
-                .solana_rpc_url_mainnet
-                .as_deref()
-                .filter(|u| !u.is_empty())
-                .ok_or_else(super::invalid_network_staging_error)?,
+            Some("mainnet") | Some("mainnet-beta") => {
+                if self.state.is_non_prod_staging {
+                    return Err(super::invalid_network_staging_error());
+                }
+                self.state
+                    .solana_rpc_url_mainnet
+                    .as_deref()
+                    .filter(|u| !u.is_empty())
+                    .ok_or_else(super::invalid_network_staging_error)?
+            }
             None => {
                 if self.state.is_non_prod_staging || self.state.solana_rpc_url_mainnet.is_none() {
                     self.state.solana_rpc_url_devnet.as_str()
@@ -1632,6 +1639,7 @@ pub(super) async fn execute_shillbot_submit_work(
     wallet_pubkey: &str,
     oracle_pubkey: Option<&str>,
     trusted_backers: &[solana_sdk::pubkey::Pubkey],
+    network: Option<&'static str>,
     args: &SubmitWorkArgs,
 ) -> Result<CallToolResult, McpError> {
     if args.task_id.is_empty() {
@@ -1650,7 +1658,6 @@ pub(super) async fn execute_shillbot_submit_work(
             "content_id is required (or pass proof_lean for Policies 1..=4 / upload_id + artifact_kind=\"export-ndjson-zst\" for Policies 5..=8 LeanProof tasks)",
         ));
     }
-    let network = parse_network_arg(args.network.as_deref())?;
 
     let response = orchestrator
         .submit_task(crate::proxy::SubmitTaskParams {
@@ -1902,6 +1909,7 @@ fn resolve_self_funded_submit_policy(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn execute_shillbot_submit_tx(
     orchestrator: &OrchestratorProxy,
     rpc_client: &reqwest::Client,
@@ -1909,6 +1917,7 @@ pub(super) async fn execute_shillbot_submit_tx(
     wallet_pubkey: &str,
     oracle_pubkey: Option<&str>,
     trusted_backers: &[solana_sdk::pubkey::Pubkey],
+    network: Option<&'static str>,
     args: &ShillbotSubmitTxArgs,
 ) -> Result<serde_json::Value, McpError> {
     use base64::Engine;
@@ -1922,7 +1931,6 @@ pub(super) async fn execute_shillbot_submit_tx(
     }
     let action = parse_confirm_action(&args.action)?;
     let chain_action = parse_chain_action(&args.action)?;
-    let network = parse_network_arg(args.network.as_deref())?;
 
     let task = orchestrator
         .get_task_details(normalize_task_id(&args.task_id), network)
@@ -2156,7 +2164,7 @@ pub(super) fn resolve_network_arg_for_env(
             }
         }
         Some("mainnet") | Some("mainnet-beta") => {
-            if !mainnet_rpc_available {
+            if is_staging || !mainnet_rpc_available {
                 Err(super::invalid_network_staging_error())
             } else {
                 Ok(None)

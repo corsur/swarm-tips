@@ -503,10 +503,15 @@ fn pick_rpc_url_for_network<'a>(
 ) -> Result<&'a str> {
     match network {
         Some("devnet") => Ok(devnet),
-        Some("mainnet") | Some("mainnet-beta") => match mainnet {
-            Some(url) if !url.is_empty() => Ok(url),
-            _ => anyhow::bail!("INVALID_NETWORK: Mainnet RPC is disabled in staging"),
-        },
+        Some("mainnet") | Some("mainnet-beta") => {
+            if is_staging {
+                anyhow::bail!("INVALID_NETWORK: Mainnet RPC is disabled in staging");
+            }
+            match mainnet {
+                Some(url) if !url.is_empty() => Ok(url),
+                _ => anyhow::bail!("INVALID_NETWORK: Mainnet RPC is disabled in staging"),
+            }
+        }
         None => {
             if is_staging || mainnet.is_none() {
                 Ok(devnet)

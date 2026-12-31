@@ -8,7 +8,7 @@
  * writes against production hosts behind `E2E_ALLOW_OFFCHAIN_WRITES=1`.
  */
 import { Connection, Keypair } from "@solana/web3.js";
-import { readFileSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { createPublicClient, http } from "viem";
@@ -42,13 +42,52 @@ function expandHome(rawPath: string): string {
   return trimmed;
 }
 
+/**
+ * Strip userinfo, query string, hash, and path tokens from an RPC URL before
+ * printing it in errors/logs so embedded API keys never leak (`MEDIUM-3`).
+ */
+export function redactRpcUrlForError(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return "<empty-rpc-url>";
+  try {
+    const parsed = new URL(trimmed);
+    return `${parsed.protocol}//${parsed.host}`;
+  } catch {
+    return "<invalid-rpc-url>";
+  }
+}
+
+function isMainnetEnvToken(raw: string | undefined): boolean {
+  const normalized = raw?.trim().toLowerCase() ?? "";
+  return normalized === "mainnet" || normalized === "mainnet-beta";
+}
+
 function isDefaultSolanaCliAuthorityPath(filePath: string): boolean {
-  const normalized = resolve(expandHome(filePath));
+  const expanded = resolve(expandHome(filePath));
   const defaultDir = resolve(join(homedir(), ".config", "solana"));
-  return (
-    basename(normalized) === "id.json" &&
-    (normalized === join(defaultDir, "id.json") ||
-      normalized.includes(join(".config", "solana", "id.json")))
+  const defaultIdPath = join(defaultDir, "id.json");
+  const candidates = [expanded];
+  try {
+    if (existsSync(expanded)) {
+      candidates.push(realpathSync(expanded));
+    }
+  } catch {
+    // Best-effort symlink resolution; fall back to lexical path.
+  }
+  const canonicalDefaultPaths = new Set<string>([defaultIdPath]);
+  try {
+    if (existsSync(defaultIdPath)) {
+      canonicalDefaultPaths.add(realpathSync(defaultIdPath));
+    }
+  } catch {
+    // Ignore if default keypair does not exist.
+  }
+  return candidates.some(
+    (candidate) =>
+      canonicalDefaultPaths.has(candidate) ||
+      (basename(candidate) === "id.json" &&
+        (candidate === defaultIdPath ||
+          candidate.includes(join(".config", "solana", "id.json"))))
   );
 }
 
@@ -56,14 +95,12 @@ function isDefaultSolanaCliAuthorityPath(filePath: string): boolean {
  * Resolve the Devnet Solana RPC URL strictly from Devnet/E2E variables
  * (`E2E_SOLANA_RPC_URL ?? DEVNET_RPC ?? "https://api.devnet.solana.com"`).
  * NEVER silently inherits ambient `SOLANA_RPC_URL` or `RPC_URL`, and aborts
- * if `E2E_NETWORK=mainnet` or `E2E_TARGET=mainnet` is set on a Devnet script.
+ * if `E2E_NETWORK` or `E2E_TARGET` targets `mainnet` or `mainnet-beta`.
  */
 export function resolveDevnetSolanaRpc(
   env: NodeJS.ProcessEnv = process.env
 ): string {
-  const e2eNetwork = env.E2E_NETWORK?.trim().toLowerCase();
-  const e2eTarget = env.E2E_TARGET?.trim().toLowerCase();
-  if (e2eNetwork === "mainnet" || e2eTarget === "mainnet") {
+  if (isMainnetEnvToken(env.E2E_NETWORK) || isMainnetEnvToken(env.E2E_TARGET)) {
     throw new Error(
       `Refusing to run Devnet E2E script while E2E_NETWORK=${
         env.E2E_NETWORK ?? ""
@@ -73,6 +110,29 @@ export function resolveDevnetSolanaRpc(
   const explicit =
     env.E2E_SOLANA_RPC_URL?.trim() || env.DEVNET_RPC?.trim() || "";
   return explicit || DEFAULT_DEVNET_SOLANA_RPC;
+}
+
+/**
+ * Resolve a Testnet EVM RPC URL preferring explicit E2E / testnet env vars
+ * (`E2E_EVM_RPC_URL`, `TESTNET_RPC_URL`) ahead of ambient `RPC_URL` (`MEDIUM-4`).
+ */
+export function resolveTestnetEvmRpc(
+  fallbackRpc: string,
+  env: NodeJS.ProcessEnv = process.env
+): string {
+  if (isMainnetEnvToken(env.E2E_NETWORK) || isMainnetEnvToken(env.E2E_TARGET)) {
+    throw new Error(
+      `Refusing to run Testnet EVM script while E2E_NETWORK=${
+        env.E2E_NETWORK ?? ""
+      } / E2E_TARGET=${env.E2E_TARGET ?? ""} targets mainnet`
+    );
+  }
+  return (
+    env.E2E_EVM_RPC_URL?.trim() ||
+    env.TESTNET_RPC_URL?.trim() ||
+    env.RPC_URL?.trim() ||
+    fallbackRpc
+  );
 }
 
 /**
@@ -209,9 +269,10 @@ export async function assertClusterAndWalletGuard(
   const result: ClusterAndWalletGuardResult = {};
 
   if (opts.expectedNetwork === "devnet") {
-    const e2eNetwork = env.E2E_NETWORK?.trim().toLowerCase();
-    const e2eTarget = env.E2E_TARGET?.trim().toLowerCase();
-    if (e2eNetwork === "mainnet" || e2eTarget === "mainnet") {
+    if (
+      isMainnetEnvToken(env.E2E_NETWORK) ||
+      isMainnetEnvToken(env.E2E_TARGET)
+    ) {
       throw new Error(
         `Refusing Devnet E2E guard while E2E_NETWORK=${
           env.E2E_NETWORK ?? ""
@@ -232,28 +293,23 @@ export async function assertClusterAndWalletGuard(
   if (opts.connection || opts.rpcUrl) {
     const conn =
       opts.connection ?? new Connection(opts.rpcUrl!.trim(), "confirmed");
+    const safeSolanaRpc = redactRpcUrlForError(opts.rpcUrl ?? conn.rpcEndpoint);
     const genesis = (await conn.getGenesisHash()).trim();
     if (!genesis) {
       throw new Error(
-        `Solana RPC (${
-          opts.rpcUrl ?? conn.rpcEndpoint
-        }) returned empty genesis hash`
+        `Solana RPC (${safeSolanaRpc}) returned empty genesis hash`
       );
     }
     if (opts.expectedNetwork === "mainnet") {
       if (genesis !== SOLANA_MAINNET_GENESIS_HASH) {
         throw new Error(
-          `Expected Solana Mainnet genesis (${SOLANA_MAINNET_GENESIS_HASH}), got ${genesis} from ${
-            opts.rpcUrl ?? conn.rpcEndpoint
-          }`
+          `Expected Solana Mainnet genesis (${SOLANA_MAINNET_GENESIS_HASH}), got ${genesis} from ${safeSolanaRpc}`
         );
       }
     } else {
       if (genesis === SOLANA_MAINNET_GENESIS_HASH) {
         throw new Error(
-          `REFUSED: Solana RPC (${
-            opts.rpcUrl ?? conn.rpcEndpoint
-          }) returned MAINNET genesis (${SOLANA_MAINNET_GENESIS_HASH}) on a Devnet/E2E script!`
+          `REFUSED: Solana RPC (${safeSolanaRpc}) returned MAINNET genesis (${SOLANA_MAINNET_GENESIS_HASH}) on a Devnet/E2E script!`
         );
       }
       const allowLocalnet =
@@ -262,9 +318,7 @@ export async function assertClusterAndWalletGuard(
           : isLocalnetModeActive(env);
       if (genesis !== SOLANA_DEVNET_GENESIS_HASH && !allowLocalnet) {
         throw new Error(
-          `Expected Solana Devnet genesis (${SOLANA_DEVNET_GENESIS_HASH}), got ${genesis} from ${
-            opts.rpcUrl ?? conn.rpcEndpoint
-          } ` +
+          `Expected Solana Devnet genesis (${SOLANA_DEVNET_GENESIS_HASH}), got ${genesis} from ${safeSolanaRpc} ` +
             `(set SOLANA_ALLOW_LOCALNET_GENESIS=1 or E2E_RPC_HOST_POLICY=localnet-only for localnet)`
         );
       }
@@ -273,6 +327,7 @@ export async function assertClusterAndWalletGuard(
   }
 
   if (opts.evmRpcUrl) {
+    const safeEvmRpc = redactRpcUrlForError(opts.evmRpcUrl);
     const pub = createPublicClient({
       transport: http(opts.evmRpcUrl.trim()),
     });
@@ -282,7 +337,7 @@ export async function assertClusterAndWalletGuard(
       EVM_MAINNET_CHAIN_IDS.has(actualChainId)
     ) {
       throw new Error(
-        `REFUSED: EVM RPC (${opts.evmRpcUrl}) returned Mainnet chainId ${actualChainId} on a testnet/devnet script!`
+        `REFUSED: EVM RPC (${safeEvmRpc}) returned Mainnet chainId ${actualChainId} on a testnet/devnet script!`
       );
     }
     if (
@@ -290,7 +345,7 @@ export async function assertClusterAndWalletGuard(
       actualChainId !== opts.expectedEvmChainId
     ) {
       throw new Error(
-        `EVM RPC (${opts.evmRpcUrl}) returned chainId ${actualChainId}, expected ${opts.expectedEvmChainId}`
+        `EVM RPC (${safeEvmRpc}) returned chainId ${actualChainId}, expected ${opts.expectedEvmChainId}`
       );
     }
     result.evmChainId = actualChainId;

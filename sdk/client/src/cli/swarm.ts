@@ -2020,9 +2020,9 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
       fetch: io.fetch,
     });
 
-    // C-2: When running with `--network devnet` and an explicit or ambient Solana RPC URL
-    // (including ambient `SOLANA_RPC_URL` from the shell), verify live RPC genesis before
-    // executing any Solana transaction / RPC command so a shell-inherited Mainnet RPC fails closed.
+    // C-2 / LOW-1: When running any Solana mutating CLI command with an explicit or
+    // ambient Solana RPC URL (on either devnet or mainnet), verify live RPC genesis
+    // before executing so a shell-inherited mismatched RPC fails closed upfront.
     const isSolanaMutatingCliCommand =
       !Boolean(flags.get("--no-exec")) &&
       ((cmd === "tasks" &&
@@ -2030,16 +2030,13 @@ export async function runSwarmCli(argv: readonly string[], io: CliIo = {}): Prom
           sub === "submit" ||
           sub === "verify" ||
           sub === "finalize" ||
-          sub === "expire")) ||
+          sub === "expire" ||
+          sub === "onboard")) ||
         (cmd === "campaigns" && (sub === "fund" || sub === "approve")) ||
+        (cmd === "credits" && sub === "prepaid-deposit") ||
         cmd === "onboard" ||
         cmd === "games");
-    if (
-      network === "devnet" &&
-      Boolean(rpcUrl) &&
-      signer?.chain !== "evm" &&
-      isSolanaMutatingCliCommand
-    ) {
+    if (Boolean(rpcUrl) && signer?.chain !== "evm" && isSolanaMutatingCliCommand) {
       const { assertSolanaRpcMatchesNetwork } = await import("../solana/primitives.js");
       await assertSolanaRpcMatchesNetwork(agent.rpcUrl, network, { fetchImpl: io.fetch });
     }

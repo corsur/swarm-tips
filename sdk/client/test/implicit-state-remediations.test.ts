@@ -2161,6 +2161,7 @@ describe("Wave B1 — Implicit-State Audit Remediations (ISA-SDK-1 through ISA-S
         }) as unknown as typeof fetch,
       });
       const conn = {
+        getGenesisHash: async () => "5eykt4UsFv8P8NJdTREpY1vzqKqZKvdpKuc147dw2N9d",
         getAccountInfo: async () => null,
         getBalance: async () => 10_000_000,
         sendRawTransaction: async () => "5SubSig11111111111111111111111111111111111111",

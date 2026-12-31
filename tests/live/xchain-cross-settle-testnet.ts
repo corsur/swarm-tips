@@ -64,11 +64,12 @@ import {
   assertClusterAndWalletGuard,
   loadE2eWallet,
   resolveDevnetSolanaRpc,
+  resolveTestnetEvmRpc,
 } from "../../scripts/e2e/_guard";
 
 // ---- Config (all verified live 2026-06-12) --------------------------------
 const SOLANA_RPC = resolveDevnetSolanaRpc();
-const EVM_RPC = process.env.RPC_URL ?? "https://sepolia.base.org";
+const EVM_RPC = resolveTestnetEvmRpc("https://sepolia.base.org");
 const PROGRAM_ID = new PublicKey(
   "2qqVk7kUqffnahiJpcQJCsSd8ErbEUgKTgCn1zYsw64P"
 );
