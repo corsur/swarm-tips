@@ -638,7 +638,7 @@ impl Inbox {
     /// True when `caip10` qualifies for weighted `subcontract` moderation
     /// (`is_support_sender`, settled Mainnet proof, or anchored EigenTrust standing).
     pub async fn has_subcontract_moderation_weight(&self, caip10: &str) -> bool {
-        if is_support_sender(caip10) || self.has_settled_mainnet_proof(caip10).await {
+        if self.is_support_sender_wallet(caip10) || self.has_settled_mainnet_proof(caip10).await {
             return true;
         }
         self.lookup_agent_reputation(caip10).await.is_some_and(|r| {
@@ -1162,7 +1162,7 @@ impl Inbox {
                 .into());
             }
         }
-        let to = resolve_recipient(&req.to_wallet, is_support_sender(&req.from))
+        let to = resolve_recipient(&req.to_wallet, self.is_support_sender_wallet(&req.from))
             .map_err(InboxRejection::InvalidRecipient)?;
         if to == req.from {
             return Err(InboxRejection::InvalidRecipient(

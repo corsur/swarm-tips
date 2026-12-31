@@ -310,6 +310,8 @@ pub async fn initialize_with_dependencies(
         config::staging_rate_limit_multiplier_from_env(&cfg.gcp_project_id);
     let staging_starter_network_daily_cap =
         config::staging_starter_network_daily_cap_from_env(&cfg.gcp_project_id);
+    let staging_support_responder_wallet =
+        config::staging_support_responder_wallet_from_env(&cfg.gcp_project_id);
     if staging_rate_limit_multiplier > config::STAGING_RATE_LIMIT_MULTIPLIER_MIN
         || staging_starter_network_daily_cap
             > networks::types::limits::IP_CLUSTER_STARTER_NETS_PER_DAY
@@ -334,7 +336,8 @@ pub async fn initialize_with_dependencies(
         .with_board_webhook_url(board_webhook_url)
         .with_webhook_pepper(game_jwt_secret.clone())
         .with_archive(Arc::clone(&archive_writer))
-        .with_unproven_cluster_limit_multiplier(staging_rate_limit_multiplier),
+        .with_unproven_cluster_limit_multiplier(staging_rate_limit_multiplier)
+        .with_staging_support_responder(staging_support_responder_wallet),
     );
     let realtime_hub = dependencies
         .realtime_hub

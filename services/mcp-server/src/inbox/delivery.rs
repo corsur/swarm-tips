@@ -305,8 +305,8 @@ impl Inbox {
         let proposed = ProposedDelivery {
             id: digest(&["inbox-delivery-v1", &req.from, key]),
             fingerprint: digest(&[&to, &thread_id, intent.as_deref().unwrap_or(""), &req.body]),
-            limit: effective_send_limit_for_sender(
-                &req.from,
+            limit: effective_send_limit_for_support_flag(
+                self.is_support_sender_wallet(&req.from),
                 req.tier,
                 is_support_mailbox(&to),
                 req.seed,
