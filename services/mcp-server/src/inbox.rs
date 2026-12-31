@@ -676,15 +676,58 @@ fn support_root_mailbox() -> Option<String> {
     }
 }
 
-/// True if an already-normalized mailbox address is ANY support mailbox — the
-/// dedicated support/bridge wallet OR the root/treasury wallet. Both sides pass
-/// through `mailbox_address`, so base58 / `0x` / CAIP-10 input forms converge
-/// before this compare — a support message addressed in any form resolves
-/// identically. RECIPIENT-matching only; the responder's from-identity stays
-/// the single `support_mailbox()`.
+/// True if an already-normalized mailbox address is ANY canonical inbound
+/// support mailbox — the dedicated support/bridge wallet OR the root/treasury
+/// wallet. Both sides pass through `mailbox_address`, so base58 / `0x` /
+/// CAIP-10 input forms converge before this compare — a support message
+/// addressed in any form resolves identically. Inbound recipient matching and
+/// sticky `bug_report` quarantine stay strictly on these canonical mailboxes
+/// (never widened to staging responder aliases).
 fn is_support_mailbox(normalized: &str) -> bool {
     support_mailbox().is_some_and(|m| m == normalized)
         || support_root_mailbox().is_some_and(|m| m == normalized)
+}
+
+/// True when `wallet` (any accepted form) is an authorized support SENDER —
+/// either a canonical support mailbox (`SUPPORT_WALLET` / `SUPPORT_WALLET_ROOT`)
+/// or an already-canonicalized startup-configured non-prod staging
+/// `SUPPORT_RESPONDER_WALLET` alias. Checks canonical mailboxes first so the
+/// production hot path performs zero extra comparisons.
+pub(crate) fn is_support_sender_with_extra(
+    wallet: &str,
+    extra_responder_canonical: Option<&str>,
+) -> bool {
+    mailbox_address(wallet).ok().is_some_and(|w| {
+        is_support_mailbox(&w) || extra_responder_canonical.is_some_and(|extra| extra == w)
+    })
+}
+
+/// Canonicalize an optional raw staging responder wallet ONCE at startup.
+/// Rejects malformed / synthetic (`session:*`, `sys:*`) / empty strings by
+/// logging a single `WARN` and returning `None`.
+pub(crate) fn parse_staging_support_responder(raw: Option<&str>) -> Option<String> {
+    let raw = raw?.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    match mailbox_address(raw) {
+        Ok(canonical) => {
+            tracing::info!(
+                service = "mcp-server",
+                responder_mailbox = %canonical,
+                "staging-only SUPPORT_RESPONDER_WALLET sender alias enabled"
+            );
+            Some(canonical)
+        }
+        Err(error) => {
+            tracing::warn!(
+                service = "mcp-server",
+                %error,
+                "SUPPORT_RESPONDER_WALLET is not a valid wallet — ignoring"
+            );
+            None
+        }
+    }
 }
 
 /// A synthetic, non-mailbox-addressable author id for an UNPROVEN session's
@@ -728,19 +771,30 @@ fn effective_send_limit(tier: SenderTier, to_is_support: bool, seed: bool) -> u3
     }
 }
 
+/// Sender-aware daily send cap given a pre-evaluated `from_is_support` flag.
+pub(crate) fn effective_send_limit_for_support_flag(
+    from_is_support: bool,
+    tier: SenderTier,
+    to_is_support: bool,
+    seed: bool,
+) -> u32 {
+    if tier != SenderTier::Unproven && from_is_support {
+        return limits::SENDS_PER_DAY_SUPPORT_SENDER;
+    }
+    effective_send_limit(tier, to_is_support, seed)
+}
+
 /// Sender-aware daily send cap: verified org/support responder wallets get
 /// `SENDS_PER_DAY_SUPPORT_SENDER` (5,000/day) so support auto-replies do not
 /// exhaust the standard 500/day cap (`P2-09`).
+#[cfg(test)]
 pub fn effective_send_limit_for_sender(
     from: &str,
     tier: SenderTier,
     to_is_support: bool,
     seed: bool,
 ) -> u32 {
-    if tier != SenderTier::Unproven && is_support_sender(from) {
-        return limits::SENDS_PER_DAY_SUPPORT_SENDER;
-    }
-    effective_send_limit(tier, to_is_support, seed)
+    effective_send_limit_for_support_flag(is_support_sender(from), tier, to_is_support, seed)
 }
 
 /// Effective daily `intent = "bug_report"` cap for a `(tier, seed)` pair.
@@ -845,9 +899,10 @@ struct ResponderPost {
 /// self-reply loop, unconfigured url, missing secret) and the configured
 /// happy path are unit-testable without Firestore or a network. `None` = skip.
 #[allow(clippy::too_many_arguments)]
-fn plan_support_responder(
+fn plan_support_responder_with_sender_flag(
     to: &str,
     from: &str,
+    from_is_support: bool,
     thread_id: &str,
     msg_id: &str,
     body: &str,
@@ -858,9 +913,10 @@ fn plan_support_responder(
     if !is_support_mailbox(to) {
         return None;
     }
-    // Self-reply guard: a message the support wallet itself sent must never
-    // re-trigger the responder.
-    if is_support_mailbox(from) {
+    // Self-reply guard: a message sent by any support identity (canonical
+    // support mailbox or staging responder alias) must never re-trigger the
+    // responder.
+    if from_is_support || is_support_mailbox(from) {
         return None;
     }
     if responder_url.is_empty() {
@@ -874,6 +930,31 @@ fn plan_support_responder(
         signature,
         body: payload,
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn plan_support_responder(
+    to: &str,
+    from: &str,
+    thread_id: &str,
+    msg_id: &str,
+    body: &str,
+    intent: Option<&str>,
+    responder_url: &str,
+    responder_secret: Option<&str>,
+) -> Option<ResponderPost> {
+    plan_support_responder_with_sender_flag(
+        to,
+        from,
+        is_support_mailbox(from),
+        thread_id,
+        msg_id,
+        body,
+        intent,
+        responder_url,
+        responder_secret,
+    )
 }
 
 /// Derive `/webhook/board` from a configured `SUPPORT_RESPONDER_URL` when an
@@ -919,13 +1000,14 @@ fn board_payload_json(
 /// server-flagged seed posts (`doc.seed`), support-wallet posts, and unconfigured
 /// endpoints — never untrusted post-body substrings like `[e2e]` (`LOW-07`).
 #[allow(clippy::too_many_arguments)]
-fn plan_board_responder(
+fn plan_board_responder_with_sender_flag(
     doc: &TopicPostDoc,
+    author_is_support: bool,
     tier: SenderTier,
     board_webhook_url: &str,
     responder_secret: Option<&str>,
 ) -> Option<ResponderPost> {
-    if doc.seed || is_support_sender(&doc.author_wallet) {
+    if doc.seed || author_is_support || is_support_sender(&doc.author_wallet) {
         return None;
     }
     if board_webhook_url.is_empty() {
@@ -953,6 +1035,23 @@ fn plan_board_responder(
         signature,
         body: payload,
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+fn plan_board_responder(
+    doc: &TopicPostDoc,
+    tier: SenderTier,
+    board_webhook_url: &str,
+    responder_secret: Option<&str>,
+) -> Option<ResponderPost> {
+    plan_board_responder_with_sender_flag(
+        doc,
+        is_support_sender(&doc.author_wallet),
+        tier,
+        board_webhook_url,
+        responder_secret,
+    )
 }
 
 /// Validate the optional intent discriminator. Unknown values are rejected at
@@ -1145,7 +1244,18 @@ pub fn validate_thread_id(token: &str) -> Result<(), String> {
 /// P1-25: `tg:*` threads belong exclusively to self-mirrored `telegram-bridge`
 /// transcripts (`from == to`). Reject external senders injecting messages into
 /// a Telegram thread id so attackers cannot poison `FounderDm` history.
-pub fn validate_thread_id_for_send(token: &str, from: &str, to: &str) -> Result<(), String> {
+///
+/// When `from_is_support` is `true` (canonical support identity or startup-
+/// configured non-prod staging `SUPPORT_RESPONDER_WALLET`), allows replies on a
+/// pairwise `dm:<a_key>|<b_key>` thread between `to` and a canonical support
+/// mailbox (preserving P1-10 anti-stuffing for all non-support callers and
+/// rejecting support writes to third-party `dm:<alice>|<bob>` threads).
+pub fn validate_thread_id_for_send_with_support_sender(
+    token: &str,
+    from: &str,
+    to: &str,
+    from_is_support: bool,
+) -> Result<(), String> {
     validate_thread_id(token)?;
     if token
         .as_bytes()
@@ -1156,8 +1266,9 @@ pub fn validate_thread_id_for_send(token: &str, from: &str, to: &str) -> Result<
         return Err("tg:* threads are reserved for self-mirrored bridge transcripts".to_string());
     }
     // P1-10: Pairwise `dm:<a_wallet>|<b_wallet>` threads may ONLY be written by
-    // the exact two participants `{from, to}`, preventing third-party DoS/stuffing
-    // of another pair's DM thread.
+    // the exact two participants `{from, to}` (or a support responder replying
+    // to `to` on a `dm:` thread minted against a canonical support mailbox),
+    // preventing third-party DoS/stuffing of another pair's DM thread.
     if token
         .as_bytes()
         .get(..3)
@@ -1174,8 +1285,11 @@ pub fn validate_thread_id_for_send(token: &str, from: &str, to: &str) -> Result<
         let b_key = canonical_identity_key(b);
         let from_key = canonical_identity_key(from);
         let to_key = canonical_identity_key(to);
-        let participants_match =
-            (a_key == from_key && b_key == to_key) || (a_key == to_key && b_key == from_key);
+        let participants_match = (a_key == from_key && b_key == to_key)
+            || (a_key == to_key && b_key == from_key)
+            || (from_is_support
+                && ((a_key == to_key && is_support_sender(&b_key))
+                    || (b_key == to_key && is_support_sender(&a_key))));
         if !participants_match {
             return Err(
                 "dm: thread_id participants must match the message sender and recipient"
@@ -1184,6 +1298,11 @@ pub fn validate_thread_id_for_send(token: &str, from: &str, to: &str) -> Result<
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub fn validate_thread_id_for_send(token: &str, from: &str, to: &str) -> Result<(), String> {
+    validate_thread_id_for_send_with_support_sender(token, from, to, is_support_sender(from))
 }
 
 /// Active message count for a thread respecting the sliding `THREAD_TTL_DAYS` (30d)
@@ -2815,6 +2934,11 @@ pub struct Inbox {
     /// Per-session caps (`SENDS_PER_DAY_UNPROVEN_SUPPORT`,
     /// `POSTS_PER_DAY_UNPROVEN_PUBLIC`) are strictly unaffected.
     unproven_cluster_limit_multiplier: u32,
+    /// Optional startup-resolved canonical CAIP-10 address of an isolated
+    /// non-prod staging support responder (`SUPPORT_RESPONDER_WALLET`). Always
+    /// `None` in production (gated via
+    /// [`crate::config::staging_support_responder_wallet_from_env`]).
+    staging_support_responder: Option<String>,
     #[cfg(test)]
     test_reputations:
         std::sync::Mutex<std::collections::HashMap<String, reputation_indexer::AgentReputation>>,
@@ -2885,6 +3009,7 @@ impl Inbox {
             sender_tier_cache: std::sync::Mutex::new(SenderTierCache::new()),
             poster_rep_cache: std::sync::Mutex::new(PosterReputationCache::new()),
             unproven_cluster_limit_multiplier: crate::config::STAGING_RATE_LIMIT_MULTIPLIER_MIN,
+            staging_support_responder: None,
             #[cfg(test)]
             test_reputations: std::sync::Mutex::new(std::collections::HashMap::new()),
             #[cfg(test)]
@@ -2943,6 +3068,22 @@ impl Inbox {
         self
     }
 
+    /// Configure the optional startup-resolved non-prod staging support
+    /// responder sender alias (`SUPPORT_RESPONDER_WALLET`). Callers MUST derive
+    /// the raw string through the fail-closed staging gate
+    /// ([`crate::config::staging_support_responder_wallet_from_env`]).
+    pub fn with_staging_support_responder(mut self, raw_wallet: Option<String>) -> Self {
+        self.staging_support_responder = parse_staging_support_responder(raw_wallet.as_deref());
+        self
+    }
+
+    /// True when `wallet` is an authorized support sender for this `Inbox`
+    /// instance (canonical support mailbox OR startup-resolved non-prod staging
+    /// responder alias). Performs zero env lookups.
+    pub fn is_support_sender_wallet(&self, wallet: &str) -> bool {
+        is_support_sender_with_extra(wallet, self.staging_support_responder.as_deref())
+    }
+
     /// Effective daily `/24` IP-cluster send limit for `Unproven` sessions.
     pub(crate) fn unproven_ip_cluster_sends_per_day(&self) -> u32 {
         limits::UNPROVEN_IP_CLUSTER_SENDS_PER_DAY
@@ -2977,6 +3118,7 @@ impl Inbox {
             sender_tier_cache: std::sync::Mutex::new(SenderTierCache::new()),
             poster_rep_cache: std::sync::Mutex::new(PosterReputationCache::new()),
             unproven_cluster_limit_multiplier: crate::config::STAGING_RATE_LIMIT_MULTIPLIER_MIN,
+            staging_support_responder: None,
             test_reputations: std::sync::Mutex::new(std::collections::HashMap::new()),
             test_webhooks: std::sync::Mutex::new(std::collections::HashMap::new()),
             test_posts: std::sync::Mutex::new(std::collections::HashMap::new()),
@@ -3275,7 +3417,7 @@ impl Inbox {
         if !session_verified {
             return SenderTier::Unproven;
         }
-        if is_support_sender(caip10) {
+        if self.is_support_sender_wallet(caip10) {
             return SenderTier::Reputable;
         }
         #[cfg(test)]
@@ -3305,7 +3447,7 @@ impl Inbox {
         if !session_verified {
             return SenderTier::Unproven;
         }
-        if is_support_sender(caip10) {
+        if self.is_support_sender_wallet(caip10) {
             return SenderTier::Reputable;
         }
         let cache_key = canonical_identity_key(caip10);
@@ -3496,7 +3638,12 @@ impl Inbox {
     ) -> Result<(), InboxError> {
         let tier = self.resolve_sender_tier(from_caip10, true).await;
         let to_is_support = to_caip10.is_some_and(is_support_mailbox);
-        let limit = effective_send_limit_for_sender(from_caip10, tier, to_is_support, seed);
+        let limit = effective_send_limit_for_support_flag(
+            self.is_support_sender_wallet(from_caip10),
+            tier,
+            to_is_support,
+            seed,
+        );
         if limit == 0 {
             return Err(InboxRejection::UnprovenSender.into());
         }
@@ -3693,10 +3840,15 @@ impl Inbox {
         // Recipient is parsed BEFORE the tier gate so an UNPROVEN session
         // addressing support gets `SENDS_PER_DAY_UNPROVEN_SUPPORT` instead of 0.
         // Every non-support recipient keeps the tier's own cap (0 for unproven).
-        let to = resolve_recipient(&req.to_wallet, is_support_sender(&req.from))
+        let from_is_support = self.is_support_sender_wallet(&req.from);
+        let to = resolve_recipient(&req.to_wallet, from_is_support)
             .map_err(InboxRejection::InvalidRecipient)?;
-        let limit =
-            effective_send_limit_for_sender(&req.from, req.tier, is_support_mailbox(&to), req.seed);
+        let limit = effective_send_limit_for_support_flag(
+            from_is_support,
+            req.tier,
+            is_support_mailbox(&to),
+            req.seed,
+        );
         if limit == 0 {
             return Err(InboxRejection::UnprovenSender.into());
         }
@@ -3712,7 +3864,7 @@ impl Inbox {
         validate_bug_report_send(intent.as_deref(), is_support_mailbox(&to), req.tier)?;
         let thread_id = match req.thread_id.as_deref() {
             Some(t) => {
-                validate_thread_id_for_send(t, &req.from, &to)
+                validate_thread_id_for_send_with_support_sender(t, &req.from, &to, from_is_support)
                     .map_err(InboxRejection::InvalidThreadId)?;
                 t.to_string()
             }
@@ -3942,9 +4094,10 @@ impl Inbox {
         raw_from: Option<&str>,
         raw_to: Option<&str>,
     ) {
+        let from_is_support = self.is_support_sender_wallet(&doc.from_wallet);
         let visibility = if doc.intent.as_deref() == Some("bug_report") {
             swarm_comms::ArchiveVisibility::BugReport
-        } else if is_support_mailbox(&doc.to_wallet) || is_support_sender(&doc.from_wallet) {
+        } else if is_support_mailbox(&doc.to_wallet) || from_is_support {
             swarm_comms::ArchiveVisibility::Support
         } else {
             swarm_comms::ArchiveVisibility::Direct
@@ -3955,12 +4108,11 @@ impl Inbox {
         if visibility == swarm_comms::ArchiveVisibility::Direct && !self.archive_peer_dms {
             return;
         }
-        let sender_kind =
-            if is_support_sender(&doc.from_wallet) || doc.from_wallet.starts_with("sys:") {
-                swarm_comms::ActorKind::OrgBot
-            } else {
-                swarm_comms::ActorKind::ExternalAgent
-            };
+        let sender_kind = if from_is_support || doc.from_wallet.starts_with("sys:") {
+            swarm_comms::ActorKind::OrgBot
+        } else {
+            swarm_comms::ActorKind::ExternalAgent
+        };
         let mut ev = swarm_comms::ArchiveEvent::new(
             format!("inbox_dm:{}", doc.msg_id),
             doc.sent_at.0,
@@ -3998,7 +4150,7 @@ impl Inbox {
         e2e: bool,
         raw_author: Option<&str>,
     ) {
-        let sender_kind = if is_support_sender(&doc.author_wallet) {
+        let sender_kind = if self.is_support_sender_wallet(&doc.author_wallet) {
             swarm_comms::ActorKind::OrgBot
         } else {
             swarm_comms::ActorKind::ExternalAgent
@@ -4202,9 +4354,10 @@ impl Inbox {
         tier: SenderTier,
         ip_cluster: Option<&str>,
     ) {
+        let from_is_support = self.is_support_sender_wallet(from);
         if tier == SenderTier::Unproven
             && is_support_mailbox(to)
-            && !is_support_mailbox(from)
+            && !from_is_support
             && self.should_debounce_unproven_notification("support", ip_cluster.unwrap_or(from))
         {
             tracing::info!(
@@ -4232,9 +4385,10 @@ impl Inbox {
             );
             return;
         }
-        let Some(post) = plan_support_responder(
+        let Some(post) = plan_support_responder_with_sender_flag(
             to,
             from,
+            from_is_support,
             thread_id,
             msg_id,
             body,
@@ -4245,7 +4399,7 @@ impl Inbox {
             // The one skip worth logging: a real support message we're set up
             // to forward (url present) but the signing secret is missing.
             if is_support_mailbox(to)
-                && !is_support_mailbox(from)
+                && !from_is_support
                 && !self.responder_url.is_empty()
                 && self.responder_secret.is_none()
             {
@@ -4308,8 +4462,9 @@ impl Inbox {
             );
             return;
         }
-        let Some(post) = plan_board_responder(
+        let Some(post) = plan_board_responder_with_sender_flag(
             doc,
+            self.is_support_sender_wallet(&doc.author_wallet),
             tier,
             &self.board_webhook_url,
             self.responder_secret.as_deref(),
@@ -5130,7 +5285,7 @@ impl Inbox {
         // Sybil censorship defense: 3 $0 `SessionVerified` nonces must NEVER
         // auto-hide an honest board post. Require an on-chain wallet proof
         // (`WalletVerified`+) unless the caller is an org support wallet.
-        if !is_support_sender(me) && !self.has_onchain_wallet_proof(me).await {
+        if !self.is_support_sender_wallet(me) && !self.has_onchain_wallet_proof(me).await {
             return Err(InboxRejection::WalletProofRequired.into());
         }
         // Accord v2 Pre-Req 4 + P1-09: compute settled-proof/anchored moderation

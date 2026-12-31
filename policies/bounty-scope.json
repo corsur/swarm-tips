@@ -91,11 +91,7 @@
       "status": "pre_audit",
       "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
-      "networks": [
-        "solana:mainnet",
-        "eip155:8453",
-        "eip155:1"
-      ],
+      "networks": [],
       "paths": [
         "services/mcp-server",
         "services/mcp-server/src/a2a.rs",
@@ -158,7 +154,7 @@
         "eigentrust.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Unified MCP Server, Selective Inbox, and EigenTrust reputation service. Hardened in PR #148 (`ATB-1`), PR #152 (`6064a063`), PR #162 (`9356fa98`), and PR #164 (`52e9098a`). Discovery GCS catalog snapshot (`services/mcp-server/src/discovery/snapshot.rs` + CAS `ifGenerationMatch`, streaming bounded decompression, fail-closed refresh, cache-thrash guard) blind patch audit + re-audit CLEAN (0/0/0/0 at 3a0c81d9); temporarily pre_audit until post-squash `audit_commit` promotion PR."
+      "notes": "Unified MCP Server, Selective Inbox, and EigenTrust reputation service. Hardened in PR #148 (`ATB-1`), PR #152 (`6064a063`), PR #162 (`9356fa98`), PR #164 (`52e9098a`), and PR #168 (`93f07eb5`, staging-only `SUPPORT_RESPONDER_WALLET` alias, blind audit CLEAN 0/0/0/0). Discovery GCS catalog snapshot (`services/mcp-server/src/discovery/snapshot.rs` + CAS `ifGenerationMatch`, streaming bounded decompression, fail-closed refresh, cache-thrash guard) blind patch audit + re-audit CLEAN (0/0/0/0 at 3a0c81d9); temporarily pre_audit until combined post-squash `audit_commit` promotion PR."
     },
     {
       "id": "sdk-client",
