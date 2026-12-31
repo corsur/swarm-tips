@@ -88,14 +88,10 @@
     {
       "id": "mcp-server-and-reputation",
       "name": "MCP Server, Inbox Quarantine, Auth & EigenTrust",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
-      "networks": [
-        "solana:mainnet",
-        "eip155:8453",
-        "eip155:1"
-      ],
+      "networks": [],
       "paths": [
         "services/mcp-server",
         "services/mcp-server/src/a2a.rs",
@@ -150,9 +146,9 @@
         "services/mcp-server/src/dag",
         "services/mcp-server/src/networks"
       ],
-      "approved_by": "corsur",
-      "approved_at": "2026-12-30",
-      "audit_commit": "52e9098a79e35eecae40e0c8e1ddc7905ab9a3eb",
+      "approved_by": null,
+      "approved_at": null,
+      "audit_commit": null,
       "required_checks": [
         "mcp-server.yml",
         "eigentrust.yml",

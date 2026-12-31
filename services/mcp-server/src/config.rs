@@ -30,8 +30,14 @@ pub const PROD_GCP_PROJECT_NUMBER: &str = "405408074827";
 
 fn is_prod_gcp_project(project: &str) -> bool {
     let trimmed = project.trim();
-    trimmed.eq_ignore_ascii_case(PROD_GCP_PROJECT_ID)
-        || trimmed.eq_ignore_ascii_case(PROD_GCP_PROJECT_NUMBER)
+    let without_prefix = trimmed
+        .get(..9)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("projects/"))
+        .map(|_| trimmed[9..].trim())
+        .unwrap_or(trimmed);
+    let normalized = without_prefix.split('/').next().unwrap_or("").trim();
+    normalized.eq_ignore_ascii_case(PROD_GCP_PROJECT_ID)
+        || normalized.eq_ignore_ascii_case(PROD_GCP_PROJECT_NUMBER)
 }
 
 /// Bounds for `MCP_STAGING_RATE_LIMIT_MULTIPLIER` (non-prod staging only).
@@ -194,6 +200,71 @@ pub fn staging_starter_network_daily_cap_from_env(gcp_project_id: &str) -> u32 {
         env_val.as_deref(),
         Some(gcp_project_id),
         raw_cap.as_deref(),
+    )
+}
+
+/// Resolve the optional staging-only support responder wallet alias
+/// (`SUPPORT_RESPONDER_WALLET`), allowing an isolated staging `telegram-bridge`
+/// keypair to act as an outbound support sender (e.g., replying to `session:*`
+/// guests on `dm:` support threads) while keeping inbound traffic strictly on
+/// the canonical org support wallet. Strictly fails closed to `None` unless
+/// `ENVIRONMENT == "staging"` AND `gcp_project_id` is non-empty and strictly
+/// different from `coordination-game-prod` (`405408074827`).
+pub fn resolve_staging_support_responder_wallet(
+    environment: Option<&str>,
+    gcp_project_id: Option<&str>,
+    raw_wallet: Option<&str>,
+) -> Option<String> {
+    if !is_non_prod_staging(environment, gcp_project_id) {
+        return None;
+    }
+    raw_wallet
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Multi-project fail-closed resolver for `SUPPORT_RESPONDER_WALLET`: checks
+/// the authoritative startup `startup_gcp_project_id` plus `GCP_PROJECT_ID`,
+/// `GOOGLE_CLOUD_PROJECT`, and `GCP_PROJECT` so any production or missing
+/// indicator fails closed to `None`.
+pub fn resolve_staging_support_responder_wallet_with_projects(
+    environment: Option<&str>,
+    startup_gcp_project_id: Option<&str>,
+    env_gcp_project_id: Option<&str>,
+    google_cloud_project: Option<&str>,
+    gcp_project: Option<&str>,
+    raw_wallet: Option<&str>,
+) -> Option<String> {
+    if !is_non_prod_staging_with_projects(
+        environment,
+        startup_gcp_project_id,
+        env_gcp_project_id,
+        google_cloud_project,
+        gcp_project,
+    ) {
+        return None;
+    }
+    resolve_staging_support_responder_wallet(environment, startup_gcp_project_id, raw_wallet)
+}
+
+/// Process-env startup wrapper for
+/// [`resolve_staging_support_responder_wallet_with_projects`]. Must be called
+/// ONCE at startup with the authoritative `&cfg.gcp_project_id` (matching
+/// [`is_non_prod_staging_from_env`]).
+pub fn staging_support_responder_wallet_from_env(startup_gcp_project_id: &str) -> Option<String> {
+    let env_val = std::env::var("ENVIRONMENT").ok();
+    let env_gcp_project_id = std::env::var("GCP_PROJECT_ID").ok();
+    let google_project = std::env::var("GOOGLE_CLOUD_PROJECT").ok();
+    let gcp_project = std::env::var("GCP_PROJECT").ok();
+    let raw_wallet = std::env::var("SUPPORT_RESPONDER_WALLET").ok();
+    resolve_staging_support_responder_wallet_with_projects(
+        env_val.as_deref(),
+        Some(startup_gcp_project_id),
+        env_gcp_project_id.as_deref(),
+        google_project.as_deref(),
+        gcp_project.as_deref(),
+        raw_wallet.as_deref(),
     )
 }
 
@@ -878,6 +949,151 @@ mod tests {
                 Some("-5")
             ),
             2
+        );
+
+        // Staging support responder wallet strictly fails closed outside non-prod staging.
+        let staging_wallet = "F4pSTh1rntE36PrZmknC8JZbtNM542fNksaAzPkijTCw";
+        for (env, project, raw) in [
+            (
+                None,
+                Some("coordination-game-staging"),
+                Some(staging_wallet),
+            ),
+            (
+                Some("production"),
+                Some("coordination-game-staging"),
+                Some(staging_wallet),
+            ),
+            (
+                Some("STAGING"),
+                Some("coordination-game-staging"),
+                Some(staging_wallet),
+            ),
+            (
+                Some("production"),
+                Some("coordination-game-prod"),
+                Some(staging_wallet),
+            ),
+            (
+                Some("staging"),
+                Some("coordination-game-prod"),
+                Some(staging_wallet),
+            ),
+            (
+                Some("staging"),
+                Some(" COORDINATION-GAME-PROD "),
+                Some(staging_wallet),
+            ),
+            (
+                Some("staging"),
+                Some("projects/coordination-game-prod"),
+                Some(staging_wallet),
+            ),
+            (
+                Some("staging"),
+                Some("projects/coordination-game-prod/"),
+                Some(staging_wallet),
+            ),
+            (
+                Some("staging"),
+                Some("projects/405408074827/locations/us-central1"),
+                Some(staging_wallet),
+            ),
+            (Some("staging"), Some("405408074827"), Some(staging_wallet)),
+            (
+                Some("staging"),
+                Some(" 405408074827 "),
+                Some(staging_wallet),
+            ),
+            (
+                Some("staging"),
+                Some("PROJECTS/405408074827"),
+                Some(staging_wallet),
+            ),
+            (Some("staging"), None, Some(staging_wallet)),
+            (Some("staging"), Some(""), Some(staging_wallet)),
+            (Some("staging"), Some("   "), Some(staging_wallet)),
+            (Some("staging"), Some("coordination-game-staging"), None),
+            (
+                Some("staging"),
+                Some("coordination-game-staging"),
+                Some("   "),
+            ),
+        ] {
+            assert_eq!(
+                resolve_staging_support_responder_wallet(env, project, raw),
+                None,
+                "must fail closed for ({env:?}, {project:?}, {raw:?})"
+            );
+        }
+        assert_eq!(
+            resolve_staging_support_responder_wallet(
+                Some("staging"),
+                Some("coordination-game-staging"),
+                Some("  F4pSTh1rntE36PrZmknC8JZbtNM542fNksaAzPkijTCw  ")
+            )
+            .as_deref(),
+            Some(staging_wallet)
+        );
+
+        // Multi-project cross-check: authoritative startup_gcp_project_id OR any secondary
+        // project env naming prod MUST fail closed even when other vars say staging.
+        assert_eq!(
+            resolve_staging_support_responder_wallet_with_projects(
+                Some("staging"),
+                Some("coordination-game-prod"),
+                Some("coordination-game-staging"),
+                Some("coordination-game-staging"),
+                Some("coordination-game-staging"),
+                Some(staging_wallet),
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_staging_support_responder_wallet_with_projects(
+                Some("staging"),
+                Some("coordination-game-staging"),
+                Some("coordination-game-prod"),
+                None,
+                None,
+                Some(staging_wallet),
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_staging_support_responder_wallet_with_projects(
+                Some("staging"),
+                Some("coordination-game-staging"),
+                None,
+                Some("coordination-game-prod"),
+                None,
+                Some(staging_wallet),
+            ),
+            None
+        );
+        assert_eq!(
+            resolve_staging_support_responder_wallet_with_projects(
+                Some("staging"),
+                Some("coordination-game-staging"),
+                None,
+                None,
+                Some("405408074827"),
+                Some(staging_wallet),
+            ),
+            None
+        );
+        // Embedded staging (startup_gcp_project_id set, process GCP_PROJECT_ID unset) works.
+        assert_eq!(
+            resolve_staging_support_responder_wallet_with_projects(
+                Some("staging"),
+                Some("coordination-game-staging"),
+                None,
+                None,
+                None,
+                Some(staging_wallet),
+            )
+            .as_deref(),
+            Some(staging_wallet)
         );
     }
 

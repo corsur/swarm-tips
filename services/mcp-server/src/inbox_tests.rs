@@ -1255,6 +1255,230 @@ fn support_self_reply_guard_recognizes_the_support_sender() {
     assert!(!is_support_mailbox(&other));
 }
 
+#[test]
+fn staging_support_responder_alias_recognizes_extra_sender_and_preserves_invariants() {
+    let staging_wallet = "F4pSTh1rntE36PrZmknC8JZbtNM542fNksaAzPkijTCw";
+    let staging_canonical =
+        parse_staging_support_responder(Some(staging_wallet)).expect("valid staging wallet");
+    let prod_support = mailbox_address(SUPPORT_WALLET).expect("valid support wallet");
+    let root_support = mailbox_address(ROOT_B58).expect("valid root wallet");
+    let other = mailbox_address(SOL_B58).expect("other wallet");
+    let third_party = mailbox_address(EVM_ADDR).expect("third party");
+
+    // Malformed / synthetic / oversized responder strings fail closed to None.
+    for bad in [
+        "",
+        "   ",
+        "session:guest-123",
+        "sys:bot",
+        "not-a-wallet",
+        &"A".repeat(129),
+    ] {
+        assert_eq!(
+            parse_staging_support_responder(Some(bad)),
+            None,
+            "malformed staging responder {bad:?} must fail closed"
+        );
+    }
+
+    // Inbound canonical recipient matching (`is_support_mailbox`) is NEVER widened
+    // to the staging responder alias (prevents third-mailbox bug_report quarantine split).
+    assert!(!is_support_mailbox(&staging_canonical));
+    assert!(is_support_mailbox(&prod_support));
+    assert!(is_support_mailbox(&root_support));
+
+    // Without staging responder (production default): staging wallet is rejected as sender.
+    assert!(!is_support_sender_with_extra(staging_wallet, None));
+    assert!(is_support_sender_with_extra(SUPPORT_WALLET, None));
+    assert!(is_support_sender_with_extra(ROOT_B58, None));
+
+    // With startup-configured staging responder: staging wallet + canonical wallets match,
+    // while unrelated wallets stay rejected.
+    let inbox = Inbox::new_for_test().with_staging_support_responder(Some(staging_wallet.into()));
+    assert!(inbox.is_support_sender_wallet(staging_wallet));
+    assert!(inbox.is_support_sender_wallet(&staging_canonical));
+    assert!(inbox.is_support_sender_wallet(SUPPORT_WALLET));
+    assert!(inbox.is_support_sender_wallet(ROOT_B58));
+    assert!(!inbox.is_support_sender_wallet(SOL_B58));
+
+    // resolve_recipient permits session:* guest replies when from_is_support is true.
+    assert_eq!(
+        resolve_recipient(
+            "session:guest-123",
+            inbox.is_support_sender_wallet(staging_wallet)
+        )
+        .expect("support responder may reply to guest"),
+        "session:guest-123"
+    );
+    assert!(resolve_recipient("session:guest-123", false).is_err());
+
+    // M-2 Trace A: default pairwise `dm:` thread minted against canonical SUPPORT_WALLET
+    // accepts replies from staging SUPPORT_RESPONDER_WALLET to both guests and verified users,
+    // while still rejecting non-support callers and third-party `dm:<alice>|<bob>` threads.
+    let guest_dm = pairwise_thread_id("session:guest-123", &prod_support);
+    assert!(
+        validate_thread_id_for_send_with_support_sender(
+            &guest_dm,
+            &staging_canonical,
+            "session:guest-123",
+            true
+        )
+        .is_ok(),
+        "staging responder must be allowed to reply on guest support dm: thread"
+    );
+    let user_dm = pairwise_thread_id(&other, &prod_support);
+    assert!(
+        validate_thread_id_for_send_with_support_sender(&user_dm, &staging_canonical, &other, true)
+            .is_ok(),
+        "staging responder must be allowed to reply on user support dm: thread"
+    );
+    assert!(
+        validate_thread_id_for_send_with_support_sender(
+            &guest_dm,
+            &staging_canonical,
+            "session:guest-123",
+            false
+        )
+        .is_err(),
+        "non-support sender must not bypass dm: participant check"
+    );
+    let third_party_dm = pairwise_thread_id(&other, &third_party);
+    assert!(
+        validate_thread_id_for_send_with_support_sender(
+            &third_party_dm,
+            &staging_canonical,
+            &other,
+            true
+        )
+        .is_err(),
+        "even support responder must not write into third-party dm:<alice>|<bob> thread"
+    );
+
+    // Self-reply loop guard: staging responder sending to canonical support suppresses webhook.
+    assert!(
+        plan_support_responder_with_sender_flag(
+            &prod_support,
+            &staging_canonical,
+            inbox.is_support_sender_wallet(&staging_canonical),
+            &user_dm,
+            "m1",
+            "hi",
+            None,
+            "https://telegram-bridge.run.app/webhook/inbox",
+            Some("secret"),
+        )
+        .is_none(),
+        "staging responder must never self-trigger support webhook"
+    );
+
+    // Even when from_is_support is true, writing to prod_support on dm:<victim>|<prod_support>
+    // must be rejected (recipient cannot impersonate the support slot to stuff a victim's thread).
+    assert!(
+        validate_thread_id_for_send_with_support_sender(
+            &user_dm,
+            &staging_canonical,
+            &prod_support,
+            true
+        )
+        .is_err(),
+        "support responder cannot address prod_support on a third-party victim's dm: thread"
+    );
+
+    // Quota cap parity: verified staging responder gets 5,000/day, while Unproven stays 0
+    // for non-support recipients even if from_is_support were passed.
+    assert_eq!(
+        effective_send_limit_for_support_flag(true, SenderTier::Reputable, false, true),
+        limits::SENDS_PER_DAY_SUPPORT_SENDER
+    );
+    assert_eq!(
+        effective_send_limit_for_support_flag(true, SenderTier::Unproven, false, true),
+        0
+    );
+
+    // Board responder loop guard suppresses webhook for staging responder posts.
+    let now = chrono::Utc::now();
+    let staging_board_post = TopicPostDoc {
+        schema: MESSAGE_SCHEMA.into(),
+        post_id: "p1".into(),
+        topic_id: "town-square".into(),
+        author_wallet: staging_canonical.clone(),
+        body: "support announcement".into(),
+        intent: None,
+        reply_to: None,
+        ref_id: None,
+        reported_count: 0,
+        weighted_report_count: 0,
+        reporters: vec![],
+        hidden: false,
+        created_at: FirestoreTimestamp(now),
+        expires_at: FirestoreTimestamp(now + chrono::Duration::days(1)),
+        seed: false,
+    };
+    assert!(
+        plan_board_responder_with_sender_flag(
+            &staging_board_post,
+            inbox.is_support_sender_wallet(&staging_board_post.author_wallet),
+            SenderTier::Reputable,
+            "https://telegram-bridge.run.app/webhook/board",
+            Some("secret"),
+        )
+        .is_none(),
+        "staging responder board posts must not self-trigger board webhook"
+    );
+}
+
+#[tokio::test]
+async fn staging_support_responder_tier_quota_and_moderation_parity() {
+    let staging_wallet = "F4pSTh1rntE36PrZmknC8JZbtNM542fNksaAzPkijTCw";
+    let staging_canonical = mailbox_address(staging_wallet).expect("valid staging wallet");
+    let inbox = Inbox::new_for_test().with_staging_support_responder(Some(staging_wallet.into()));
+
+    // Tier short-circuit: verified staging responder -> Reputable; unverified -> Unproven.
+    assert_eq!(
+        inbox.resolve_sender_tier(&staging_canonical, true).await,
+        SenderTier::Reputable
+    );
+    assert_eq!(
+        inbox.resolve_sender_tier(&staging_canonical, false).await,
+        SenderTier::Unproven
+    );
+    assert_eq!(
+        inbox
+            .resolve_sender_tier_cached(&staging_canonical, true)
+            .await,
+        SenderTier::Reputable
+    );
+    assert_eq!(
+        inbox
+            .resolve_sender_tier_cached(&staging_canonical, false)
+            .await,
+        SenderTier::Unproven
+    );
+
+    // Moderation weight parity for staging responder.
+    assert!(
+        inbox
+            .has_subcontract_moderation_weight(&staging_canonical)
+            .await
+    );
+
+    // Shared `check_and_consume_send_quota` honors 5,000/day cap (not 500/day) for staging responder.
+    let now = chrono::Utc::now();
+    let day = quota_day(now);
+    inbox
+        .test_send_quotas
+        .lock()
+        .unwrap()
+        .insert((canonical_identity_key(&staging_canonical), day), 500);
+    assert!(
+        inbox
+            .check_and_consume_send_quota(&staging_canonical, None, true, now)
+            .await
+            .is_ok(),
+        "staging responder must not cap out at 500/day on shared send quota"
+    );
+}
+
 // -- reach-the-org openness (unproven → support / public board) --------
 
 #[test]
