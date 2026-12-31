@@ -583,4 +583,39 @@ describe("C-2: Pre-sign Solana getGenesisHash & EVM eth_chainId cluster isolatio
       globalThis.fetch = originalFetch;
     }
   });
+
+  it("LOW-1: assertSolanaRpcMatchesNetwork redacts credentials, path tokens, and query API keys and omits raw .cause on safeFetch/transport errors", async () => {
+    // 1. Credentialed RPC URL rejected by safeFetch (which throws SwarmClientError)
+    const credUrl = "https://rpcuser:SUPER_PASS@mainnet.helius-rpc.com/v2/SECRET_PATH?api-key=TOP_SECRET";
+    const credErr = await assertSolanaRpcMatchesNetwork(credUrl, "devnet", {
+      fetchImpl: vi.fn(async () => {
+        throw new Error(`should not reach fetch for ${credUrl}`);
+      }) as unknown as typeof fetch,
+    }).catch((e: unknown) => e);
+
+    expect(credErr).toBeInstanceOf(SwarmClientError);
+    const credClientErr = credErr as SwarmClientError;
+    expect(credClientErr.message).toContain("https://mainnet.helius-rpc.com");
+    expect(credClientErr.message).not.toContain("rpcuser");
+    expect(credClientErr.message).not.toContain("SUPER_PASS");
+    expect(credClientErr.message).not.toContain("SECRET_PATH");
+    expect(credClientErr.message).not.toContain("TOP_SECRET");
+    expect(credClientErr.cause).toBeUndefined();
+
+    // 2. Non-credentialed URL whose fetchImpl throws an error containing the full secret URL
+    const tokenUrl = "https://mainnet.helius-rpc.com/v2/SECRET_PATH_2?api-key=TOP_SECRET_2";
+    const transportErr = await assertSolanaRpcMatchesNetwork(tokenUrl, "devnet", {
+      fetchImpl: vi.fn(async () => {
+        throw new Error(`connect ECONNREFUSED ${tokenUrl}`);
+      }) as unknown as typeof fetch,
+    }).catch((e: unknown) => e);
+
+    expect(transportErr).toBeInstanceOf(SwarmClientError);
+    const transportClientErr = transportErr as SwarmClientError;
+    expect(transportClientErr.code).toBe("NETWORK_ERROR");
+    expect(transportClientErr.message).toContain("https://mainnet.helius-rpc.com");
+    expect(transportClientErr.message).not.toContain("SECRET_PATH_2");
+    expect(transportClientErr.message).not.toContain("TOP_SECRET_2");
+    expect(transportClientErr.cause).toBeUndefined();
+  });
 });

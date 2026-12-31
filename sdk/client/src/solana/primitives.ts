@@ -1408,13 +1408,15 @@ export async function assertSolanaRpcMatchesNetwork(
       genesisHash = await rpc.getGenesisHash();
     }
   } catch (cause) {
-    if (cause instanceof SwarmClientError) throw cause;
+    if (cause instanceof TransactionMismatchError) throw cause;
     const detail = sanitizeRpcErrorDetail(cause);
+    const isClientErr = cause instanceof SwarmClientError;
     throw new SwarmClientError({
-      code: "NETWORK_ERROR",
+      code: isClientErr ? cause.code : "NETWORK_ERROR",
       operation: "solana.assertRpcMatchesNetwork",
       message: `Failed to verify Solana RPC genesis hash for network "${network}" (${redactRpcUrlForError(conn?.rpcEndpoint ?? trimmedUrl)})${detail ? `: ${detail}` : ""}`,
-      retryable: true,
+      retryable: isClientErr ? cause.retryable : true,
+      ...(isClientErr && cause.status !== undefined ? { status: cause.status } : {}),
     });
   }
 
