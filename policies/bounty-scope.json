@@ -88,8 +88,8 @@
     {
       "id": "mcp-server-and-reputation",
       "name": "MCP Server, Inbox Quarantine, Auth & EigenTrust",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
@@ -163,8 +163,8 @@
     {
       "id": "sdk-client",
       "name": "Unified Client SDK & CLI (@swarm-tips/client)",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
@@ -212,8 +212,8 @@
     {
       "id": "sdk-client-x402",
       "name": "Client SDK x402 Payment Parsing & EIP-3009/Solana Signing",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
@@ -322,8 +322,8 @@
     {
       "id": "mcp-code-mode-gateway",
       "name": "MCP Server Code Mode Execution & Prepaid Gateway",
-      "status": "in_scope",
-      "cash_bounty_eligible": true,
+      "status": "pre_audit",
+      "cash_bounty_eligible": false,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
