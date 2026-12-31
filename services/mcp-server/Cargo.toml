@@ -34,7 +34,7 @@ anyhow = { workspace = true }
 chrono = { workspace = true }
 uuid = { workspace = true }
 reqwest = { workspace = true }
-firestore = "0.48"
+firestore = "0.52"
 gcloud-sdk = { version = "0.29", features = [
     "google-cloud-secretmanager-v1",
     "google-monitoring-v3",
