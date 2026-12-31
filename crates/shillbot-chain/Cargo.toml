@@ -13,7 +13,7 @@ arithmetic_side_effects = "deny"
 
 [dependencies]
 anchor-lang = "0.32.1"
-base64 = "0.22"
+base64 = "0.23"
 bincode = "1"
 hex = "0.4"
 serde = { workspace = true }

@@ -2631,7 +2631,7 @@ version = "0.1.0"
 dependencies = [
  "anchor-lang",
  "anyhow",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bincode",
  "coordination-game",
  "rand 0.8.8",
@@ -3700,7 +3700,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "axum",
- "base64 0.22.1",
+ "base64 0.23.1",
  "ed25519-dalek 2.2.0",
  "futures-util",
  "hex",
@@ -3752,7 +3752,7 @@ dependencies = [
  "api-transport",
  "axum",
  "backoff",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bincode",
  "bm25",
  "bs58",
@@ -5592,7 +5592,7 @@ name = "shillbot-chain"
 version = "0.1.0"
 dependencies = [
  "anchor-lang",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bincode",
  "hex",
  "serde",
@@ -7412,7 +7412,7 @@ name = "swarm-testkit"
 version = "0.1.0"
 dependencies = [
  "aws-lc-rs",
- "base64 0.22.1",
+ "base64 0.23.1",
  "bs58",
  "ed25519-dalek 2.2.0",
  "hex",
