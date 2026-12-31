@@ -652,11 +652,12 @@ fn build_no_redirect_client() -> Result<reqwest::Client> {
         .context("build no-redirect layer3 HTTP client")
 }
 
-/// Top-level entry point — pulls candidates via cache -> GCS snapshot ->
-/// Firestore, picks the top N, runs deep analysis on each, updates the
-/// in-memory cache and GCS snapshot in place (preserving `refreshed_at`), and
-/// clears the BM25 index so the next search rebuilds from RAM with zero extra
-/// Firestore/GCS reads.
+/// Top-level entry point — pulls the authoritative catalog from GCS snapshot
+/// first (falling back to Firestore only on miss/error), picks the top N
+/// candidates, runs deep analysis on each, re-loads the latest GCS snapshot
+/// to apply the Layer 3 delta via CAS (`ifGenerationMatch` + 1 retry on 412),
+/// updates `state.cache` in place, and clears the BM25 index so the next
+/// search rebuilds from RAM with zero extra Firestore/GCS reads.
 pub async fn run_layer3_pass(
     state: &Arc<crate::discovery::DiscoveryState>,
 ) -> Result<DeepAnalysisSummary> {
@@ -669,11 +670,10 @@ async fn run_layer3_pass_with_bases(
     http: &reqwest::Client,
     bases: &Bases,
 ) -> Result<DeepAnalysisSummary> {
-    let (mut all_servers, refreshed_at, snapshot_missed) =
-        crate::discovery::load_servers_for_pass(state)
-            .await
-            .context("load discovery index for layer 3")?;
-    let candidates = select_top_candidates_from_slice(&all_servers, MAX_SERVERS_PER_CYCLE);
+    let initial = crate::discovery::load_servers_for_write_pass(state)
+        .await
+        .context("load discovery index for layer 3")?;
+    let candidates = select_top_candidates_from_slice(&initial.servers, MAX_SERVERS_PER_CYCLE);
     let (summary, applied_updates) = run_deep_analysis_opt(
         state.db.get(),
         http,
@@ -683,51 +683,17 @@ async fn run_layer3_pass_with_bases(
     )
     .await?;
 
-    if !applied_updates.is_empty() {
-        let mut by_slug: std::collections::HashMap<String, Layer3Analysis> =
-            applied_updates.into_iter().collect();
-        for srv in &mut all_servers {
-            if let Some(analysis) = by_slug.remove(&srv.slug()) {
-                srv.layer3_analysis = Some(analysis);
-            }
-        }
-        if let Some(store) = state.snapshot.as_ref() {
-            crate::discovery::save_snapshot_best_effort(
-                store.as_ref(),
-                &all_servers,
-                refreshed_at,
-                "run_layer3_pass",
-            )
-            .await;
-        }
-        let mut cache = state.cache.lock().await;
-        *cache = Some(crate::discovery::DiscoveryCache {
-            servers: all_servers,
-            last_refreshed_at: refreshed_at,
-        });
-        drop(cache);
-        let mut idx = state.search_index.lock().await;
-        *idx = None;
-    } else if !all_servers.is_empty() {
-        if snapshot_missed {
-            if let Some(store) = state.snapshot.as_ref() {
-                crate::discovery::save_snapshot_best_effort(
-                    store.as_ref(),
-                    &all_servers,
-                    refreshed_at,
-                    "run_layer3_pass_backfill",
-                )
-                .await;
-            }
-        }
-        let mut cache = state.cache.lock().await;
-        if cache.is_none() {
-            *cache = Some(crate::discovery::DiscoveryCache {
-                servers: all_servers,
-                last_refreshed_at: refreshed_at,
-            });
-        }
-    }
+    crate::discovery::commit_pass_delta(
+        state,
+        initial,
+        &applied_updates,
+        |srv, analysis| {
+            srv.layer3_analysis = Some(analysis.clone());
+        },
+        "run_layer3_pass",
+        "run_layer3_pass_backfill",
+    )
+    .await;
 
     Ok(summary)
 }
@@ -1285,7 +1251,7 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn run_layer3_pass_loads_from_snapshot_updates_cache_in_place_and_saves_snapshot() {
+        async fn run_layer3_pass_loads_gcs_first_applies_delta_and_retries_412_with_cas() {
             let mock = MockServer::start().await;
             Mock::given(method("GET"))
                 .and(path("/downloads/point/last-week/my-pkg"))
@@ -1313,20 +1279,37 @@ mod tests {
                 .mount(&mock)
                 .await;
 
-            let refreshed_at = chrono::DateTime::parse_from_rfc3339("2026-12-28T08:00:00Z")
+            let initial_ts = chrono::DateTime::parse_from_rfc3339("2026-12-28T08:00:00Z")
+                .expect("valid ts")
+                .with_timezone(&Utc);
+            let concurrent_ts = chrono::DateTime::parse_from_rfc3339("2026-12-29T08:00:00Z")
                 .expect("valid ts")
                 .with_timezone(&Utc);
             let mut candidate = server_with(Some("my-pkg"), Some("https://github.com/o/r"));
             candidate.name = "io.example/l3-target".to_string();
             candidate.source_count = 3;
             let untouched = server_with(None, None);
+            let mut concurrent_extra = server_with(None, None);
+            concurrent_extra.name = "io.example/added-during-l3".to_string();
 
-            let store = Arc::new(crate::discovery::tests::MockSnapshotStore::with_data(
-                vec![candidate, untouched],
-                refreshed_at,
-            ));
+            let concurrent_snap = crate::discovery::snapshot::LoadedSnapshot {
+                servers: vec![candidate.clone(), untouched.clone(), concurrent_extra],
+                refreshed_at: concurrent_ts,
+                generation: Some(21),
+            };
+
+            let store = Arc::new(
+                crate::discovery::tests::MockSnapshotStore::with_data_and_generation(
+                    vec![candidate, untouched],
+                    initial_ts,
+                    20,
+                ),
+            );
+            store.inject_conflict_once(concurrent_snap);
+
+            // Seed stale local RAM cache to prove run_layer3_pass loads GCS first.
             let state = Arc::new(
-                crate::discovery::DiscoveryState::new_cold_for_test()
+                crate::discovery::DiscoveryState::new_for_test(vec![server_with(None, None)])
                     .with_snapshot(Arc::clone(&store)
                         as Arc<dyn crate::discovery::snapshot::CatalogSnapshotStore>),
             );
@@ -1338,12 +1321,21 @@ mod tests {
             assert_eq!(summary.considered, 1);
             assert_eq!(summary.probed, 1);
             assert_eq!(summary.addresses_found, 1);
-            assert_eq!(store.load_calls(), 1);
-            assert_eq!(store.save_calls(), 1);
+            // 1 initial load + 1 pre-save reload + 1 retry reload on 412 = 3 loads.
+            assert_eq!(store.load_calls(), 3);
+            assert_eq!(store.save_calls(), 2);
+            assert_eq!(store.recorded_if_gen_matches(), vec![Some(20), Some(21)]);
 
-            let (saved, saved_ts) = store.snapshot_contents().expect("saved snapshot");
-            assert_eq!(saved_ts, refreshed_at);
+            let saved = store.snapshot_contents().expect("saved snapshot");
+            assert_eq!(saved.generation, Some(22));
+            assert_eq!(saved.refreshed_at, concurrent_ts);
+            assert_eq!(saved.servers.len(), 3);
+            assert!(saved
+                .servers
+                .iter()
+                .any(|s| s.name == "io.example/added-during-l3"));
             let updated = saved
+                .servers
                 .iter()
                 .find(|s| s.name == "io.example/l3-target")
                 .expect("target server present");
@@ -1363,9 +1355,9 @@ mod tests {
             let idx = crate::discovery::get_or_build_search_index(&state)
                 .await
                 .expect("search index builds from updated cache");
-            assert_eq!(idx.corpus_size(), 2);
-            assert_eq!(idx.catalog_refreshed_at, refreshed_at);
-            assert_eq!(store.load_calls(), 1);
+            assert_eq!(idx.corpus_size(), 3);
+            assert_eq!(idx.catalog_refreshed_at, concurrent_ts);
+            assert_eq!(store.load_calls(), 3);
         }
     }
 }

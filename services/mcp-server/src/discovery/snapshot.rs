@@ -5,17 +5,20 @@
 //! `run_layer3_pass`. Callers read a single compressed snapshot object from
 //! GCS (`GET /storage/v1/b/{bucket}/o/{encoded_object}?alt=media`), falling
 //! back to Firestore on miss (`404`) or transient errors, and writing back
-//! atomically (`POST /upload/storage/v1/b/{bucket}/o?uploadType=media&name=...`).
+//! atomically with optimistic concurrency (`ifGenerationMatch`).
 
 use crate::discovery::models::EnrichedServer;
 use anyhow::{Context, Result};
+use axum::body::Bytes;
 use chrono::{DateTime, Utc};
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
-use std::io::{Read, Write};
+use std::fmt;
+use std::io::{BufReader, Read, Write};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
@@ -35,9 +38,10 @@ pub const SNAPSHOT_VERSION: u32 = 1;
 
 /// Hard download cap on the gzipped snapshot response (32 MiB).
 pub const MAX_COMPRESSED_BYTES: usize = 32 * 1024 * 1024;
-/// Hard cap on the decompressed JSON payload (96 MiB) to protect 2 GiB Cloud Run containers
-/// against corrupted or adversarial gzip bombs.
-pub const MAX_DECOMPRESSED_BYTES: usize = 96 * 1024 * 1024;
+/// Hard streaming cap on the decompressed JSON payload (192 MiB) to protect
+/// 2 GiB Cloud Run containers against corrupted or adversarial gzip bombs while
+/// giving ample headroom as the catalog grows.
+pub const MAX_DECOMPRESSED_BYTES: usize = 192 * 1024 * 1024;
 /// Maximum metadata server OAuth token JSON response size (64 KiB).
 const MAX_TOKEN_RESPONSE_BYTES: usize = 64 * 1024;
 /// Safety buffer subtracted from OAuth token `expires_in` before refresh.
@@ -47,8 +51,25 @@ const MAX_BUCKET_LEN: usize = 222;
 /// Maximum GCS object name length per Google Cloud Storage limits.
 const MAX_OBJECT_LEN: usize = 1024;
 
-/// Deserialized catalog snapshot payload `(servers, refreshed_at)`.
-pub type SnapshotData = (Vec<EnrichedServer>, DateTime<Utc>);
+/// Deserialized catalog snapshot returned by [`CatalogSnapshotStore::load`],
+/// carrying the GCS object generation (`x-goog-generation`) for optimistic
+/// compare-and-swap writes (`ifGenerationMatch`).
+#[derive(Debug, Clone)]
+pub struct LoadedSnapshot {
+    pub servers: Vec<EnrichedServer>,
+    pub refreshed_at: DateTime<Utc>,
+    pub generation: Option<u64>,
+}
+
+/// Typed save error allowing callers to distinguish optimistic-concurrency
+/// conflicts (`HTTP 412 Precondition Failed`) from transport/auth/encode errors.
+#[derive(Debug, thiserror::Error)]
+pub enum SnapshotSaveError {
+    #[error("GCS discovery catalog snapshot precondition failed (HTTP 412)")]
+    PreconditionFailed,
+    #[error(transparent)]
+    Other(#[from] anyhow::Error),
+}
 
 /// Validated bucket + object configuration for the GCS discovery catalog snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -159,17 +180,21 @@ pub fn validate_object(raw: &str) -> Option<String> {
 /// snapshot. Object-safe via `BoxFuture` so `DiscoveryState` can hold
 /// `Option<Arc<dyn CatalogSnapshotStore>>`.
 pub trait CatalogSnapshotStore: Send + Sync {
-    /// Load the latest catalog snapshot. Returns `Ok(None)` when no snapshot
-    /// exists yet (e.g. GCS `404 Not Found`), or `Err` on transport/decode/auth
-    /// errors so callers can fall back to Firestore.
-    fn load(&self) -> BoxFuture<'_, Result<Option<SnapshotData>>>;
+    /// Load the latest catalog snapshot and its GCS object generation. Returns
+    /// `Ok(None)` when no snapshot exists yet (e.g. GCS `404 Not Found`), or
+    /// `Err` on transport/decode/auth errors so callers can fall back cleanly.
+    fn load(&self) -> BoxFuture<'_, Result<Option<LoadedSnapshot>>>;
 
-    /// Persist a complete catalog snapshot atomically.
-    fn save<'a>(
-        &'a self,
-        servers: &'a [EnrichedServer],
+    /// Persist a complete catalog snapshot atomically. When
+    /// `if_generation_match` is `Some(gen)`, enforces optimistic CAS
+    /// (`&ifGenerationMatch={gen}`, with `0` meaning create-only) and returns
+    /// [`SnapshotSaveError::PreconditionFailed`] on HTTP `412`.
+    fn save(
+        &self,
+        servers: Arc<Vec<EnrichedServer>>,
         refreshed_at: DateTime<Utc>,
-    ) -> BoxFuture<'a, Result<()>>;
+        if_generation_match: Option<u64>,
+    ) -> BoxFuture<'_, std::result::Result<(), SnapshotSaveError>>;
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -230,9 +255,48 @@ impl<W: Write> Write for BoundedCountingWriter<W> {
     }
 }
 
+/// Streaming reader wrapper that enforces a hard upper bound on total
+/// decompressed bytes without buffering the entire JSON payload in RAM.
+struct BoundedCountingReader<R> {
+    inner: R,
+    read_bytes: usize,
+    max_bytes: usize,
+}
+
+impl<R> BoundedCountingReader<R> {
+    fn new(inner: R, max_bytes: usize) -> Self {
+        Self {
+            inner,
+            read_bytes: 0,
+            max_bytes,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedCountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n == 0 {
+            return Ok(0);
+        }
+        let next = self.read_bytes.saturating_add(n);
+        if next > self.max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "discovery catalog snapshot exceeds decompressed size limit ({} bytes)",
+                    self.max_bytes
+                ),
+            ));
+        }
+        self.read_bytes = next;
+        Ok(n)
+    }
+}
+
 /// Serialize and gzip-compress a catalog snapshot directly into a compressed
-/// byte buffer (streaming JSON into `GzEncoder` so we never allocate a full
-/// uncompressed JSON copy in RAM).
+/// byte buffer using `Compression::fast()` (level 1), streaming JSON into
+/// `GzEncoder` so we never allocate a full uncompressed JSON copy in RAM.
 #[cfg(test)]
 pub fn encode_snapshot_gzip(
     servers: &[EnrichedServer],
@@ -257,7 +321,7 @@ fn encode_snapshot_gzip_with_limits(
         refreshed_at,
         servers,
     };
-    let encoder = GzEncoder::new(Vec::new(), Compression::default());
+    let encoder = GzEncoder::new(Vec::new(), Compression::fast());
     let mut bounded = BoundedCountingWriter::new(encoder, max_decompressed_bytes);
     serde_json::to_writer(&mut bounded, &envelope)
         .context("serialize discovery catalog snapshot JSON into gzip stream")?;
@@ -274,32 +338,23 @@ fn encode_snapshot_gzip_with_limits(
     Ok(compressed)
 }
 
-/// Decompress and deserialize a gzipped catalog snapshot, enforcing a strict
-/// upper bound on decompressed bytes (`Read::take(max_decompressed_bytes + 1)`)
-/// and rejecting unsupported envelope versions.
+/// Stream-decompress and deserialize a gzipped catalog snapshot through an
+/// 8 KiB `BufReader`, enforcing a strict upper bound on total decompressed
+/// bytes and rejecting unsupported envelope versions.
 #[cfg(test)]
-pub fn decode_snapshot_gzip(compressed: &[u8]) -> Result<SnapshotData> {
+pub fn decode_snapshot_gzip(compressed: &[u8]) -> Result<(Vec<EnrichedServer>, DateTime<Utc>)> {
     decode_snapshot_gzip_with_limit(compressed, MAX_DECOMPRESSED_BYTES)
 }
 
 pub fn decode_snapshot_gzip_with_limit(
     compressed: &[u8],
     max_decompressed_bytes: usize,
-) -> Result<SnapshotData> {
+) -> Result<(Vec<EnrichedServer>, DateTime<Utc>)> {
     let decoder = GzDecoder::new(compressed);
-    let cap_plus_one = max_decompressed_bytes.saturating_add(1);
-    let mut limited = decoder.take(u64::try_from(cap_plus_one).unwrap_or(u64::MAX));
-    let mut decompressed = Vec::new();
-    limited
-        .read_to_end(&mut decompressed)
-        .context("decompress discovery catalog snapshot gzip")?;
-    if decompressed.len() > max_decompressed_bytes {
-        anyhow::bail!(
-            "discovery catalog snapshot exceeds decompressed size limit ({max_decompressed_bytes} bytes)"
-        );
-    }
-    let envelope: CatalogSnapshotEnvelope = serde_json::from_slice(&decompressed)
-        .context("deserialize discovery catalog snapshot JSON")?;
+    let bounded = BoundedCountingReader::new(decoder, max_decompressed_bytes);
+    let reader = BufReader::new(bounded);
+    let envelope: CatalogSnapshotEnvelope = serde_json::from_reader(reader)
+        .context("decompress and deserialize discovery catalog snapshot JSON")?;
     if envelope.version != SNAPSHOT_VERSION {
         anyhow::bail!(
             "unsupported discovery catalog snapshot version {} (expected {})",
@@ -310,10 +365,19 @@ pub fn decode_snapshot_gzip_with_limit(
     Ok((envelope.servers, envelope.refreshed_at))
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 struct CachedToken {
     token: String,
     expires_at: Instant,
+}
+
+impl fmt::Debug for CachedToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CachedToken")
+            .field("token", &"[REDACTED]")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 #[derive(Deserialize)]
@@ -400,17 +464,31 @@ impl GcsCatalogSnapshotStore {
         )
     }
 
-    fn write_url(&self) -> String {
+    fn write_url(&self, if_generation_match: Option<u64>) -> String {
         let encoded_object = urlencoding::encode(&self.config.object);
-        format!(
-            "{}/upload/storage/v1/b/{}/o?uploadType=media&name={}",
-            self.storage_base_url, self.config.bucket, encoded_object
-        )
+        match if_generation_match {
+            Some(gen) => format!(
+                "{}/upload/storage/v1/b/{}/o?uploadType=media&name={}&ifGenerationMatch={}",
+                self.storage_base_url, self.config.bucket, encoded_object, gen
+            ),
+            None => format!(
+                "{}/upload/storage/v1/b/{}/o?uploadType=media&name={}",
+                self.storage_base_url, self.config.bucket, encoded_object
+            ),
+        }
     }
 
-    async fn invalidate_cached_token(&self) {
+    /// Clear the cached bearer token only if it still matches `failed_token`
+    /// so a slow caller encountering a 401 never evicts a fresher token
+    /// already populated by a concurrent caller.
+    async fn invalidate_cached_token_if(&self, failed_token: &str) {
         let mut guard = self.token_cache.lock().await;
-        *guard = None;
+        if guard
+            .as_ref()
+            .is_some_and(|cached| cached.token == failed_token)
+        {
+            *guard = None;
+        }
     }
 
     /// Fetch an OAuth bearer token from the Cloud Run metadata server, caching
@@ -454,11 +532,16 @@ impl GcsCatalogSnapshotStore {
         let expires_in = parsed.expires_in.unwrap_or(3600);
         let ttl_secs = expires_in.saturating_sub(TOKEN_REFRESH_MARGIN_SECS);
         if ttl_secs > 0 {
-            if let Some(expires_at) = Instant::now().checked_add(Duration::from_secs(ttl_secs)) {
-                *guard = Some(CachedToken {
-                    token: token.clone(),
-                    expires_at,
-                });
+            match Instant::now().checked_add(Duration::from_secs(ttl_secs)) {
+                Some(expires_at) => {
+                    *guard = Some(CachedToken {
+                        token: token.clone(),
+                        expires_at,
+                    });
+                }
+                None => {
+                    *guard = None;
+                }
             }
         } else {
             *guard = None;
@@ -466,93 +549,136 @@ impl GcsCatalogSnapshotStore {
         Ok(token)
     }
 
-    async fn load_impl(&self) -> Result<Option<SnapshotData>> {
-        let token = self.access_token().await?;
+    async fn load_impl(&self) -> Result<Option<LoadedSnapshot>> {
         let url = self.read_url();
-        let resp = self
-            .http
-            .get(&url)
-            .bearer_auth(&token)
-            .send()
-            .await
-            .context("GCS discovery catalog snapshot GET failed")?;
+        for attempt in 0..2u8 {
+            let token = self.access_token().await?;
+            let resp = self
+                .http
+                .get(&url)
+                .bearer_auth(&token)
+                .send()
+                .await
+                .context("GCS discovery catalog snapshot GET failed")?;
 
-        let status = resp.status();
-        if status == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
-        }
-        if status == reqwest::StatusCode::UNAUTHORIZED {
-            self.invalidate_cached_token().await;
-            anyhow::bail!("GCS discovery catalog snapshot GET returned HTTP 401");
-        }
-        if !status.is_success() {
-            anyhow::bail!(
-                "GCS discovery catalog snapshot GET returned HTTP {}",
-                status.as_u16()
-            );
-        }
+            let status = resp.status();
+            if status == reqwest::StatusCode::NOT_FOUND {
+                return Ok(None);
+            }
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                self.invalidate_cached_token_if(&token).await;
+                if attempt == 0 {
+                    continue;
+                }
+                anyhow::bail!("GCS discovery catalog snapshot GET returned HTTP 401");
+            }
+            if !status.is_success() {
+                anyhow::bail!(
+                    "GCS discovery catalog snapshot GET returned HTTP {}",
+                    status.as_u16()
+                );
+            }
 
-        let compressed = crate::read_response_bytes_capped(resp, self.max_compressed_bytes)
+            let generation = resp
+                .headers()
+                .get("x-goog-generation")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.trim().parse::<u64>().ok());
+
+            let compressed = crate::read_response_bytes_capped(resp, self.max_compressed_bytes)
+                .await
+                .context("read GCS discovery catalog snapshot response body")?;
+            let max_decompressed = self.max_decompressed_bytes;
+            let (servers, refreshed_at) = tokio::task::spawn_blocking(move || {
+                decode_snapshot_gzip_with_limit(&compressed, max_decompressed)
+            })
             .await
-            .context("read GCS discovery catalog snapshot response body")?;
-        let max_decompressed = self.max_decompressed_bytes;
-        let decoded = tokio::task::spawn_blocking(move || {
-            decode_snapshot_gzip_with_limit(&compressed, max_decompressed)
-        })
-        .await
-        .context("discovery catalog snapshot decode task panicked")??;
-        Ok(Some(decoded))
+            .context("discovery catalog snapshot decode task panicked")??;
+            return Ok(Some(LoadedSnapshot {
+                servers,
+                refreshed_at,
+                generation,
+            }));
+        }
+        unreachable!("load_impl retry loop always returns on attempt 1")
     }
 
     async fn save_impl(
         &self,
-        servers: &[EnrichedServer],
+        servers: Arc<Vec<EnrichedServer>>,
         refreshed_at: DateTime<Utc>,
-    ) -> Result<()> {
-        let compressed = encode_snapshot_gzip_with_limits(
-            servers,
-            refreshed_at,
-            self.max_compressed_bytes,
-            self.max_decompressed_bytes,
-        )?;
-        let token = self.access_token().await?;
-        let url = self.write_url();
-        let resp = self
-            .http
-            .post(&url)
-            .bearer_auth(&token)
-            .header(reqwest::header::CONTENT_TYPE, "application/gzip")
-            .body(compressed)
-            .send()
-            .await
-            .context("GCS discovery catalog snapshot POST failed")?;
+        if_generation_match: Option<u64>,
+    ) -> std::result::Result<(), SnapshotSaveError> {
+        let max_compressed = self.max_compressed_bytes;
+        let max_decompressed = self.max_decompressed_bytes;
+        let compressed = tokio::task::spawn_blocking(move || {
+            encode_snapshot_gzip_with_limits(
+                &servers,
+                refreshed_at,
+                max_compressed,
+                max_decompressed,
+            )
+        })
+        .await
+        .context("discovery catalog snapshot encode task panicked")
+        .map_err(SnapshotSaveError::Other)?
+        .map_err(SnapshotSaveError::Other)?;
 
-        let status = resp.status();
-        if status == reqwest::StatusCode::UNAUTHORIZED {
-            self.invalidate_cached_token().await;
-            anyhow::bail!("GCS discovery catalog snapshot POST returned HTTP 401");
+        let payload = Bytes::from(compressed);
+        let url = self.write_url(if_generation_match);
+        for attempt in 0..2u8 {
+            let token = self
+                .access_token()
+                .await
+                .map_err(SnapshotSaveError::Other)?;
+            let resp = self
+                .http
+                .post(&url)
+                .bearer_auth(&token)
+                .header(reqwest::header::CONTENT_TYPE, "application/gzip")
+                .body(payload.clone())
+                .send()
+                .await
+                .context("GCS discovery catalog snapshot POST failed")
+                .map_err(SnapshotSaveError::Other)?;
+
+            let status = resp.status();
+            if status == reqwest::StatusCode::PRECONDITION_FAILED {
+                return Err(SnapshotSaveError::PreconditionFailed);
+            }
+            if status == reqwest::StatusCode::UNAUTHORIZED {
+                self.invalidate_cached_token_if(&token).await;
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(SnapshotSaveError::Other(anyhow::anyhow!(
+                    "GCS discovery catalog snapshot POST returned HTTP 401"
+                )));
+            }
+            if !status.is_success() {
+                return Err(SnapshotSaveError::Other(anyhow::anyhow!(
+                    "GCS discovery catalog snapshot POST returned HTTP {}",
+                    status.as_u16()
+                )));
+            }
+            return Ok(());
         }
-        if !status.is_success() {
-            anyhow::bail!(
-                "GCS discovery catalog snapshot POST returned HTTP {}",
-                status.as_u16()
-            );
-        }
-        Ok(())
+        unreachable!("save_impl retry loop always returns on attempt 1")
     }
 }
 
 impl CatalogSnapshotStore for GcsCatalogSnapshotStore {
-    fn load(&self) -> BoxFuture<'_, Result<Option<SnapshotData>>> {
+    fn load(&self) -> BoxFuture<'_, Result<Option<LoadedSnapshot>>> {
         Box::pin(self.load_impl())
     }
 
-    fn save<'a>(
-        &'a self,
-        servers: &'a [EnrichedServer],
+    fn save(
+        &self,
+        servers: Arc<Vec<EnrichedServer>>,
         refreshed_at: DateTime<Utc>,
-    ) -> BoxFuture<'a, Result<()>> {
-        Box::pin(self.save_impl(servers, refreshed_at))
+        if_generation_match: Option<u64>,
+    ) -> BoxFuture<'_, std::result::Result<(), SnapshotSaveError>> {
+        Box::pin(self.save_impl(servers, refreshed_at, if_generation_match))
     }
 }
 
@@ -594,6 +720,31 @@ mod tests {
             first_seen_at: ts,
             last_seen_at: ts,
         }
+    }
+
+    fn make_valid_json_gzip_bomb(padding_bytes: usize) -> Vec<u8> {
+        let mut json = String::from(
+            r#"{"version":1,"refreshed_at":"2026-12-30T00:00:00Z","servers":[{"name":""#,
+        );
+        json.push_str(&"A".repeat(padding_bytes));
+        json.push_str(r#""}]}"#);
+        let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+        enc.write_all(json.as_bytes()).expect("write bomb JSON");
+        enc.finish().expect("finish bomb gzip")
+    }
+
+    #[test]
+    fn cached_token_debug_redacts_secret() {
+        let cached = CachedToken {
+            token: "ya29.super-secret-oauth-token".to_string(),
+            expires_at: Instant::now(),
+        };
+        let rendered = format!("{cached:?}");
+        assert!(rendered.contains("[REDACTED]"), "{rendered}");
+        assert!(
+            !rendered.contains("ya29.super-secret-oauth-token"),
+            "CachedToken Debug must never expose bearer token: {rendered}"
+        );
     }
 
     #[test]
@@ -670,7 +821,7 @@ mod tests {
     }
 
     #[test]
-    fn gzip_snapshot_round_trip_and_version_and_decompression_cap_checks() {
+    fn gzip_snapshot_round_trip_and_version_and_streaming_decompression_cap_checks() {
         let refreshed_at = DateTime::parse_from_rfc3339("2026-12-30T18:30:00Z")
             .expect("valid timestamp")
             .with_timezone(&Utc);
@@ -694,7 +845,7 @@ mod tests {
             "refreshed_at": refreshed_at,
             "servers": [],
         });
-        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        let mut enc = GzEncoder::new(Vec::new(), Compression::fast());
         serde_json::to_writer(&mut enc, &bad_version_json).expect("write v2");
         let v2_gz = enc.finish().expect("finish v2");
         let err = decode_snapshot_gzip(&v2_gz).expect_err("version 2 must fail");
@@ -703,12 +854,8 @@ mod tests {
             "unexpected error: {err}"
         );
 
-        // 3. Decompressed size cap rejects gzip bombs before OOM.
-        let mut bomb_enc = GzEncoder::new(Vec::new(), Compression::best());
-        bomb_enc
-            .write_all(&vec![b'0'; 256 * 1024])
-            .expect("write zeros");
-        let bomb_gz = bomb_enc.finish().expect("finish bomb");
+        // 3. Streaming decompressed size cap rejects valid-JSON gzip bombs mid-stream.
+        let bomb_gz = make_valid_json_gzip_bomb(256 * 1024);
         assert!(
             bomb_gz.len() < 4096,
             "gzip bomb should be tiny compressed ({} bytes)",
@@ -716,22 +863,23 @@ mod tests {
         );
         let bomb_err = decode_snapshot_gzip_with_limit(&bomb_gz, 8 * 1024)
             .expect_err("gzip bomb exceeding decompressed limit must fail");
+        let bomb_chain = format!("{bomb_err:#}");
         assert!(
-            bomb_err.to_string().contains("decompressed size limit"),
-            "unexpected bomb error: {bomb_err}"
+            bomb_chain.contains("decompressed size limit"),
+            "expected streaming decompressed size limit error, got: {bomb_chain}"
         );
 
         // 4. Verify production size cap constants match spec.
         assert_eq!(MAX_COMPRESSED_BYTES, 32 * 1024 * 1024);
-        assert_eq!(MAX_DECOMPRESSED_BYTES, 96 * 1024 * 1024);
+        assert_eq!(MAX_DECOMPRESSED_BYTES, 192 * 1024 * 1024);
     }
 
     #[tokio::test]
-    async fn gcs_store_fetches_and_caches_token_handles_404_upload_download_and_caps() {
+    async fn gcs_store_fetches_and_caches_token_handles_404_cas_upload_download_and_generation() {
         let metadata_mock = MockServer::start().await;
         let storage_mock = MockServer::start().await;
 
-        // Metadata token endpoint must be called EXACTLY ONCE across 3 GCS
+        // Metadata token endpoint must be called EXACTLY ONCE across 4 GCS
         // requests because the token is cached until expires_in - 60s.
         Mock::given(method("GET"))
             .and(path(METADATA_TOKEN_PATH))
@@ -758,7 +906,7 @@ mod tests {
         let refreshed_at = DateTime::parse_from_rfc3339("2026-12-30T20:00:00Z")
             .expect("valid timestamp")
             .with_timezone(&Utc);
-        let servers = vec![sample_server("io.github.corsur/swarm-tips")];
+        let servers = Arc::new(vec![sample_server("io.github.corsur/swarm-tips")]);
         let expected_gz = encode_snapshot_gzip(&servers, refreshed_at).expect("encode");
 
         // 1. First GET returns 404 -> Ok(None).
@@ -778,26 +926,28 @@ mod tests {
         assert!(first.is_none());
 
         // 2. POST upload sends Authorization: Bearer ..., Content-Type: application/gzip,
-        //    and percent-encoded name query parameter.
+        //    percent-encoded name query parameter, and ifGenerationMatch=0.
         Mock::given(method("POST"))
             .and(path("/upload/storage/v1/b/swarm-test-bucket/o"))
             .and(query_param("uploadType", "media"))
             .and(query_param("name", DEFAULT_CATALOG_SNAPSHOT_OBJECT))
+            .and(query_param("ifGenerationMatch", "0"))
             .and(header("Authorization", "Bearer ya29.test-secret-token"))
             .and(header("Content-Type", "application/gzip"))
             .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "name": DEFAULT_CATALOG_SNAPSHOT_OBJECT
+                "name": DEFAULT_CATALOG_SNAPSHOT_OBJECT,
+                "generation": "1700000001"
             })))
             .expect(1)
             .mount(&storage_mock)
             .await;
 
         store
-            .save(&servers, refreshed_at)
+            .save(Arc::clone(&servers), refreshed_at, Some(0))
             .await
-            .expect("upload succeeds");
+            .expect("create-only upload succeeds");
 
-        // Verify the uploaded body decodes back identically.
+        // Verify the uploaded body decodes back identically and query was percent-encoded.
         let reqs = storage_mock.received_requests().await.expect("requests");
         let upload_req = reqs
             .iter()
@@ -808,8 +958,8 @@ mod tests {
                 .url
                 .query()
                 .unwrap_or_default()
-                .contains("name=discovery%2Fmcp-servers-catalog.json.gz"),
-            "object name must be percent-encoded in upload query: {:?}",
+                .contains("name=discovery%2Fmcp-servers-catalog.json.gz&ifGenerationMatch=0"),
+            "object name must be percent-encoded with ifGenerationMatch in upload query: {:?}",
             upload_req.url.query()
         );
         let (uploaded_servers, uploaded_ts) =
@@ -818,7 +968,7 @@ mod tests {
         assert_eq!(uploaded_servers.len(), 1);
         assert_eq!(uploaded_servers[0].name, "io.github.corsur/swarm-tips");
 
-        // 3. Subsequent GET returns 200 with gzipped snapshot -> decoded hit.
+        // 3. Subsequent GET returns 200 with gzipped snapshot + x-goog-generation header.
         Mock::given(method("GET"))
             .and(path(
                 "/storage/v1/b/swarm-test-bucket/o/discovery%2Fmcp-servers-catalog.json.gz",
@@ -828,20 +978,40 @@ mod tests {
             .respond_with(
                 ResponseTemplate::new(200)
                     .insert_header("Content-Type", "application/gzip")
+                    .insert_header("x-goog-generation", "1700000001")
                     .set_body_bytes(expected_gz),
             )
             .expect(1)
             .mount(&storage_mock)
             .await;
 
-        let (loaded, loaded_ts) = store
+        let loaded = store
             .load()
             .await
             .expect("GET 200 succeeds")
             .expect("snapshot present");
-        assert_eq!(loaded_ts, refreshed_at);
-        assert_eq!(loaded.len(), 1);
-        assert_eq!(loaded[0].name, "io.github.corsur/swarm-tips");
+        assert_eq!(loaded.refreshed_at, refreshed_at);
+        assert_eq!(loaded.generation, Some(1_700_000_001));
+        assert_eq!(loaded.servers.len(), 1);
+        assert_eq!(loaded.servers[0].name, "io.github.corsur/swarm-tips");
+
+        // 4. POST with stale generation gets 412 -> SnapshotSaveError::PreconditionFailed.
+        Mock::given(method("POST"))
+            .and(path("/upload/storage/v1/b/swarm-test-bucket/o"))
+            .and(query_param("ifGenerationMatch", "1700000001"))
+            .respond_with(ResponseTemplate::new(412).set_body_string("Precondition Failed"))
+            .expect(1)
+            .mount(&storage_mock)
+            .await;
+
+        let conflict = store
+            .save(servers, refreshed_at, Some(1_700_000_001))
+            .await
+            .expect_err("412 must return PreconditionFailed");
+        assert!(
+            matches!(conflict, SnapshotSaveError::PreconditionFailed),
+            "expected PreconditionFailed, got: {conflict:?}"
+        );
     }
 
     #[tokio::test]
@@ -924,12 +1094,8 @@ mod tests {
             "expected cap error, got: {err:#}"
         );
 
-        // 4. Decompressed gzip bomb exceeding cap is rejected.
-        let mut bomb_enc = GzEncoder::new(Vec::new(), Compression::best());
-        bomb_enc
-            .write_all(&vec![b'A'; 64 * 1024])
-            .expect("write bomb");
-        let bomb_gz = bomb_enc.finish().expect("finish bomb");
+        // 4. Valid-JSON gzip bomb exceeding streaming decompressed cap is rejected.
+        let bomb_gz = make_valid_json_gzip_bomb(64 * 1024);
         Mock::given(method("GET"))
             .and(path("/storage/v1/b/b1/o/bomb.json.gz"))
             .respond_with(ResponseTemplate::new(200).set_body_bytes(bomb_gz))
@@ -967,7 +1133,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn gcs_store_invalidates_cached_token_on_401_unauthorized() {
+    async fn gcs_store_retries_once_on_401_and_guards_token_invalidation_against_races() {
         let metadata_mock = MockServer::start().await;
         let storage_mock = MockServer::start().await;
 
@@ -994,6 +1160,7 @@ mod tests {
             .mount(&metadata_mock)
             .await;
 
+        // GET with tok-stale returns 401 -> store automatically refreshes and retries ONCE.
         Mock::given(method("GET"))
             .and(path("/storage/v1/b/b1/o/cat.json.gz"))
             .and(header("Authorization", "Bearer tok-stale"))
@@ -1016,14 +1183,55 @@ mod tests {
         )
         .expect("store");
 
-        let err = store.load().await.expect_err("401 must error");
-        assert!(err.to_string().contains("401"), "{err}");
-
-        // Next load must re-fetch metadata token instead of reusing `tok-stale`.
-        let next = store
+        // Single call transparently recovers from 401 via 1 token refresh + retry!
+        let loaded = store
             .load()
             .await
-            .expect("404 after refresh returns Ok(None)");
-        assert!(next.is_none());
+            .expect("single 401 retry must recover and return Ok(None) on 404");
+        assert!(loaded.is_none());
+
+        // Race-safe invalidation: evicting an older token must NOT wipe the newer `tok-fresh`.
+        store.invalidate_cached_token_if("tok-stale").await;
+        assert_eq!(
+            store
+                .token_cache
+                .lock()
+                .await
+                .as_ref()
+                .map(|c| c.token.as_str()),
+            Some("tok-fresh"),
+            "invalidating a different token must preserve the newer cached token"
+        );
+
+        // Save also retries once on 401 and fails closed if retry ALSO returns 401.
+        let metadata_fail = MockServer::start().await;
+        let storage_fail = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path(METADATA_TOKEN_PATH))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "access_token": "tok-always-bad",
+                "expires_in": 3600
+            })))
+            .expect(2)
+            .mount(&metadata_fail)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/upload/storage/v1/b/b1/o"))
+            .respond_with(ResponseTemplate::new(401))
+            .expect(2)
+            .mount(&storage_fail)
+            .await;
+
+        let fail_store = GcsCatalogSnapshotStore::with_base_urls(
+            CatalogSnapshotConfig::new("b1", "cat.json.gz").expect("cfg"),
+            metadata_fail.uri(),
+            storage_fail.uri(),
+        )
+        .expect("store");
+        let err = fail_store
+            .save(Arc::new(vec![sample_server("a/1")]), Utc::now(), Some(0))
+            .await
+            .expect_err("persistent 401 must fail closed after 1 retry");
+        assert!(err.to_string().contains("401"), "{err}");
     }
 }
