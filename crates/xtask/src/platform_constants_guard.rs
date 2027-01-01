@@ -122,6 +122,7 @@ pub fn run_check_constants(root: &Path) -> Result<()> {
     check_deploy_evm_parity(root)?;
     check_sdk_chains_parity(root)?;
     check_swarm_comms_contract_ts(root)?;
+    crate::e2e_inventory::run_check_e2e_inventory(root)?;
 
     // Scan non-test production source files in `services/mcp-server/src` and `crates/xtask/src`
     // to forbid stale model strings and unauthorized hardcoded org wallets / Solana program IDs.
@@ -884,6 +885,18 @@ pub fn run_bump_client_check(root: &Path) -> Result<()> {
         openapi["info"]["version"].as_str()
     );
 
+    // 3b. services/mcp-server/openapi-index.json
+    let openapi_index_path = root.join("services/mcp-server/openapi-index.json");
+    let openapi_index: Value = serde_json::from_str(
+        &fs::read_to_string(&openapi_index_path)
+            .with_context(|| format!("read {}", openapi_index_path.display()))?,
+    )?;
+    ensure!(
+        openapi_index["version"].as_str() == Some(ver.as_str()),
+        "services/mcp-server/openapi-index.json version ({:?}) != {ver}",
+        openapi_index["version"].as_str()
+    );
+
     // 4. skill/client-manifest.json
     let manifest_path = root.join("skill/client-manifest.json");
     let manifest: Value = serde_json::from_str(
@@ -927,7 +940,7 @@ pub fn run_bump_client_check(root: &Path) -> Result<()> {
 }
 
 /// Atomically bump `@swarm-tips/client` version across `package.json`, `server.json`,
-/// `openapi.merged.json`, `client-manifest.json`, and both `SKILL.md` mirrors.
+/// `openapi.merged.json`, `openapi-index.json`, `client-manifest.json`, and both `SKILL.md` mirrors.
 pub fn run_bump_client(root: &Path, new_ver: &str) -> Result<()> {
     ensure!(
         is_valid_semver(new_ver),
@@ -1002,6 +1015,26 @@ pub fn run_bump_client(root: &Path, new_ver: &str) -> Result<()> {
         fs::write(&openapi_path, openapi_updated)?;
     }
 
+    // 3b. services/mcp-server/openapi-index.json
+    let openapi_index_path = root.join("services/mcp-server/openapi-index.json");
+    let openapi_index_raw = fs::read_to_string(&openapi_index_path)?;
+    let openapi_index_parsed: Value = serde_json::from_str(&openapi_index_raw)?;
+    let old_openapi_index_ver = openapi_index_parsed["version"]
+        .as_str()
+        .ok_or_else(|| anyhow::anyhow!("openapi-index.json missing version"))?
+        .to_string();
+    if old_openapi_index_ver != new_ver {
+        let openapi_index_updated = replace_exact_once(
+            &openapi_index_raw,
+            &format!("  \"version\": \"{old_openapi_index_ver}\""),
+            &format!("  \"version\": \"{new_ver}\""),
+            "services/mcp-server/openapi-index.json",
+        )?;
+        let _: Value = serde_json::from_str(&openapi_index_updated)
+            .context("updated services/mcp-server/openapi-index.json is not valid JSON")?;
+        fs::write(&openapi_index_path, openapi_index_updated)?;
+    }
+
     // 4. skill/client-manifest.json
     let manifest_path = root.join("skill/client-manifest.json");
     let manifest_raw = fs::read_to_string(&manifest_path)?;
@@ -1055,7 +1088,7 @@ pub fn run_bump_client(root: &Path, new_ver: &str) -> Result<()> {
     fs::write(&skill_mirror_path, &skill_updated)?;
 
     println!(
-        "Bumped @swarm-tips/client {old_ver} -> {new_ver} across package.json, server.json, openapi.merged.json, client-manifest.json, and both SKILL.md mirrors."
+        "Bumped @swarm-tips/client {old_ver} -> {new_ver} across package.json, server.json, openapi.merged.json, openapi-index.json, client-manifest.json, and both SKILL.md mirrors."
     );
     println!("Next step: run `pnpm --filter @swarm-tips/client run sync:generated` to refresh src/version.ts, src/generated/openapi.ts, and scripts/generated-bindings.json.");
     Ok(())
@@ -1185,5 +1218,72 @@ mod tests {
             parsed[chain_registry::BASE_MAINNET_CAIP2].stake_base_units,
             chain_registry::STAKE_ANCHOR_WEI
         );
+    }
+
+    #[test]
+    fn bump_client_checks_and_bumps_openapi_index_json() {
+        let tmp = std::env::temp_dir().join(format!(
+            "xtask-bump-client-openapi-index-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let write = |rel: &str, body: &str| {
+            let p = tmp.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, body).unwrap();
+        };
+
+        write(
+            "sdk/client/package.json",
+            "{\n  \"name\": \"@swarm-tips/client\",\n  \"version\": \"0.4.78\"\n}\n",
+        );
+        write(
+            "sdk/client/src/version.ts",
+            "export const CLIENT_VERSION = \"0.4.78\";\n",
+        );
+        write(
+            "services/mcp-server/server.json",
+            "{\n  \"packages\": [\n    {\n      \"identifier\": \"@swarm-tips/client\",\n      \"version\": \"0.4.78\"\n    }\n  ]\n}\n",
+        );
+        write(
+            "services/mcp-server/openapi.merged.json",
+            "{\n  \"info\": {\n    \"version\": \"0.4.78\"\n  }\n}\n",
+        );
+        write(
+            "services/mcp-server/openapi-index.json",
+            "{\n  \"schema_version\": \"1.0\",\n  \"openapi\": \"3.1.0\",\n  \"version\": \"0.4.77\",\n  \"operations\": []\n}\n",
+        );
+        write(
+            "skill/client-manifest.json",
+            "{\n  \"version\": \"0.4.78\",\n  \"registry\": \"https://www.npmjs.com/package/@swarm-tips/client/v/0.4.78\",\n  \"tarball\": \"https://registry.npmjs.org/@swarm-tips/client/-/client-0.4.78.tgz\",\n  \"provenance\": \"https://registry.npmjs.org/-/npm/v1/attestations/@swarm-tips%2fclient@0.4.78\",\n  \"sbom\": \"https://unpkg.com/@swarm-tips/client@0.4.78/SBOM.spdx.json\"\n}\n",
+        );
+        let skill = "Install `npx -y @swarm-tips/client@0.4.78`\n";
+        write("skill/SKILL.md", skill);
+        write("skills/earning/swarm-tips/SKILL.md", skill);
+
+        // Stale openapi-index.json (`0.4.77` vs `0.4.78`) must fail `--check`.
+        let err = run_bump_client_check(&tmp)
+            .expect_err("stale openapi-index.json must fail bump-client --check")
+            .to_string();
+        assert!(
+            err.contains("openapi-index.json") && err.contains("0.4.77"),
+            "unexpected error: {err}"
+        );
+
+        // `run_bump_client` must atomically bump openapi-index.json alongside all other files.
+        run_bump_client(&tmp, "0.4.79").expect("run_bump_client 0.4.79 succeeds");
+        write(
+            "sdk/client/src/version.ts",
+            "export const CLIENT_VERSION = \"0.4.79\";\n",
+        );
+
+        let updated_idx: Value = serde_json::from_str(
+            &fs::read_to_string(tmp.join("services/mcp-server/openapi-index.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(updated_idx["version"].as_str(), Some("0.4.79"));
+        assert_eq!(updated_idx["schema_version"].as_str(), Some("1.0"));
+        run_bump_client_check(&tmp).expect("bump-client --check must pass after atomic bump");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

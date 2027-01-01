@@ -226,6 +226,7 @@
     { "exact": "policies/bounty-scope.json", "ignore": true },
     { "exact": "policies/ci-path-map.json", "ignore": true },
     { "exact": "policies/ci-secrets-manifest.json", "ignore": true },
+    { "exact": "policies/e2e-inventory.json", "ignore": true },
     {
       "exact": "policies/lean-attester-policy-v1.json",
       "suites": ["lean_catalog", "sdk_client", "shillbot_program"]

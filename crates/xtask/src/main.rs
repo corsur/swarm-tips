@@ -4,6 +4,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 mod bounty_scope;
+mod e2e_inventory;
 mod extract_aeneas;
 mod extract_protocol_math;
 mod extract_verity;
@@ -34,6 +35,7 @@ usage: cargo xtask <subcommand> [args...]
 Subcommands:
   sync-bounty-scope [--check]
   check-constants
+  check-e2e-inventory
   bump-client <semver> | --check
   extract-aeneas [--crate <name>] [--check]
   check-core-wiring
@@ -107,6 +109,16 @@ fn dispatch(args: &[String]) -> Result<()> {
             ensure!(rest.is_empty(), "{USAGE}");
             let root = workspace_root()?;
             platform_constants_guard::run_check_constants(&root)
+        }
+        "check-e2e-inventory" => {
+            ensure!(rest.is_empty(), "{USAGE}");
+            let root = workspace_root()?;
+            e2e_inventory::run_check_e2e_inventory(&root)?;
+            println!(
+                "OK: {} is valid and complete.",
+                e2e_inventory::E2E_INVENTORY_REL_PATH
+            );
+            Ok(())
         }
         "bump-client" => {
             let root = workspace_root()?;
