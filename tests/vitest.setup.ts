@@ -3,6 +3,7 @@ import {
   afterAll,
   beforeEach,
   afterEach,
+  describe as originalDescribe,
   it as originalIt,
   test as originalTest,
 } from "vitest";
@@ -74,5 +75,6 @@ const wrapTest = (target: any) => {
   return wrapped;
 };
 
+(globalThis as any).describe = wrapTest(originalDescribe);
 (globalThis as any).it = wrapTest(originalIt);
 (globalThis as any).test = wrapTest(originalTest);
