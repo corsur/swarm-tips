@@ -143,6 +143,7 @@ async function main() {
     dtypes: ["bf16"],
     rope_mode: "post_rope_aligned",
   };
+  let serverMailboxPrefix = `solana:${SOLANA_CAIP2_REF}`;
   for (const agent of [coordinator, worker0, worker1]) {
     const doc = await agent.comms.setLatentCapabilities({
       enabled: true,
@@ -153,6 +154,9 @@ async function main() {
       peer_direct_endpoint: "https://gpu-cluster.example.com",
     });
     assert(doc.enabled === true, `${agent.label} capabilities enabled`);
+    if (typeof doc.wallet === "string" && doc.wallet.includes(":")) {
+      serverMailboxPrefix = doc.wallet.split(":").slice(0, 2).join(":");
+    }
   }
 
   // Verify discovery endpoint hides private allowed_peers
@@ -422,7 +426,10 @@ async function main() {
   );
 
   // Cold DM latent send from outsider to coordinator must be rejected with 403
-  const dmRoomId = `dm:${[outsider.caip10, coordinator.caip10]
+  const dmRoomId = `dm:${[
+    `${serverMailboxPrefix}:${outsider.wallet}`,
+    `${serverMailboxPrefix}:${coordinator.wallet}`,
+  ]
     .sort()
     .join("|")}`;
   let coldDmStatus = 0;
@@ -448,8 +455,17 @@ async function main() {
   );
 
   // 8. Negative security gate: Smuggled HTML disguised as .safetensors MUST be rejected at send!
+  // Pad to the declared tensor size so it passes initLatentUpload's byte_len >= tensor_bytes
+  // pre-check and exercises the server-side streaming SHA-256 + .safetensors header validator.
+  const htmlPrefix =
+    "<!DOCTYPE html><html><body><script>alert('smuggled xss payload')</script><!-- ";
+  const htmlSuffix = " --></body></html>";
+  const htmlPadLen = Math.max(
+    0,
+    safetensorsBlob.byteLength - htmlPrefix.length - htmlSuffix.length
+  );
   const htmlBytes = new TextEncoder().encode(
-    "<!DOCTYPE html><html><body><script>alert('smuggled xss payload')</script></body></html>"
+    `${htmlPrefix}${"x".repeat(htmlPadLen)}${htmlSuffix}`
   );
   const htmlSha = sha256Hex(htmlBytes);
   const poisonInit = await worker0.comms.initLatentUpload({
