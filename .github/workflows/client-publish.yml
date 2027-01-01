@@ -129,8 +129,9 @@ jobs:
           registry-url: 'https://registry.npmjs.org'
           cache: pnpm
           cache-dependency-path: pnpm-lock.yaml
-      - name: Install npm with trusted-publishing support
-        run: npm install --global npm@11.15.0
+      - name: Install npm with trusted-publishing and OIDC dist-tag support
+        # npm >=11.21.0 (npm/cli#10056) is required for OIDC-authenticated `npm dist-tag`
+        run: npm install --global npm@11.21.3
       - run: pnpm install --frozen-lockfile
       - name: Pack verified artifact for immutable publish
         run: |
@@ -455,8 +456,9 @@ jobs:
         with:
           node-version: lts/*
           registry-url: 'https://registry.npmjs.org'
-      - name: Install npm with trusted-publishing support
-        run: npm install --global npm@11.15.0
+      - name: Install npm with trusted-publishing and OIDC dist-tag support
+        # npm >=11.21.0 (npm/cli#10056) is required for OIDC-authenticated `npm dist-tag`
+        run: npm install --global npm@11.21.3
 
       - name: Verify @swarm-tips/client@<promote_version> exists on npm with valid Sigstore provenance
         id: verify
