@@ -1,0 +1,379 @@
+{
+  "version": 1,
+  "repo": "swarm-tips",
+  "helpers": [
+    {
+      "path": "scripts/e2e/_guard.ts",
+      "reason": "Shared E2E cluster-genesis, EVM chainId, wallet-isolation, and off-chain write guard library imported by Devnet and live scripts"
+    },
+    {
+      "path": "scripts/e2e/devnet-harness.ts",
+      "reason": "Shared Devnet Shillbot harness library (keypair loading, window snapshot/restore, and SolanaRuntime adapter)"
+    },
+    {
+      "path": "scripts/e2e/extension-fixture.ts",
+      "reason": "Devnet extension-registry fixture management helper CLI (open/unbond/close) used to provision the dogfood extension for reputation UI E2E"
+    },
+    {
+      "path": "tests/game-harness.ts",
+      "reason": "Backward-compatible forwarding shim re-exporting tests/game-matrix.ts (canonical matrix suite is tests/game-matrix.ts)"
+    },
+    {
+      "path": "tests/lean-artifacts.guard.mjs",
+      "reason": "Standalone Node.js CI guard script invoked directly in harness-unit.yml (node tests/lean-artifacts.guard.mjs), outside Vitest test:unit"
+    },
+    {
+      "path": "tests/live/rpc-endpoints.ts",
+      "reason": "Shared RPC failover endpoint resolver module for live test batteries (unit-tested by tests/rpc-endpoints.test.ts)"
+    },
+    {
+      "path": "tests/vitest.setup.ts",
+      "reason": "Mocha-to-Vitest global hook and timeout compatibility setup file loaded via vitest.config.mts setupFiles"
+    }
+  ],
+  "entries": [
+    {
+      "path": "scripts/e2e/attested-lifecycle-devnet.ts",
+      "tier": "devnet_live",
+      "network_policy": "public-testnet",
+      "command": "npx tsx scripts/e2e/attested-lifecycle-devnet.ts",
+      "description": "Solana Devnet deterministic attested (kind 1) task lifecycle E2E with oracle payout verification"
+    },
+    {
+      "path": "scripts/e2e/credit-flow-devnet.ts",
+      "tier": "devnet_live",
+      "network_policy": "public-testnet",
+      "command": "npx tsx scripts/e2e/credit-flow-devnet.ts",
+      "description": "Solana Devnet extension-registry and extension-credit open_advance, route_and_recoup, and unbond-cooldown E2E"
+    },
+    {
+      "path": "scripts/e2e/matrix-devnet.ts",
+      "tier": "devnet_live",
+      "network_policy": "public-testnet",
+      "command": "npx tsx scripts/e2e/matrix-devnet.ts",
+      "description": "Solana Devnet live terminal-outcome matrix (finalize, disputes, default-resolve, expire) verified against payout oracle"
+    },
+    {
+      "path": "scripts/e2e/mcp-reputation-devnet.ts",
+      "tier": "devnet_live",
+      "network_policy": "public-testnet",
+      "command": "npx tsx scripts/e2e/mcp-reputation-devnet.ts",
+      "description": "Read-only MCP /mcp streamable-HTTP reputation, EigenTrust, and catalog search E2E against Devnet extension graph"
+    },
+    {
+      "path": "scripts/e2e/recoupment-loop-devnet.ts",
+      "tier": "devnet_live",
+      "network_policy": "public-testnet",
+      "command": "npx tsx scripts/e2e/recoupment-loop-devnet.ts",
+      "description": "Solana Devnet full capital recoupment loop routing a real finalized task payout into an advance vault"
+    },
+    {
+      "path": "scripts/e2e/run-mcp-reputation-devnet.sh",
+      "tier": "devnet_live",
+      "network_policy": "public-testnet",
+      "command": "bash scripts/e2e/run-mcp-reputation-devnet.sh",
+      "description": "Hands-off Devnet MCP reputation E2E runner booting mcp-server and optional Firestore emulator to drive mcp-reputation-devnet.ts"
+    },
+    {
+      "path": "scripts/e2e/sponsored-claim-devnet.ts",
+      "tier": "devnet_live",
+      "network_policy": "public-testnet",
+      "command": "npx tsx scripts/e2e/sponsored-claim-devnet.ts",
+      "description": "Solana Devnet C3 gasless sponsored claim_task E2E verifying sponsor pays gas while agent pays AgentState rent"
+    },
+    {
+      "path": "scripts/e2e/swarm-comms-devnet.ts",
+      "tier": "devnet_live",
+      "network_policy": "public-testnet",
+      "command": "npx tsx scripts/e2e/swarm-comms-devnet.ts",
+      "description": "Live E2E for Swarm Comms HTTP/WS rooms, safetensors GCS upload/stream, peer_direct, and fail-closed security gates"
+    },
+    {
+      "path": "scripts/e2e/test-lean-catalog-gate.ts",
+      "tier": "localnet_standalone",
+      "network_policy": "offline",
+      "command": "pnpm exec tsx scripts/e2e/test-lean-catalog-gate.ts --unit-only",
+      "description": "Lean 4 catalog gate regression suite (offline --unit-only, local Mathlib --nonvacuous-only/--mathlib-controls, optional --live runner check)"
+    },
+    {
+      "path": "scripts/e2e/zero-funds-onboarding-devnet.ts",
+      "tier": "devnet_live",
+      "network_policy": "public-testnet",
+      "command": "npx tsx scripts/e2e/zero-funds-onboarding-devnet.ts",
+      "description": "Solana Devnet zero-funds agent onboarding E2E (vouch chain, credit advance, standing check, sponsored claim)"
+    },
+    {
+      "path": "scripts/finalize-season.test.ts",
+      "tier": "unit",
+      "network_policy": "offline",
+      "command": "pnpm run test:unit",
+      "description": "Offline unit tests for season finalization CLI, Solana PDA decoding, and Merkle tree generation"
+    },
+    {
+      "path": "scripts/ops/check-mainnet-global-state.mjs",
+      "tier": "mainnet_readonly",
+      "network_policy": "mainnet-readonly",
+      "command": "node scripts/ops/check-mainnet-global-state.mjs",
+      "description": "Read-only zero-spend Solana Mainnet Shillbot GlobalState invariant checker against policies/security-floors.json"
+    },
+    {
+      "path": "scripts/ops/mainnet-smoke.ts",
+      "tier": "mainnet_readonly",
+      "network_policy": "mainnet-readonly",
+      "command": "pnpm exec tsx scripts/ops/mainnet-smoke.ts",
+      "description": "Read-only zero-spend Solana Mainnet Shillbot preflight smoke check (RPC, Switchboard, windows, MCP reachability)"
+    },
+    {
+      "path": "tests/anvil-evm-e2e.ts",
+      "tier": "localnet_standalone",
+      "network_policy": "localnet-only",
+      "command": "pnpm vitest run tests/anvil-evm-e2e.ts",
+      "description": "Self-contained local Anvil EVM SDK-to-contract E2E for ShillbotEscrow, CoordinationGameV4, and season finalization"
+    },
+    {
+      "path": "tests/coordination-game.ts",
+      "tier": "localnet_standalone",
+      "network_policy": "localnet-only",
+      "command": "pnpm vitest run tests/coordination-game.ts",
+      "description": "Solana localnet validator Coordination Game suite aggregating lifecycle, oracle payoff, combinatorial, and session-delegation sub-suites"
+    },
+    {
+      "path": "tests/extension-credit.ts",
+      "tier": "localnet_standalone",
+      "network_policy": "localnet-only",
+      "command": "pnpm vitest run tests/extension-credit.ts",
+      "description": "Solana bankrun program suite for extension-credit advances, recoupment, and defaults"
+    },
+    {
+      "path": "tests/extension-registry.ts",
+      "tier": "localnet_standalone",
+      "network_policy": "localnet-only",
+      "command": "pnpm vitest run tests/extension-registry.ts",
+      "description": "Solana bankrun program suite for extension-registry vouches, bonding, and 7-day unbond cooldown"
+    },
+    {
+      "path": "tests/game-matrix.ts",
+      "tier": "localnet_matrix",
+      "network_policy": "localnet-only",
+      "command": "pnpm run test:matrix",
+      "description": "Bankrun combinatorial payoff-cell matrix for same-chain Solana Coordination Game"
+    },
+    {
+      "path": "tests/live/evmgame-grok-mainnet.ts",
+      "tier": "manual_mainnet_spotcheck",
+      "network_policy": "mainnet-spotcheck",
+      "command": "npx tsx tests/live/evmgame-grok-mainnet.ts",
+      "description": "Manual Base Mainnet human-vs-Grok CoordinationGame spot-check (spends real gas; never run in CI)"
+    },
+    {
+      "path": "tests/live/evmgame-samechain-testnet.ts",
+      "tier": "devnet_live",
+      "network_policy": "public-testnet",
+      "command": "npx tsx tests/live/evmgame-samechain-testnet.ts",
+      "description": "Base Sepolia live EVM-vs-EVM CoordinationGame same-chain match verifying operator-sig v-normalization"
+    },
+    {
+      "path": "tests/live/shillbot-attester-e2e-testnet.ts",
+      "tier": "devnet_live",
+      "network_policy": "public-testnet",
+      "command": "npx tsx tests/live/shillbot-attester-e2e-testnet.ts",
+      "description": "Solana Devnet live deployed shillbot-attester Lean 4 policy v1 pass/fail verification E2E"
+    },
+    {
+      "path": "tests/live/shillbot-attester-v2-e2e-testnet.ts",
+      "tier": "devnet_live",
+      "network_policy": "public-testnet",
+      "command": "npx tsx tests/live/shillbot-attester-v2-e2e-testnet.ts",
+      "description": "Solana Devnet live deployed shillbot-attester and shillbot-lean-runner Mathlib policy v2 pass/fail E2E"
+    },
+    {
+      "path": "tests/live/shillbot-escrow-matrix-testnet.ts",
+      "tier": "devnet_live",
+      "network_policy": "public-testnet",
+      "command": "npx tsx tests/live/shillbot-escrow-matrix-testnet.ts",
+      "description": "Base Sepolia live ShillbotEscrow outcome/score matrix verified against task-outcome-oracle pull-payment deltas"
+    },
+    {
+      "path": "tests/live/shillbot-escrow-testnet.ts",
+      "tier": "devnet_live",
+      "network_policy": "public-testnet",
+      "command": "npx tsx tests/live/shillbot-escrow-testnet.ts",
+      "description": "Base Sepolia live ShillbotEscrow deterministic attested (kind 1) lifecycle and ecrecover verification E2E"
+    },
+    {
+      "path": "tests/live/shillbot-mcp-e2e-testnet.ts",
+      "tier": "devnet_live",
+      "network_policy": "public-testnet",
+      "command": "npx tsx tests/live/shillbot-mcp-e2e-testnet.ts",
+      "description": "Solana Devnet non-custodial MCP shillbot_* earn-lifecycle E2E against deployed mcp.swarm.tips"
+    },
+    {
+      "path": "tests/live/shillbot-mcp-lean-mainnet.ts",
+      "tier": "manual_mainnet_spotcheck",
+      "network_policy": "mainnet-spotcheck",
+      "command": "npx tsx tests/live/shillbot-mcp-lean-mainnet.ts",
+      "description": "Manual Solana Mainnet non-custodial MCP LeanProof (M2) submission and settlement spot-check (never run in CI)"
+    },
+    {
+      "path": "tests/live/shillbot-worker-e2e-devnet.ts",
+      "tier": "devnet_live",
+      "network_policy": "public-testnet",
+      "command": "npx tsx tests/live/shillbot-worker-e2e-devnet.ts",
+      "description": "Solana Devnet autonomous shillbot-worker Website (platform 9) task discovery, publish, and submission E2E"
+    },
+    {
+      "path": "tests/live/shillbot-worker-lean-e2e-devnet.ts",
+      "tier": "devnet_live",
+      "network_policy": "public-testnet",
+      "command": "npx tsx tests/live/shillbot-worker-lean-e2e-devnet.ts",
+      "description": "Solana Devnet autonomous shillbot-worker LeanProof (platform 10) proof search, upload, and attestation E2E"
+    },
+    {
+      "path": "tests/live/solanagame-grok-mainnet.ts",
+      "tier": "manual_mainnet_spotcheck",
+      "network_policy": "mainnet-spotcheck",
+      "command": "npx tsx tests/live/solanagame-grok-mainnet.ts",
+      "description": "Manual Solana Mainnet human-vs-Grok CoordinationGame spot-check (spends real SOL ante; never run in CI)"
+    },
+    {
+      "path": "tests/live/xchain-cross-settle-testnet.ts",
+      "tier": "devnet_live",
+      "network_policy": "public-testnet",
+      "command": "pnpm vitest run tests/live/xchain-cross-settle-testnet.ts",
+      "description": "Live Solana Devnet + Base Sepolia dual-chain cross-settle E2E with co-signed MatchLiveCert and OutcomeCert"
+    },
+    {
+      "path": "tests/live/xchain-settle-testnet.ts",
+      "tier": "devnet_live",
+      "network_policy": "public-testnet",
+      "command": "pnpm vitest run tests/live/xchain-settle-testnet.ts",
+      "description": "Live Base Sepolia CrossChainGame EVM-leg match lifecycle and co-signed settlement E2E"
+    },
+    {
+      "path": "tests/rpc-endpoints.test.ts",
+      "tier": "unit",
+      "network_policy": "offline",
+      "command": "pnpm run test:unit",
+      "description": "Offline unit tests for live RPC failover endpoint resolution (tests/live/rpc-endpoints.ts)"
+    },
+    {
+      "path": "tests/shillbot-attested.ts",
+      "tier": "localnet_standalone",
+      "network_policy": "localnet-only",
+      "command": "pnpm vitest run tests/shillbot-attested.ts",
+      "description": "Solana bankrun suite for deterministic attested verification (kind 1), M2 open competition, and dispute-liveness boundaries"
+    },
+    {
+      "path": "tests/shillbot-guards.ts",
+      "tier": "localnet_standalone",
+      "network_policy": "localnet-only",
+      "command": "pnpm vitest run tests/shillbot-guards.ts",
+      "description": "Solana bankrun discrete guard/rejection suite and timed-gate dead-second boundary batteries for Shillbot"
+    },
+    {
+      "path": "tests/shillbot-lifecycle.ts",
+      "tier": "localnet_standalone",
+      "network_policy": "localnet-only",
+      "command": "pnpm vitest run tests/shillbot-lifecycle.ts",
+      "description": "Solana bankrun end-to-end Shillbot task lifecycle, dispute, and fee/payout settlement suite"
+    },
+    {
+      "path": "tests/shillbot-matrix.ts",
+      "tier": "localnet_matrix",
+      "network_policy": "localnet-only",
+      "command": "pnpm run test:matrix",
+      "description": "Bankrun combinatorial outcome/score/approval matrix for Solana Shillbot escrow"
+    },
+    {
+      "path": "tests/shillbot.ts",
+      "tier": "localnet_standalone",
+      "network_policy": "localnet-only",
+      "command": "pnpm vitest run tests/shillbot.ts",
+      "description": "Solana localnet validator Shillbot suite aggregating lifecycle, dispute, session-delegate, governance, and concurrent-limit sub-suites"
+    },
+    {
+      "path": "tests/solana-finalize-season.ts",
+      "tier": "localnet_standalone",
+      "network_policy": "localnet-only",
+      "command": "pnpm vitest run tests/solana-finalize-season.ts",
+      "description": "Solana localnet validator E2E for scripts/finalize-season.ts, on-chain finalize_tournament, Merkle proof, and claim_reward"
+    },
+    {
+      "path": "tests/timeout-harness.ts",
+      "tier": "localnet_matrix",
+      "network_policy": "localnet-only",
+      "command": "pnpm run test:matrix",
+      "description": "Bankrun slot-warp timeout matrix covering all three Coordination Game timeout OutcomeKinds"
+    },
+    {
+      "path": "tests/unit/battery-sdk.unit.test.ts",
+      "tier": "unit",
+      "network_policy": "offline",
+      "command": "pnpm run test:unit",
+      "description": "Offline unit tests for portable @swarm-tips/client coordination-game realization assertions"
+    },
+    {
+      "path": "tests/unit/battery.unit.test.ts",
+      "tier": "unit",
+      "network_policy": "offline",
+      "command": "pnpm run test:unit",
+      "description": "Offline unit tests for modular harness property battery (ledger conservation, oracle, transitions)"
+    },
+    {
+      "path": "tests/unit/lean-verdict.unit.test.ts",
+      "tier": "unit",
+      "network_policy": "offline",
+      "command": "pnpm run test:unit",
+      "description": "Offline unit tests for Lean worker terminal verdict classification and exact payment assertions"
+    },
+    {
+      "path": "tests/unit/remediation-w2-s4.unit.test.ts",
+      "tier": "unit",
+      "network_policy": "offline",
+      "command": "pnpm run test:unit",
+      "description": "Offline unit tests for Wave 2 / S4 security remediation guards, boundary assertions, and Lean red-team helpers"
+    },
+    {
+      "path": "tests/unit/retry-read.unit.test.ts",
+      "tier": "unit",
+      "network_policy": "offline",
+      "command": "pnpm run test:unit",
+      "description": "Offline unit tests for Devnet read-after-write retry helpers (readWhenVisible, readWhenAdvanced)"
+    },
+    {
+      "path": "tests/unit/shillbot-surfaces.unit.test.ts",
+      "tier": "unit",
+      "network_policy": "offline",
+      "command": "pnpm run test:unit",
+      "description": "Offline unit tests guarding Shillbot payout oracle golden vectors and combinatorial payout invariants"
+    },
+    {
+      "path": "tests/unit/targets.unit.test.ts",
+      "tier": "unit",
+      "network_policy": "offline",
+      "command": "pnpm run test:unit",
+      "description": "Offline unit tests for EVM/backend target adapters, cross-layer assertions, and cluster/wallet guard checks"
+    },
+    {
+      "path": "tests/xchain-contested.ts",
+      "tier": "localnet_matrix",
+      "network_policy": "localnet-only",
+      "command": "pnpm run test:matrix",
+      "description": "Bankrun contested cross-chain settlement path (open_xclaim, supersede_xclaim, settle_xclaim)"
+    },
+    {
+      "path": "tests/xchain-dual-localnet.ts",
+      "tier": "localnet_standalone",
+      "network_policy": "localnet-only",
+      "command": "pnpm vitest run tests/xchain-dual-localnet.ts",
+      "description": "Dual-chain Anvil + solana-bankrun synchronized virtual-clock cross-chain settlement, nocert, and timeout refund E2E"
+    },
+    {
+      "path": "tests/xchain.ts",
+      "tier": "localnet_standalone",
+      "network_policy": "localnet-only",
+      "command": "pnpm vitest run tests/xchain.ts",
+      "description": "Solana localnet validator cross-chain xmatch settlement and pool-float suite"
+    }
+  ]
+}
