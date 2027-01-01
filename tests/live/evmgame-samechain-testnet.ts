@@ -109,7 +109,7 @@ async function getEvmJwt(
 
 const join = (wallet: string, bearer: string) =>
   api(
-    "/internal/evmgame/join",
+    "/internal/evmgame/join?network=devnet",
     {
       method: "POST",
       body: JSON.stringify({ wallet, chain: CHAIN, tournament_id: TOURNAMENT }),
