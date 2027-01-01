@@ -115,6 +115,8 @@ function sampleContentId(platform: number | undefined): string {
       return "dQw4w9WgXcQ";
     case 3:
       return "1234567890123456789";
+    case 5:
+      return String(runId);
     case 9:
       return `https://swarm.tips/e2e-mcp-lifecycle?run=${runId}`;
     default:
@@ -159,15 +161,20 @@ async function main(): Promise<void> {
     throw new Error("agent_verify_wallet did not return a challenge nonce");
   }
   const signature = signEd25519Nonce(agent.secretKey, nonce);
-  const verified = await mcp.callTool<{ verified?: boolean }>(
+  const verified = await mcp.callTool<{ verified?: boolean; status?: string }>(
     "agent_verify_wallet",
     {
       nonce,
       signature,
     }
   );
-  check(verified.verified === true, "agent_verify_wallet: verified === true");
-  if (verified.verified !== true) {
+  const isVerified =
+    verified.verified === true || verified.status === "verified";
+  check(
+    isVerified,
+    "agent_verify_wallet: verified === true || status === verified"
+  );
+  if (!isVerified) {
     throw new Error(`agent_verify_wallet failed: ${JSON.stringify(verified)}`);
   }
 
@@ -189,10 +196,19 @@ async function main(): Promise<void> {
   // `GET /tasks` filters dead/legacy (3003)/ClaimBufferInsufficient tasks
   // server-side (`drop_dead_solana_tasks`), so the first claim-first candidate
   // MUST be genuinely claimable — never silently skip past 25 broken tasks.
-  const candidate = tasks.find((t) => t.platform !== 10 && t.platform !== 11);
+  // Exclude M2 open-competition platforms (10=Lean, 11=OnChainAction) AND
+  // artifact-bound platforms (4=Referral requires a funded campaign, 5=GamePlay
+  // requires a real Firestore game session belonging to the worker).
+  const candidate = tasks.find(
+    (t) =>
+      t.platform !== 4 &&
+      t.platform !== 5 &&
+      t.platform !== 10 &&
+      t.platform !== 11
+  );
   if (!candidate) {
     skip(
-      "no claim-first devnet task in the marketplace (only M2 open-competition listed)"
+      "no syntax-only claim-first devnet task in the marketplace (only referral/gameplay/M2 listed)"
     );
   }
   await signSubmit(mcp, agent, "claim", "shillbot_claim_task", {
