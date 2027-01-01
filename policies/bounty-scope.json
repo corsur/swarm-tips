@@ -88,8 +88,8 @@
     {
       "id": "mcp-server-and-reputation",
       "name": "MCP Server, Inbox Quarantine, Auth & EigenTrust",
-      "status": "pre_audit",
-      "cash_bounty_eligible": false,
+      "status": "in_scope",
+      "cash_bounty_eligible": true,
       "eigentrust_scope": "prod_code",
       "networks": [
         "solana:mainnet",
@@ -150,15 +150,15 @@
         "services/mcp-server/src/dag",
         "services/mcp-server/src/networks"
       ],
-      "approved_by": null,
-      "approved_at": null,
-      "audit_commit": null,
+      "approved_by": "corsur",
+      "approved_at": "2026-12-31",
+      "audit_commit": "047fb327a487b45d3e3fd81b4161653cb3010c28",
       "required_checks": [
         "mcp-server.yml",
         "eigentrust.yml",
         "xtask-guards.yml"
       ],
-      "notes": "Unified MCP Server, Selective Inbox, and EigenTrust reputation service. Temporarily pre_audit pending 1-line re-promotion after syncing services/mcp-server/openapi-index.json version 0.4.77 -> 0.4.78 (prior audit CLEAN at 56b8b442)."
+      "notes": "Unified MCP Server, Selective Inbox, and EigenTrust reputation service. Hardened in PR #148 (`ATB-1`), PR #152 (`6064a063`), PR #162 (`9356fa98`), PR #164 (`52e9098a`), PR #168 (`93f07eb5`), PR #169 (`a0218215`), PR #170 (`1e44f63c`), PR #172 (`56b8b442`, staging Mainnet RPC elimination + startup devnet clamp + INVALID_NETWORK fail-closed), and PR #174 (`047fb327`, 1-line `services/mcp-server/openapi-index.json` version sync 0.4.77 -> 0.4.78, fresh blind verification audit CLEAN 0/0/0/0, 7/7 CI green); re-promoted to in_scope at 047fb327."
     },
     {
       "id": "sdk-client",
