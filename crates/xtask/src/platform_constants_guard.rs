@@ -1026,8 +1026,8 @@ pub fn run_bump_client(root: &Path, new_ver: &str) -> Result<()> {
     if old_openapi_index_ver != new_ver {
         let openapi_index_updated = replace_exact_once(
             &openapi_index_raw,
-            &format!("  \"version\": \"{old_openapi_index_ver}\""),
-            &format!("  \"version\": \"{new_ver}\""),
+            &format!("\n  \"version\": \"{old_openapi_index_ver}\""),
+            &format!("\n  \"version\": \"{new_ver}\""),
             "services/mcp-server/openapi-index.json",
         )?;
         let _: Value = serde_json::from_str(&openapi_index_updated)
@@ -1250,7 +1250,7 @@ mod tests {
         );
         write(
             "services/mcp-server/openapi-index.json",
-            "{\n  \"schema_version\": \"1.0\",\n  \"openapi\": \"3.1.0\",\n  \"version\": \"0.4.77\",\n  \"operations\": []\n}\n",
+            "{\n  \"schema_version\": \"1.0\",\n  \"openapi\": \"3.1.0\",\n  \"version\": \"0.4.77\",\n  \"operations\": [\n    {\n      \"version\": \"0.4.77\"\n    }\n  ]\n}\n",
         );
         write(
             "skill/client-manifest.json",
@@ -1282,6 +1282,11 @@ mod tests {
         .unwrap();
         assert_eq!(updated_idx["version"].as_str(), Some("0.4.79"));
         assert_eq!(updated_idx["schema_version"].as_str(), Some("1.0"));
+        assert_eq!(
+            updated_idx["operations"][0]["version"].as_str(),
+            Some("0.4.77"),
+            "nested 4-space-indented version key must not be mutated or collide with top-level version"
+        );
         run_bump_client_check(&tmp).expect("bump-client --check must pass after atomic bump");
 
         let _ = fs::remove_dir_all(&tmp);
