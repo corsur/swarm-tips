@@ -239,14 +239,14 @@
       "path": "tests/live/xchain-cross-settle-testnet.ts",
       "tier": "devnet_live",
       "network_policy": "public-testnet",
-      "command": "pnpm vitest run tests/live/xchain-cross-settle-testnet.ts",
+      "command": "RUN_LIVE_TESTS=1 pnpm vitest run tests/live/xchain-cross-settle-testnet.ts",
       "description": "Live Solana Devnet + Base Sepolia dual-chain cross-settle E2E with co-signed MatchLiveCert and OutcomeCert"
     },
     {
       "path": "tests/live/xchain-settle-testnet.ts",
       "tier": "devnet_live",
       "network_policy": "public-testnet",
-      "command": "pnpm vitest run tests/live/xchain-settle-testnet.ts",
+      "command": "RUN_LIVE_TESTS=1 pnpm vitest run tests/live/xchain-settle-testnet.ts",
       "description": "Live Base Sepolia CrossChainGame EVM-leg match lifecycle and co-signed settlement E2E"
     },
     {

@@ -20,8 +20,8 @@
  *
  * Run:
  *   export OPERATOR_SK=$(gcloud secrets versions access latest --secret=xchain-operator-signer)
- *   export KEYSTORE_PW=$(cat ~/.foundry/keystores/xchain-testnet.password)
- *   npx ts-mocha -p ./tsconfig.json tests/live/xchain-settle-testnet.ts --timeout 600000
+ *   export KEYSTORE_PW=~/.foundry/keystores/xchain-testnet.password
+ *   RUN_LIVE_TESTS=1 pnpm vitest run tests/live/xchain-settle-testnet.ts
  */
 import { execFileSync } from "child_process";
 import { expect } from "chai";

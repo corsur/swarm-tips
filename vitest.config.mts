@@ -5,9 +5,7 @@ import { defineConfig } from "vitest/config";
 
 const rootDir = import.meta.dirname;
 const hasAnvilAndEvmArtifacts =
-  existsSync(
-    join(rootDir, "evm/out/ShillbotEscrow.sol/ShillbotEscrow.json")
-  ) &&
+  existsSync(join(rootDir, "evm/out/ShillbotEscrow.sol/ShillbotEscrow.json")) &&
   existsSync(
     join(rootDir, "evm/out/CoordinationGameV4.sol/CoordinationGameV4.json")
   ) &&
@@ -27,7 +25,7 @@ export default defineConfig({
       "tests/harness/**",
       "tests/helpers/**",
       "tests/fixtures/**",
-      "tests/live/**",
+      ...(process.env.RUN_LIVE_TESTS === "1" ? [] : ["tests/live/**"]),
       "tests/coordination-game/**",
       "tests/shillbot/**",
       ...(hasAnvilAndEvmArtifacts ? [] : ["tests/anvil-evm-e2e.ts"]),

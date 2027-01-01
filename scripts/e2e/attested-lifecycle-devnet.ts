@@ -27,7 +27,7 @@ import {
   Checker,
   withChallengeWindow,
   ensureFunded,
-  sleep,
+  waitUntilClusterTime,
   DevnetHarness,
 } from "./devnet-harness";
 import {
@@ -157,7 +157,10 @@ async function runLifecycle(
     `payment == oracle agentLamports (${expected.agentLamports})`
   );
 
-  await sleep((DEMO_WINDOW + 3) * 1000);
+  await waitUntilClusterTime(
+    h.connection,
+    (verified.challengeDeadline as BN).toNumber()
+  );
   const agentBefore = await h.connection.getBalance(
     h.agent.publicKey,
     "confirmed"

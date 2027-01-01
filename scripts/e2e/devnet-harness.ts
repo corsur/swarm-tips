@@ -342,13 +342,33 @@ export async function applyParams(
     .rpc();
 }
 
-/** Run `body` with a shrunk challenge window, restoring the snapshot after. */
+/** Run `body` with a shrunk challenge window, restoring the snapshot after.
+ *  When `challengeWindowSeconds` already equals `seconds` — or when the caller
+ *  is a non-authority E2E wallet and the live Devnet window is already short
+ *  (`1..=30`s) — skip `update_params` so provisioned wallets can run without
+ *  holding GlobalState authority. */
 export async function withChallengeWindow(
   h: DevnetHarness,
   seconds: number,
   body: () => Promise<void>
 ): Promise<void> {
   const snap = await snapshotParams(h);
+  const currentSecs = snap.challengeWindowSeconds.toNumber();
+  if (currentSecs === seconds) {
+    await body();
+    return;
+  }
+  const g = await h.program.account.globalState.fetch(h.globalPda);
+  const isGlobalAuthority =
+    (g.authority as { toBase58(): string }).toBase58() ===
+    h.authority.publicKey.toBase58();
+  if (!isGlobalAuthority && currentSecs > 0 && currentSecs <= 30) {
+    console.log(
+      `  [withChallengeWindow] caller is not GlobalState authority; reusing live challengeWindowSeconds=${currentSecs}s (<=30s)`
+    );
+    await body();
+    return;
+  }
   await applyParams(h, { ...snap, challengeWindowSeconds: new BN(seconds) });
   try {
     await body();

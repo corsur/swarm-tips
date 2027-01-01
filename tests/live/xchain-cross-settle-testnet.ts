@@ -22,7 +22,7 @@
  *   export OPERATOR_SK=$(gcloud secrets versions access latest --secret=xchain-operator-signer --project=coordination-game-prod)
  *   export EVM_KEY=$(cat ~/.foundry/keystores/xchain-testnet.key)
  *   export MATCHMAKER_KEY=$(gcloud secrets versions access latest --secret=matchmaker-keypair --project=coordination-game-prod)
- *   npx ts-mocha -p ./tsconfig.json tests/live/xchain-cross-settle-testnet.ts --timeout 600000
+ *   RUN_LIVE_TESTS=1 pnpm vitest run tests/live/xchain-cross-settle-testnet.ts
  */
 import { execFileSync } from "child_process";
 import { readFileSync } from "fs";
